@@ -1,9 +1,8 @@
 name: CI
 
+# Automatic push/PR triggers disabled to avoid runner charges; run manually when needed.
 on:
-  push:
-    branches: ["**"]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   check-and-test:
