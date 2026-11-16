@@ -18,4 +18,4 @@ tags:
 - [[_Open-Questions-MOC|Open Questions]] — Ordered design queue (`OPEN-NNN`)
 
 ## Current Focus
-`v0-1-battlemap-canvas` (map import, pan/zoom, square/hex grids, ruler, token CRUD) is implemented and archived. Next core feature for [[DEC-006 MVP v0.1 Scope]]: `iroh` P2P lobby/sync (`v0-1-p2p-lobby`), followed by [[OPEN-006 UI Design Language and Visual Polish]].
+Map-first v0.1 core (`DEC-006`) is implemented and archived (`v0-1-workspace-scaffold`, `v0-1-battlemap-canvas`, `v0-1-p2p-lobby`). Next priorities: [[OPEN-006 UI Design Language and Visual Polish]] and first system pack (`D&D` per [[DEC-008 System Pack Depth and Rollout]]).

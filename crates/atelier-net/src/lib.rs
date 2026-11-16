@@ -1,4 +1,6 @@
-//! P2P networking boundary for RPG Atelier (`iroh` + `iroh-blobs` added in the P2P lobby change).
+pub mod cache;
+pub mod protocol;
+pub mod session;
 
 /// Default ALPN protocol identifier reserved for RPG Atelier P2P sessions.
 pub const ALPN_PROTOCOL: &[u8] = b"rpg-atelier/0.1";

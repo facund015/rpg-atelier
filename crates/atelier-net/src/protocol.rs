@@ -1,0 +1,246 @@
+use atelier_core::campaign::{CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
+use iroh::EndpointAddr;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const TICKET_PREFIX: &str = "atelier1:";
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("nickname must not be blank")]
+    BlankNickname,
+    #[error("invalid invite ticket: {0}")]
+    InvalidTicket(String),
+    #[error("frame too large ({0} bytes)")]
+    FrameTooLarge(usize),
+    #[error("unexpected end of stream")]
+    UnexpectedEof,
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub id: String,
+    pub nickname: String,
+    pub is_gm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteTicket {
+    pub addr: EndpointAddr,
+}
+
+impl InviteTicket {
+    pub fn new(addr: EndpointAddr) -> Self {
+        Self { addr }
+    }
+
+    pub fn encode(&self) -> Result<String, ProtocolError> {
+        let json = serde_json::to_vec(&self.addr)?;
+        let mut out = String::with_capacity(TICKET_PREFIX.len() + json.len() * 2);
+        out.push_str(TICKET_PREFIX);
+        for byte in json {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Ok(out)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, ProtocolError> {
+        let trimmed = raw.trim();
+        let hex = trimmed
+            .strip_prefix(TICKET_PREFIX)
+            .ok_or_else(|| ProtocolError::InvalidTicket("missing 'atelier1:' prefix".into()))?;
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return Err(ProtocolError::InvalidTicket(
+                "ticket payload length is invalid".into(),
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for idx in (0..hex.len()).step_by(2) {
+            let byte = u8::from_str_radix(&hex[idx..idx + 2], 16)
+                .map_err(|_| ProtocolError::InvalidTicket("invalid hex digit".into()))?;
+            bytes.push(byte);
+        }
+
+        let addr: EndpointAddr = serde_json::from_slice(&bytes)
+            .map_err(|e| ProtocolError::InvalidTicket(e.to_string()))?;
+        Ok(Self { addr })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClientRequest {
+    MoveToken { token_id: i64, x: f32, y: f32 },
+    RollDice { expression: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRef {
+    pub asset_hash: String,
+    pub blob_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ServerBroadcast {
+    SceneUpdated {
+        scene: SceneRecord,
+        active_asset: Option<AssetRef>,
+    },
+    TokenCreated { token: TokenRecord },
+    TokenMoved { token_id: i64, x: f32, y: f32 },
+    TokenUpdated { token: TokenRecord },
+    TokenDeleted { token_id: i64 },
+    LogAppended { entry: LogEntry },
+    PeerListUpdated { peers: Vec<PeerInfo> },
+    Rejected { reason: String },
+    HostClosed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireMessage {
+    Hello {
+        nickname: String,
+    },
+    Welcome {
+        snapshot: CampaignSnapshot,
+        peers: Vec<PeerInfo>,
+        active_asset: Option<AssetRef>,
+    },
+    Request(ClientRequest),
+    Broadcast(ServerBroadcast),
+}
+
+pub fn validate_nickname(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::BlankNickname);
+    }
+    Ok(trimmed.to_string())
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &WireMessage,
+) -> Result<(), ProtocolError> {
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(payload.len()));
+    }
+    let len = (payload.len() as u32).to_be_bytes();
+    writer.write_all(&len).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<WireMessage>, ProtocolError> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(ProtocolError::Io(e)),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+
+    let mut payload = vec![0u8; len];
+    if let Err(e) = reader.read_exact(&mut payload).await {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(ProtocolError::UnexpectedEof);
+        }
+        return Err(ProtocolError::Io(e));
+    }
+
+    let msg: WireMessage = serde_json::from_slice(&payload)?;
+    Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn sample_addr() -> EndpointAddr {
+        let mut rng = [7u8; 32];
+        let key = SecretKey::from_bytes(&rng);
+        rng[0] = 8;
+        let _ = rng;
+        EndpointAddr::new(key.public())
+    }
+
+    #[test]
+    fn invite_ticket_roundtrip_and_malformed_rejection() {
+        let ticket = InviteTicket::new(sample_addr());
+        let encoded = ticket.encode().unwrap();
+        assert!(encoded.starts_with("atelier1:"));
+        let decoded = InviteTicket::decode(&format!("  {encoded}  ")).unwrap();
+        assert_eq!(decoded, ticket);
+
+        assert!(matches!(
+            InviteTicket::decode("not_a_ticket"),
+            Err(ProtocolError::InvalidTicket(_))
+        ));
+        assert!(matches!(
+            InviteTicket::decode("atelier1:zz"),
+            Err(ProtocolError::InvalidTicket(_))
+        ));
+        assert!(matches!(
+            InviteTicket::decode("atelier1:abc"),
+            Err(ProtocolError::InvalidTicket(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_blank_nickname() {
+        assert!(matches!(
+            validate_nickname("   "),
+            Err(ProtocolError::BlankNickname)
+        ));
+        assert_eq!(validate_nickname("  Aria ").unwrap(), "Aria");
+    }
+
+    #[tokio::test]
+    async fn wire_frame_roundtrip_and_oversize_rejection() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let msg = WireMessage::Request(ClientRequest::MoveToken {
+            token_id: 42,
+            x: 128.0,
+            y: 256.0,
+        });
+        write_frame(&mut tx, &msg).await.unwrap();
+        drop(tx);
+
+        let got = read_frame(&mut rx).await.unwrap().unwrap();
+        match got {
+            WireMessage::Request(ClientRequest::MoveToken { token_id, x, y }) => {
+                assert_eq!(token_id, 42);
+                assert!((x - 128.0).abs() < 1e-5);
+                assert!((y - 256.0).abs() < 1e-5);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(read_frame(&mut rx).await.unwrap().is_none());
+
+        let (mut bad_tx, mut bad_rx) = tokio::io::duplex(64);
+        bad_tx
+            .write_all(&((MAX_FRAME_BYTES as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut bad_rx).await,
+            Err(ProtocolError::FrameTooLarge(_))
+        ));
+    }
+}
