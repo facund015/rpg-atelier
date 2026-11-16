@@ -24,10 +24,10 @@ related:
   - Consistent corner radii (6–10 px on cards/HUD pills, 5 px on buttons/inputs), generous button/input padding, and clean section dividers.
 - **Layout Architecture ("Launcher + Floating Tabletop HUD")**:
   - **Launcher view** (no active campaign or remote lobby): Centered clean workspace featuring side-by-side Campaign (`Create` / `Open`) and Join Lobby (`Nickname` / `Lobby ID`) cards plus the `Saved Lobbies` bookmark list with one-click `Join` and `Remove`.
-  - **In-session tabletop workspace**: Full-bleed interactive battlemap canvas (`CentralPanel`) overlaid with non-obstructive floating HUD pills (top-left campaign/navigation pill, top-right P2P lobby & peer status pill, bottom-center canvas toolbar pill with `Select` / `Ruler` / `Snap` / zoom indicator / `Reset View` + scale/status readout), plus a collapsible right drawer (`SidePanel`) containing Token Inspector, Scene Grid Settings, Dice Roller, and Session Log.
+  - **In-session tabletop workspace**: Full-bleed interactive battlemap canvas (`CentralPanel`) overlaid with non-obstructive floating HUD pills (top-left campaign/Main Menu/status pill expanding with available width, top-right P2P lobby pill with `Copy ID` and a persistent hover popup for manual Lobby ID selection, bottom-center canvas toolbar pill with `Select` / `Ruler` / `Snap` / zoom indicator / `Reset View`), plus a collapsible right drawer (`SidePanel`) containing Token Inspector, Scene Grid Settings, Dice Roller, and Session Log. Returning via `Main Menu`, `Leave`, or closing the window while in a campaign defers teardown to the next pre-paint frame to return safely to the Launcher.
 - **Typography & Iconography**:
   - Bundle **`Inter`** (UI sans-serif, `OFL-1.1`) and **`JetBrains Mono`** (Lobby IDs, dice expressions/totals, ruler measurements, coordinates, `OFL-1.1`) as static font bytes via `egui::FontDefinitions`.
-  - Use **`egui-phosphor` (`0.7`)** (`MIT OR Apache-2.0`, matching `egui 0.29`) monochrome icons alongside clear labels and tooltips across tools, lobby controls, and inspector actions.
+  - Use **`egui-phosphor` (`0.7`)** (`MIT OR Apache-2.0`, matching `egui 0.29`) registered in an isolated `FontFamily` (avoiding PUA collisions with `Inter`) alongside clear labels and tooltips across tools, lobby controls, and inspector actions.
 
 ## Rationale
 - Obsidian slate keeps bright battlemap art, fog/token rings, and multi-system sheets readable without clashing with a single setting's aesthetic.
