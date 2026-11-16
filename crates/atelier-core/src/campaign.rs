@@ -1,6 +1,7 @@
 use crate::assets::PreparedImage;
 use crate::grid::GridKind;
 use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -21,14 +22,14 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignMetadata {
     pub id: i64,
     pub name: String,
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneRecord {
     pub id: i64,
     pub name: String,
@@ -41,7 +42,7 @@ pub struct SceneRecord {
     pub map_asset_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenRecord {
     pub id: i64,
     pub scene_id: i64,
@@ -61,7 +62,7 @@ pub struct AssetRecord {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub id: i64,
     pub kind: String,
@@ -70,7 +71,7 @@ pub struct LogEntry {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
     pub scenes: Vec<SceneRecord>,

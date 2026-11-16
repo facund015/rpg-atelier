@@ -1,12 +1,17 @@
 mod canvas;
 
 use atelier_core::assets::prepare_map_image;
-use atelier_core::campaign::{CampaignSnapshot, CampaignStore};
+use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
+use atelier_net::cache::LruDiskCache;
+use atelier_net::protocol::{ClientRequest, PeerInfo, ServerBroadcast};
+use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
 use canvas::{CanvasAction, CanvasState, CanvasTool};
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -20,7 +25,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RPG Atelier",
         options,
-        Box::new(|_cc| Ok(Box::new(AtelierApp::default()))),
+        Box::new(|cc| Ok(Box::new(AtelierApp::new(cc.egui_ctx.clone())))),
     )
 }
 
@@ -31,15 +36,33 @@ struct AtelierApp {
     new_token_label: String,
     actor_input: String,
     dice_input: String,
+    nickname_input: String,
+    ticket_input: String,
+    host_ticket: Option<String>,
+    peers: Vec<PeerInfo>,
+    is_remote_player: bool,
     status_message: String,
     store: Option<CampaignStore>,
     snapshot: Option<CampaignSnapshot>,
+    remote_assets: HashMap<String, AssetRecord>,
     canvas: CanvasState,
+    net: NetBridge,
 }
 
 impl Default for AtelierApp {
     fn default() -> Self {
+        Self::with_repaint(Arc::new(|| {}))
+    }
+}
+
+impl AtelierApp {
+    fn new(ctx: egui::Context) -> Self {
+        Self::with_repaint(Arc::new(move || ctx.request_repaint()))
+    }
+
+    fn with_repaint(repaint: RepaintFn) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
+        let net = NetBridge::new(repaint).expect("failed to create networking runtime");
         Self {
             campaign_name_input: String::from("New Campaign"),
             campaign_path_input: String::from("campaign.sqlite"),
@@ -47,16 +70,27 @@ impl Default for AtelierApp {
             new_token_label: String::from("Hero"),
             actor_input: String::from("GM"),
             dice_input: String::from("2d20kh1+5"),
-            status_message: format!("Ready ({protocol}) — create or open a local campaign."),
+            nickname_input: String::from("Player"),
+            ticket_input: String::new(),
+            host_ticket: None,
+            peers: Vec::new(),
+            is_remote_player: false,
+            status_message: format!("Ready ({protocol}) — create/open a campaign or join a lobby."),
             store: None,
             snapshot: None,
+            remote_assets: HashMap::new(),
             canvas: CanvasState::default(),
+            net,
         }
     }
-}
 
-impl AtelierApp {
     fn create_campaign(&mut self) {
+        self.net.stop_all();
+        self.is_remote_player = false;
+        self.host_ticket = None;
+        self.peers.clear();
+        self.remote_assets.clear();
+
         match CampaignStore::create(&self.campaign_path_input, &self.campaign_name_input) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
@@ -75,6 +109,12 @@ impl AtelierApp {
     }
 
     fn open_campaign(&mut self) {
+        self.net.stop_all();
+        self.is_remote_player = false;
+        self.host_ticket = None;
+        self.peers.clear();
+        self.remote_assets.clear();
+
         match CampaignStore::open(&self.campaign_path_input) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
@@ -95,6 +135,49 @@ impl AtelierApp {
         }
     }
 
+    fn start_hosting(&mut self) {
+        let (Some(store), Some(snap)) = (&self.store, &self.snapshot) else {
+            self.status_message = String::from("Open or create a campaign before hosting.");
+            return;
+        };
+
+        let initial_asset = snap
+            .scenes
+            .first()
+            .and_then(|s| s.map_asset_hash.as_deref())
+            .and_then(|hash| store.load_asset(hash).ok().flatten())
+            .map(|asset| (asset.hash, asset.data));
+
+        self.status_message = String::from("Starting P2P lobby...");
+        self.net.start_host(snap.clone(), initial_asset);
+    }
+
+    fn stop_hosting(&mut self) {
+        self.net.stop_host();
+        self.host_ticket = None;
+        self.peers.clear();
+        self.status_message = String::from("Stopped hosting P2P lobby.");
+    }
+
+    fn join_lobby(&mut self) {
+        self.status_message = String::from("Connecting to GM lobby...");
+        self.net.join_lobby(
+            self.nickname_input.clone(),
+            self.ticket_input.clone(),
+            LruDiskCache::default_cache_dir(),
+        );
+    }
+
+    fn leave_lobby(&mut self) {
+        self.net.leave_lobby();
+        self.is_remote_player = false;
+        self.snapshot = None;
+        self.peers.clear();
+        self.remote_assets.clear();
+        self.canvas = CanvasState::default();
+        self.status_message = String::from("Left P2P lobby.");
+    }
+
     fn import_map_from_path(&mut self, path: &Path) {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -107,6 +190,10 @@ impl AtelierApp {
     }
 
     fn import_map_bytes(&mut self, bytes: &[u8], source_label: &str) {
+        if self.is_remote_player {
+            self.status_message = String::from("Only the GM can replace the battlemap.");
+            return;
+        }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             self.status_message = String::from("Create or open a campaign before importing a map.");
             return;
@@ -129,11 +216,12 @@ impl AtelierApp {
         };
 
         if let Some(scene) = snap.scenes.first_mut() {
-            scene.map_asset_hash = Some(hash);
+            scene.map_asset_hash = Some(hash.clone());
             if let Err(err) = store.update_scene(scene) {
                 self.status_message = format!("Scene update error: {err}");
                 return;
             }
+            let updated_scene = scene.clone();
             self.canvas
                 .camera
                 .reset(Some([prepared.width, prepared.height]));
@@ -141,10 +229,20 @@ impl AtelierApp {
                 "Loaded map {} ({}x{})",
                 source_label, prepared.width, prepared.height
             );
+            if self.net.is_hosting() {
+                self.net.send_host(HostCommand::PublishMapAndSyncScene {
+                    scene: updated_scene,
+                    asset_hash: hash,
+                    data: prepared.data,
+                });
+            }
         }
     }
 
     fn spawn_token(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
@@ -176,14 +274,33 @@ impl AtelierApp {
         match store.create_token(scene.id, label, x, y, 1.0, "#3b82f6") {
             Ok(token) => {
                 self.canvas.selected_token_id = Some(token.id);
-                snap.tokens.push(token);
+                snap.tokens.push(token.clone());
                 self.status_message = format!("Spawned token '{label}'");
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::TokenCreated { token }));
+                }
             }
             Err(err) => self.status_message = format!("Token error: {err}"),
         }
     }
 
     fn submit_roll(&mut self) {
+        if self.is_remote_player {
+            let expr = self.dice_input.trim().to_string();
+            if expr.is_empty() {
+                self.status_message = String::from("Dice expression must not be empty.");
+                return;
+            }
+            self.net
+                .send_client(ClientCommand::SendRequest(ClientRequest::RollDice {
+                    expression: expr,
+                }));
+            return;
+        }
+
         let Some(store) = &self.store else {
             self.status_message = String::from("Create or open a campaign before rolling dice.");
             return;
@@ -201,7 +318,14 @@ impl AtelierApp {
                 match store.append_log("roll", actor, &summary) {
                     Ok(entry) => {
                         if let Some(snap) = &mut self.snapshot {
-                            snap.log_entries.push(entry);
+                            snap.log_entries.push(entry.clone());
+                            if self.net.is_hosting() {
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::LogAppended { entry },
+                                ));
+                            }
                         }
                         self.status_message = format!("Rolled {summary}");
                     }
@@ -212,8 +336,187 @@ impl AtelierApp {
         }
     }
 
+    fn process_net_events(&mut self) {
+        let events = self.net.poll_events();
+        for ev in events {
+            self.handle_net_event(ev);
+        }
+    }
+
+    fn handle_net_event(&mut self, ev: NetEvent) {
+        match ev {
+            NetEvent::HostStarted { ticket } => {
+                self.host_ticket = Some(ticket);
+                self.status_message = String::from("Hosting P2P lobby — share invite ticket.");
+            }
+            NetEvent::HostStopped => {
+                self.host_ticket = None;
+                self.peers.clear();
+                self.status_message = String::from("P2P lobby stopped.");
+            }
+            NetEvent::PeerListUpdated { peers } => {
+                self.peers = peers;
+            }
+            NetEvent::RemoteMoveToken {
+                token_id, x, y, ..
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) {
+                        if store.move_token(token_id, x, y).is_ok() {
+                            token.x = x;
+                            token.y = y;
+                            self.net
+                                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::TokenMoved { token_id, x, y },
+                            ));
+                        }
+                    }
+                }
+            }
+            NetEvent::RemoteRollDice {
+                nickname,
+                expression,
+                ..
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    match dice::evaluate(&expression) {
+                        Ok(outcome) => {
+                            let summary = outcome.summary();
+                            if let Ok(entry) = store.append_log("roll", &nickname, &summary) {
+                                snap.log_entries.push(entry.clone());
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::LogAppended { entry },
+                                ));
+                                self.status_message = format!("{nickname} rolled {summary}");
+                            }
+                        }
+                        Err(err) => {
+                            self.status_message = format!("{nickname} invalid roll '{expression}': {err}");
+                        }
+                    }
+                }
+            }
+            NetEvent::ClientConnected {
+                snapshot, peers, ..
+            } => {
+                self.is_remote_player = true;
+                self.store = None;
+                self.host_ticket = None;
+                self.remote_assets.clear();
+                self.actor_input = self.nickname_input.trim().to_string();
+                self.status_message = format!("Joined lobby '{}'", snapshot.metadata.name);
+                self.snapshot = Some(snapshot);
+                self.peers = peers;
+                self.canvas = CanvasState::default();
+            }
+            NetEvent::ClientBroadcast(msg) => {
+                if !self.is_remote_player {
+                    return;
+                }
+                match msg {
+                    ServerBroadcast::SceneUpdated { scene, .. } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            if let Some(existing) =
+                                snap.scenes.iter_mut().find(|s| s.id == scene.id)
+                            {
+                                *existing = scene;
+                            } else {
+                                snap.scenes.push(scene);
+                            }
+                        }
+                    }
+                    ServerBroadcast::TokenCreated { token } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            if !snap.tokens.iter().any(|t| t.id == token.id) {
+                                snap.tokens.push(token);
+                            }
+                        }
+                    }
+                    ServerBroadcast::TokenMoved { token_id, x, y } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            if let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) {
+                                token.x = x;
+                                token.y = y;
+                            }
+                        }
+                    }
+                    ServerBroadcast::TokenUpdated { token } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            if let Some(existing) =
+                                snap.tokens.iter_mut().find(|t| t.id == token.id)
+                            {
+                                *existing = token;
+                            }
+                        }
+                    }
+                    ServerBroadcast::TokenDeleted { token_id } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.tokens.retain(|t| t.id != token_id);
+                        }
+                        if self.canvas.selected_token_id == Some(token_id) {
+                            self.canvas.selected_token_id = None;
+                        }
+                    }
+                    ServerBroadcast::LogAppended { entry } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.log_entries.push(entry);
+                        }
+                    }
+                    ServerBroadcast::PeerListUpdated { peers } => {
+                        self.peers = peers;
+                    }
+                    ServerBroadcast::Rejected { reason } => {
+                        self.status_message = format!("Rejected by GM: {reason}");
+                    }
+                    ServerBroadcast::HostClosed => {
+                        self.is_remote_player = false;
+                        self.snapshot = None;
+                        self.peers.clear();
+                        self.remote_assets.clear();
+                        self.canvas = CanvasState::default();
+                        self.status_message = String::from("GM closed the lobby.");
+                    }
+                }
+            }
+            NetEvent::AssetReady { hash, bytes } => {
+                self.remote_assets.insert(
+                    hash.clone(),
+                    AssetRecord {
+                        hash,
+                        mime: String::from("application/octet-stream"),
+                        width: 0,
+                        height: 0,
+                        data: bytes,
+                    },
+                );
+            }
+            NetEvent::Disconnected { reason } => {
+                if self.is_remote_player {
+                    self.is_remote_player = false;
+                    self.snapshot = None;
+                    self.peers.clear();
+                    self.remote_assets.clear();
+                    self.canvas = CanvasState::default();
+                    self.status_message = reason;
+                }
+            }
+            NetEvent::Error(err) => {
+                self.status_message = err;
+            }
+        }
+    }
+
     fn sync_active_map_texture(&mut self, ctx: &egui::Context) {
-        let (Some(store), Some(snap)) = (&self.store, &self.snapshot) else {
+        let Some(snap) = &self.snapshot else {
             self.canvas.map_texture = None;
             return;
         };
@@ -235,17 +538,31 @@ impl AtelierApp {
             return;
         }
 
-        match store.load_asset(hash) {
-            Ok(asset) => {
-                if let Err(err) = self.canvas.ensure_map_texture(ctx, asset.as_ref()) {
+        if self.is_remote_player {
+            if let Some(asset) = self.remote_assets.get(hash) {
+                if let Err(err) = self.canvas.ensure_map_texture(ctx, Some(asset)) {
                     self.status_message = format!("Texture decode error: {err}");
                 }
             }
-            Err(err) => self.status_message = format!("Asset load error: {err}"),
+            return;
+        }
+
+        if let Some(store) = &self.store {
+            match store.load_asset(hash) {
+                Ok(asset) => {
+                    if let Err(err) = self.canvas.ensure_map_texture(ctx, asset.as_ref()) {
+                        self.status_message = format!("Texture decode error: {err}");
+                    }
+                }
+                Err(err) => self.status_message = format!("Asset load error: {err}"),
+            }
         }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.is_remote_player {
+            return;
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let Some(file) = dropped.into_iter().next() else {
             return;
@@ -260,22 +577,12 @@ impl AtelierApp {
 
 impl eframe::App for AtelierApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_net_events();
         self.handle_dropped_files(ctx);
         self.sync_active_map_texture(ctx);
 
         egui::TopBottomPanel::top("campaign_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Campaign:");
-                ui.text_edit_singleline(&mut self.campaign_name_input);
-                ui.label("File:");
-                ui.text_edit_singleline(&mut self.campaign_path_input);
-                if ui.button("Create").clicked() {
-                    self.create_campaign();
-                }
-                if ui.button("Open").clicked() {
-                    self.open_campaign();
-                }
-            });
+            self.render_top_lobby_bar(ctx, ui);
             ui.label(&self.status_message);
 
             if self.snapshot.is_some() {
@@ -295,7 +602,9 @@ impl eframe::App for AtelierApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(snap) = &mut self.snapshot else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Create a new campaign or open an existing .sqlite file in the top bar.");
+                    ui.label(
+                        "Create/open a campaign to host, or paste a GM invite ticket to join.",
+                    );
                 });
                 return;
             };
@@ -304,12 +613,22 @@ impl eframe::App for AtelierApp {
                 return;
             };
             let actions = self.canvas.show(ui, scene, &mut snap.tokens);
-            if let Some(store) = &self.store {
-                for action in actions {
-                    match action {
-                        CanvasAction::TokenMoved { token_id, x, y } => {
+            for action in actions {
+                match action {
+                    CanvasAction::TokenMoved { token_id, x, y } => {
+                        if self.is_remote_player {
+                            self.net.send_client(ClientCommand::SendRequest(
+                                ClientRequest::MoveToken { token_id, x, y },
+                            ));
+                        } else if let Some(store) = &self.store {
                             if let Err(err) = store.move_token(token_id, x, y) {
                                 self.status_message = format!("Token move save error: {err}");
+                            } else if self.net.is_hosting() {
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenMoved { token_id, x, y },
+                                ));
                             }
                         }
                     }
@@ -320,6 +639,67 @@ impl eframe::App for AtelierApp {
 }
 
 impl AtelierApp {
+    fn render_top_lobby_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if !self.is_remote_player {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Campaign:");
+                ui.add(egui::TextEdit::singleline(&mut self.campaign_name_input).desired_width(130.0));
+                ui.label("File:");
+                ui.add(egui::TextEdit::singleline(&mut self.campaign_path_input).desired_width(140.0));
+                if ui.button("Create").clicked() {
+                    self.create_campaign();
+                }
+                if ui.button("Open").clicked() {
+                    self.open_campaign();
+                }
+
+                if self.snapshot.is_some() {
+                    ui.separator();
+                    if self.net.is_hosting() {
+                        if ui.button("Stop Hosting").clicked() {
+                            self.stop_hosting();
+                        }
+                        if let Some(ticket) = &self.host_ticket {
+                            let mut ticket_ro = ticket.as_str();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ticket_ro).desired_width(180.0),
+                            );
+                            if ui.button("Copy Ticket").clicked() {
+                                ctx.copy_text(ticket.clone());
+                                self.status_message = String::from("Invite ticket copied.");
+                            }
+                        }
+                    } else if ui.button("Host Lobby").clicked() {
+                        self.start_hosting();
+                    }
+                }
+            });
+        }
+
+        if !self.net.is_hosting() {
+            ui.horizontal_wrapped(|ui| {
+                if self.is_remote_player {
+                    ui.label(format!("Connected as '{}'", self.nickname_input.trim()));
+                    if ui.button("Leave Lobby").clicked() {
+                        self.leave_lobby();
+                    }
+                } else {
+                    ui.label("Nickname:");
+                    ui.add(egui::TextEdit::singleline(&mut self.nickname_input).desired_width(100.0));
+                    ui.label("Invite Ticket:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ticket_input)
+                            .hint_text("atelier1:...")
+                            .desired_width(240.0),
+                    );
+                    if ui.button("Join Lobby").clicked() {
+                        self.join_lobby();
+                    }
+                }
+            });
+        }
+    }
+
     fn render_scene_toolbar(&mut self, ui: &mut egui::Ui) {
         let mut scene_changed = false;
         let mut load_map_clicked = false;
@@ -334,66 +714,76 @@ impl AtelierApp {
                 self.canvas.camera.reset(map_size);
             }
 
-            ui.separator();
-            if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
-                ui.label("Grid:");
-                for (kind, label) in [
-                    (GridKind::Square, "Square"),
-                    (GridKind::Hex, "Hex"),
-                    (GridKind::None, "None"),
-                ] {
-                    if ui.selectable_value(&mut scene.grid_kind, kind, label).changed() {
+            if !self.is_remote_player {
+                ui.separator();
+                if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
+                    ui.label("Grid:");
+                    for (kind, label) in [
+                        (GridKind::Square, "Square"),
+                        (GridKind::Hex, "Hex"),
+                        (GridKind::None, "None"),
+                    ] {
+                        if ui.selectable_value(&mut scene.grid_kind, kind, label).changed() {
+                            scene_changed = true;
+                        }
+                    }
+                    ui.label("Cell px:");
+                    if ui
+                        .add(egui::DragValue::new(&mut scene.grid_size).range(16.0..=256.0))
+                        .changed()
+                    {
+                        scene_changed = true;
+                    }
+                    ui.label("Off X:");
+                    if ui
+                        .add(egui::DragValue::new(&mut scene.grid_offset_x).speed(1.0))
+                        .changed()
+                    {
+                        scene_changed = true;
+                    }
+                    ui.label("Off Y:");
+                    if ui
+                        .add(egui::DragValue::new(&mut scene.grid_offset_y).speed(1.0))
+                        .changed()
+                    {
                         scene_changed = true;
                     }
                 }
-                ui.label("Cell px:");
-                if ui
-                    .add(egui::DragValue::new(&mut scene.grid_size).range(16.0..=256.0))
-                    .changed()
-                {
-                    scene_changed = true;
-                }
-                ui.label("Off X:");
-                if ui
-                    .add(egui::DragValue::new(&mut scene.grid_offset_x).speed(1.0))
-                    .changed()
-                {
-                    scene_changed = true;
-                }
-                ui.label("Off Y:");
-                if ui
-                    .add(egui::DragValue::new(&mut scene.grid_offset_y).speed(1.0))
-                    .changed()
-                {
-                    scene_changed = true;
-                }
-            }
 
-            ui.separator();
-            ui.label("Map:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.map_path_input)
-                    .hint_text("Path or drop PNG/JPEG/WebP")
-                    .desired_width(180.0),
-            );
-            if ui.button("Load Map").clicked() {
-                load_map_clicked = true;
-            }
+                ui.separator();
+                ui.label("Map:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.map_path_input)
+                        .hint_text("Path or drop PNG/JPEG/WebP")
+                        .desired_width(180.0),
+                );
+                if ui.button("Load Map").clicked() {
+                    load_map_clicked = true;
+                }
 
-            ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(80.0));
-            if ui.button("+ Token").clicked() {
-                spawn_clicked = true;
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(80.0));
+                if ui.button("+ Token").clicked() {
+                    spawn_clicked = true;
+                }
             }
         });
 
         if scene_changed {
-            if let (Some(store), Some(scene)) = (
-                &self.store,
-                self.snapshot.as_ref().and_then(|s| s.scenes.first()),
-            ) {
-                if let Err(err) = store.update_scene(scene) {
-                    self.status_message = format!("Scene save error: {err}");
+            if let (Some(store), Some(snap)) = (&self.store, &self.snapshot) {
+                if let Some(scene) = snap.scenes.first() {
+                    if let Err(err) = store.update_scene(scene) {
+                        self.status_message = format!("Scene save error: {err}");
+                    } else if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::SceneUpdated {
+                                scene: scene.clone(),
+                                active_asset: None,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -407,75 +797,100 @@ impl AtelierApp {
     }
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
-        if let Some(selected_id) = self.canvas.selected_token_id {
-            let mut token_updated = false;
-            let mut delete_requested = false;
-            if let Some(token) = self
-                .snapshot
-                .as_mut()
-                .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
-            {
-                ui.heading("Selected Token");
-                ui.horizontal(|ui| {
-                    ui.label("Label:");
-                    if ui.text_edit_singleline(&mut token.label).changed() {
-                        token_updated = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Size (cells):");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut token.size)
-                                .speed(0.1)
-                                .range(0.5..=4.0),
-                        )
-                        .changed()
-                    {
-                        token_updated = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Color:");
-                    for (hex, name) in [
-                        ("#3b82f6", "Blue"),
-                        ("#22c55e", "Green"),
-                        ("#ef4444", "Red"),
-                        ("#eab308", "Gold"),
-                        ("#a855f7", "Purple"),
-                    ] {
-                        if ui.selectable_label(token.color == hex, name).clicked() {
-                            token.color = hex.to_string();
+        if !self.peers.is_empty() {
+            ui.heading(format!("Lobby Peers ({})", self.peers.len()));
+            for peer in &self.peers {
+                let role = if peer.is_gm { "GM" } else { "Player" };
+                ui.label(format!("• {} [{role}]", peer.nickname));
+            }
+            ui.separator();
+        }
+
+        if !self.is_remote_player {
+            if let Some(selected_id) = self.canvas.selected_token_id {
+                let mut token_updated = false;
+                let mut delete_requested = false;
+                if let Some(token) = self
+                    .snapshot
+                    .as_mut()
+                    .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
+                {
+                    ui.heading("Selected Token");
+                    ui.horizontal(|ui| {
+                        ui.label("Label:");
+                        if ui.text_edit_singleline(&mut token.label).changed() {
                             token_updated = true;
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Size (cells):");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut token.size)
+                                    .speed(0.1)
+                                    .range(0.5..=4.0),
+                            )
+                            .changed()
+                        {
+                            token_updated = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Color:");
+                        for (hex, name) in [
+                            ("#3b82f6", "Blue"),
+                            ("#22c55e", "Green"),
+                            ("#ef4444", "Red"),
+                            ("#eab308", "Gold"),
+                            ("#a855f7", "Purple"),
+                        ] {
+                            if ui.selectable_label(token.color == hex, name).clicked() {
+                                token.color = hex.to_string();
+                                token_updated = true;
+                            }
+                        }
+                    });
+                    if ui.button("Delete Token").clicked() {
+                        delete_requested = true;
                     }
-                });
-                if ui.button("Delete Token").clicked() {
-                    delete_requested = true;
+                    ui.separator();
                 }
-                ui.separator();
-            }
 
-            if token_updated {
-                if let (Some(store), Some(token)) = (
-                    &self.store,
-                    self.snapshot
-                        .as_ref()
-                        .and_then(|s| s.tokens.iter().find(|t| t.id == selected_id)),
-                ) {
-                    if let Err(err) = store.update_token(token) {
-                        self.status_message = format!("Token update error: {err}");
+                if token_updated {
+                    if let (Some(store), Some(snap)) = (&self.store, &self.snapshot) {
+                        if let Some(token) = snap.tokens.iter().find(|t| t.id == selected_id) {
+                            if let Err(err) = store.update_token(token) {
+                                self.status_message = format!("Token update error: {err}");
+                            } else if self.net.is_hosting() {
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenUpdated {
+                                        token: token.clone(),
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
-            }
 
-            if delete_requested {
-                if let Some(store) = &self.store {
-                    if let Err(err) = store.delete_token(selected_id) {
-                        self.status_message = format!("Token delete error: {err}");
-                    } else if let Some(snap) = &mut self.snapshot {
-                        snap.tokens.retain(|t| t.id != selected_id);
-                        self.canvas.selected_token_id = None;
+                if delete_requested {
+                    if let Some(store) = &self.store {
+                        if let Err(err) = store.delete_token(selected_id) {
+                            self.status_message = format!("Token delete error: {err}");
+                        } else if let Some(snap) = &mut self.snapshot {
+                            snap.tokens.retain(|t| t.id != selected_id);
+                            self.canvas.selected_token_id = None;
+                            if self.net.is_hosting() {
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenDeleted {
+                                        token_id: selected_id,
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -483,10 +898,12 @@ impl AtelierApp {
 
         ui.heading("Dice & Session Log");
         let mut roll_triggered = false;
-        ui.horizontal(|ui| {
-            ui.label("Actor:");
-            ui.add(egui::TextEdit::singleline(&mut self.actor_input).desired_width(80.0));
-        });
+        if !self.is_remote_player {
+            ui.horizontal(|ui| {
+                ui.label("Actor:");
+                ui.add(egui::TextEdit::singleline(&mut self.actor_input).desired_width(80.0));
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Dice:");
             let resp = ui.add(egui::TextEdit::singleline(&mut self.dice_input).desired_width(140.0));
@@ -516,6 +933,7 @@ impl AtelierApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atelier_core::campaign::{CampaignMetadata, SceneRecord, TokenRecord};
     use std::fs;
 
     #[test]
@@ -547,5 +965,62 @@ mod tests {
         assert_eq!(reopened.snapshot.as_ref().unwrap().log_entries.len(), 1);
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_client_events_sync_tokens_and_clear_on_host_close() {
+        let mut app = AtelierApp::default();
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Remote Table"),
+                created_at: 1,
+            },
+            scenes: vec![SceneRecord {
+                id: 1,
+                name: String::from("Room"),
+                grid_kind: GridKind::Square,
+                grid_size: 64.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: None,
+            }],
+            tokens: vec![TokenRecord {
+                id: 10,
+                scene_id: 1,
+                label: String::from("Rogue"),
+                x: 32.0,
+                y: 32.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+            }],
+            log_entries: vec![],
+        };
+
+        app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: snap,
+            peers: vec![PeerInfo {
+                id: String::from("gm"),
+                nickname: String::from("GM"),
+                is_gm: true,
+            }],
+            active_asset: None,
+        });
+        assert!(app.is_remote_player);
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 1);
+
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::TokenMoved {
+            token_id: 10,
+            x: 96.0,
+            y: 160.0,
+        }));
+        assert!((app.snapshot.as_ref().unwrap().tokens[0].x - 96.0).abs() < 1e-4);
+
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::HostClosed));
+        assert!(!app.is_remote_player);
+        assert!(app.snapshot.is_none());
+        assert!(app.peers.is_empty());
     }
 }
