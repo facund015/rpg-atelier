@@ -52,6 +52,8 @@ struct AtelierApp {
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
     drawer_open: bool,
+    lobby_id_popup_open: bool,
+    pending_return_to_launcher: bool,
     canvas: CanvasState,
     net: NetBridge,
 }
@@ -95,6 +97,8 @@ impl AtelierApp {
             remote_assets: HashMap::new(),
             saved_lobbies,
             drawer_open: true,
+            lobby_id_popup_open: false,
+            pending_return_to_launcher: false,
             canvas: CanvasState::default(),
             net,
         }
@@ -182,11 +186,19 @@ impl AtelierApp {
     fn stop_hosting(&mut self) {
         self.net.stop_host();
         self.host_ticket = None;
+        self.lobby_id_popup_open = false;
         self.peers.clear();
         self.status_message = String::from("Stopped hosting P2P lobby.");
     }
 
+    fn is_joining_lobby(&self) -> bool {
+        self.pending_join_id.is_some()
+    }
+
     fn join_lobby(&mut self) {
+        if self.is_joining_lobby() {
+            return;
+        }
         self.pending_join_id = Some(self.ticket_input.trim().to_string());
         self.status_message = String::from("Connecting to GM lobby...");
         self.net.join_lobby(
@@ -194,9 +206,13 @@ impl AtelierApp {
             self.ticket_input.clone(),
             LruDiskCache::default_cache_dir(),
         );
+        self.process_net_events();
     }
 
     fn join_saved_lobby(&mut self, lobby: &SavedLobby) {
+        if self.is_joining_lobby() {
+            return;
+        }
         self.ticket_input = lobby.lobby_id.clone();
         if (self.nickname_input.trim().is_empty() || self.nickname_input.trim() == "Player")
             && !lobby.last_nickname.trim().is_empty()
@@ -210,6 +226,7 @@ impl AtelierApp {
         self.net.leave_lobby();
         self.is_remote_player = false;
         self.pending_join_id = None;
+        self.pending_return_to_launcher = false;
         self.snapshot = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -221,7 +238,9 @@ impl AtelierApp {
         self.net.stop_all();
         self.is_remote_player = false;
         self.pending_join_id = None;
+        self.pending_return_to_launcher = false;
         self.host_ticket = None;
+        self.lobby_id_popup_open = false;
         self.store = None;
         self.snapshot = None;
         self.peers.clear();
@@ -567,13 +586,13 @@ impl AtelierApp {
             }
             NetEvent::Disconnected { reason } => {
                 self.pending_join_id = None;
+                self.status_message = reason;
                 if self.is_remote_player {
                     self.is_remote_player = false;
                     self.snapshot = None;
                     self.peers.clear();
                     self.remote_assets.clear();
                     self.canvas = CanvasState::default();
-                    self.status_message = reason;
                 }
             }
             NetEvent::Error(err) => {
@@ -645,7 +664,28 @@ impl AtelierApp {
 
 impl eframe::App for AtelierApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
+    }
+}
+
+impl AtelierApp {
+    fn render_ui(&mut self, ctx: &egui::Context) {
         self.process_net_events();
+
+        if self.snapshot.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_return_to_launcher = true;
+        }
+
+        // Apply session teardown before painting the canvas so TextureHandle drops never race wgpu submission.
+        if std::mem::take(&mut self.pending_return_to_launcher) {
+            if self.is_remote_player {
+                self.leave_lobby();
+            } else {
+                self.close_campaign();
+            }
+        }
+
         self.handle_dropped_files(ctx);
         self.sync_active_map_texture(ctx);
 
@@ -710,9 +750,7 @@ impl eframe::App for AtelierApp {
 
         self.render_hud_overlays(ctx, canvas_rect);
     }
-}
 
-impl AtelierApp {
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -721,12 +759,7 @@ impl AtelierApp {
                     ui.add_space(36.0);
                     ui.set_max_width(820.0);
 
-                    ui.label(
-                        egui::RichText::new(format!("{}  RPG Atelier", icons::SPARKLE))
-                            .size(28.0)
-                            .strong()
-                            .color(theme::ACCENT_BRASS),
-                    );
+                    ui.label(theme::hero_title(icons::SPARKLE, "RPG Atelier"));
                     ui.add_space(4.0);
                     ui.label(theme::muted("Cloudless Peer-to-Peer Virtual Tabletop"));
                     ui.add_space(12.0);
@@ -736,13 +769,14 @@ impl AtelierApp {
                     });
                     ui.add_space(18.0);
 
+                    let is_joining = self.is_joining_lobby();
                     ui.columns(2, |cols| {
                         theme::card_frame().show(&mut cols[0], |ui| {
                             ui.set_min_height(155.0);
-                            ui.label(theme::section_title(&format!(
-                                "{}  Campaign Workspace",
-                                icons::MAP_TRIFOLD
-                            )));
+                            ui.label(theme::section_icon_title(
+                                icons::MAP_TRIFOLD,
+                                "Campaign Workspace",
+                            ));
                             ui.label(theme::muted("Host from a local SQLite campaign file."));
                             ui.add_space(10.0);
                             egui::Grid::new("launcher_campaign_grid")
@@ -766,13 +800,13 @@ impl AtelierApp {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add(theme::primary_button(format!("{} Create", icons::PLUS)))
+                                    .add(theme::primary_button(icons::PLUS, "Create"))
                                     .clicked()
                                 {
                                     self.create_campaign();
                                 }
                                 if ui
-                                    .button(format!("{} Open", icons::FOLDER_OPEN))
+                                    .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
                                     .clicked()
                                 {
                                     self.open_campaign();
@@ -782,10 +816,10 @@ impl AtelierApp {
 
                         theme::card_frame().show(&mut cols[1], |ui| {
                             ui.set_min_height(155.0);
-                            ui.label(theme::section_title(&format!(
-                                "{}  Join P2P Session",
-                                icons::BROADCAST
-                            )));
+                            ui.label(theme::section_icon_title(
+                                icons::BROADCAST,
+                                "Join P2P Session",
+                            ));
                             ui.label(theme::muted("Connect directly to a GM using their Lobby ID."));
                             ui.add_space(10.0);
                             egui::Grid::new("launcher_join_grid")
@@ -808,11 +842,16 @@ impl AtelierApp {
                                     ui.end_row();
                                 });
                             ui.add_space(12.0);
+                            let join_label = if is_joining {
+                                "Connecting..."
+                            } else {
+                                "Join Lobby"
+                            };
                             if ui
-                                .add(theme::secondary_accent_button(format!(
-                                    "{} Join Lobby",
-                                    icons::SIGN_IN
-                                )))
+                                .add_enabled(
+                                    !is_joining,
+                                    theme::secondary_accent_button(icons::SIGN_IN, join_label),
+                                )
                                 .clicked()
                             {
                                 self.join_lobby();
@@ -824,10 +863,10 @@ impl AtelierApp {
                         ui.add_space(16.0);
                         theme::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(theme::section_title(&format!(
-                                    "{}  Saved Lobbies",
-                                    icons::USERS
-                                )));
+                                ui.label(theme::section_icon_title(
+                                    icons::USERS,
+                                    "Saved Lobbies",
+                                ));
                                 ui.label(theme::muted(format!(
                                     "({} bookmarked)",
                                     self.saved_lobbies.list().len()
@@ -854,19 +893,22 @@ impl AtelierApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if ui
-                                                    .add(theme::danger_button(format!(
-                                                        "{} Remove",
-                                                        icons::TRASH
-                                                    )))
+                                                    .add(theme::danger_button(
+                                                        icons::TRASH,
+                                                        "Remove",
+                                                    ))
                                                     .clicked()
                                                 {
                                                     remove_target = Some(lobby.lobby_id.clone());
                                                 }
                                                 if ui
-                                                    .add(theme::secondary_accent_button(format!(
-                                                        "{} Join",
-                                                        icons::PLAY
-                                                    )))
+                                                    .add_enabled(
+                                                        !is_joining,
+                                                        theme::secondary_accent_button(
+                                                            icons::PLAY,
+                                                            "Join",
+                                                        ),
+                                                    )
                                                     .clicked()
                                                 {
                                                     join_target = Some(lobby.clone());
@@ -895,19 +937,33 @@ impl AtelierApp {
     }
 
     fn render_hud_overlays(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
+        let canvas_width = canvas_rect.width();
+        let right_reserved = if self.net.is_hosting() {
+            360.0
+        } else if self.is_remote_player {
+            340.0
+        } else {
+            230.0
+        };
+        let left_cap = (canvas_width - right_reserved).max(180.0);
         let top_left_pos = canvas_rect.min + egui::vec2(14.0, 14.0);
         egui::Area::new(egui::Id::new("hud_top_left"))
             .order(egui::Order::Foreground)
+            .default_width(left_cap)
             .fixed_pos(top_left_pos)
+            .constrain_to(canvas_rect)
             .show(ctx, |ui| {
                 theme::hud_pill_frame().show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.set_max_width(left_cap);
                     ui.horizontal(|ui| {
                         let name = self
                             .snapshot
                             .as_ref()
                             .map(|s| s.metadata.name.as_str())
                             .unwrap_or("Session");
-                        ui.label(theme::section_title(name));
+                        ui.label(theme::section_title(name))
+                            .on_hover_text(&self.status_message);
                         if self.is_remote_player {
                             ui.label(
                                 egui::RichText::new("PLAYER")
@@ -923,28 +979,39 @@ impl AtelierApp {
                                     .strong(),
                             );
                         }
-                        ui.separator();
-                        ui.label(theme::muted(&self.status_message))
-                            .on_hover_text(&self.status_message);
                         if !self.is_remote_player
                             && ui
-                                .button(format!("{} Close", icons::SIGN_OUT))
+                                .button(theme::icon_text(icons::SIGN_OUT, "Main Menu"))
                                 .on_hover_text("Return to Launcher")
                                 .clicked()
                         {
-                            self.close_campaign();
+                            self.pending_return_to_launcher = true;
+                            ctx.request_repaint();
+                        }
+                        if canvas_width >= 900.0 {
+                            ui.separator();
+                            ui.add(egui::Label::new(theme::muted(&self.status_message)).truncate())
+                                .on_hover_text(&self.status_message);
                         }
                     });
                 });
             });
 
         let top_right_pos = egui::pos2(canvas_rect.max.x - 14.0, canvas_rect.min.y + 14.0);
+        let right_max_w = (canvas_width - 28.0).max(360.0);
+        let mut copy_button_rect: Option<egui::Rect> = None;
+        let mut copy_button_hovered = false;
         egui::Area::new(egui::Id::new("hud_top_right"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
+            .default_width(right_max_w.min(640.0))
             .fixed_pos(top_right_pos)
+            .constrain_to(canvas_rect)
             .show(ctx, |ui| {
                 theme::hud_pill_frame().show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.set_max_width(right_max_w);
                     ui.horizontal(|ui| {
                         if self.is_remote_player {
                             ui.label(
@@ -955,20 +1022,17 @@ impl AtelierApp {
                             );
                             ui.label(theme::muted(self.nickname_input.trim()));
                             if !self.peers.is_empty() {
-                                ui.label(theme::muted(format!(
-                                    "{} {}",
+                                ui.label(theme::muted_icon(
                                     icons::USERS,
-                                    self.peers.len()
-                                )));
+                                    &self.peers.len().to_string(),
+                                ));
                             }
                             if ui
-                                .add(theme::danger_button(format!(
-                                    "{} Leave",
-                                    icons::SIGN_OUT
-                                )))
+                                .add(theme::danger_button(icons::SIGN_OUT, "Leave"))
                                 .clicked()
                             {
-                                self.leave_lobby();
+                                self.pending_return_to_launcher = true;
+                                ctx.request_repaint();
                             }
                         } else if self.net.is_hosting() {
                             ui.label(
@@ -978,32 +1042,29 @@ impl AtelierApp {
                                     .strong(),
                             );
                             if let Some(ticket) = &self.host_ticket {
-                                ui.label(theme::mono(shorten_lobby_id(ticket)))
-                                    .on_hover_text(ticket);
-                                if ui
-                                    .button(format!("{} Copy ID", icons::COPY))
-                                    .clicked()
-                                {
+                                let copy_resp = ui.button(theme::icon_text(icons::COPY, "Copy ID"));
+                                copy_button_rect = Some(copy_resp.rect);
+                                copy_button_hovered = copy_resp.hovered();
+                                if copy_resp.clicked() {
                                     ctx.copy_text(ticket.clone());
                                     self.status_message = String::from("Lobby ID copied.");
                                 }
                             }
-                            ui.label(theme::muted(format!(
-                                "{} {}",
+                            ui.label(theme::muted_icon(
                                 icons::USERS,
-                                self.peers.len()
-                            )));
+                                &self.peers.len().to_string(),
+                            ));
                             if ui
-                                .add(theme::danger_button(format!("{} Stop", icons::STOP)))
+                                .add(theme::danger_button(icons::STOP, "Stop"))
                                 .clicked()
                             {
                                 self.stop_hosting();
                             }
                         } else if ui
-                            .add(theme::secondary_accent_button(format!(
-                                "{} Host Lobby",
-                                icons::BROADCAST
-                            )))
+                            .add(theme::secondary_accent_button(
+                                icons::BROADCAST,
+                                "Host Lobby",
+                            ))
                             .clicked()
                         {
                             self.start_hosting();
@@ -1011,9 +1072,9 @@ impl AtelierApp {
 
                         ui.separator();
                         let toggle_label = if self.drawer_open {
-                            format!("{} Hide", icons::SIDEBAR_SIMPLE)
+                            theme::icon_text(icons::SIDEBAR_SIMPLE, "Hide")
                         } else {
-                            format!("{} Panel", icons::SIDEBAR_SIMPLE)
+                            theme::icon_text(icons::SIDEBAR_SIMPLE, "Panel")
                         };
                         if ui
                             .selectable_label(self.drawer_open, toggle_label)
@@ -1026,6 +1087,42 @@ impl AtelierApp {
                 });
             });
 
+        if copy_button_hovered {
+            self.lobby_id_popup_open = true;
+        }
+        if self.lobby_id_popup_open {
+            if let (Some(btn_rect), Some(ticket)) = (copy_button_rect, self.host_ticket.clone()) {
+                let popup_pos = egui::pos2(btn_rect.right(), btn_rect.bottom() + 6.0);
+                let mut popup_focused = false;
+                let area_resp = egui::Area::new(egui::Id::new("lobby_id_hover_popup"))
+                    .order(egui::Order::Tooltip)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(popup_pos)
+                    .constrain_to(canvas_rect)
+                    .show(ctx, |ui| {
+                        theme::hud_pill_frame().show(ui, |ui| {
+                            ui.label(theme::muted("Lobby ID (select & copy manually)"));
+                            let mut ticket_ro = ticket.as_str();
+                            let edit_resp = ui.add(
+                                egui::TextEdit::singleline(&mut ticket_ro)
+                                    .font(egui::FontId::monospace(12.0))
+                                    .desired_width((canvas_width - 48.0).clamp(180.0, 460.0)),
+                            );
+                            popup_focused = edit_resp.has_focus();
+                        });
+                    });
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let over_button = pointer.is_some_and(|p| btn_rect.expand(4.0).contains(p));
+                let over_popup =
+                    pointer.is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
+                if !(copy_button_hovered || over_button || over_popup || popup_focused) {
+                    self.lobby_id_popup_open = false;
+                }
+            } else {
+                self.lobby_id_popup_open = false;
+            }
+        }
+
         let bottom_center_pos = egui::pos2(canvas_rect.center().x, canvas_rect.max.y - 14.0);
         egui::Area::new(egui::Id::new("hud_bottom_tools"))
             .order(egui::Order::Foreground)
@@ -1037,21 +1134,21 @@ impl AtelierApp {
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::Select,
-                            format!("{} Select", icons::CURSOR),
+                            theme::icon_text(icons::CURSOR, "Select"),
                         );
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::Ruler,
-                            format!("{} Ruler", icons::RULER),
+                            theme::icon_text(icons::RULER, "Ruler"),
                         );
                         ui.checkbox(
                             &mut self.canvas.snap_to_grid,
-                            format!("{} Snap", icons::MAGNET),
+                            theme::icon_text(icons::MAGNET, "Snap"),
                         );
                         ui.separator();
                         ui.label(theme::mono(format!("{:.0}%", self.canvas.camera.zoom * 100.0)));
                         if ui
-                            .button(format!("{} Reset", icons::ARROWS_IN))
+                            .button(theme::icon_text(icons::ARROWS_IN, "Reset"))
                             .clicked()
                         {
                             let map_size = self.canvas.map_texture.as_ref().map(|m| m.size);
@@ -1071,10 +1168,10 @@ impl AtelierApp {
         let mut spawn_clicked = false;
 
         theme::subcard_frame().show(ui, |ui| {
-            ui.label(theme::section_title(&format!(
-                "{}  Scene & Tokens",
-                icons::GRID_FOUR
-            )));
+            ui.label(theme::section_icon_title(
+                icons::GRID_FOUR,
+                "Scene & Tokens",
+            ));
             ui.add_space(4.0);
 
             if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
@@ -1120,7 +1217,7 @@ impl AtelierApp {
                         .hint_text("Map path or drop image")
                         .desired_width(160.0),
                 );
-                if ui.button(format!("{} Map", icons::IMAGE)).clicked() {
+                if ui.button(theme::icon_text(icons::IMAGE, "Map")).clicked() {
                     load_map_clicked = true;
                 }
             });
@@ -1128,7 +1225,7 @@ impl AtelierApp {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(130.0));
                 if ui
-                    .add(theme::primary_button(format!("{} Token", icons::PLUS)))
+                    .add(theme::primary_button(icons::PLUS, "Token"))
                     .clicked()
                 {
                     spawn_clicked = true;
@@ -1166,11 +1263,10 @@ impl AtelierApp {
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
         if !self.peers.is_empty() {
             theme::subcard_frame().show(ui, |ui| {
-                ui.label(theme::section_title(&format!(
-                    "{}  Lobby Peers ({})",
+                ui.label(theme::section_icon_title(
                     icons::USERS,
-                    self.peers.len()
-                )));
+                    &format!("Lobby Peers ({})", self.peers.len()),
+                ));
                 ui.add_space(4.0);
                 for peer in &self.peers {
                     ui.horizontal(|ui| {
@@ -1203,10 +1299,10 @@ impl AtelierApp {
                         .as_mut()
                         .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
                     {
-                        ui.label(theme::section_title(&format!(
-                            "{}  Selected Token",
-                            icons::SLIDERS
-                        )));
+                        ui.label(theme::section_icon_title(
+                            icons::SLIDERS,
+                            "Selected Token",
+                        ));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Label"));
@@ -1257,10 +1353,7 @@ impl AtelierApp {
                         });
                         ui.add_space(4.0);
                         if ui
-                            .add(theme::danger_button(format!(
-                                "{} Delete Token",
-                                icons::TRASH
-                            )))
+                            .add(theme::danger_button(icons::TRASH, "Delete Token"))
                             .clicked()
                         {
                             delete_requested = true;
@@ -1310,10 +1403,10 @@ impl AtelierApp {
         }
 
         theme::subcard_frame().show(ui, |ui| {
-            ui.label(theme::section_title(&format!(
-                "{}  Dice & Session Log",
-                icons::DICE_FIVE
-            )));
+            ui.label(theme::section_icon_title(
+                icons::DICE_FIVE,
+                "Dice & Session Log",
+            ));
             ui.add_space(4.0);
             let mut roll_triggered = false;
             if !self.is_remote_player {
@@ -1330,7 +1423,7 @@ impl AtelierApp {
                 );
                 if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     || ui
-                        .add(theme::primary_button(format!("{} Roll", icons::DICE_FIVE)))
+                        .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
                         .clicked()
                 {
                     roll_triggered = true;
@@ -1369,10 +1462,15 @@ fn current_unix_seconds() -> u64 {
 }
 
 fn shorten_lobby_id(id: &str) -> String {
-    if id.len() <= 16 {
+    let head = 12;
+    let tail = 8;
+    let char_count = id.chars().count();
+    if char_count <= head + tail + 3 {
         id.to_string()
     } else {
-        format!("{}...{}", &id[..8], &id[id.len() - 6..])
+        let prefix: String = id.chars().take(head).collect();
+        let suffix: String = id.chars().skip(char_count - tail).collect();
+        format!("{prefix}...{suffix}")
     }
 }
 
@@ -1549,5 +1647,129 @@ mod tests {
         assert!(!app.is_remote_player);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ui_frames_survive_open_and_close_campaign_transition() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_ui_transition_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Transition Test"),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        app.create_campaign();
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+
+        // Requesting window close while a campaign is open cancels exit and returns to Launcher.
+        let mut close_input = input.clone();
+        close_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run(close_input, |ctx| app.render_ui(ctx));
+        assert!(app.snapshot.is_none());
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+
+        input.events.clear();
+        let out_idle = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert!(out_idle.viewport_output[&egui::ViewportId::ROOT].commands.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deferred_return_to_launcher_never_frees_map_texture_on_paint_frame() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_tex_drop_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Texture Test"),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([80, 120, 160, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        app.import_map_bytes(&png_bytes, "test.png");
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let map_tex_id = app.canvas.map_texture.as_ref().unwrap().texture.id();
+
+        // Simulate clicking Main Menu inside HUD overlay; texture stays alive during this paint pass.
+        let out_defer = ctx.run(input.clone(), |ctx| {
+            app.render_ui(ctx);
+            app.pending_return_to_launcher = true;
+        });
+        assert!(!out_defer.textures_delta.free.contains(&map_tex_id));
+
+        // Next frame executes close before painting and frees the texture safely.
+        let out_freed = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert!(app.snapshot.is_none());
+        assert!(out_freed.textures_delta.free.contains(&map_tex_id));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn join_guard_blocks_duplicate_joins_until_disconnect_or_error() {
+        let mut app = AtelierApp {
+            nickname_input: String::from("Aria"),
+            ticket_input: String::from("not-a-valid-id"),
+            ..Default::default()
+        };
+
+        // Invalid syntax fails synchronously and unlocks join buttons right away.
+        app.join_lobby();
+        assert!(!app.is_joining_lobby());
+
+        // Simulated in-flight join locks out all join triggers until Disconnected/Error/Connect.
+        app.pending_join_id = Some(String::from("first_lobby"));
+        let saved = SavedLobby {
+            lobby_id: String::from("second_lobby"),
+            campaign_name: String::from("Other"),
+            last_nickname: String::from("Bram"),
+            last_joined_at: 10,
+        };
+        app.join_saved_lobby(&saved);
+        assert_eq!(app.pending_join_id.as_deref(), Some("first_lobby"));
+        assert_ne!(app.ticket_input, "second_lobby");
+
+        app.handle_net_event(NetEvent::Disconnected {
+            reason: String::from("Timed out"),
+        });
+        assert!(!app.is_joining_lobby());
+        assert_eq!(app.status_message, "Timed out");
     }
 }
