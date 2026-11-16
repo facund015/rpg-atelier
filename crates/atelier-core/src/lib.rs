@@ -3,3 +3,4 @@ pub mod campaign;
 pub mod campaigns;
 pub mod dice;
 pub mod grid;
+pub mod profiles;
