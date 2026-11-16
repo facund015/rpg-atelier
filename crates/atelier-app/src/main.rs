@@ -1113,7 +1113,7 @@ impl AtelierApp {
             egui::CollapsingHeader::new(theme::muted("Custom file path..."))
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::action_row(ui, |ui| {
                         if ui
                             .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
                             .clicked()
@@ -1850,7 +1850,7 @@ impl AtelierApp {
                 });
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::action_row(ui, |ui| {
                 if ui.button(theme::icon_text(icons::IMAGE, "Map")).clicked() {
                     load_map_clicked = true;
                 }
@@ -1861,7 +1861,7 @@ impl AtelierApp {
                 );
             });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::action_row(ui, |ui| {
                 if ui
                     .add(theme::primary_button(icons::PLUS, "Token"))
                     .clicked()
@@ -2060,7 +2060,7 @@ impl AtelierApp {
                     );
                 });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::action_row(ui, |ui| {
                 let btn_clicked = ui
                     .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
                     .clicked();
@@ -2644,8 +2644,9 @@ mod tests {
                 ..Default::default()
             };
             let mut log_card_widths = Vec::new();
-            let mut scene_w = 0.0_f32;
+            let mut scene_rect = egui::Rect::NOTHING;
             let mut dice_w = 0.0_f32;
+            let mut real_panel_scroll_rect = egui::Rect::NOTHING;
 
             let _ = ctx.run(input, |ctx| {
                 let canvas_rect = egui::Rect::from_min_size(
@@ -2661,15 +2662,29 @@ mod tests {
                             .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                     )
                     .show(ctx, |ui| {
-                        let top_r = theme::show_full_width_subcard(ui, |ui| {
+                        let scene_r = theme::show_full_width_subcard(ui, |ui| {
                             ui.label("Scene & Tokens");
+                            theme::action_row(ui, |ui| {
+                                let _ = ui.button("Map");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.map_path_input)
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            theme::action_row(ui, |ui| {
+                                let _ = ui.button("Token");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.new_token_label)
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
                         });
-                        scene_w = top_r.response.rect.width();
+                        scene_rect = scene_r.response.rect;
                         let mid_r = theme::show_full_width_subcard(ui, |ui| {
                             ui.label("Dice & Session Log");
                         });
                         dice_w = mid_r.response.rect.width();
-                        egui::ScrollArea::vertical()
+                        let scroll_out = egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for entry in &app.snapshot.as_ref().unwrap().log_entries {
@@ -2679,6 +2694,7 @@ mod tests {
                                     log_card_widths.push(lr.response.rect.width());
                                 }
                             });
+                        real_panel_scroll_rect = scroll_out.inner_rect;
                     });
             });
 
@@ -2691,7 +2707,15 @@ mod tests {
                 "HUD bars overlapped at {w}x{h}: left={left_rect:?}, right={right_rect:?}"
             );
 
-            assert!((scene_w - dice_w).abs() < 1.5);
+            assert!(
+                scene_rect.height() < 160.0,
+                "action_row inflated card height: {scene_rect:?}"
+            );
+            assert!(
+                real_panel_scroll_rect.height() > 100.0,
+                "ScrollArea starved vertically: {real_panel_scroll_rect:?}"
+            );
+            assert!((scene_rect.width() - dice_w).abs() < 1.5);
             assert_eq!(log_card_widths.len(), 2);
             assert!(
                 (log_card_widths[0] - log_card_widths[1]).abs() < 1.5,
