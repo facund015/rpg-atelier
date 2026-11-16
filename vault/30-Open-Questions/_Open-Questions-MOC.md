@@ -1,0 +1,20 @@
+---
+id: MOC-OPEN-QUESTIONS
+type: moc
+status: active
+tags:
+  - moc
+  - open-question
+related:
+  - "[[00-Home]]"
+---
+
+# Open Questions MOC
+
+Work through one point at a time in order.
+
+1. [[OPEN-001 MVP v0.1 Scope]] — `resolved` -> [[DEC-006 MVP v0.1 Scope]]
+2. [[OPEN-002 System Pack Depth]] — `resolved` -> [[DEC-008 System Pack Depth and Rollout]]
+3. [[OPEN-003 State Authority and Offline Edits]] — `resolved` -> [[DEC-009 State Authority and Offline Drafts]]
+4. [[OPEN-004 P2P Asset Sync and Caching]] — `resolved` -> [[DEC-010 Asset Sync and Caching]]
+5. [[OPEN-005 Open-Source License]] — `resolved` -> [[DEC-011 Open-Source License]]

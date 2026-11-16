@@ -1,0 +1,5 @@
+# Rust
+/target/
+
+# Obsidian user-local workspace state
+vault/.obsidian/workspace*.json
