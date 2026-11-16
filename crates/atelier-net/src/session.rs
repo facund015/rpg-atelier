@@ -156,7 +156,14 @@ impl NetBridge {
         }
     }
 
-    pub fn join_lobby(&mut self, nickname: String, raw_ticket: String, cache_dir: PathBuf) {
+    pub fn join_lobby(
+        &mut self,
+        nickname: String,
+        accent_color: String,
+        secret_key: [u8; 32],
+        raw_ticket: String,
+        cache_dir: PathBuf,
+    ) {
         let valid_nick = match validate_nickname(&nickname) {
             Ok(n) => n,
             Err(e) => {
@@ -183,6 +190,8 @@ impl NetBridge {
         self.runtime.spawn(async move {
             if let Err(err) = run_client(
                 valid_nick,
+                accent_color,
+                secret_key,
                 target,
                 cache_dir,
                 DEFAULT_CACHE_MAX_BYTES,
@@ -258,6 +267,7 @@ impl HostShared {
             id: String::from("gm"),
             nickname: String::from("GM (Host)"),
             is_gm: true,
+            accent_color: String::from("#d4a359"),
         }];
         let peers = self.peers.lock().await;
         for peer in peers.values() {
@@ -295,8 +305,11 @@ impl ProtocolHandler for AtelierProtocol {
         let peer_id = connection.remote_id().to_string();
         let (mut send, mut recv) = connection.accept_bi().await?;
 
-        let hello = match read_frame(&mut recv).await {
-            Ok(Some(WireMessage::Hello { nickname })) => nickname,
+        let (hello_nick, accent_color) = match read_frame(&mut recv).await {
+            Ok(Some(WireMessage::Hello {
+                nickname,
+                accent_color,
+            })) => (nickname, accent_color.trim().to_string()),
             _ => {
                 return Err(AcceptError::from_err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -305,7 +318,7 @@ impl ProtocolHandler for AtelierProtocol {
             }
         };
 
-        let Ok(clean_nick) = validate_nickname(&hello) else {
+        let Ok(clean_nick) = validate_nickname(&hello_nick) else {
             return Err(AcceptError::from_err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "blank nickname",
@@ -317,6 +330,7 @@ impl ProtocolHandler for AtelierProtocol {
             id: peer_id.clone(),
             nickname: clean_nick.clone(),
             is_gm: false,
+            accent_color,
         };
 
         {
@@ -560,8 +574,11 @@ async fn run_host(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client(
     nickname: String,
+    accent_color: String,
+    secret_key: [u8; 32],
     target: InviteTarget,
     cache_dir: PathBuf,
     cache_max_bytes: u64,
@@ -571,6 +588,8 @@ async fn run_client(
 ) -> Result<(), String> {
     run_client_with_preset(
         nickname,
+        accent_color,
+        secret_key,
         target,
         cache_dir,
         cache_max_bytes,
@@ -585,6 +604,8 @@ async fn run_client(
 #[allow(clippy::too_many_arguments)]
 async fn run_client_with_preset(
     nickname: String,
+    accent_color: String,
+    secret_key: [u8; 32],
     target: InviteTarget,
     cache_dir: PathBuf,
     cache_max_bytes: u64,
@@ -593,12 +614,17 @@ async fn run_client_with_preset(
     repaint: RepaintFn,
     use_n0: bool,
 ) -> Result<(), String> {
+    let client_secret = SecretKey::from_bytes(&secret_key);
     let endpoint = if use_n0 {
-        Endpoint::bind(presets::N0)
+        Endpoint::builder(presets::N0)
+            .secret_key(client_secret)
+            .bind()
             .await
             .map_err(|e| format!("bind client endpoint: {e}"))?
     } else {
-        Endpoint::bind(presets::Minimal)
+        Endpoint::builder(presets::Minimal)
+            .secret_key(client_secret)
+            .bind()
             .await
             .map_err(|e| format!("bind minimal client endpoint: {e}"))?
     };
@@ -619,9 +645,15 @@ async fn run_client_with_preset(
         .await
         .map_err(|e| format!("open session stream: {e}"))?;
 
-    write_frame(&mut send, &WireMessage::Hello { nickname })
-        .await
-        .map_err(|e| format!("send hello: {e}"))?;
+    write_frame(
+        &mut send,
+        &WireMessage::Hello {
+            nickname,
+            accent_color,
+        },
+    )
+    .await
+    .map_err(|e| format!("send hello: {e}"))?;
 
     let welcome = read_frame(&mut recv)
         .await
@@ -869,6 +901,8 @@ mod tests {
         let client_task = tokio::spawn(async move {
             run_client_with_preset(
                 String::from("PlayerOne"),
+                String::from("#22c55e"),
+                [99u8; 32],
                 InviteTarget::Addr(client_addr),
                 client_cache,
                 1024 * 1024,
@@ -1002,6 +1036,7 @@ mod tests {
             &mut send,
             &WireMessage::Hello {
                 nickname: String::from("RoguePlayer"),
+                accent_color: String::from("#ef4444"),
             },
         )
         .await
@@ -1066,5 +1101,96 @@ mod tests {
         assert_eq!(host2.ticket, id1);
         assert_eq!(addr2.id, addr1.id);
         let _ = host2.router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn profile_secret_key_yields_stable_peer_id_and_accent_on_reconnect() {
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Profile Identity"),
+                created_at: 1,
+            },
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) =
+            bind_host_with_preset([55u8; 32], snapshot, None, host_ev_tx, repaint.clone(), false)
+                .await
+                .unwrap();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_profile_net_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let key_a = [61u8; 32];
+        let key_b = [62u8; 32];
+        let expected_id_a = crate::protocol::peer_id_for_secret_key(&key_a);
+        let expected_id_b = crate::protocol::peer_id_for_secret_key(&key_b);
+        assert_ne!(expected_id_a, expected_id_b);
+
+        let connect_and_capture = |nick: &str, color: &str, key: [u8; 32]| {
+            let addr = host_addr.clone();
+            let cache = cache_dir.clone();
+            let rep = repaint.clone();
+            let nick = nick.to_string();
+            let color = color.to_string();
+            async move {
+                let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+                let (ev_tx, ev_rx) = std_mpsc::channel();
+                let task = tokio::spawn(async move {
+                    run_client_with_preset(
+                        nick,
+                        color,
+                        key,
+                        InviteTarget::Addr(addr),
+                        cache,
+                        1024 * 1024,
+                        &mut cmd_rx,
+                        ev_tx,
+                        rep,
+                        false,
+                    )
+                    .await
+                });
+
+                let mut got_peers = None;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline && got_peers.is_none() {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        if let NetEvent::ClientConnected { peers, .. } = ev {
+                            got_peers = Some(peers);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                let _ = cmd_tx.send(ClientCommand::Disconnect);
+                let _ = task.await;
+                got_peers.expect("expected ClientConnected peer list")
+            }
+        };
+
+        let peers1 = connect_and_capture("Lyra", "#22c55e", key_a).await;
+        let peers2 = connect_and_capture("Lyra", "#22c55e", key_a).await;
+        let peers3 = connect_and_capture("Bram", "#a855f7", key_b).await;
+
+        assert!(peers1
+            .iter()
+            .any(|p| p.id == expected_id_a && p.nickname == "Lyra" && p.accent_color == "#22c55e"));
+        assert!(peers2
+            .iter()
+            .any(|p| p.id == expected_id_a && p.nickname == "Lyra" && p.accent_color == "#22c55e"));
+        assert!(peers3
+            .iter()
+            .any(|p| p.id == expected_id_b && p.nickname == "Bram" && p.accent_color == "#a855f7"));
+
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
