@@ -1,0 +1,211 @@
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, Frame, Margin, RichText, Rounding,
+    Shadow, Stroke, Style, Visuals,
+};
+use std::sync::Arc;
+
+// Modern Dark Atelier palette tokens (DEC-012)
+pub const BG_CANVAS: Color32 = Color32::from_rgb(19, 21, 27); // #13151B
+pub const BG_PANEL: Color32 = Color32::from_rgb(26, 29, 38); // #1A1D26
+pub const BG_PANEL_TRANSLUCENT: Color32 = Color32::from_rgba_premultiplied(24, 27, 36, 236);
+pub const BG_CARD: Color32 = Color32::from_rgb(36, 40, 52); // #242834
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(45, 50, 65); // #2D3241
+pub const BG_INPUT: Color32 = Color32::from_rgb(16, 18, 24); // #101218
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(50, 56, 70); // #323846
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(72, 80, 99);
+
+pub const ACCENT_BRASS: Color32 = Color32::from_rgb(212, 163, 79); // #D4A34F
+pub const ACCENT_BRASS_BG: Color32 = Color32::from_rgb(64, 49, 25);
+pub const ACCENT_SAPPHIRE: Color32 = Color32::from_rgb(79, 140, 245); // #4F8CF5
+pub const ACCENT_SAPPHIRE_BG: Color32 = Color32::from_rgb(26, 44, 78);
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 239, 244);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(152, 160, 178);
+pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(17, 19, 24);
+
+pub const STATUS_OK: Color32 = Color32::from_rgb(72, 184, 132); // #48B884
+pub const STATUS_DANGER: Color32 = Color32::from_rgb(229, 107, 111); // #E56B6F
+pub const STATUS_DANGER_BG: Color32 = Color32::from_rgb(68, 30, 34);
+
+pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(35, 36, 36, 38);
+pub const RULER_GOLD: Color32 = Color32::from_rgb(245, 194, 73);
+pub const RULER_LABEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 16, 21, 224);
+
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Installs Modern Dark Atelier fonts, icons, and styling onto an egui context.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+    install_style(ctx);
+}
+
+pub fn build_font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+
+    fonts.font_data.insert(
+        String::from("inter-regular"),
+        FontData::from_static(INTER_REGULAR_TTF),
+    );
+    fonts.font_data.insert(
+        String::from("inter-semibold"),
+        FontData::from_static(INTER_SEMIBOLD_TTF),
+    );
+    fonts.font_data.insert(
+        String::from("jetbrains-mono"),
+        FontData::from_static(JETBRAINS_MONO_TTF),
+    );
+
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+        family.insert(0, String::from("inter-regular"));
+    }
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+        family.insert(0, String::from("jetbrains-mono"));
+    }
+    fonts.families.insert(
+        FontFamily::Name(Arc::from("semibold")),
+        vec![String::from("inter-semibold"), String::from("inter-regular")],
+    );
+
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts
+}
+
+fn install_style(ctx: &egui::Context) {
+    let mut style = Style::default();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.menu_margin = Margin::same(8.0);
+    style.spacing.interact_size.y = 26.0;
+
+    let mut visuals = Visuals::dark();
+    visuals.panel_fill = BG_PANEL;
+    visuals.window_fill = BG_CARD;
+    visuals.extreme_bg_color = BG_INPUT;
+    visuals.faint_bg_color = BG_ELEVATED;
+    visuals.code_bg_color = BG_INPUT;
+    visuals.window_rounding = Rounding::same(8.0);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.menu_rounding = Rounding::same(8.0);
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.hyperlink_color = ACCENT_SAPPHIRE;
+    visuals.warn_fg_color = ACCENT_BRASS;
+    visuals.error_fg_color = STATUS_DANGER;
+
+    visuals.selection.bg_fill = ACCENT_BRASS_BG;
+    visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_BRASS);
+
+    let r = Rounding::same(6.0);
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_MUTED);
+    visuals.widgets.noninteractive.rounding = r;
+
+    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
+    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.rounding = r;
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 63, 82);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 63, 82);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.rounding = r;
+
+    visuals.widgets.active.bg_fill = ACCENT_BRASS_BG;
+    visuals.widgets.active.weak_bg_fill = ACCENT_BRASS_BG;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
+    visuals.widgets.active.rounding = r;
+
+    style.visuals = visuals;
+    ctx.set_style(style);
+}
+
+pub fn card_frame() -> Frame {
+    Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(16.0))
+}
+
+pub fn hud_pill_frame() -> Frame {
+    Frame::none()
+        .fill(BG_PANEL_TRANSLUCENT)
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .rounding(Rounding::same(10.0))
+        .shadow(Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 14.0,
+            spread: 0.0,
+            color: Color32::from_rgba_premultiplied(0, 0, 0, 110),
+        })
+        .inner_margin(Margin::symmetric(10.0, 6.0))
+}
+
+pub fn subcard_frame() -> Frame {
+    Frame::none()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(10.0))
+}
+
+pub fn section_title(text: &str) -> RichText {
+    RichText::new(text)
+        .family(FontFamily::Name(Arc::from("semibold")))
+        .size(14.5)
+        .color(TEXT_PRIMARY)
+}
+
+pub fn muted(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).size(12.0).color(TEXT_MUTED)
+}
+
+pub fn mono(text: impl Into<String>) -> RichText {
+    RichText::new(text.into())
+        .family(FontFamily::Monospace)
+        .size(12.0)
+        .color(TEXT_PRIMARY)
+}
+
+pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).color(TEXT_ON_ACCENT).strong())
+        .fill(ACCENT_BRASS)
+        .stroke(Stroke::new(1.0_f32, ACCENT_BRASS))
+}
+
+pub fn secondary_accent_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).color(TEXT_PRIMARY).strong())
+        .fill(ACCENT_SAPPHIRE_BG)
+        .stroke(Stroke::new(1.0_f32, ACCENT_SAPPHIRE))
+}
+
+pub fn danger_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).color(STATUS_DANGER))
+        .fill(STATUS_DANGER_BG)
+        .stroke(Stroke::new(1.0_f32, STATUS_DANGER))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_atelier_fonts_and_visuals() {
+        let defs = build_font_definitions();
+        assert!(defs.font_data.contains_key("inter-regular"));
+        assert!(defs.font_data.contains_key("inter-semibold"));
+        assert!(defs.font_data.contains_key("jetbrains-mono"));
+        assert!(defs.font_data.contains_key("phosphor"));
+
+        let ctx = egui::Context::default();
+        install(&ctx);
+        assert_eq!(ctx.style().visuals.panel_fill, BG_PANEL);
+        assert_eq!(ctx.style().visuals.window_fill, BG_CARD);
+    }
+}
