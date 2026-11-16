@@ -19,6 +19,8 @@ pub enum StorageError {
     FileNotFound(String),
     #[error("invalid or incompatible campaign database: {0}")]
     InvalidDatabase(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -91,6 +93,14 @@ impl CampaignStore {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankCampaignName);
+        }
+
+        if let Some(parent) = path
+            .as_ref()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
         }
 
         let conn = Connection::open(path.as_ref())?;
