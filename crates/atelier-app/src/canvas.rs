@@ -591,7 +591,7 @@ fn draw_tokens(
         let label_top = center + Vec2::new(0.0, radius + 7.0);
         let label_pos = Pos2::new(label_top.x - label_galley.size().x * 0.5, label_top.y);
         let pill = Rect::from_min_size(label_pos, label_galley.size()).expand2(Vec2::new(6.0, 2.0));
-        painter.rect_filled(pill, Rounding::same(4.0), theme::RULER_LABEL_BG);
+        painter.rect_filled(pill, Rounding::same(theme::RADIUS_CONTROL), theme::RULER_LABEL_BG);
         painter.galley(label_pos, label_galley, theme::TEXT_PRIMARY);
     }
 }
@@ -634,8 +634,8 @@ fn draw_ruler(
         (sa.y + sb.y) * 0.5 - galley.size().y - 14.0,
     );
     let pill = Rect::from_min_size(anchor, galley.size()).expand2(Vec2::new(8.0, 4.0));
-    painter.rect_filled(pill, Rounding::same(6.0), theme::RULER_LABEL_BG);
-    painter.rect_stroke(pill, Rounding::same(6.0), Stroke::new(1.0_f32, theme::RULER_GOLD));
+    painter.rect_filled(pill, Rounding::same(theme::RADIUS_CONTROL), theme::RULER_LABEL_BG);
+    painter.rect_stroke(pill, Rounding::same(theme::RADIUS_CONTROL), Stroke::new(1.0_f32, theme::RULER_GOLD));
     painter.galley(anchor, galley, theme::RULER_GOLD);
 }
 
