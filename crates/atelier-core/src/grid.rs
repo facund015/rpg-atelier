@@ -1,0 +1,143 @@
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridKind {
+    #[default]
+    Square,
+    Hex,
+    None,
+}
+
+impl GridKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::Hex => "hex",
+            Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for GridKind {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "square" => Ok(Self::Square),
+            "hex" => Ok(Self::Hex),
+            "none" => Ok(Self::None),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Snaps a world coordinate to the nearest grid cell center.
+/// For `GridKind::Hex`, uses pointy-top hexes where `cell_size` is the horizontal hex width (`sqrt(3) * radius`).
+pub fn snap_to_cell_center(
+    x: f32,
+    y: f32,
+    grid: GridKind,
+    cell_size: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (f32, f32) {
+    let size = cell_size.max(8.0);
+    match grid {
+        GridKind::None => (x, y),
+        GridKind::Square => {
+            let col = ((x - offset_x) / size).floor();
+            let row = ((y - offset_y) / size).floor();
+            (
+                offset_x + (col + 0.5) * size,
+                offset_y + (row + 0.5) * size,
+            )
+        }
+        GridKind::Hex => {
+            let radius = size / 3.0_f32.sqrt();
+            let px = x - offset_x;
+            let py = y - offset_y;
+
+            let qf = ((3.0_f32.sqrt() / 3.0) * px - (1.0 / 3.0) * py) / radius;
+            let rf = ((2.0 / 3.0) * py) / radius;
+            let (q, r) = axial_round(qf, rf);
+
+            let cx = offset_x + radius * 3.0_f32.sqrt() * (q as f32 + r as f32 * 0.5);
+            let cy = offset_y + radius * 1.5 * r as f32;
+            (cx, cy)
+        }
+    }
+}
+
+/// Computes straight-line distance in grid cells and scaled tabletop units.
+pub fn measure_distance(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cell_size: f32,
+    unit_per_cell: f32,
+) -> (f32, f32) {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let pixels = (dx * dx + dy * dy).sqrt();
+    let cells = pixels / cell_size.max(8.0);
+    (cells, cells * unit_per_cell)
+}
+
+fn axial_round(qf: f32, rf: f32) -> (i32, i32) {
+    let sf = -qf - rf;
+    let mut q = qf.round();
+    let mut r = rf.round();
+    let s = sf.round();
+
+    let q_diff = (q - qf).abs();
+    let r_diff = (r - rf).abs();
+    let s_diff = (s - sf).abs();
+
+    if q_diff > r_diff && q_diff > s_diff {
+        q = -r - s;
+    } else if r_diff > s_diff {
+        r = -q - s;
+    }
+
+    (q as i32, r as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snaps_to_square_cell_center_with_offset() {
+        let (sx, sy) = snap_to_cell_center(74.0, 129.0, GridKind::Square, 64.0, 10.0, 5.0);
+        assert!((sx - 106.0).abs() < 1e-4);
+        assert!((sy - 101.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn snaps_to_hex_cell_center() {
+        let size = 64.0;
+        let (cx, cy) = snap_to_cell_center(2.0, -3.0, GridKind::Hex, size, 0.0, 0.0);
+        assert!(cx.abs() < 1e-3);
+        assert!(cy.abs() < 1e-3);
+
+        // One hex to the right should snap near (size, 0.0).
+        let (nx, ny) = snap_to_cell_center(size + 3.0, 2.0, GridKind::Hex, size, 0.0, 0.0);
+        assert!((nx - size).abs() < 1e-3);
+        assert!(ny.abs() < 1e-3);
+    }
+
+    #[test]
+    fn none_grid_returns_raw_coordinates() {
+        let (x, y) = snap_to_cell_center(12.5, 48.25, GridKind::None, 64.0, 10.0, 10.0);
+        assert!((x - 12.5).abs() < 1e-5);
+        assert!((y - 48.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn measures_distance_in_cells_and_units() {
+        let (cells, feet) = measure_distance(0.0, 0.0, 192.0, 256.0, 64.0, 5.0);
+        assert!((cells - 5.0).abs() < 1e-4);
+        assert!((feet - 25.0).abs() < 1e-4);
+    }
+}

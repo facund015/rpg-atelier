@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/atelier-core",
+    "crates/atelier-net",
+    "crates/atelier-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+atelier-core = { path = "crates/atelier-core" }
+atelier-net = { path = "crates/atelier-net" }
+blake3 = "1"
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
