@@ -3,11 +3,20 @@ use atelier_core::campaign::{AssetRecord, SceneRecord, TokenRecord};
 use atelier_core::grid::{measure_distance, snap_to_cell_center, GridKind};
 use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 
+const MIN_TOKEN_HIT_RADIUS_PX: f32 = 14.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
     #[default]
     Select,
     Ruler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasInputMode {
+    #[default]
+    Trackpad,
+    Mouse,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,9 +77,13 @@ pub struct CachedMapTexture {
 pub struct CanvasState {
     pub camera: Camera2D,
     pub tool: CanvasTool,
+    pub input_mode: CanvasInputMode,
     pub snap_to_grid: bool,
     pub selected_token_id: Option<i64>,
+    pub hovered_token_id: Option<i64>,
     pub dragging_token_id: Option<i64>,
+    pub drag_grab_offset: Vec2,
+    pub drag_moved: bool,
     pub ruler_start: Option<Pos2>,
     pub ruler_end: Option<Pos2>,
     pub map_texture: Option<CachedMapTexture>,
@@ -81,9 +94,13 @@ impl Default for CanvasState {
         Self {
             camera: Camera2D::default(),
             tool: CanvasTool::Select,
+            input_mode: CanvasInputMode::default(),
             snap_to_grid: true,
             selected_token_id: None,
+            hovered_token_id: None,
             dragging_token_id: None,
+            drag_grab_offset: Vec2::ZERO,
+            drag_moved: false,
             ruler_start: None,
             ruler_end: None,
             map_texture: None,
@@ -145,15 +162,22 @@ impl CanvasState {
 
         painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
 
-        // Cursor-centered zoom.
+        // Pinch-to-zoom, Ctrl/Cmd+scroll zoom, and trackpad/mouse scroll handling.
         if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.01 {
-                if let Some(pointer) = response.hover_pos() {
-                    let factor = (1.0 + scroll * 0.0018).clamp(0.8, 1.25);
-                    self.camera.zoom_at(pointer, rect, factor);
-                }
-            }
+            let (zoom_delta, scroll_delta, zoom_mod) = ui.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.smooth_scroll_delta,
+                    i.modifiers.command || i.modifiers.ctrl,
+                )
+            });
+            self.apply_wheel_and_pinch(
+                rect,
+                response.hover_pos(),
+                zoom_delta,
+                scroll_delta,
+                zoom_mod,
+            );
         }
 
         // Middle or right drag (or Space + primary drag) pans the camera.
@@ -183,9 +207,19 @@ impl CanvasState {
         draw_grid(&painter, rect, &self.camera, scene);
 
         // Primary pointer interactions (Select/Drag token or Ruler).
-        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let (primary_down, primary_pressed, press_origin, pointer_latest) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+            )
+        });
         if self.tool != CanvasTool::Ruler || space_held {
             self.clear_ruler();
+        }
+        if space_held || self.tool != CanvasTool::Select {
+            self.hovered_token_id = None;
         }
         if !space_held {
             match self.tool {
@@ -195,8 +229,17 @@ impl CanvasState {
                         rect,
                         scene,
                         tokens,
+                        primary_down,
+                        primary_pressed,
+                        press_origin,
+                        pointer_latest,
                         &mut actions,
                     );
+                    if self.dragging_token_id.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if self.hovered_token_id.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
                 }
                 CanvasTool::Ruler => {
                     let pointer_world = response
@@ -212,13 +255,42 @@ impl CanvasState {
             }
         }
 
-        draw_tokens(&painter, rect, &self.camera, scene, tokens, self.selected_token_id);
+        draw_tokens(
+            &painter,
+            rect,
+            &self.camera,
+            scene,
+            tokens,
+            self.selected_token_id,
+            self.hovered_token_id,
+        );
 
         if let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end) {
             draw_ruler(&painter, rect, &self.camera, scene, a, b);
         }
 
         actions
+    }
+
+    fn apply_wheel_and_pinch(
+        &mut self,
+        rect: Rect,
+        pointer: Option<Pos2>,
+        zoom_delta: f32,
+        scroll_delta: Vec2,
+        zoom_modifier: bool,
+    ) {
+        let anchor = pointer.unwrap_or_else(|| rect.center());
+        if (zoom_delta - 1.0).abs() > 1e-3 {
+            self.camera.zoom_at(anchor, rect, zoom_delta.clamp(0.5, 2.0));
+        } else if zoom_modifier || self.input_mode == CanvasInputMode::Mouse {
+            if scroll_delta.y.abs() > 0.01 {
+                let factor = (1.0 + scroll_delta.y * 0.0018).clamp(0.8, 1.25);
+                self.camera.zoom_at(anchor, rect, factor);
+            }
+        } else if scroll_delta.length_sq() > 1e-4 {
+            self.camera.center -= scroll_delta / self.camera.zoom;
+        }
     }
 
     pub fn clear_ruler(&mut self) {
@@ -249,70 +321,131 @@ impl CanvasState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_token_input(
         &mut self,
         response: &egui::Response,
         rect: Rect,
         scene: &SceneRecord,
         tokens: &mut [TokenRecord],
+        primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
         actions: &mut Vec<CanvasAction>,
     ) {
-        if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let world = self.camera.screen_to_world(pos, rect);
-                self.selected_token_id = hit_test_token(tokens, scene.grid_size, world);
+        self.hovered_token_id = response.hover_pos().and_then(|pos| {
+            let world = self.camera.screen_to_world(pos, rect);
+            hit_test_token(tokens, scene.grid_size, self.camera.zoom, world)
+        });
+
+        // Acquire grab on initial press using press_origin so quick drags near token edges still hit.
+        if (primary_pressed && response.hovered())
+            || (response.drag_started_by(egui::PointerButton::Primary)
+                && self.dragging_token_id.is_none())
+        {
+            if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                let world = self.camera.screen_to_world(screen_pos, rect);
+                self.begin_token_grab(world, scene.grid_size, tokens);
             }
         }
 
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let world = self.camera.screen_to_world(pos, rect);
-                if let Some(hit_id) = hit_test_token(tokens, scene.grid_size, world) {
-                    self.selected_token_id = Some(hit_id);
-                    self.dragging_token_id = Some(hit_id);
-                }
-            }
-        }
-
-        if response.dragged_by(egui::PointerButton::Primary) {
+        if primary_down {
             if let Some(drag_id) = self.dragging_token_id {
-                if let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) {
-                    let delta = response.drag_delta() / self.camera.zoom;
-                    token.x += delta.x;
-                    token.y += delta.y;
+                if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(screen_pos, rect);
+                    if self.update_dragged_token(drag_id, world, tokens) {
+                        self.drag_moved = true;
+                    }
                 }
             }
+        } else if self.dragging_token_id.is_some() {
+            self.finish_token_grab(scene, tokens, actions);
         }
 
-        if response.drag_stopped_by(egui::PointerButton::Primary) {
-            if let Some(drag_id) = self.dragging_token_id.take() {
-                if let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) {
-                    if self.snap_to_grid && scene.grid_kind != GridKind::None {
-                        let (sx, sy) = snap_to_cell_center(
-                            token.x,
-                            token.y,
-                            scene.grid_kind,
-                            scene.grid_size,
-                            scene.grid_offset_x,
-                            scene.grid_offset_y,
-                        );
-                        token.x = sx;
-                        token.y = sy;
-                    }
-                    actions.push(CanvasAction::TokenMoved {
-                        token_id: token.id,
-                        x: token.x,
-                        y: token.y,
-                    });
-                }
+        if response.clicked_by(egui::PointerButton::Primary) && !self.drag_moved {
+            if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                let world = self.camera.screen_to_world(pos, rect);
+                self.selected_token_id =
+                    hit_test_token(tokens, scene.grid_size, self.camera.zoom, world);
             }
+        }
+    }
+
+    fn begin_token_grab(
+        &mut self,
+        world: Pos2,
+        grid_size: f32,
+        tokens: &[TokenRecord],
+    ) -> Option<i64> {
+        let hit_id = hit_test_token(tokens, grid_size, self.camera.zoom, world)?;
+        let token = tokens.iter().find(|t| t.id == hit_id)?;
+        self.selected_token_id = Some(hit_id);
+        self.dragging_token_id = Some(hit_id);
+        self.drag_grab_offset = world - Pos2::new(token.x, token.y);
+        self.drag_moved = false;
+        Some(hit_id)
+    }
+
+    fn update_dragged_token(
+        &self,
+        drag_id: i64,
+        pointer_world: Pos2,
+        tokens: &mut [TokenRecord],
+    ) -> bool {
+        let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) else {
+            return false;
+        };
+        let target = pointer_world - self.drag_grab_offset;
+        if (token.x - target.x).abs() > 0.25 || (token.y - target.y).abs() > 0.25 {
+            token.x = target.x;
+            token.y = target.y;
+            return true;
+        }
+        false
+    }
+
+    fn finish_token_grab(
+        &mut self,
+        scene: &SceneRecord,
+        tokens: &mut [TokenRecord],
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        let Some(drag_id) = self.dragging_token_id.take() else {
+            return;
+        };
+        let moved = std::mem::take(&mut self.drag_moved);
+        self.drag_grab_offset = Vec2::ZERO;
+        if !moved {
+            return;
+        }
+        if let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) {
+            if self.snap_to_grid && scene.grid_kind != GridKind::None {
+                let (sx, sy) = snap_to_cell_center(
+                    token.x,
+                    token.y,
+                    scene.grid_kind,
+                    scene.grid_size,
+                    scene.grid_offset_x,
+                    scene.grid_offset_y,
+                );
+                token.x = sx;
+                token.y = sy;
+            }
+            actions.push(CanvasAction::TokenMoved {
+                token_id: token.id,
+                x: token.x,
+                y: token.y,
+            });
         }
     }
 }
 
-fn hit_test_token(tokens: &[TokenRecord], grid_size: f32, world: Pos2) -> Option<i64> {
+fn hit_test_token(tokens: &[TokenRecord], grid_size: f32, zoom: f32, world: Pos2) -> Option<i64> {
+    let min_world_radius = MIN_TOKEN_HIT_RADIUS_PX / zoom.max(0.05);
     tokens.iter().rev().find_map(|token| {
-        let radius = (token.size.max(0.25) * grid_size.max(8.0)) * 0.45;
+        let world_radius = (token.size.max(0.25) * grid_size.max(8.0)) * 0.45;
+        let radius = world_radius.max(min_world_radius);
         let dx = world.x - token.x;
         let dy = world.y - token.y;
         (dx * dx + dy * dy <= radius * radius).then_some(token.id)
@@ -394,6 +527,7 @@ fn draw_tokens(
     scene: &SceneRecord,
     tokens: &[TokenRecord],
     selected_id: Option<i64>,
+    hovered_id: Option<i64>,
 ) {
     let cell = scene.grid_size.max(8.0);
     for token in tokens {
@@ -401,12 +535,19 @@ fn draw_tokens(
         let radius = token.size.max(0.25) * cell * 0.45 * camera.zoom;
         let fill = parse_hex_color(&token.color);
         let is_selected = selected_id == Some(token.id);
+        let is_hovered = hovered_id == Some(token.id);
 
         if is_selected {
             painter.circle_stroke(
                 center,
                 radius + 3.5,
                 Stroke::new(2.0_f32, theme::ACCENT_BRASS),
+            );
+        } else if is_hovered {
+            painter.circle_stroke(
+                center,
+                radius + 3.0,
+                Stroke::new(1.5_f32, theme::ACCENT_SAPPHIRE),
             );
         }
 
@@ -558,5 +699,105 @@ mod tests {
         assert_eq!(token_initials("Goblin Scout"), "GS");
         assert_eq!(token_initials("Hero"), "H");
         assert_eq!(token_initials("   "), "");
+    }
+
+    #[test]
+    fn zoomed_out_hit_test_and_offset_anchored_grab_work_reliably() {
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+        };
+        let mut tokens = vec![TokenRecord {
+            id: 42,
+            scene_id: 1,
+            label: String::from("Hero"),
+            x: 100.0,
+            y: 100.0,
+            size: 1.0,
+            color: String::from("#3b82f6"),
+        }];
+
+        // At zoom 0.2x, world radius (~28.8) expands to at least 14px / 0.2 = 70 world units.
+        assert_eq!(
+            hit_test_token(&tokens, scene.grid_size, 0.2, Pos2::new(155.0, 100.0)),
+            Some(42)
+        );
+        assert_eq!(
+            hit_test_token(&tokens, scene.grid_size, 1.0, Pos2::new(155.0, 100.0)),
+            None
+        );
+
+        let mut state = CanvasState {
+            snap_to_grid: false,
+            ..Default::default()
+        };
+        // Grab near perimeter (offset +20, -10) and drag cleanly without center-snapping jump.
+        let grabbed = state.begin_token_grab(Pos2::new(120.0, 90.0), scene.grid_size, &tokens);
+        assert_eq!(grabbed, Some(42));
+        assert!(state.update_dragged_token(42, Pos2::new(160.0, 140.0), &mut tokens));
+        state.drag_moved = true;
+        let mut actions = Vec::new();
+        state.finish_token_grab(&scene, &mut tokens, &mut actions);
+        assert!((tokens[0].x - 140.0).abs() < 1e-4);
+        assert!((tokens[0].y - 150.0).abs() < 1e-4);
+        assert_eq!(actions.len(), 1);
+    }
+
+    #[test]
+    fn trackpad_and_mouse_input_modes_pan_and_zoom_cleanly() {
+        let viewport = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0));
+        let mut state = CanvasState::default();
+        assert_eq!(state.input_mode, CanvasInputMode::Trackpad);
+
+        // Trackpad mode: plain two-finger scroll pans without zooming.
+        state.apply_wheel_and_pinch(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.0,
+            Vec2::new(30.0, -20.0),
+            false,
+        );
+        assert!((state.camera.zoom - 1.0).abs() < 1e-5);
+        assert!((state.camera.center.x + 30.0).abs() < 1e-4);
+        assert!((state.camera.center.y - 20.0).abs() < 1e-4);
+
+        // Trackpad pinch (zoom_delta) zooms around pointer without drifting from scroll.
+        state.apply_wheel_and_pinch(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.25,
+            Vec2::new(50.0, 50.0),
+            false,
+        );
+        assert!((state.camera.zoom - 1.25).abs() < 1e-4);
+
+        // Ctrl/Cmd + scroll zooms even in Trackpad mode.
+        state.apply_wheel_and_pinch(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.0,
+            Vec2::new(0.0, 100.0),
+            true,
+        );
+        assert!(state.camera.zoom > 1.25);
+
+        // Mouse mode: plain scroll wheel zooms.
+        state.input_mode = CanvasInputMode::Mouse;
+        let zoom_before = state.camera.zoom;
+        state.apply_wheel_and_pinch(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.0,
+            Vec2::new(0.0, 100.0),
+            false,
+        );
+        assert!(state.camera.zoom > zoom_before);
     }
 }
