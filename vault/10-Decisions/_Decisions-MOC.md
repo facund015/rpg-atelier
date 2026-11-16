@@ -1,0 +1,27 @@
+---
+id: MOC-DECISIONS
+type: moc
+status: active
+tags:
+  - moc
+  - decision
+related:
+  - "[[00-Home]]"
+---
+
+# Decisions MOC
+
+Status values: `decided` | `proposed` | `superseded`
+
+## Decided Constraints
+- [[DEC-001 Target Platforms]] — macOS ARM, Windows 11, Linux (`decided`)
+- [[DEC-002 Core Language]] — Rust (`decided`)
+- [[DEC-003 Rendering Strategy]] — Native GPU rendering, no WebView (`decided`, UI crate `proposed`)
+- [[DEC-004 Hosting and Networking]] — Cloudless GM-hosted client (`decided`, transport `proposed`)
+- [[DEC-005 Distribution and Monetization]] — Private first, public open-source later (`decided`)
+- [[DEC-006 MVP v0.1 Scope]] — Map-first Owlbear-style vertical slice (`decided`)
+- [[DEC-007 Feature Specification Workflow]] — OpenSpec (`spec-driven`) for feature implementations (`decided`)
+- [[DEC-008 System Pack Depth and Rollout]] — Full scripted system packs; D&D, then Cortex, then Pathfinder (`decided`)
+- [[DEC-009 State Authority and Offline Drafts]] — GM canonical authority; own-character offline drafts with GM conflict resolution (`decided`)
+- [[DEC-010 Asset Sync and Caching]] — Smart P2P sync: hash dedup, active-scene priority, LRU cache (`decided`)
+- [[DEC-011 Open-Source License]] — `MIT OR Apache-2.0` dual license (`decided`)
