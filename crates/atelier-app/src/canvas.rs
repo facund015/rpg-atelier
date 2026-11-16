@@ -114,7 +114,9 @@ impl CanvasState {
 
         let decoded = image::load_from_memory(&asset.data).map_err(|e| e.to_string())?;
         let rgba = decoded.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
+        let px_w = rgba.width();
+        let px_h = rgba.height();
+        let size = [px_w as usize, px_h as usize];
         let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         let texture = ctx.load_texture(
             format!("battlemap_{}", asset.hash),
@@ -124,7 +126,7 @@ impl CanvasState {
         self.map_texture = Some(CachedMapTexture {
             hash: asset.hash.clone(),
             texture,
-            size: [asset.width, asset.height],
+            size: [px_w, px_h],
         });
         Ok(())
     }
