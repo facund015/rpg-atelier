@@ -2,7 +2,7 @@
 id: DEC-003
 type: decision
 status: decided
-crate_status: proposed
+crate_status: decided
 tags:
   - decision
   - rendering
@@ -17,9 +17,9 @@ related:
 # DEC-003: Rendering Strategy
 
 ## Choice
-- **Decided**: Native OS GPU rendering without any WebView.
-- **Proposed UI stack**: `egui` via `eframe` + `wgpu` (plus `egui_dock` for panels).
-- **Alternatives**: `Iced` (`wgpu`), `Slint`, `Bevy + bevy_egui`.
+- **Decided**: Native OS GPU rendering without any WebView using **`eframe` (`egui` + `wgpu`)**.
+- **Deferred (v0.1 simplicity)**: `egui_dock` (use simple side panels and canvas in v0.1).
+- **Alternatives considered**: `Iced` (`wgpu`), `Slint`, `Bevy + bevy_egui`.
 
 ## Rejected
 - WebView-based frameworks (`Tauri`, `Electron`, `Dioxus` WebView) per user requirement.
