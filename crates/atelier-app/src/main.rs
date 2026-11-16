@@ -887,7 +887,7 @@ impl AtelierApp {
                 .frame(
                     egui::Frame::side_top_panel(&ctx.style())
                         .fill(theme::BG_PANEL)
-                        .inner_margin(egui::Margin::same(12.0)),
+                        .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                 )
                 .show(ctx, |ui| {
                     self.render_side_panel(ui);
@@ -956,37 +956,42 @@ impl AtelierApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(36.0);
-                    ui.set_max_width(820.0);
+                    let content_w = (ui.available_width() - 32.0).clamp(320.0, 820.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.label(theme::hero_title(icons::SPARKLE, "RPG Atelier"));
+                            ui.add_space(4.0);
+                            ui.label(theme::muted("Cloudless Peer-to-Peer Virtual Tabletop"));
+                            ui.add_space(12.0);
 
-                    ui.label(theme::hero_title(icons::SPARKLE, "RPG Atelier"));
-                    ui.add_space(4.0);
-                    ui.label(theme::muted("Cloudless Peer-to-Peer Virtual Tabletop"));
-                    ui.add_space(12.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.add(egui::Label::new(theme::muted(&self.status_message)).wrap());
+                            });
+                            ui.add_space(16.0);
 
-                    theme::subcard_frame().show(ui, |ui| {
-                        ui.label(theme::muted(&self.status_message));
-                    });
-                    ui.add_space(16.0);
+                            match self.launcher_role {
+                                None => self.render_role_selector(ui),
+                                Some(LauncherRole::Gm) => {
+                                    self.render_role_header(ui, "Game Master", None);
+                                    ui.add_space(14.0);
+                                    self.render_gm_launcher(ui);
+                                }
+                                Some(LauncherRole::Player) => {
+                                    self.render_role_header(
+                                        ui,
+                                        "Player / Co-GM",
+                                        Some("Co-GM permissions and shared prep are planned for a future release."),
+                                    );
+                                    ui.add_space(14.0);
+                                    self.render_player_launcher(ui);
+                                }
+                            }
 
-                    match self.launcher_role {
-                        None => self.render_role_selector(ui),
-                        Some(LauncherRole::Gm) => {
-                            self.render_role_header(ui, "Game Master", None);
-                            ui.add_space(14.0);
-                            self.render_gm_launcher(ui);
-                        }
-                        Some(LauncherRole::Player) => {
-                            self.render_role_header(
-                                ui,
-                                "Player / Co-GM",
-                                Some("Co-GM permissions and shared prep are planned for a future release."),
-                            );
-                            ui.add_space(14.0);
-                            self.render_player_launcher(ui);
-                        }
-                    }
-
-                    ui.add_space(24.0);
+                            ui.add_space(24.0);
+                        },
+                    );
                 });
             });
     }
@@ -1001,8 +1006,8 @@ impl AtelierApp {
 
         let mut picked: Option<LauncherRole> = None;
         ui.columns(2, |cols| {
-            theme::card_frame().show(&mut cols[0], |ui| {
-                ui.set_min_height(155.0);
+            theme::show_full_width_card(&mut cols[0], |ui| {
+                ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
                 ui.label(theme::section_icon_title(icons::MAP_TRIFOLD, "Game Master"));
                 ui.add_space(6.0);
                 ui.label(theme::muted(
@@ -1017,8 +1022,8 @@ impl AtelierApp {
                 }
             });
 
-            theme::card_frame().show(&mut cols[1], |ui| {
-                ui.set_min_height(155.0);
+            theme::show_full_width_card(&mut cols[1], |ui| {
+                ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
                 ui.label(theme::section_icon_title(icons::USERS, "Player / Co-GM"));
                 ui.add_space(6.0);
                 ui.label(theme::muted(
@@ -1050,7 +1055,7 @@ impl AtelierApp {
         let is_joining = self.is_joining_lobby();
         let mut go_back = false;
 
-        theme::subcard_frame().show(ui, |ui| {
+        theme::show_full_width_subcard(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(format!("Role: {role_title}"));
                 if let Some(note) = subtitle {
@@ -1080,7 +1085,7 @@ impl AtelierApp {
     }
 
     fn render_gm_launcher(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame().show(ui, |ui| {
+        theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::MAP_TRIFOLD,
                 "Campaign Workspace",
@@ -1094,7 +1099,7 @@ impl AtelierApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.campaign_name_input)
                         .hint_text("Campaign title")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(ui.available_width()),
                 );
             });
             ui.add_space(10.0);
@@ -1108,26 +1113,26 @@ impl AtelierApp {
             egui::CollapsingHeader::new(theme::muted("Custom file path..."))
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.campaign_path_input)
-                                .hint_text("Leave blank to auto-save")
-                                .font(egui::FontId::monospace(12.0))
-                                .desired_width(240.0),
-                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
                             .clicked()
                         {
                             self.open_campaign();
                         }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.campaign_path_input)
+                                .hint_text("Leave blank to auto-save")
+                                .font(egui::FontId::monospace(12.0))
+                                .desired_width(ui.available_width()),
+                        );
                     });
                 });
         });
 
         if !self.saved_campaigns.list().is_empty() {
             ui.add_space(16.0);
-            theme::card_frame().show(ui, |ui| {
+            theme::show_full_width_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(theme::section_icon_title(
                         icons::FOLDER_OPEN,
@@ -1153,7 +1158,7 @@ impl AtelierApp {
                         .unwrap_or_else(|| campaign.path.display().to_string());
                     let full_path = campaign.path.display().to_string();
 
-                    theme::subcard_frame().show(ui, |ui| {
+                    theme::show_full_width_subcard(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(&campaign.name);
                             if exists {
@@ -1211,7 +1216,7 @@ impl AtelierApp {
         ui.add_space(16.0);
 
         let is_joining = self.is_joining_lobby();
-        theme::card_frame().show(ui, |ui| {
+        theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::BROADCAST,
                 "Join P2P Session",
@@ -1230,7 +1235,7 @@ impl AtelierApp {
                     egui::TextEdit::singleline(&mut self.ticket_input)
                         .hint_text("Lobby ID or atelier1:...")
                         .font(egui::FontId::monospace(12.0))
-                        .desired_width(f32::INFINITY),
+                        .desired_width(ui.available_width()),
                 );
             });
             ui.add_space(12.0);
@@ -1252,7 +1257,7 @@ impl AtelierApp {
 
         if !self.saved_lobbies.list().is_empty() {
             ui.add_space(16.0);
-            theme::card_frame().show(ui, |ui| {
+            theme::show_full_width_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(theme::section_icon_title(icons::USERS, "Saved Lobbies"));
                     ui.label(theme::muted(format!(
@@ -1266,7 +1271,7 @@ impl AtelierApp {
                 let mut remove_target: Option<String> = None;
 
                 for lobby in self.saved_lobbies.list() {
-                    theme::subcard_frame().show(ui, |ui| {
+                    theme::show_full_width_subcard(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(&lobby.campaign_name);
                             ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
@@ -1319,7 +1324,7 @@ impl AtelierApp {
         let mut open_new = false;
         let mut open_edit = false;
 
-        theme::subcard_frame().show(ui, |ui| {
+        theme::show_full_width_subcard(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::section_icon_title(icons::USERS, "Active Profile"));
                 ui.separator();
@@ -1403,7 +1408,7 @@ impl AtelierApp {
                             let is_active = profile.id == active_id;
                             let swatch = canvas::parse_hex_color(&profile.accent_color);
                             let peer_id = peer_id_for_secret_key(&profile.secret_key);
-                            theme::subcard_frame().show(ui, |ui| {
+                            theme::show_full_width_subcard(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("●").size(12.0).color(swatch));
                                     ui.strong(&profile.display_name);
@@ -1478,37 +1483,34 @@ impl AtelierApp {
                 });
                 ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
-                    ui.label("Display Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile_name_input)
-                            .hint_text("Enter player or GM name")
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-                ui.add_space(6.0);
+                egui::Grid::new("profile_modal_form_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Display Name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_name_input)
+                                .hint_text("Enter player or GM name")
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.end_row();
 
-                ui.horizontal(|ui| {
-                    ui.label("Accent Color");
-                    for (hex, name) in PROFILE_COLOR_SWATCHES {
-                        let swatch = canvas::parse_hex_color(hex);
-                        let selected = self.profile_color_input == hex;
-                        let btn = egui::Button::new("")
-                            .fill(swatch)
-                            .stroke(egui::Stroke::new(
-                                if selected { 2.0_f32 } else { 1.0_f32 },
-                                if selected {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::BORDER_SUBTLE
-                                },
-                            ))
-                            .min_size(egui::vec2(22.0, 22.0));
-                        if ui.add(btn).on_hover_text(name).clicked() {
-                            self.profile_color_input = hex.to_string();
-                        }
-                    }
-                });
+                        ui.label("Accent Color");
+                        ui.horizontal(|ui| {
+                            for (hex, name) in PROFILE_COLOR_SWATCHES {
+                                let swatch = canvas::parse_hex_color(hex);
+                                let selected = self.profile_color_input == hex;
+                                if ui
+                                    .add(theme::color_swatch_button(swatch, selected))
+                                    .on_hover_text(name)
+                                    .clicked()
+                                {
+                                    self.profile_color_input = hex.to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
@@ -1574,80 +1576,23 @@ impl AtelierApp {
 
     fn render_hud_overlays(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
         let canvas_width = canvas_rect.width();
-        let right_reserved = if self.net.is_hosting() {
-            360.0
-        } else if self.is_remote_player {
-            340.0
-        } else {
-            230.0
-        };
-        let left_cap = (canvas_width - right_reserved).max(180.0);
-        let top_left_pos = canvas_rect.min + egui::vec2(14.0, 14.0);
-        egui::Area::new(egui::Id::new("hud_top_left"))
-            .order(egui::Order::Foreground)
-            .default_width(left_cap)
-            .fixed_pos(top_left_pos)
-            .constrain_to(canvas_rect)
-            .show(ctx, |ui| {
-                theme::hud_pill_frame().show(ui, |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    ui.set_max_width(left_cap);
-                    ui.horizontal(|ui| {
-                        let name = self
-                            .snapshot
-                            .as_ref()
-                            .map(|s| s.metadata.name.as_str())
-                            .unwrap_or("Session");
-                        ui.label(theme::section_title(name))
-                            .on_hover_text(&self.status_message);
-                        if self.is_remote_player {
-                            ui.label(
-                                egui::RichText::new("PLAYER")
-                                    .size(11.0)
-                                    .color(theme::ACCENT_SAPPHIRE)
-                                    .strong(),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("GM")
-                                    .size(11.0)
-                                    .color(theme::ACCENT_BRASS)
-                                    .strong(),
-                            );
-                        }
-                        if !self.is_remote_player
-                            && ui
-                                .button(theme::icon_text(icons::SIGN_OUT, "Main Menu"))
-                                .on_hover_text("Return to Launcher")
-                                .clicked()
-                        {
-                            self.pending_return_to_launcher = true;
-                            ctx.request_repaint();
-                        }
-                        if canvas_width >= 900.0 {
-                            ui.separator();
-                            ui.add(egui::Label::new(theme::muted(&self.status_message)).truncate())
-                                .on_hover_text(&self.status_message);
-                        }
-                    });
-                });
-            });
-
-        let top_right_pos = egui::pos2(canvas_rect.max.x - 14.0, canvas_rect.min.y + 14.0);
-        let right_max_w = (canvas_width - 28.0).max(360.0);
+        let top_y = canvas_rect.min.y + 14.0;
+        let left_x = canvas_rect.min.x + 14.0;
+        let top_right_pos = egui::pos2(canvas_rect.max.x - 14.0, top_y);
+        let right_max_w = (canvas_width - 28.0).max(160.0);
         let mut copy_button_rect: Option<egui::Rect> = None;
         let mut copy_button_hovered = false;
-        egui::Area::new(egui::Id::new("hud_top_right"))
+
+        let right_area = egui::Area::new(egui::Id::new("hud_top_right"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
-            .default_width(right_max_w.min(640.0))
             .fixed_pos(top_right_pos)
             .constrain_to(canvas_rect)
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.set_max_width(right_max_w);
                 theme::hud_pill_frame().show(ui, |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.set_max_width(right_max_w);
                     ui.horizontal(|ui| {
                         if self.is_remote_player {
                             let active = self.user_profiles.active();
@@ -1659,7 +1604,7 @@ impl AtelierApp {
                                     .strong(),
                             );
                             ui.label(egui::RichText::new("●").size(10.0).color(active_color));
-                            ui.label(theme::muted(&active.display_name));
+                            ui.add(egui::Label::new(theme::muted(&active.display_name)).truncate());
                             if !self.peers.is_empty() {
                                 ui.label(theme::muted_icon(
                                     icons::USERS,
@@ -1721,6 +1666,78 @@ impl AtelierApp {
                             .clicked()
                         {
                             self.drawer_open = !self.drawer_open;
+                        }
+                    });
+                });
+            });
+
+        let right_rect = right_area.response.rect;
+        let row1_budget = right_rect.left() - left_x - 10.0;
+        let (top_left_pos, left_max_w) = if row1_budget >= 260.0 {
+            (egui::pos2(left_x, top_y), row1_budget)
+        } else {
+            (
+                egui::pos2(left_x, right_rect.bottom() + 8.0),
+                (canvas_width - 28.0).max(120.0),
+            )
+        };
+        let inner_left_max = (left_max_w - theme::hud_pill_frame().inner_margin.sum().x).max(80.0);
+        let actions_reserve = if self.is_remote_player { 64.0 } else { 160.0 };
+        let show_status = inner_left_max >= 380.0;
+        let title_cap = if show_status {
+            ((inner_left_max - actions_reserve) * 0.55).max(80.0)
+        } else {
+            (inner_left_max - actions_reserve).max(80.0)
+        };
+
+        egui::Area::new(egui::Id::new("hud_top_left"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(top_left_pos)
+            .constrain_to(canvas_rect)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.set_max_width(left_max_w);
+                theme::hud_pill_frame().show(ui, |ui| {
+                    ui.set_max_width(inner_left_max);
+                    ui.horizontal(|ui| {
+                        let name = self
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.metadata.name.as_str())
+                            .unwrap_or("Session");
+                        ui.scope(|ui| {
+                            ui.set_max_width(title_cap);
+                            ui.add(egui::Label::new(theme::section_title(name)).truncate())
+                                .on_hover_text(&self.status_message);
+                        });
+                        if self.is_remote_player {
+                            ui.label(
+                                egui::RichText::new("PLAYER")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_SAPPHIRE)
+                                    .strong(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("GM")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_BRASS)
+                                    .strong(),
+                            );
+                        }
+                        if !self.is_remote_player
+                            && ui
+                                .button(theme::icon_text(icons::SIGN_OUT, "Main Menu"))
+                                .on_hover_text("Return to Launcher")
+                                .clicked()
+                        {
+                            self.pending_return_to_launcher = true;
+                            ctx.request_repaint();
+                        }
+                        if show_status {
+                            ui.separator();
+                            ui.add(egui::Label::new(theme::muted(&self.status_message)).truncate())
+                                .on_hover_text(&self.status_message);
                         }
                     });
                 });
@@ -1789,7 +1806,7 @@ impl AtelierApp {
         let mut load_map_clicked = false;
         let mut spawn_clicked = false;
 
-        theme::subcard_frame().show(ui, |ui| {
+        theme::show_full_width_subcard(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::GRID_FOUR,
                 "Scene & Tokens",
@@ -1833,25 +1850,28 @@ impl AtelierApp {
                 });
             }
 
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.map_path_input)
-                        .hint_text("Map path or drop image")
-                        .desired_width(160.0),
-                );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(theme::icon_text(icons::IMAGE, "Map")).clicked() {
                     load_map_clicked = true;
                 }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.map_path_input)
+                        .hint_text("Map path or drop image")
+                        .desired_width(ui.available_width()),
+                );
             });
 
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(130.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(theme::primary_button(icons::PLUS, "Token"))
                     .clicked()
                 {
                     spawn_clicked = true;
                 }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_token_label)
+                        .desired_width(ui.available_width()),
+                );
             });
         });
 
@@ -1884,7 +1904,7 @@ impl AtelierApp {
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
         if !self.peers.is_empty() {
-            theme::subcard_frame().show(ui, |ui| {
+            theme::show_full_width_subcard(ui, |ui| {
                 ui.label(theme::section_icon_title(
                     icons::USERS,
                     &format!("Lobby Peers ({})", self.peers.len()),
@@ -1916,7 +1936,7 @@ impl AtelierApp {
             if let Some(selected_id) = self.canvas.selected_token_id {
                 let mut token_updated = false;
                 let mut delete_requested = false;
-                theme::subcard_frame().show(ui, |ui| {
+                theme::show_full_width_subcard(ui, |ui| {
                     if let Some(token) = self
                         .snapshot
                         .as_mut()
@@ -1929,7 +1949,13 @@ impl AtelierApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Label"));
-                            if ui.text_edit_singleline(&mut token.label).changed() {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut token.label)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
                                 token_updated = true;
                             }
                         });
@@ -1957,18 +1983,11 @@ impl AtelierApp {
                             ] {
                                 let swatch = canvas::parse_hex_color(hex);
                                 let selected = token.color == hex;
-                                let btn = egui::Button::new("")
-                                    .fill(swatch)
-                                    .stroke(egui::Stroke::new(
-                                        if selected { 2.0_f32 } else { 1.0_f32 },
-                                        if selected {
-                                            theme::TEXT_PRIMARY
-                                        } else {
-                                            theme::BORDER_SUBTLE
-                                        },
-                                    ))
-                                    .min_size(egui::vec2(20.0, 20.0));
-                                if ui.add(btn).on_hover_text(name).clicked() {
+                                if ui
+                                    .add(theme::color_swatch_button(swatch, selected))
+                                    .on_hover_text(name)
+                                    .clicked()
+                                {
                                     token.color = hex.to_string();
                                     token_updated = true;
                                 }
@@ -2025,7 +2044,7 @@ impl AtelierApp {
             }
         }
 
-        theme::subcard_frame().show(ui, |ui| {
+        theme::show_full_width_subcard(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::DICE_FIVE,
                 "Dice & Session Log",
@@ -2035,19 +2054,23 @@ impl AtelierApp {
             if !self.is_remote_player {
                 ui.horizontal(|ui| {
                     ui.label(theme::muted("Actor"));
-                    ui.add(egui::TextEdit::singleline(&mut self.actor_input).desired_width(120.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.actor_input)
+                            .desired_width(ui.available_width()),
+                    );
                 });
             }
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn_clicked = ui
+                    .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
+                    .clicked();
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.dice_input)
                         .font(egui::FontId::monospace(12.5))
-                        .desired_width(150.0),
+                        .desired_width(ui.available_width()),
                 );
                 if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || ui
-                        .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
-                        .clicked()
+                    || btn_clicked
                 {
                     roll_triggered = true;
                 }
@@ -2063,12 +2086,12 @@ impl AtelierApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for entry in snap.log_entries.iter().rev() {
-                        theme::subcard_frame().show(ui, |ui| {
+                        theme::show_full_width_subcard(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.strong(&entry.actor);
                                 ui.label(theme::muted(format!("[{}]", entry.kind)));
                             });
-                            ui.label(theme::mono(&entry.content));
+                            ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
                         });
                         ui.add_space(4.0);
                     }
@@ -2590,5 +2613,92 @@ mod tests {
         app.pending_join_id = Some(String::from("in_flight_lobby"));
         app.clear_launcher_role();
         assert_eq!(app.launcher_role, Some(LauncherRole::Player));
+    }
+
+    #[test]
+    fn top_hud_bars_never_overlap_and_sidebar_cards_share_uniform_width() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_hud_layout_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("The Extremely Long Campaign Name That Could Clip"),
+            campaign_path_input: path.display().to_string(),
+            status_message: String::from(
+                "Very long diagnostic status message that used to collide with the right HUD pill",
+            ),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.host_ticket = Some(String::from("77777777777777777777777777777777777777777777777777"));
+        app.dice_input = String::from("1d6");
+        app.submit_roll();
+        app.dice_input = String::from("8d6+12");
+        app.submit_roll();
+
+        for (w, h) in [(640.0, 480.0), (920.0, 680.0), (1280.0, 800.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                ..Default::default()
+            };
+            let mut log_card_widths = Vec::new();
+            let mut scene_w = 0.0_f32;
+            let mut dice_w = 0.0_f32;
+
+            let _ = ctx.run(input, |ctx| {
+                let canvas_rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w - 310.0, h),
+                );
+                app.render_hud_overlays(ctx, canvas_rect);
+                egui::SidePanel::right("test_side_panel")
+                    .exact_width(310.0)
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.style())
+                            .fill(theme::BG_PANEL)
+                            .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
+                    )
+                    .show(ctx, |ui| {
+                        let top_r = theme::show_full_width_subcard(ui, |ui| {
+                            ui.label("Scene & Tokens");
+                        });
+                        scene_w = top_r.response.rect.width();
+                        let mid_r = theme::show_full_width_subcard(ui, |ui| {
+                            ui.label("Dice & Session Log");
+                        });
+                        dice_w = mid_r.response.rect.width();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in &app.snapshot.as_ref().unwrap().log_entries {
+                                    let lr = theme::show_full_width_subcard(ui, |ui| {
+                                        ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
+                                    });
+                                    log_card_widths.push(lr.response.rect.width());
+                                }
+                            });
+                    });
+            });
+
+            let left_id = egui::Id::new("hud_top_left");
+            let right_id = egui::Id::new("hud_top_right");
+            let left_rect = ctx.memory(|m| m.area_rect(left_id)).unwrap();
+            let right_rect = ctx.memory(|m| m.area_rect(right_id)).unwrap();
+            assert!(
+                !left_rect.intersects(right_rect),
+                "HUD bars overlapped at {w}x{h}: left={left_rect:?}, right={right_rect:?}"
+            );
+
+            assert!((scene_w - dice_w).abs() < 1.5);
+            assert_eq!(log_card_widths.len(), 2);
+            assert!(
+                (log_card_widths[0] - log_card_widths[1]).abs() < 1.5,
+                "Log cards differed in width: {log_card_widths:?}"
+            );
+        }
+
+        let _ = fs::remove_file(&path);
     }
 }

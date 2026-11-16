@@ -31,6 +31,16 @@ pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(35, 36, 36, 38);
 pub const RULER_GOLD: Color32 = Color32::from_rgb(245, 194, 73);
 pub const RULER_LABEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 16, 21, 224);
 
+// Shared layout & geometry tokens
+pub const RADIUS_CARD: f32 = 10.0;
+pub const RADIUS_SUBCARD: f32 = 8.0;
+pub const RADIUS_CONTROL: f32 = 6.0;
+pub const MARGIN_CARD: f32 = 16.0;
+pub const MARGIN_SUBCARD: f32 = 10.0;
+pub const MARGIN_PANEL: f32 = 12.0;
+pub const ROLE_CARD_MIN_HEIGHT: f32 = 185.0;
+pub const SWATCH_SIZE: f32 = 20.0;
+
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -93,6 +103,7 @@ fn install_style(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.spacing.menu_margin = Margin::same(8.0);
     style.spacing.interact_size.y = 26.0;
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
 
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_PANEL;
@@ -100,9 +111,9 @@ fn install_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = BG_INPUT;
     visuals.faint_bg_color = BG_ELEVATED;
     visuals.code_bg_color = BG_INPUT;
-    visuals.window_rounding = Rounding::same(8.0);
+    visuals.window_rounding = Rounding::same(RADIUS_SUBCARD);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.menu_rounding = Rounding::same(8.0);
+    visuals.menu_rounding = Rounding::same(RADIUS_SUBCARD);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.hyperlink_color = ACCENT_SAPPHIRE;
     visuals.warn_fg_color = ACCENT_BRASS;
@@ -111,7 +122,7 @@ fn install_style(ctx: &egui::Context) {
     visuals.selection.bg_fill = ACCENT_BRASS_BG;
     visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_BRASS);
 
-    let r = Rounding::same(6.0);
+    let r = Rounding::same(RADIUS_CONTROL);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
@@ -144,15 +155,15 @@ pub fn card_frame() -> Frame {
     Frame::none()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(16.0))
+        .rounding(Rounding::same(RADIUS_CARD))
+        .inner_margin(Margin::same(MARGIN_CARD))
 }
 
 pub fn hud_pill_frame() -> Frame {
     Frame::none()
         .fill(BG_PANEL_TRANSLUCENT)
         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-        .rounding(Rounding::same(10.0))
+        .rounding(Rounding::same(RADIUS_CARD))
         .shadow(Shadow {
             offset: egui::vec2(0.0, 4.0),
             blur: 14.0,
@@ -166,8 +177,44 @@ pub fn subcard_frame() -> Frame {
     Frame::none()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::same(10.0))
+        .rounding(Rounding::same(RADIUS_SUBCARD))
+        .inner_margin(Margin::same(MARGIN_SUBCARD))
+}
+
+pub fn show_full_width_card<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    show_full_width_frame(ui, card_frame(), add_contents)
+}
+
+pub fn show_full_width_subcard<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    show_full_width_frame(ui, subcard_frame(), add_contents)
+}
+
+fn show_full_width_frame<R>(
+    ui: &mut egui::Ui,
+    frame: Frame,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let inner_width = (ui.available_width() - frame.inner_margin.sum().x).max(40.0);
+    frame.show(ui, |ui| {
+        ui.set_width(inner_width);
+        add_contents(ui)
+    })
+}
+
+pub fn color_swatch_button(swatch: Color32, selected: bool) -> egui::Button<'static> {
+    egui::Button::new("")
+        .fill(swatch)
+        .stroke(Stroke::new(
+            if selected { 2.0_f32 } else { 1.0_f32 },
+            if selected { TEXT_PRIMARY } else { BORDER_SUBTLE },
+        ))
+        .min_size(egui::vec2(SWATCH_SIZE, SWATCH_SIZE))
 }
 
 fn build_icon_job(
