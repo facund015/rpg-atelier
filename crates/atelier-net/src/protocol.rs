@@ -1,5 +1,5 @@
 use atelier_core::campaign::{CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -28,6 +28,13 @@ pub struct PeerInfo {
     pub id: String,
     pub nickname: String,
     pub is_gm: bool,
+    #[serde(default)]
+    pub accent_color: String,
+}
+
+/// Derives the public P2P peer identifier (`EndpointId`) for a stored 32-byte secret key.
+pub fn peer_id_for_secret_key(secret_key: &[u8; 32]) -> String {
+    SecretKey::from_bytes(secret_key).public().to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +152,8 @@ pub enum ServerBroadcast {
 pub enum WireMessage {
     Hello {
         nickname: String,
+        #[serde(default)]
+        accent_color: String,
     },
     Welcome {
         snapshot: CampaignSnapshot,
@@ -280,6 +289,27 @@ mod tests {
             Err(ProtocolError::BlankNickname)
         ));
         assert_eq!(validate_nickname("  Aria ").unwrap(), "Aria");
+    }
+
+    #[test]
+    fn hello_and_peer_info_decode_without_accent_color() {
+        let legacy_hello: WireMessage = serde_json::from_str(r#"{"Hello":{"nickname":"Aria"}}"#)
+            .unwrap();
+        match legacy_hello {
+            WireMessage::Hello {
+                nickname,
+                accent_color,
+            } => {
+                assert_eq!(nickname, "Aria");
+                assert!(accent_color.is_empty());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let legacy_peer: PeerInfo =
+            serde_json::from_str(r#"{"id":"p1","nickname":"Aria","is_gm":false}"#).unwrap();
+        assert!(legacy_peer.accent_color.is_empty());
+        assert!(!peer_id_for_secret_key(&[7u8; 32]).is_empty());
     }
 
     #[tokio::test]
