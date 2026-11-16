@@ -1,5 +1,5 @@
 use atelier_core::campaign::{CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -73,6 +73,44 @@ impl InviteTicket {
             .map_err(|e| ProtocolError::InvalidTicket(e.to_string()))?;
         Ok(Self { addr })
     }
+}
+
+/// Target identifier accepted when joining a host lobby.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteTarget {
+    Id(EndpointId),
+    Addr(EndpointAddr),
+}
+
+impl InviteTarget {
+    /// Returns the host's public endpoint identifier.
+    pub fn endpoint_id(&self) -> EndpointId {
+        match self {
+            Self::Id(id) => *id,
+            Self::Addr(addr) => addr.id,
+        }
+    }
+}
+
+/// Parses either a legacy `atelier1:` invite ticket or a compact `EndpointId` string.
+pub fn parse_lobby_target(raw: &str) -> Result<InviteTarget, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::InvalidTicket(
+            "lobby ID must not be blank".into(),
+        ));
+    }
+    if trimmed.starts_with(TICKET_PREFIX) {
+        return InviteTicket::decode(trimmed).map(|ticket| InviteTarget::Addr(ticket.addr));
+    }
+    trimmed
+        .parse::<EndpointId>()
+        .map(InviteTarget::Id)
+        .map_err(|_| {
+            ProtocolError::InvalidTicket(
+                "expected a lobby ID or 'atelier1:' invite ticket".into(),
+            )
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +236,39 @@ mod tests {
         ));
         assert!(matches!(
             InviteTicket::decode("atelier1:abc"),
+            Err(ProtocolError::InvalidTicket(_))
+        ));
+    }
+
+    #[test]
+    fn parse_lobby_target_accepts_compact_id_and_legacy_ticket() {
+        let addr = sample_addr();
+        let compact_id = addr.id.to_string();
+        assert_eq!(
+            parse_lobby_target(&format!("  {compact_id}  ")).unwrap(),
+            InviteTarget::Id(addr.id)
+        );
+        assert_eq!(
+            parse_lobby_target(&compact_id).unwrap().endpoint_id(),
+            addr.id
+        );
+
+        let legacy_ticket = InviteTicket::new(addr.clone()).encode().unwrap();
+        assert_eq!(
+            parse_lobby_target(&legacy_ticket).unwrap(),
+            InviteTarget::Addr(addr.clone())
+        );
+        assert_eq!(
+            parse_lobby_target(&legacy_ticket).unwrap().endpoint_id(),
+            addr.id
+        );
+
+        assert!(matches!(
+            parse_lobby_target("   "),
+            Err(ProtocolError::InvalidTicket(_))
+        ));
+        assert!(matches!(
+            parse_lobby_target("not-a-valid-lobby-id"),
             Err(ProtocolError::InvalidTicket(_))
         ));
     }
