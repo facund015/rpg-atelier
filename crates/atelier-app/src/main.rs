@@ -15,7 +15,7 @@ use atelier_net::protocol::{
     parse_lobby_target, peer_id_for_secret_key, ClientRequest, PeerInfo, ServerBroadcast,
 };
 use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
-use canvas::{CanvasAction, CanvasState, CanvasTool};
+use canvas::{CanvasAction, CanvasInputMode, CanvasState, CanvasTool};
 use eframe::egui;
 use egui_phosphor::regular as icons;
 use std::collections::HashMap;
@@ -1767,6 +1767,27 @@ impl AtelierApp {
                             &mut self.canvas.snap_to_grid,
                             theme::icon_text(icons::MAGNET, "Snap"),
                         );
+                        ui.separator();
+                        let (mode_label, mode_hint) = match self.canvas.input_mode {
+                            CanvasInputMode::Trackpad => (
+                                "Trackpad",
+                                "Trackpad: two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms. Click to switch to Mouse mode.",
+                            ),
+                            CanvasInputMode::Mouse => (
+                                "Mouse",
+                                "Mouse: scroll wheel zooms around cursor. Click to switch to Trackpad mode.",
+                            ),
+                        };
+                        if ui
+                            .button(theme::icon_text(icons::CURSOR, mode_label))
+                            .on_hover_text(mode_hint)
+                            .clicked()
+                        {
+                            self.canvas.input_mode = match self.canvas.input_mode {
+                                CanvasInputMode::Trackpad => CanvasInputMode::Mouse,
+                                CanvasInputMode::Mouse => CanvasInputMode::Trackpad,
+                            };
+                        }
                         ui.separator();
                         ui.label(theme::mono(format!("{:.0}%", self.canvas.camera.zoom * 100.0)));
                         if ui
