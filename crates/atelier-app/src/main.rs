@@ -6,9 +6,14 @@ use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
+use atelier_core::profiles::{
+    UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
+};
 use atelier_net::cache::LruDiskCache;
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
-use atelier_net::protocol::{parse_lobby_target, ClientRequest, PeerInfo, ServerBroadcast};
+use atelier_net::protocol::{
+    parse_lobby_target, peer_id_for_secret_key, ClientRequest, PeerInfo, ServerBroadcast,
+};
 use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
 use canvas::{CanvasAction, CanvasState, CanvasTool};
 use eframe::egui;
@@ -41,7 +46,6 @@ struct AtelierApp {
     new_token_label: String,
     actor_input: String,
     dice_input: String,
-    nickname_input: String,
     ticket_input: String,
     pending_join_id: Option<String>,
     host_ticket: Option<String>,
@@ -54,6 +58,12 @@ struct AtelierApp {
     saved_lobbies: SavedLobbiesStore,
     saved_campaigns: SavedCampaignsStore,
     campaigns_dir: PathBuf,
+    user_profiles: UserProfilesStore,
+    profile_modal_open: bool,
+    profile_editing_id: Option<String>,
+    profile_name_input: String,
+    profile_color_input: String,
+    profile_id_popup: Option<String>,
     drawer_open: bool,
     lobby_id_popup_open: bool,
     pending_return_to_launcher: bool,
@@ -101,6 +111,18 @@ impl AtelierApp {
             SavedCampaignsStore::open(std::env::temp_dir().join("rpg_atelier_saved_campaigns.json"))
                 .expect("fallback saved campaigns path")
         });
+        let user_profiles_path = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_user_profiles_{}.json",
+                std::process::id()
+            ))
+        } else {
+            UserProfilesStore::default_path()
+        };
+        let user_profiles = UserProfilesStore::open(&user_profiles_path).unwrap_or_else(|_| {
+            UserProfilesStore::open(std::env::temp_dir().join("rpg_atelier_user_profiles.json"))
+                .expect("fallback user profiles path")
+        });
         Self {
             campaign_name_input: String::from("New Campaign"),
             campaign_path_input: String::new(),
@@ -108,7 +130,6 @@ impl AtelierApp {
             new_token_label: String::from("Hero"),
             actor_input: String::from("GM"),
             dice_input: String::from("2d20kh1+5"),
-            nickname_input: String::from("Player"),
             ticket_input: String::new(),
             pending_join_id: None,
             host_ticket: None,
@@ -121,6 +142,12 @@ impl AtelierApp {
             saved_lobbies,
             saved_campaigns,
             campaigns_dir,
+            user_profiles,
+            profile_modal_open: false,
+            profile_editing_id: None,
+            profile_name_input: String::new(),
+            profile_color_input: String::from(DEFAULT_PROFILE_COLOR),
+            profile_id_popup: None,
             drawer_open: true,
             lobby_id_popup_open: false,
             pending_return_to_launcher: false,
@@ -251,10 +278,13 @@ impl AtelierApp {
         if self.is_joining_lobby() {
             return;
         }
+        let profile = self.user_profiles.active().clone();
         self.pending_join_id = Some(self.ticket_input.trim().to_string());
-        self.status_message = String::from("Connecting to GM lobby...");
+        self.status_message = format!("Connecting as '{}'...", profile.display_name);
         self.net.join_lobby(
-            self.nickname_input.clone(),
+            profile.display_name,
+            profile.accent_color,
+            profile.secret_key,
             self.ticket_input.clone(),
             LruDiskCache::default_cache_dir(),
         );
@@ -266,12 +296,98 @@ impl AtelierApp {
             return;
         }
         self.ticket_input = lobby.lobby_id.clone();
-        if (self.nickname_input.trim().is_empty() || self.nickname_input.trim() == "Player")
-            && !lobby.last_nickname.trim().is_empty()
-        {
-            self.nickname_input = lobby.last_nickname.clone();
-        }
         self.join_lobby();
+    }
+
+    fn open_create_profile_modal(&mut self) {
+        self.profile_modal_open = true;
+        self.profile_editing_id = None;
+        self.profile_name_input.clear();
+        self.profile_color_input = String::from(DEFAULT_PROFILE_COLOR);
+    }
+
+    fn open_edit_profile_modal(&mut self, profile: &UserProfile) {
+        self.profile_modal_open = true;
+        self.profile_editing_id = Some(profile.id.clone());
+        self.profile_name_input = profile.display_name.clone();
+        self.profile_color_input = profile.accent_color.clone();
+    }
+
+    fn save_profile_modal(&mut self) -> bool {
+        let now = current_unix_seconds();
+        if let Some(id) = self.profile_editing_id.clone() {
+            match self.user_profiles.update(
+                &id,
+                &self.profile_name_input,
+                &self.profile_color_input,
+                now,
+            ) {
+                Ok(()) => {
+                    self.profile_modal_open = false;
+                    self.profile_editing_id = None;
+                    self.status_message = format!(
+                        "Updated profile '{}'.",
+                        self.user_profiles.active().display_name
+                    );
+                    true
+                }
+                Err(err) => {
+                    self.status_message = format!("Profile error: {err}");
+                    false
+                }
+            }
+        } else {
+            let new_id = match self.user_profiles.create(
+                &self.profile_name_input,
+                &self.profile_color_input,
+                now,
+            ) {
+                Ok(created) => created.id.clone(),
+                Err(err) => {
+                    self.status_message = format!("Profile error: {err}");
+                    return false;
+                }
+            };
+            let _ = self.user_profiles.set_active(&new_id);
+            self.profile_modal_open = false;
+            self.profile_editing_id = None;
+            self.status_message = format!(
+                "Created and switched to profile '{}'.",
+                self.user_profiles.active().display_name
+            );
+            true
+        }
+    }
+
+    fn switch_active_profile(&mut self, id: &str) {
+        match self.user_profiles.set_active(id) {
+            Ok(()) => {
+                self.status_message = format!(
+                    "Switched active profile to '{}'.",
+                    self.user_profiles.active().display_name
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Profile error: {err}");
+            }
+        }
+    }
+
+    fn remove_profile(&mut self, id: &str) {
+        match self.user_profiles.remove(id, current_unix_seconds()) {
+            Ok(true) => {
+                if self.profile_editing_id.as_deref() == Some(id) {
+                    self.profile_editing_id = None;
+                    self.profile_name_input.clear();
+                }
+                self.status_message = format!(
+                    "Removed profile; active profile is '{}'.",
+                    self.user_profiles.active().display_name
+                );
+            }
+            Ok(false) => {}
+            Err(err) => self.status_message = format!("Profile remove error: {err}"),
+        }
     }
 
     fn leave_lobby(&mut self) {
@@ -535,13 +651,13 @@ impl AtelierApp {
                 self.store = None;
                 self.host_ticket = None;
                 self.remote_assets.clear();
-                self.actor_input = self.nickname_input.trim().to_string();
+                let nick = self.user_profiles.active().display_name.clone();
+                self.actor_input = nick.clone();
                 self.status_message = format!("Joined lobby '{}'", snapshot.metadata.name);
                 if let Some(raw_target) = self.pending_join_id.take() {
                     let canonical_id = parse_lobby_target(&raw_target)
                         .map(|t| t.endpoint_id().to_string())
                         .unwrap_or_else(|_| raw_target.trim().to_string());
-                    let nick = self.nickname_input.trim().to_string();
                     if let Err(err) = self.saved_lobbies.upsert(
                         canonical_id,
                         snapshot.metadata.name.clone(),
@@ -747,6 +863,9 @@ impl AtelierApp {
                 .show(ctx, |ui| {
                     self.render_launcher(ui);
                 });
+            if self.profile_modal_open {
+                self.render_profile_modal(ctx);
+            }
             return;
         }
 
@@ -819,7 +938,10 @@ impl AtelierApp {
                     theme::subcard_frame().show(ui, |ui| {
                         ui.label(theme::muted(&self.status_message));
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(12.0);
+
+                    self.render_active_profile_bar(ui);
+                    ui.add_space(16.0);
 
                     let is_joining = self.is_joining_lobby();
                     ui.columns(2, |cols| {
@@ -877,27 +999,23 @@ impl AtelierApp {
                                 icons::BROADCAST,
                                 "Join P2P Session",
                             ));
-                            ui.label(theme::muted("Connect directly to a GM using their Lobby ID."));
+                            let active = self.user_profiles.active().clone();
+                            let active_color = canvas::parse_hex_color(&active.accent_color);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Joining as"));
+                                ui.label(egui::RichText::new("●").size(11.0).color(active_color));
+                                ui.strong(&active.display_name);
+                            });
                             ui.add_space(10.0);
-                            egui::Grid::new("launcher_join_grid")
-                                .num_columns(2)
-                                .spacing([8.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Nickname");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.nickname_input)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-                                    ui.label("Lobby ID");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.ticket_input)
-                                            .hint_text("Lobby ID or atelier1:...")
-                                            .font(egui::FontId::monospace(12.0))
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-                                });
+                            ui.horizontal(|ui| {
+                                ui.label("Lobby ID");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ticket_input)
+                                        .hint_text("Lobby ID or atelier1:...")
+                                        .font(egui::FontId::monospace(12.0))
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
                             ui.add_space(12.0);
                             let join_label = if is_joining {
                                 "Connecting..."
@@ -1082,6 +1200,268 @@ impl AtelierApp {
             });
     }
 
+    fn render_active_profile_bar(&mut self, ui: &mut egui::Ui) {
+        let active = self.user_profiles.active().clone();
+        let active_color = canvas::parse_hex_color(&active.accent_color);
+        let profiles: Vec<UserProfile> = self.user_profiles.list().to_vec();
+
+        let mut switch_to_id: Option<String> = None;
+        let mut open_new = false;
+        let mut open_edit = false;
+
+        theme::subcard_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(icons::USERS, "Active Profile"));
+                ui.separator();
+                ui.label(egui::RichText::new("●").size(12.0).color(active_color));
+                ui.strong(&active.display_name);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(theme::icon_text(icons::PLUS, "New"))
+                        .on_hover_text("Create a new profile")
+                        .clicked()
+                    {
+                        open_new = true;
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::SLIDERS, "Manage"))
+                        .on_hover_text("Edit, switch, or remove profiles")
+                        .clicked()
+                    {
+                        open_edit = true;
+                    }
+                    egui::ComboBox::from_id_salt("active_profile_switcher")
+                        .selected_text(&active.display_name)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for profile in &profiles {
+                                let swatch = canvas::parse_hex_color(&profile.accent_color);
+                                let selected = profile.id == active.id;
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("●").size(10.0).color(swatch));
+                                    if ui.selectable_label(selected, &profile.display_name).clicked() {
+                                        switch_to_id = Some(profile.id.clone());
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+        });
+
+        if let Some(id) = switch_to_id {
+            self.switch_active_profile(&id);
+        }
+        if open_new {
+            self.open_create_profile_modal();
+        } else if open_edit {
+            self.open_edit_profile_modal(&active);
+        }
+    }
+
+    fn render_profile_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.profile_modal_open;
+        let active_id = self.user_profiles.active().id.clone();
+        let profiles: Vec<UserProfile> = self.user_profiles.list().to_vec();
+
+        let mut switch_id: Option<String> = None;
+        let mut edit_target: Option<UserProfile> = None;
+        let mut remove_id: Option<String> = None;
+        let mut id_popup_anchor: Option<(String, String, egui::Rect, bool)> = None;
+        let mut start_new = false;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+
+        egui::Window::new("User Profiles")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .fixed_size(egui::vec2(500.0, 390.0))
+            .frame(theme::card_frame().fill(theme::BG_PANEL))
+            .show(ctx, |ui| {
+                ui.label(theme::muted(
+                    "Each profile carries its own display name, accent color, and persistent P2P identity.",
+                ));
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for profile in &profiles {
+                            let is_active = profile.id == active_id;
+                            let swatch = canvas::parse_hex_color(&profile.accent_color);
+                            let peer_id = peer_id_for_secret_key(&profile.secret_key);
+                            theme::subcard_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("●").size(12.0).color(swatch));
+                                    ui.strong(&profile.display_name);
+                                    if is_active {
+                                        ui.label(
+                                            egui::RichText::new("Active")
+                                                .size(11.0)
+                                                .color(theme::STATUS_OK)
+                                                .strong(),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(theme::danger_button(icons::TRASH, ""))
+                                                .on_hover_text("Remove profile")
+                                                .clicked()
+                                            {
+                                                remove_id = Some(profile.id.clone());
+                                            }
+                                            if ui.button("Edit").clicked() {
+                                                edit_target = Some(profile.clone());
+                                            }
+                                            let copy_resp =
+                                                ui.button(theme::icon_text(icons::COPY, "Copy ID"));
+                                            if copy_resp.clicked() {
+                                                ctx.copy_text(peer_id.clone());
+                                                self.status_message = String::from("Peer ID copied.");
+                                            }
+                                            let hovered = copy_resp.hovered();
+                                            if hovered
+                                                || self.profile_id_popup.as_deref()
+                                                    == Some(profile.id.as_str())
+                                            {
+                                                id_popup_anchor = Some((
+                                                    profile.id.clone(),
+                                                    peer_id.clone(),
+                                                    copy_resp.rect,
+                                                    hovered,
+                                                ));
+                                            }
+                                            if !is_active && ui.button("Use").clicked() {
+                                                switch_id = Some(profile.id.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let heading = if self.profile_editing_id.is_some() {
+                        "Edit Profile"
+                    } else {
+                        "New Profile"
+                    };
+                    ui.label(theme::section_title(heading));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.profile_editing_id.is_some()
+                            && ui.button(theme::icon_text(icons::PLUS, "Create New")).clicked()
+                        {
+                            start_new = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Display Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_name_input)
+                            .hint_text("Enter player or GM name")
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Accent Color");
+                    for (hex, name) in PROFILE_COLOR_SWATCHES {
+                        let swatch = canvas::parse_hex_color(hex);
+                        let selected = self.profile_color_input == hex;
+                        let btn = egui::Button::new("")
+                            .fill(swatch)
+                            .stroke(egui::Stroke::new(
+                                if selected { 2.0_f32 } else { 1.0_f32 },
+                                if selected {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::BORDER_SUBTLE
+                                },
+                            ))
+                            .min_size(egui::vec2(22.0, 22.0));
+                        if ui.add(btn).on_hover_text(name).clicked() {
+                            self.profile_color_input = hex.to_string();
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    let action_text = if self.profile_editing_id.is_some() {
+                        "Save Profile"
+                    } else {
+                        "Create & Use"
+                    };
+                    if ui
+                        .add(theme::primary_button(icons::PLUS, action_text))
+                        .clicked()
+                    {
+                        save_clicked = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        self.profile_modal_open = open;
+        if !self.profile_modal_open {
+            self.profile_id_popup = None;
+        } else if let Some((id, peer_id, btn_rect, hovered)) = id_popup_anchor {
+            if hovered {
+                self.profile_id_popup = Some(id.clone());
+            }
+            if self.profile_id_popup.as_deref() == Some(id.as_str()) {
+                let keep_open = render_copy_id_popup(
+                    ctx,
+                    "profile_id_hover_popup",
+                    ctx.screen_rect(),
+                    btn_rect,
+                    hovered,
+                    "Peer ID (select & copy manually)",
+                    &peer_id,
+                );
+                if !keep_open {
+                    self.profile_id_popup = None;
+                }
+            }
+        } else {
+            self.profile_id_popup = None;
+        }
+        if let Some(id) = switch_id {
+            self.switch_active_profile(&id);
+        }
+        if let Some(profile) = edit_target {
+            self.open_edit_profile_modal(&profile);
+        }
+        if let Some(id) = remove_id {
+            self.remove_profile(&id);
+        }
+        if start_new {
+            self.open_create_profile_modal();
+        }
+        if save_clicked {
+            let _ = self.save_profile_modal();
+        } else if cancel_clicked {
+            self.profile_modal_open = false;
+        }
+    }
+
     fn render_hud_overlays(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
         let canvas_width = canvas_rect.width();
         let right_reserved = if self.net.is_hosting() {
@@ -1160,13 +1540,16 @@ impl AtelierApp {
                     ui.set_max_width(right_max_w);
                     ui.horizontal(|ui| {
                         if self.is_remote_player {
+                            let active = self.user_profiles.active();
+                            let active_color = canvas::parse_hex_color(&active.accent_color);
                             ui.label(
                                 egui::RichText::new("● CONNECTED")
                                     .size(11.5)
                                     .color(theme::STATUS_OK)
                                     .strong(),
                             );
-                            ui.label(theme::muted(self.nickname_input.trim()));
+                            ui.label(egui::RichText::new("●").size(10.0).color(active_color));
+                            ui.label(theme::muted(&active.display_name));
                             if !self.peers.is_empty() {
                                 ui.label(theme::muted_icon(
                                     icons::USERS,
@@ -1238,32 +1621,15 @@ impl AtelierApp {
         }
         if self.lobby_id_popup_open {
             if let (Some(btn_rect), Some(ticket)) = (copy_button_rect, self.host_ticket.clone()) {
-                let popup_pos = egui::pos2(btn_rect.right(), btn_rect.bottom() + 6.0);
-                let mut popup_focused = false;
-                let area_resp = egui::Area::new(egui::Id::new("lobby_id_hover_popup"))
-                    .order(egui::Order::Tooltip)
-                    .pivot(egui::Align2::RIGHT_TOP)
-                    .fixed_pos(popup_pos)
-                    .constrain_to(canvas_rect)
-                    .show(ctx, |ui| {
-                        theme::hud_pill_frame().show(ui, |ui| {
-                            ui.label(theme::muted("Lobby ID (select & copy manually)"));
-                            let mut ticket_ro = ticket.as_str();
-                            let edit_resp = ui.add(
-                                egui::TextEdit::singleline(&mut ticket_ro)
-                                    .font(egui::FontId::monospace(12.0))
-                                    .desired_width((canvas_width - 48.0).clamp(180.0, 460.0)),
-                            );
-                            popup_focused = edit_resp.has_focus();
-                        });
-                    });
-                let pointer = ctx.input(|i| i.pointer.hover_pos());
-                let over_button = pointer.is_some_and(|p| btn_rect.expand(4.0).contains(p));
-                let over_popup =
-                    pointer.is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
-                if !(copy_button_hovered || over_button || over_popup || popup_focused) {
-                    self.lobby_id_popup_open = false;
-                }
+                self.lobby_id_popup_open = render_copy_id_popup(
+                    ctx,
+                    "lobby_id_hover_popup",
+                    canvas_rect,
+                    btn_rect,
+                    copy_button_hovered,
+                    "Lobby ID (select & copy manually)",
+                    &ticket,
+                );
             } else {
                 self.lobby_id_popup_open = false;
             }
@@ -1419,10 +1785,11 @@ impl AtelierApp {
                         let (badge, color) = if peer.is_gm {
                             ("GM", theme::ACCENT_BRASS)
                         } else {
-                            ("Player", theme::ACCENT_SAPPHIRE)
+                            ("Player", canvas::parse_hex_color(&peer.accent_color))
                         };
-                        ui.label(egui::RichText::new("●").size(10.0).color(theme::STATUS_OK));
-                        ui.label(&peer.nickname);
+                        ui.label(egui::RichText::new("●").size(10.0).color(color));
+                        ui.label(&peer.nickname)
+                            .on_hover_text(format!("Peer ID: {}", peer.id));
                         ui.label(egui::RichText::new(badge).size(11.0).color(color));
                     });
                 }
@@ -1600,6 +1967,40 @@ impl AtelierApp {
     }
 }
 
+fn render_copy_id_popup(
+    ctx: &egui::Context,
+    id_salt: &str,
+    constrain_rect: egui::Rect,
+    anchor_rect: egui::Rect,
+    anchor_hovered: bool,
+    heading: &str,
+    value: &str,
+) -> bool {
+    let popup_pos = egui::pos2(anchor_rect.right(), anchor_rect.bottom() + 6.0);
+    let mut popup_focused = false;
+    let area_resp = egui::Area::new(egui::Id::new(id_salt))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(popup_pos)
+        .constrain_to(constrain_rect)
+        .show(ctx, |ui| {
+            theme::hud_pill_frame().show(ui, |ui| {
+                ui.label(theme::muted(heading));
+                let mut ro = value;
+                let edit_resp = ui.add(
+                    egui::TextEdit::singleline(&mut ro)
+                        .font(egui::FontId::monospace(12.0))
+                        .desired_width((constrain_rect.width() - 48.0).clamp(180.0, 460.0)),
+                );
+                popup_focused = edit_resp.has_focus();
+            });
+        });
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let over_button = pointer.is_some_and(|p| anchor_rect.expand(4.0).contains(p));
+    let over_popup = pointer.is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
+    anchor_hovered || over_button || over_popup || popup_focused
+}
+
 fn current_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1695,6 +2096,7 @@ mod tests {
                 id: String::from("gm"),
                 nickname: String::from("GM"),
                 is_gm: true,
+                accent_color: String::from("#d4a359"),
             }],
             active_asset: None,
         });
@@ -1715,20 +2117,27 @@ mod tests {
     }
 
     #[test]
-    fn saved_lobbies_persist_on_connect_and_support_rejoin_and_remove() {
+    fn saved_lobbies_persist_on_connect_and_use_active_profile() {
         let dir = std::env::temp_dir().join(format!("rpg_atelier_app_lobbies_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store_path = dir.join("saved_lobbies.json");
+        let profiles_path = dir.join("user_profiles.json");
 
         let mut app = AtelierApp {
             saved_lobbies: SavedLobbiesStore::open(&store_path).unwrap(),
-            nickname_input: String::from("Player"),
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
             ..Default::default()
         };
+        let lyra_id = app
+            .user_profiles
+            .create("Lyra", "#22c55e", 1)
+            .unwrap()
+            .id
+            .clone();
+        app.switch_active_profile(&lyra_id);
 
         let expected_id = String::from("7777777777777777777777777777777777777777777777777777777777777777");
 
-        app.nickname_input = String::from("Lyra");
         app.ticket_input = expected_id.clone();
         app.join_lobby();
         assert!(app.pending_join_id.is_some());
@@ -1748,6 +2157,7 @@ mod tests {
             peers: vec![],
             active_asset: None,
         });
+        assert_eq!(app.actor_input, "Lyra");
 
         let saved = app.saved_lobbies.list();
         assert_eq!(saved.len(), 1);
@@ -1757,11 +2167,17 @@ mod tests {
 
         let entry = saved[0].clone();
         app.leave_lobby();
-        app.nickname_input = String::from("Player");
+        let bram_id = app
+            .user_profiles
+            .create("Bram", "#d4a359", 2)
+            .unwrap()
+            .id
+            .clone();
+        app.switch_active_profile(&bram_id);
         app.ticket_input.clear();
         app.join_saved_lobby(&entry);
         assert_eq!(app.ticket_input, expected_id);
-        assert_eq!(app.nickname_input, "Lyra");
+        assert_eq!(app.user_profiles.active().display_name, "Bram");
         assert_eq!(app.pending_join_id.as_deref(), Some(expected_id.as_str()));
 
         app.net.stop_all();
@@ -1891,7 +2307,6 @@ mod tests {
     #[test]
     fn join_guard_blocks_duplicate_joins_until_disconnect_or_error() {
         let mut app = AtelierApp {
-            nickname_input: String::from("Aria"),
             ticket_input: String::from("not-a-valid-id"),
             ..Default::default()
         };
@@ -1961,6 +2376,68 @@ mod tests {
         assert!(app.saved_campaigns.remove(&first_path).unwrap());
         assert_eq!(app.saved_campaigns.list().len(), 1);
         assert!(first_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_profiles_create_edit_switch_remove_and_render_modal() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_app_profiles_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            ..Default::default()
+        };
+
+        // Blank profile creation fails cleanly while keeping modal open.
+        app.open_create_profile_modal();
+        app.profile_name_input = String::from("   ");
+        assert!(!app.save_profile_modal());
+        assert!(app.profile_modal_open);
+
+        // Creating a new profile switches to it immediately.
+        app.profile_name_input = String::from("Kael");
+        app.profile_color_input = String::from("#22c55e");
+        assert!(app.save_profile_modal());
+        assert!(!app.profile_modal_open);
+        assert_eq!(app.user_profiles.active().display_name, "Kael");
+        assert_eq!(app.user_profiles.active().accent_color, "#22c55e");
+        let kael_id = app.user_profiles.active().id.clone();
+        let kael_key = app.user_profiles.active().secret_key;
+
+        // Editing preserves the persistent P2P key.
+        let active_clone = app.user_profiles.active().clone();
+        app.open_edit_profile_modal(&active_clone);
+        app.profile_name_input = String::from("Kael Thorne");
+        app.profile_color_input = String::from("#a855f7");
+        assert!(app.save_profile_modal());
+        assert_eq!(app.user_profiles.active().display_name, "Kael Thorne");
+        assert_eq!(app.user_profiles.active().secret_key, kael_key);
+
+        // Launcher + profile modal + Peer ID hover popup render cleanly without panicking.
+        app.profile_modal_open = true;
+        app.profile_id_popup = Some(kael_id.clone());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+
+        // Removing Kael falls back to the initial default profile.
+        app.remove_profile(&kael_id);
+        assert_eq!(app.user_profiles.list().len(), 1);
+        assert_eq!(app.user_profiles.active().display_name, "Player");
 
         let _ = fs::remove_dir_all(&dir);
     }
