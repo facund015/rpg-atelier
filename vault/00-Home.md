@@ -18,4 +18,4 @@ tags:
 - [[_Open-Questions-MOC|Open Questions]] — Ordered design queue (`OPEN-NNN`)
 
 ## Current Focus
-`v0-1-workspace-scaffold` (`atelier-core`, `atelier-net`, `atelier-app`, CI) is implemented and archived. Next OpenSpec changes for [[DEC-006 MVP v0.1 Scope]]: battlemap canvas + tokens and `iroh` P2P lobby.
+`v0-1-battlemap-canvas` (map import, pan/zoom, square/hex grids, ruler, token CRUD) is implemented and archived. Next core feature for [[DEC-006 MVP v0.1 Scope]]: `iroh` P2P lobby/sync (`v0-1-p2p-lobby`), followed by [[OPEN-006 UI Design Language and Visual Polish]].
