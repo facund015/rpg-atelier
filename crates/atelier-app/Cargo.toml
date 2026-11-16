@@ -8,3 +8,4 @@ license.workspace = true
 atelier-core.workspace = true
 atelier-net.workspace = true
 eframe.workspace = true
+image.workspace = true

@@ -18,3 +18,4 @@ Work through one point at a time in order.
 3. [[OPEN-003 State Authority and Offline Edits]] — `resolved` -> [[DEC-009 State Authority and Offline Drafts]]
 4. [[OPEN-004 P2P Asset Sync and Caching]] — `resolved` -> [[DEC-010 Asset Sync and Caching]]
 5. [[OPEN-005 Open-Source License]] — `resolved` -> [[DEC-011 Open-Source License]]
+6. [[OPEN-006 UI Design Language and Visual Polish]] — `open` (Queued after core v0.1 functionality)

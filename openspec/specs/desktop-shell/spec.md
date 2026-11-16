@@ -26,3 +26,10 @@ The application SHALL allow the user to enter a dice expression in an open campa
 #### Scenario: Rolling dice from the session panel
 - **WHEN** the user enters `2d20kh1+5` in the active campaign dice input and triggers a roll
 - **THEN** the application appends the evaluated roll breakdown and total to the visible session log and saves it locally
+
+### Requirement: Display battlemap canvas alongside session side panel
+When a campaign is open, the application SHALL display the interactive battlemap canvas and scene/token toolbar in the main workspace alongside the dice roller and session log side panel.
+
+#### Scenario: Opening a campaign displays the tabletop workspace
+- **WHEN** the user creates or opens a campaign in the desktop application
+- **THEN** the central area renders the active scene battlemap canvas with toolbar controls while the side panel keeps the dice roller and session log accessible
