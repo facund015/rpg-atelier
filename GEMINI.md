@@ -2,6 +2,9 @@
 
 Read this file at the start of every session.
 
+## Session Startup
+- On every new session, after every `/compact`, and after every `/clear`, run `/caveman` and `/ponytail` (load and follow the `caveman` and `ponytail` skills).
+
 ## Project Summary
 - **Product**: Cross-platform, cloudless Virtual Tabletop (VTT) supporting multiple TTRPG systems (D&D, Cortex, Pathfinder, etc.), hosted directly from the GM's desktop client.
 - **Hard Constraints**: Rust, native OS GPU rendering (no WebView), cloudless campaign storage, targeting macOS ARM (`aarch64-apple-darwin`), Windows 11, and Linux.

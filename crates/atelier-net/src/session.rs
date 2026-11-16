@@ -1,13 +1,13 @@
 use crate::cache::{LruDiskCache, DEFAULT_CACHE_MAX_BYTES};
 use crate::protocol::{
-    read_frame, validate_nickname, write_frame, AssetRef, ClientRequest, InviteTicket, PeerInfo,
-    ServerBroadcast, WireMessage,
+    parse_lobby_target, read_frame, validate_nickname, write_frame, AssetRef, ClientRequest,
+    InviteTarget, PeerInfo, ServerBroadcast, WireMessage,
 };
 use crate::ALPN_PROTOCOL;
 use atelier_core::campaign::CampaignSnapshot;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::{BlobsProtocol, Hash as BlobHash};
 use std::collections::HashMap;
@@ -116,6 +116,7 @@ impl NetBridge {
 
     pub fn start_host(
         &mut self,
+        host_secret_key: [u8; 32],
         initial_snapshot: CampaignSnapshot,
         initial_asset: Option<(String, Vec<u8>)>,
     ) {
@@ -126,8 +127,15 @@ impl NetBridge {
         let repaint = self.repaint.clone();
 
         self.runtime.spawn(async move {
-            if let Err(err) =
-                run_host(initial_snapshot, initial_asset, cmd_rx, events_tx.clone(), repaint.clone()).await
+            if let Err(err) = run_host(
+                host_secret_key,
+                initial_snapshot,
+                initial_asset,
+                cmd_rx,
+                events_tx.clone(),
+                repaint.clone(),
+            )
+            .await
             {
                 let _ = events_tx.send(NetEvent::Error(format!("Host error: {err}")));
                 let _ = events_tx.send(NetEvent::HostStopped);
@@ -157,7 +165,7 @@ impl NetBridge {
                 return;
             }
         };
-        let ticket = match InviteTicket::decode(&raw_ticket) {
+        let target = match parse_lobby_target(&raw_ticket) {
             Ok(t) => t,
             Err(e) => {
                 let _ = self.events_tx.send(NetEvent::Error(e.to_string()));
@@ -175,7 +183,7 @@ impl NetBridge {
         self.runtime.spawn(async move {
             if let Err(err) = run_client(
                 valid_nick,
-                ticket.addr,
+                target,
                 cache_dir,
                 DEFAULT_CACHE_MAX_BYTES,
                 cmd_rx,
@@ -404,18 +412,24 @@ pub struct HostSessionHandle {
 }
 
 async fn bind_host_with_preset(
+    host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
     initial_asset: Option<(String, Vec<u8>)>,
     events_tx: std_mpsc::Sender<NetEvent>,
     repaint: RepaintFn,
     use_n0: bool,
 ) -> Result<(HostSessionHandle, EndpointAddr), String> {
+    let secret = SecretKey::from_bytes(&host_secret_key);
     let endpoint = if use_n0 {
-        Endpoint::bind(presets::N0)
+        Endpoint::builder(presets::N0)
+            .secret_key(secret)
+            .bind()
             .await
             .map_err(|e| format!("bind endpoint: {e}"))?
     } else {
-        Endpoint::bind(presets::Minimal)
+        Endpoint::builder(presets::Minimal)
+            .secret_key(secret)
+            .bind()
             .await
             .map_err(|e| format!("bind minimal endpoint: {e}"))?
     };
@@ -449,9 +463,7 @@ async fn bind_host_with_preset(
         .spawn();
 
     let addr = endpoint.addr();
-    let ticket = InviteTicket::new(addr.clone())
-        .encode()
-        .map_err(|e| format!("encode ticket: {e}"))?;
+    let ticket = endpoint.id().to_string();
 
     Ok((
         HostSessionHandle {
@@ -464,15 +476,22 @@ async fn bind_host_with_preset(
 }
 
 async fn run_host(
+    host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
     initial_asset: Option<(String, Vec<u8>)>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<HostCommand>,
     events_tx: std_mpsc::Sender<NetEvent>,
     repaint: RepaintFn,
 ) -> Result<(), String> {
-    let (handle, _) =
-        bind_host_with_preset(initial_snapshot, initial_asset, events_tx.clone(), repaint.clone(), true)
-            .await?;
+    let (handle, _) = bind_host_with_preset(
+        host_secret_key,
+        initial_snapshot,
+        initial_asset,
+        events_tx.clone(),
+        repaint.clone(),
+        true,
+    )
+    .await?;
 
     let _ = events_tx.send(NetEvent::HostStarted {
         ticket: handle.ticket.clone(),
@@ -543,7 +562,7 @@ async fn run_host(
 
 async fn run_client(
     nickname: String,
-    host_addr: EndpointAddr,
+    target: InviteTarget,
     cache_dir: PathBuf,
     cache_max_bytes: u64,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<ClientCommand>,
@@ -552,7 +571,7 @@ async fn run_client(
 ) -> Result<(), String> {
     run_client_with_preset(
         nickname,
-        host_addr,
+        target,
         cache_dir,
         cache_max_bytes,
         &mut cmd_rx,
@@ -566,7 +585,7 @@ async fn run_client(
 #[allow(clippy::too_many_arguments)]
 async fn run_client_with_preset(
     nickname: String,
-    host_addr: EndpointAddr,
+    target: InviteTarget,
     cache_dir: PathBuf,
     cache_max_bytes: u64,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ClientCommand>,
@@ -584,8 +603,14 @@ async fn run_client_with_preset(
             .map_err(|e| format!("bind minimal client endpoint: {e}"))?
     };
 
+    let host_id = target.endpoint_id();
+    let connect_addr = match &target {
+        InviteTarget::Id(id) => EndpointAddr::new(*id),
+        InviteTarget::Addr(addr) => addr.clone(),
+    };
+
     let conn = endpoint
-        .connect(host_addr.clone(), ALPN_PROTOCOL)
+        .connect(connect_addr, ALPN_PROTOCOL)
         .await
         .map_err(|e| format!("connect host: {e}"))?;
 
@@ -626,7 +651,7 @@ async fn run_client_with_preset(
     if let Some(asset_ref) = active_asset {
         spawn_asset_fetch(
             endpoint.clone(),
-            host_addr.clone(),
+            host_id,
             client_blobs.clone(),
             cache.clone(),
             asset_ref,
@@ -650,7 +675,7 @@ async fn run_client_with_preset(
                     Some(ClientCommand::FetchAsset(asset_ref)) => {
                         spawn_asset_fetch(
                             endpoint.clone(),
-                            host_addr.clone(),
+                            host_id,
                             client_blobs.clone(),
                             cache.clone(),
                             asset_ref,
@@ -675,7 +700,7 @@ async fn run_client_with_preset(
                         if let ServerBroadcast::SceneUpdated { active_asset: Some(asset_ref), .. } = &broadcast {
                             spawn_asset_fetch(
                                 endpoint.clone(),
-                                host_addr.clone(),
+                                host_id,
                                 client_blobs.clone(),
                                 cache.clone(),
                                 asset_ref.clone(),
@@ -711,7 +736,7 @@ async fn run_client_with_preset(
 
 fn spawn_asset_fetch(
     endpoint: Endpoint,
-    host_addr: EndpointAddr,
+    host_id: EndpointId,
     client_blobs: MemStore,
     cache: Arc<Mutex<LruDiskCache>>,
     asset_ref: AssetRef,
@@ -742,7 +767,7 @@ fn spawn_asset_fetch(
         };
 
         let downloader = client_blobs.downloader(&endpoint);
-        let download_res = downloader.download(blob_hash, Some(host_addr.id)).await;
+        let download_res = downloader.download(blob_hash, Some(host_id)).await;
         if let Err(err) = download_res {
             let _ = events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
             repaint();
@@ -828,6 +853,7 @@ mod tests {
         let repaint: RepaintFn = Arc::new(|| {});
 
         let (host, host_addr) = bind_host_with_preset(
+            [11u8; 32],
             snapshot,
             Some((asset_hash.clone(), asset_bytes.clone())),
             host_ev_tx,
@@ -843,7 +869,7 @@ mod tests {
         let client_task = tokio::spawn(async move {
             run_client_with_preset(
                 String::from("PlayerOne"),
-                client_addr,
+                InviteTarget::Addr(client_addr),
                 client_cache,
                 1024 * 1024,
                 &mut client_cmd_rx,
@@ -957,10 +983,16 @@ mod tests {
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
         let repaint: RepaintFn = Arc::new(|| {});
-        let (host, host_addr) =
-            bind_host_with_preset(snapshot, None, host_ev_tx, repaint, false)
-                .await
-                .unwrap();
+        let (host, host_addr) = bind_host_with_preset(
+            [22u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint,
+            false,
+        )
+        .await
+        .unwrap();
 
         let rogue_ep = Endpoint::bind(presets::Minimal).await.unwrap();
         let conn = rogue_ep.connect(host_addr, ALPN_PROTOCOL).await.unwrap();
@@ -998,5 +1030,41 @@ mod tests {
 
         let _ = rogue_ep.close().await;
         let _ = host.router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn persistent_host_key_emits_identical_compact_lobby_id_across_restarts() {
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Persistent Host"),
+                created_at: 1,
+            },
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+        };
+        let key = [42u8; 32];
+        let repaint: RepaintFn = Arc::new(|| {});
+
+        let (tx1, _rx1) = std_mpsc::channel();
+        let (host1, addr1) =
+            bind_host_with_preset(key, snapshot.clone(), None, tx1, repaint.clone(), false)
+                .await
+                .unwrap();
+        let id1 = host1.ticket.clone();
+        assert_eq!(id1, addr1.id.to_string());
+        assert!(id1.len() < 80, "expected compact EndpointId, got {} chars", id1.len());
+        assert!(id1.parse::<EndpointId>().is_ok());
+        let _ = host1.router.shutdown().await;
+
+        let (tx2, _rx2) = std_mpsc::channel();
+        let (host2, addr2) =
+            bind_host_with_preset(key, snapshot, None, tx2, repaint, false)
+                .await
+                .unwrap();
+        assert_eq!(host2.ticket, id1);
+        assert_eq!(addr2.id, addr1.id);
+        let _ = host2.router.shutdown().await;
     }
 }

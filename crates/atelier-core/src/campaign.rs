@@ -1,12 +1,13 @@
 use crate::assets::PreparedImage;
 use crate::grid::GridKind;
+use rand::RngCore;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -85,7 +86,7 @@ pub struct CampaignStore {
 }
 
 impl CampaignStore {
-    /// Creates a new schema v2 campaign database at `path` with the given `name`.
+    /// Creates a new schema v3 campaign database at `path` with the given `name`.
     pub fn create(path: impl AsRef<Path>, name: &str) -> Result<Self, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -101,7 +102,8 @@ impl CampaignStore {
             CREATE TABLE IF NOT EXISTS campaigns (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 name TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB
             );
             CREATE TABLE IF NOT EXISTS assets (
                 hash TEXT PRIMARY KEY,
@@ -142,14 +144,15 @@ impl CampaignStore {
         )?;
 
         let now = unix_timestamp();
+        let secret_key = generate_secret_key();
         conn.execute("DELETE FROM schema_meta", [])?;
         conn.execute(
             "INSERT INTO schema_meta (version) VALUES (?1)",
             params![SCHEMA_VERSION],
         )?;
         conn.execute(
-            "INSERT OR REPLACE INTO campaigns (id, name, created_at) VALUES (1, ?1, ?2)",
-            params![trimmed, now],
+            "INSERT OR REPLACE INTO campaigns (id, name, created_at, host_secret_key) VALUES (1, ?1, ?2, ?3)",
+            params![trimmed, now, secret_key.as_slice()],
         )?;
 
         let scene_count: i64 =
@@ -164,7 +167,7 @@ impl CampaignStore {
         Ok(Self { conn })
     }
 
-    /// Opens an existing campaign database, migrating v1 schemas safely to v2.
+    /// Opens an existing campaign database, migrating v1/v2 schemas safely to v3.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path_ref = path.as_ref();
         if !path_ref.exists() {
@@ -183,9 +186,9 @@ impl CampaignStore {
         let version: i64 = ro_conn
             .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
             .map_err(|e| StorageError::InvalidDatabase(e.to_string()))?;
-        if version != 1 && version != SCHEMA_VERSION {
+        if !(1..=SCHEMA_VERSION).contains(&version) {
             return Err(StorageError::InvalidDatabase(format!(
-                "unsupported schema version {version} (expected 1 or {SCHEMA_VERSION})"
+                "unsupported schema version {version} (expected 1..={SCHEMA_VERSION})"
             )));
         }
 
@@ -204,11 +207,32 @@ impl CampaignStore {
         )
         .map_err(|e| StorageError::InvalidDatabase(e.to_string()))?;
 
-        if version == 1 {
+        if version < 2 {
             migrate_v1_to_v2(&mut conn)?;
+        }
+        if version < 3 {
+            migrate_v2_to_v3(&mut conn)?;
         }
 
         Ok(Self { conn })
+    }
+
+    /// Returns the persistent 32-byte host secret key for this campaign.
+    pub fn host_secret_key(&self) -> Result<[u8; 32], StorageError> {
+        let raw: Option<Vec<u8>> = self.conn.query_row(
+            "SELECT host_secret_key FROM campaigns WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let Some(bytes) = raw else {
+            return Err(StorageError::InvalidDatabase(
+                "campaign missing host_secret_key".into(),
+            ));
+        };
+        let key: [u8; 32] = bytes.try_into().map_err(|_| {
+            StorageError::InvalidDatabase("campaign host_secret_key must be 32 bytes".into())
+        })?;
+        Ok(key)
     }
 
     pub fn load_snapshot(&self) -> Result<CampaignSnapshot, StorageError> {
@@ -443,6 +467,25 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute("ALTER TABLE campaigns ADD COLUMN host_secret_key BLOB", [])?;
+    let key = generate_secret_key();
+    tx.execute(
+        "UPDATE campaigns SET host_secret_key = ?1 WHERE id = 1 AND host_secret_key IS NULL",
+        params![key.as_slice()],
+    )?;
+    tx.execute("UPDATE schema_meta SET version = 3", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn generate_secret_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    key
+}
+
 fn unix_timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -623,6 +666,60 @@ mod tests {
         assert_eq!(snap.tokens[0].label, "Hero Prime");
         assert!((snap.tokens[0].x - 128.0).abs() < 1e-4);
         assert!((snap.tokens[0].size - 2.0).abs() < 1e-4);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persists_host_secret_key_across_reopen_without_exposing_in_snapshot() {
+        let path = temp_db_path("host_key");
+        let key1 = {
+            let store = CampaignStore::create(&path, "Keyed Table").unwrap();
+            let k = store.host_secret_key().unwrap();
+            assert_ne!(k, [0u8; 32]);
+            let snap = store.load_snapshot().unwrap();
+            assert_eq!(snap.metadata.name, "Keyed Table");
+            k
+        };
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let key2 = reopened.host_secret_key().unwrap();
+        assert_eq!(key1, key2);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_generating_host_key() {
+        let path = temp_db_path("migrate_v2");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_meta (version INTEGER NOT NULL);
+                CREATE TABLE campaigns (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE assets (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL);
+                CREATE TABLE scenes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, grid_kind TEXT NOT NULL DEFAULT 'square', grid_size REAL NOT NULL DEFAULT 64.0, grid_offset_x REAL NOT NULL DEFAULT 0.0, grid_offset_y REAL NOT NULL DEFAULT 0.0, unit_per_cell REAL NOT NULL DEFAULT 5.0, unit_label TEXT NOT NULL DEFAULT 'ft', map_asset_hash TEXT);
+                CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, scene_id INTEGER NOT NULL, label TEXT NOT NULL, x REAL NOT NULL DEFAULT 0.0, y REAL NOT NULL DEFAULT 0.0, size REAL NOT NULL DEFAULT 1.0, color TEXT NOT NULL DEFAULT '#3b82f6');
+                CREATE TABLE log_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO schema_meta (version) VALUES (2);
+                INSERT INTO campaigns (id, name, created_at) VALUES (1, 'V2 Campaign', 2000);
+                INSERT INTO scenes (name, grid_kind, grid_size) VALUES ('Keep', 'square', 64.0);
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = CampaignStore::open(&path).unwrap();
+        let k1 = store.host_secret_key().unwrap();
+        assert_ne!(k1, [0u8; 32]);
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.metadata.name, "V2 Campaign");
+        assert_eq!(snap.scenes[0].name, "Keep");
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        assert_eq!(reopened.host_secret_key().unwrap(), k1);
         drop(reopened);
         let _ = fs::remove_file(&path);
     }

@@ -5,13 +5,15 @@ use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
 use atelier_net::cache::LruDiskCache;
-use atelier_net::protocol::{ClientRequest, PeerInfo, ServerBroadcast};
+use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
+use atelier_net::protocol::{parse_lobby_target, ClientRequest, PeerInfo, ServerBroadcast};
 use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
 use canvas::{CanvasAction, CanvasState, CanvasTool};
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -38,6 +40,7 @@ struct AtelierApp {
     dice_input: String,
     nickname_input: String,
     ticket_input: String,
+    pending_join_id: Option<String>,
     host_ticket: Option<String>,
     peers: Vec<PeerInfo>,
     is_remote_player: bool,
@@ -45,6 +48,7 @@ struct AtelierApp {
     store: Option<CampaignStore>,
     snapshot: Option<CampaignSnapshot>,
     remote_assets: HashMap<String, AssetRecord>,
+    saved_lobbies: SavedLobbiesStore,
     canvas: CanvasState,
     net: NetBridge,
 }
@@ -63,6 +67,11 @@ impl AtelierApp {
     fn with_repaint(repaint: RepaintFn) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
         let net = NetBridge::new(repaint).expect("failed to create networking runtime");
+        let saved_lobbies = SavedLobbiesStore::open(SavedLobbiesStore::default_path())
+            .unwrap_or_else(|_| {
+                SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
+                    .expect("fallback saved lobbies path")
+            });
         Self {
             campaign_name_input: String::from("New Campaign"),
             campaign_path_input: String::from("campaign.sqlite"),
@@ -72,6 +81,7 @@ impl AtelierApp {
             dice_input: String::from("2d20kh1+5"),
             nickname_input: String::from("Player"),
             ticket_input: String::new(),
+            pending_join_id: None,
             host_ticket: None,
             peers: Vec::new(),
             is_remote_player: false,
@@ -79,6 +89,7 @@ impl AtelierApp {
             store: None,
             snapshot: None,
             remote_assets: HashMap::new(),
+            saved_lobbies,
             canvas: CanvasState::default(),
             net,
         }
@@ -87,6 +98,7 @@ impl AtelierApp {
     fn create_campaign(&mut self) {
         self.net.stop_all();
         self.is_remote_player = false;
+        self.pending_join_id = None;
         self.host_ticket = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -111,6 +123,7 @@ impl AtelierApp {
     fn open_campaign(&mut self) {
         self.net.stop_all();
         self.is_remote_player = false;
+        self.pending_join_id = None;
         self.host_ticket = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -141,6 +154,14 @@ impl AtelierApp {
             return;
         };
 
+        let host_key = match store.host_secret_key() {
+            Ok(key) => key,
+            Err(err) => {
+                self.status_message = format!("Failed to load host identity: {err}");
+                return;
+            }
+        };
+
         let initial_asset = snap
             .scenes
             .first()
@@ -148,8 +169,9 @@ impl AtelierApp {
             .and_then(|hash| store.load_asset(hash).ok().flatten())
             .map(|asset| (asset.hash, asset.data));
 
+        self.pending_join_id = None;
         self.status_message = String::from("Starting P2P lobby...");
-        self.net.start_host(snap.clone(), initial_asset);
+        self.net.start_host(host_key, snap.clone(), initial_asset);
     }
 
     fn stop_hosting(&mut self) {
@@ -160,6 +182,7 @@ impl AtelierApp {
     }
 
     fn join_lobby(&mut self) {
+        self.pending_join_id = Some(self.ticket_input.trim().to_string());
         self.status_message = String::from("Connecting to GM lobby...");
         self.net.join_lobby(
             self.nickname_input.clone(),
@@ -168,9 +191,20 @@ impl AtelierApp {
         );
     }
 
+    fn join_saved_lobby(&mut self, lobby: &SavedLobby) {
+        self.ticket_input = lobby.lobby_id.clone();
+        if (self.nickname_input.trim().is_empty() || self.nickname_input.trim() == "Player")
+            && !lobby.last_nickname.trim().is_empty()
+        {
+            self.nickname_input = lobby.last_nickname.clone();
+        }
+        self.join_lobby();
+    }
+
     fn leave_lobby(&mut self) {
         self.net.leave_lobby();
         self.is_remote_player = false;
+        self.pending_join_id = None;
         self.snapshot = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -347,7 +381,7 @@ impl AtelierApp {
         match ev {
             NetEvent::HostStarted { ticket } => {
                 self.host_ticket = Some(ticket);
-                self.status_message = String::from("Hosting P2P lobby — share invite ticket.");
+                self.status_message = String::from("Hosting P2P lobby — share Lobby ID.");
             }
             NetEvent::HostStopped => {
                 self.host_ticket = None;
@@ -414,6 +448,20 @@ impl AtelierApp {
                 self.remote_assets.clear();
                 self.actor_input = self.nickname_input.trim().to_string();
                 self.status_message = format!("Joined lobby '{}'", snapshot.metadata.name);
+                if let Some(raw_target) = self.pending_join_id.take() {
+                    let canonical_id = parse_lobby_target(&raw_target)
+                        .map(|t| t.endpoint_id().to_string())
+                        .unwrap_or_else(|_| raw_target.trim().to_string());
+                    let nick = self.nickname_input.trim().to_string();
+                    if let Err(err) = self.saved_lobbies.upsert(
+                        canonical_id,
+                        snapshot.metadata.name.clone(),
+                        nick,
+                        current_unix_seconds(),
+                    ) {
+                        self.status_message = format!("Saved lobby write error: {err}");
+                    }
+                }
                 self.snapshot = Some(snapshot);
                 self.peers = peers;
                 self.canvas = CanvasState::default();
@@ -500,6 +548,7 @@ impl AtelierApp {
                 );
             }
             NetEvent::Disconnected { reason } => {
+                self.pending_join_id = None;
                 if self.is_remote_player {
                     self.is_remote_player = false;
                     self.snapshot = None;
@@ -510,6 +559,7 @@ impl AtelierApp {
                 }
             }
             NetEvent::Error(err) => {
+                self.pending_join_id = None;
                 self.status_message = err;
             }
         }
@@ -601,11 +651,7 @@ impl eframe::App for AtelierApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(snap) = &mut self.snapshot else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        "Create/open a campaign to host, or paste a GM invite ticket to join.",
-                    );
-                });
+                self.render_empty_state(ui);
                 return;
             };
 
@@ -660,13 +706,14 @@ impl AtelierApp {
                             self.stop_hosting();
                         }
                         if let Some(ticket) = &self.host_ticket {
+                            ui.label("Lobby ID:");
                             let mut ticket_ro = ticket.as_str();
                             ui.add(
-                                egui::TextEdit::singleline(&mut ticket_ro).desired_width(180.0),
+                                egui::TextEdit::singleline(&mut ticket_ro).desired_width(220.0),
                             );
-                            if ui.button("Copy Ticket").clicked() {
+                            if ui.button("Copy ID").clicked() {
                                 ctx.copy_text(ticket.clone());
-                                self.status_message = String::from("Invite ticket copied.");
+                                self.status_message = String::from("Lobby ID copied.");
                             }
                         }
                     } else if ui.button("Host Lobby").clicked() {
@@ -686,10 +733,10 @@ impl AtelierApp {
                 } else {
                     ui.label("Nickname:");
                     ui.add(egui::TextEdit::singleline(&mut self.nickname_input).desired_width(100.0));
-                    ui.label("Invite Ticket:");
+                    ui.label("Lobby ID:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ticket_input)
-                            .hint_text("atelier1:...")
+                            .hint_text("Lobby ID or atelier1:...")
                             .desired_width(240.0),
                     );
                     if ui.button("Join Lobby").clicked() {
@@ -698,6 +745,46 @@ impl AtelierApp {
                 }
             });
         }
+    }
+
+    fn render_empty_state(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.label("Create/open a campaign to host, or enter a GM Lobby ID to join.");
+            if !self.net.is_hosting() && !self.is_remote_player && !self.saved_lobbies.list().is_empty() {
+                ui.add_space(20.0);
+                ui.heading("Saved Lobbies");
+                ui.add_space(8.0);
+
+                let mut join_target: Option<SavedLobby> = None;
+                let mut remove_target: Option<String> = None;
+
+                for lobby in self.saved_lobbies.list() {
+                    ui.horizontal(|ui| {
+                        ui.strong(&lobby.campaign_name);
+                        ui.label(format!("({})", shorten_lobby_id(&lobby.lobby_id)))
+                            .on_hover_text(&lobby.lobby_id);
+                        if !lobby.last_nickname.is_empty() {
+                            ui.label(format!("as {}", lobby.last_nickname));
+                        }
+                        if ui.button("Join").clicked() {
+                            join_target = Some(lobby.clone());
+                        }
+                        if ui.button("Remove").clicked() {
+                            remove_target = Some(lobby.lobby_id.clone());
+                        }
+                    });
+                }
+
+                if let Some(lobby) = join_target {
+                    self.join_saved_lobby(&lobby);
+                } else if let Some(lobby_id) = remove_target {
+                    if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
+                        self.status_message = format!("Failed to remove saved lobby: {err}");
+                    }
+                }
+            }
+        });
     }
 
     fn render_scene_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -930,6 +1017,21 @@ impl AtelierApp {
     }
 }
 
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn shorten_lobby_id(id: &str) -> String {
+    if id.len() <= 16 {
+        id.to_string()
+    } else {
+        format!("{}...{}", &id[..8], &id[id.len() - 6..])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1124,62 @@ mod tests {
         assert!(!app.is_remote_player);
         assert!(app.snapshot.is_none());
         assert!(app.peers.is_empty());
+    }
+
+    #[test]
+    fn saved_lobbies_persist_on_connect_and_support_rejoin_and_remove() {
+        let dir = std::env::temp_dir().join(format!("rpg_atelier_app_lobbies_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("saved_lobbies.json");
+
+        let mut app = AtelierApp {
+            saved_lobbies: SavedLobbiesStore::open(&store_path).unwrap(),
+            nickname_input: String::from("Player"),
+            ..Default::default()
+        };
+
+        let expected_id = String::from("7777777777777777777777777777777777777777777777777777777777777777");
+
+        app.nickname_input = String::from("Lyra");
+        app.ticket_input = expected_id.clone();
+        app.join_lobby();
+        assert!(app.pending_join_id.is_some());
+
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Waterdeep"),
+                created_at: 1,
+            },
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+        };
+        app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: snap,
+            peers: vec![],
+            active_asset: None,
+        });
+
+        let saved = app.saved_lobbies.list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].lobby_id, expected_id);
+        assert_eq!(saved[0].campaign_name, "Waterdeep");
+        assert_eq!(saved[0].last_nickname, "Lyra");
+
+        let entry = saved[0].clone();
+        app.leave_lobby();
+        app.nickname_input = String::from("Player");
+        app.ticket_input.clear();
+        app.join_saved_lobby(&entry);
+        assert_eq!(app.ticket_input, expected_id);
+        assert_eq!(app.nickname_input, "Lyra");
+        assert_eq!(app.pending_join_id.as_deref(), Some(expected_id.as_str()));
+
+        app.net.stop_all();
+        assert!(app.saved_lobbies.remove(&expected_id).unwrap());
+        assert!(app.saved_lobbies.list().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
