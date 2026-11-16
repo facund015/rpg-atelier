@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod lobbies;
 pub mod protocol;
 pub mod session;
 
