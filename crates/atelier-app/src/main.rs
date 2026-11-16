@@ -1,4 +1,5 @@
 mod canvas;
+mod theme;
 
 use atelier_core::assets::prepare_map_image;
 use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
@@ -10,6 +11,7 @@ use atelier_net::protocol::{parse_lobby_target, ClientRequest, PeerInfo, ServerB
 use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
 use canvas::{CanvasAction, CanvasState, CanvasTool};
 use eframe::egui;
+use egui_phosphor::regular as icons;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,6 +51,7 @@ struct AtelierApp {
     snapshot: Option<CampaignSnapshot>,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
+    drawer_open: bool,
     canvas: CanvasState,
     net: NetBridge,
 }
@@ -61,6 +64,7 @@ impl Default for AtelierApp {
 
 impl AtelierApp {
     fn new(ctx: egui::Context) -> Self {
+        theme::install(&ctx);
         Self::with_repaint(Arc::new(move || ctx.request_repaint()))
     }
 
@@ -90,6 +94,7 @@ impl AtelierApp {
             snapshot: None,
             remote_assets: HashMap::new(),
             saved_lobbies,
+            drawer_open: true,
             canvas: CanvasState::default(),
             net,
         }
@@ -210,6 +215,19 @@ impl AtelierApp {
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
         self.status_message = String::from("Left P2P lobby.");
+    }
+
+    fn close_campaign(&mut self) {
+        self.net.stop_all();
+        self.is_remote_player = false;
+        self.pending_join_id = None;
+        self.host_ticket = None;
+        self.store = None;
+        self.snapshot = None;
+        self.peers.clear();
+        self.remote_assets.clear();
+        self.canvas = CanvasState::default();
+        self.status_message = String::from("Returned to Launcher.");
     }
 
     fn import_map_from_path(&mut self, path: &Path) {
@@ -631,180 +649,437 @@ impl eframe::App for AtelierApp {
         self.handle_dropped_files(ctx);
         self.sync_active_map_texture(ctx);
 
-        egui::TopBottomPanel::top("campaign_bar").show(ctx, |ui| {
-            self.render_top_lobby_bar(ctx, ui);
-            ui.label(&self.status_message);
+        if self.snapshot.is_none() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(theme::BG_CANVAS))
+                .show(ctx, |ui| {
+                    self.render_launcher(ui);
+                });
+            return;
+        }
 
-            if self.snapshot.is_some() {
-                ui.separator();
-                self.render_scene_toolbar(ui);
-            }
-        });
-
-        if self.snapshot.is_some() {
+        if self.drawer_open {
             egui::SidePanel::right("session_panel")
-                .default_width(300.0)
+                .default_width(310.0)
+                .min_width(260.0)
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(theme::BG_PANEL)
+                        .inner_margin(egui::Margin::same(12.0)),
+                )
                 .show(ctx, |ui| {
                     self.render_side_panel(ui);
                 });
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(snap) = &mut self.snapshot else {
-                self.render_empty_state(ui);
-                return;
-            };
-
-            let Some(scene) = snap.scenes.first() else {
-                return;
-            };
-            let actions = self.canvas.show(ui, scene, &mut snap.tokens);
-            for action in actions {
-                match action {
-                    CanvasAction::TokenMoved { token_id, x, y } => {
-                        if self.is_remote_player {
-                            self.net.send_client(ClientCommand::SendRequest(
-                                ClientRequest::MoveToken { token_id, x, y },
-                            ));
-                        } else if let Some(store) = &self.store {
-                            if let Err(err) = store.move_token(token_id, x, y) {
-                                self.status_message = format!("Token move save error: {err}");
-                            } else if self.net.is_hosting() {
-                                self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
-                                self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::TokenMoved { token_id, x, y },
+        let canvas_rect = egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme::BG_CANVAS))
+            .show(ctx, |ui| {
+                let Some(snap) = &mut self.snapshot else {
+                    return ui.max_rect();
+                };
+                let Some(scene) = snap.scenes.first() else {
+                    return ui.max_rect();
+                };
+                let rect = ui.max_rect();
+                let actions = self.canvas.show(ui, scene, &mut snap.tokens);
+                for action in actions {
+                    match action {
+                        CanvasAction::TokenMoved { token_id, x, y } => {
+                            if self.is_remote_player {
+                                self.net.send_client(ClientCommand::SendRequest(
+                                    ClientRequest::MoveToken { token_id, x, y },
                                 ));
+                            } else if let Some(store) = &self.store {
+                                if let Err(err) = store.move_token(token_id, x, y) {
+                                    self.status_message = format!("Token move save error: {err}");
+                                } else if self.net.is_hosting() {
+                                    self.net
+                                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    self.net.send_host(HostCommand::Broadcast(
+                                        ServerBroadcast::TokenMoved { token_id, x, y },
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+                rect
+            })
+            .inner;
+
+        self.render_hud_overlays(ctx, canvas_rect);
     }
 }
 
 impl AtelierApp {
-    fn render_top_lobby_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        if !self.is_remote_player {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Campaign:");
-                ui.add(egui::TextEdit::singleline(&mut self.campaign_name_input).desired_width(130.0));
-                ui.label("File:");
-                ui.add(egui::TextEdit::singleline(&mut self.campaign_path_input).desired_width(140.0));
-                if ui.button("Create").clicked() {
-                    self.create_campaign();
-                }
-                if ui.button("Open").clicked() {
-                    self.open_campaign();
-                }
+    fn render_launcher(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.set_max_width(820.0);
 
-                if self.snapshot.is_some() {
-                    ui.separator();
-                    if self.net.is_hosting() {
-                        if ui.button("Stop Hosting").clicked() {
-                            self.stop_hosting();
-                        }
-                        if let Some(ticket) = &self.host_ticket {
-                            ui.label("Lobby ID:");
-                            let mut ticket_ro = ticket.as_str();
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ticket_ro).desired_width(220.0),
-                            );
-                            if ui.button("Copy ID").clicked() {
-                                ctx.copy_text(ticket.clone());
-                                self.status_message = String::from("Lobby ID copied.");
-                            }
-                        }
-                    } else if ui.button("Host Lobby").clicked() {
-                        self.start_hosting();
-                    }
-                }
-            });
-        }
-
-        if !self.net.is_hosting() {
-            ui.horizontal_wrapped(|ui| {
-                if self.is_remote_player {
-                    ui.label(format!("Connected as '{}'", self.nickname_input.trim()));
-                    if ui.button("Leave Lobby").clicked() {
-                        self.leave_lobby();
-                    }
-                } else {
-                    ui.label("Nickname:");
-                    ui.add(egui::TextEdit::singleline(&mut self.nickname_input).desired_width(100.0));
-                    ui.label("Lobby ID:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ticket_input)
-                            .hint_text("Lobby ID or atelier1:...")
-                            .desired_width(240.0),
+                    ui.label(
+                        egui::RichText::new(format!("{}  RPG Atelier", icons::SPARKLE))
+                            .size(28.0)
+                            .strong()
+                            .color(theme::ACCENT_BRASS),
                     );
-                    if ui.button("Join Lobby").clicked() {
-                        self.join_lobby();
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("Cloudless Peer-to-Peer Virtual Tabletop"));
+                    ui.add_space(12.0);
+
+                    theme::subcard_frame().show(ui, |ui| {
+                        ui.label(theme::muted(&self.status_message));
+                    });
+                    ui.add_space(18.0);
+
+                    ui.columns(2, |cols| {
+                        theme::card_frame().show(&mut cols[0], |ui| {
+                            ui.set_min_height(155.0);
+                            ui.label(theme::section_title(&format!(
+                                "{}  Campaign Workspace",
+                                icons::MAP_TRIFOLD
+                            )));
+                            ui.label(theme::muted("Host from a local SQLite campaign file."));
+                            ui.add_space(10.0);
+                            egui::Grid::new("launcher_campaign_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Campaign");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.campaign_name_input)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                    ui.label("File");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.campaign_path_input)
+                                            .font(egui::FontId::monospace(12.0))
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(theme::primary_button(format!("{} Create", icons::PLUS)))
+                                    .clicked()
+                                {
+                                    self.create_campaign();
+                                }
+                                if ui
+                                    .button(format!("{} Open", icons::FOLDER_OPEN))
+                                    .clicked()
+                                {
+                                    self.open_campaign();
+                                }
+                            });
+                        });
+
+                        theme::card_frame().show(&mut cols[1], |ui| {
+                            ui.set_min_height(155.0);
+                            ui.label(theme::section_title(&format!(
+                                "{}  Join P2P Session",
+                                icons::BROADCAST
+                            )));
+                            ui.label(theme::muted("Connect directly to a GM using their Lobby ID."));
+                            ui.add_space(10.0);
+                            egui::Grid::new("launcher_join_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Nickname");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.nickname_input)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Lobby ID");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ticket_input)
+                                            .hint_text("Lobby ID or atelier1:...")
+                                            .font(egui::FontId::monospace(12.0))
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.add_space(12.0);
+                            if ui
+                                .add(theme::secondary_accent_button(format!(
+                                    "{} Join Lobby",
+                                    icons::SIGN_IN
+                                )))
+                                .clicked()
+                            {
+                                self.join_lobby();
+                            }
+                        });
+                    });
+
+                    if !self.saved_lobbies.list().is_empty() {
+                        ui.add_space(16.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::section_title(&format!(
+                                    "{}  Saved Lobbies",
+                                    icons::USERS
+                                )));
+                                ui.label(theme::muted(format!(
+                                    "({} bookmarked)",
+                                    self.saved_lobbies.list().len()
+                                )));
+                            });
+                            ui.add_space(8.0);
+
+                            let mut join_target: Option<SavedLobby> = None;
+                            let mut remove_target: Option<String> = None;
+
+                            for lobby in self.saved_lobbies.list() {
+                                theme::subcard_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(&lobby.campaign_name);
+                                        ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
+                                            .on_hover_text(&lobby.lobby_id);
+                                        if !lobby.last_nickname.is_empty() {
+                                            ui.label(theme::muted(format!(
+                                                "as {}",
+                                                lobby.last_nickname
+                                            )));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::danger_button(format!(
+                                                        "{} Remove",
+                                                        icons::TRASH
+                                                    )))
+                                                    .clicked()
+                                                {
+                                                    remove_target = Some(lobby.lobby_id.clone());
+                                                }
+                                                if ui
+                                                    .add(theme::secondary_accent_button(format!(
+                                                        "{} Join",
+                                                        icons::PLAY
+                                                    )))
+                                                    .clicked()
+                                                {
+                                                    join_target = Some(lobby.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            if let Some(lobby) = join_target {
+                                self.join_saved_lobby(&lobby);
+                            } else if let Some(lobby_id) = remove_target {
+                                if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
+                                    self.status_message =
+                                        format!("Failed to remove saved lobby: {err}");
+                                }
+                            }
+                        });
                     }
-                }
+
+                    ui.add_space(24.0);
+                });
             });
-        }
     }
 
-    fn render_empty_state(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
-            ui.label("Create/open a campaign to host, or enter a GM Lobby ID to join.");
-            if !self.net.is_hosting() && !self.is_remote_player && !self.saved_lobbies.list().is_empty() {
-                ui.add_space(20.0);
-                ui.heading("Saved Lobbies");
-                ui.add_space(8.0);
-
-                let mut join_target: Option<SavedLobby> = None;
-                let mut remove_target: Option<String> = None;
-
-                for lobby in self.saved_lobbies.list() {
+    fn render_hud_overlays(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
+        let top_left_pos = canvas_rect.min + egui::vec2(14.0, 14.0);
+        egui::Area::new(egui::Id::new("hud_top_left"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(top_left_pos)
+            .show(ctx, |ui| {
+                theme::hud_pill_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(&lobby.campaign_name);
-                        ui.label(format!("({})", shorten_lobby_id(&lobby.lobby_id)))
-                            .on_hover_text(&lobby.lobby_id);
-                        if !lobby.last_nickname.is_empty() {
-                            ui.label(format!("as {}", lobby.last_nickname));
+                        let name = self
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.metadata.name.as_str())
+                            .unwrap_or("Session");
+                        ui.label(theme::section_title(name));
+                        if self.is_remote_player {
+                            ui.label(
+                                egui::RichText::new("PLAYER")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_SAPPHIRE)
+                                    .strong(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("GM")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_BRASS)
+                                    .strong(),
+                            );
                         }
-                        if ui.button("Join").clicked() {
-                            join_target = Some(lobby.clone());
-                        }
-                        if ui.button("Remove").clicked() {
-                            remove_target = Some(lobby.lobby_id.clone());
+                        ui.separator();
+                        ui.label(theme::muted(&self.status_message))
+                            .on_hover_text(&self.status_message);
+                        if !self.is_remote_player
+                            && ui
+                                .button(format!("{} Close", icons::SIGN_OUT))
+                                .on_hover_text("Return to Launcher")
+                                .clicked()
+                        {
+                            self.close_campaign();
                         }
                     });
-                }
+                });
+            });
 
-                if let Some(lobby) = join_target {
-                    self.join_saved_lobby(&lobby);
-                } else if let Some(lobby_id) = remove_target {
-                    if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
-                        self.status_message = format!("Failed to remove saved lobby: {err}");
-                    }
-                }
-            }
-        });
+        let top_right_pos = egui::pos2(canvas_rect.max.x - 14.0, canvas_rect.min.y + 14.0);
+        egui::Area::new(egui::Id::new("hud_top_right"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(top_right_pos)
+            .show(ctx, |ui| {
+                theme::hud_pill_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.is_remote_player {
+                            ui.label(
+                                egui::RichText::new("● CONNECTED")
+                                    .size(11.5)
+                                    .color(theme::STATUS_OK)
+                                    .strong(),
+                            );
+                            ui.label(theme::muted(self.nickname_input.trim()));
+                            if !self.peers.is_empty() {
+                                ui.label(theme::muted(format!(
+                                    "{} {}",
+                                    icons::USERS,
+                                    self.peers.len()
+                                )));
+                            }
+                            if ui
+                                .add(theme::danger_button(format!(
+                                    "{} Leave",
+                                    icons::SIGN_OUT
+                                )))
+                                .clicked()
+                            {
+                                self.leave_lobby();
+                            }
+                        } else if self.net.is_hosting() {
+                            ui.label(
+                                egui::RichText::new("● LIVE")
+                                    .size(11.5)
+                                    .color(theme::STATUS_OK)
+                                    .strong(),
+                            );
+                            if let Some(ticket) = &self.host_ticket {
+                                ui.label(theme::mono(shorten_lobby_id(ticket)))
+                                    .on_hover_text(ticket);
+                                if ui
+                                    .button(format!("{} Copy ID", icons::COPY))
+                                    .clicked()
+                                {
+                                    ctx.copy_text(ticket.clone());
+                                    self.status_message = String::from("Lobby ID copied.");
+                                }
+                            }
+                            ui.label(theme::muted(format!(
+                                "{} {}",
+                                icons::USERS,
+                                self.peers.len()
+                            )));
+                            if ui
+                                .add(theme::danger_button(format!("{} Stop", icons::STOP)))
+                                .clicked()
+                            {
+                                self.stop_hosting();
+                            }
+                        } else if ui
+                            .add(theme::secondary_accent_button(format!(
+                                "{} Host Lobby",
+                                icons::BROADCAST
+                            )))
+                            .clicked()
+                        {
+                            self.start_hosting();
+                        }
+
+                        ui.separator();
+                        let toggle_label = if self.drawer_open {
+                            format!("{} Hide", icons::SIDEBAR_SIMPLE)
+                        } else {
+                            format!("{} Panel", icons::SIDEBAR_SIMPLE)
+                        };
+                        if ui
+                            .selectable_label(self.drawer_open, toggle_label)
+                            .on_hover_text("Toggle right inspector & dice drawer")
+                            .clicked()
+                        {
+                            self.drawer_open = !self.drawer_open;
+                        }
+                    });
+                });
+            });
+
+        let bottom_center_pos = egui::pos2(canvas_rect.center().x, canvas_rect.max.y - 14.0);
+        egui::Area::new(egui::Id::new("hud_bottom_tools"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(bottom_center_pos)
+            .show(ctx, |ui| {
+                theme::hud_pill_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.canvas.tool,
+                            CanvasTool::Select,
+                            format!("{} Select", icons::CURSOR),
+                        );
+                        ui.selectable_value(
+                            &mut self.canvas.tool,
+                            CanvasTool::Ruler,
+                            format!("{} Ruler", icons::RULER),
+                        );
+                        ui.checkbox(
+                            &mut self.canvas.snap_to_grid,
+                            format!("{} Snap", icons::MAGNET),
+                        );
+                        ui.separator();
+                        ui.label(theme::mono(format!("{:.0}%", self.canvas.camera.zoom * 100.0)));
+                        if ui
+                            .button(format!("{} Reset", icons::ARROWS_IN))
+                            .clicked()
+                        {
+                            let map_size = self.canvas.map_texture.as_ref().map(|m| m.size);
+                            self.canvas.camera.reset(map_size);
+                        }
+                    });
+                });
+            });
     }
 
-    fn render_scene_toolbar(&mut self, ui: &mut egui::Ui) {
+    fn render_scene_controls(&mut self, ui: &mut egui::Ui) {
+        if self.is_remote_player {
+            return;
+        }
         let mut scene_changed = false;
         let mut load_map_clicked = false;
         let mut spawn_clicked = false;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.canvas.tool, CanvasTool::Select, "Select");
-            ui.selectable_value(&mut self.canvas.tool, CanvasTool::Ruler, "Ruler");
-            ui.checkbox(&mut self.canvas.snap_to_grid, "Snap");
-            if ui.button("Reset View").clicked() {
-                let map_size = self.canvas.map_texture.as_ref().map(|m| m.size);
-                self.canvas.camera.reset(map_size);
-            }
+        theme::subcard_frame().show(ui, |ui| {
+            ui.label(theme::section_title(&format!(
+                "{}  Scene & Tokens",
+                icons::GRID_FOUR
+            )));
+            ui.add_space(4.0);
 
-            if !self.is_remote_player {
-                ui.separator();
-                if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
-                    ui.label("Grid:");
+            if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Grid"));
                     for (kind, label) in [
                         (GridKind::Square, "Square"),
                         (GridKind::Hex, "Hex"),
@@ -814,46 +1089,51 @@ impl AtelierApp {
                             scene_changed = true;
                         }
                     }
-                    ui.label("Cell px:");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Cell"));
                     if ui
                         .add(egui::DragValue::new(&mut scene.grid_size).range(16.0..=256.0))
                         .changed()
                     {
                         scene_changed = true;
                     }
-                    ui.label("Off X:");
+                    ui.label(theme::muted("Offset"));
                     if ui
                         .add(egui::DragValue::new(&mut scene.grid_offset_x).speed(1.0))
                         .changed()
                     {
                         scene_changed = true;
                     }
-                    ui.label("Off Y:");
                     if ui
                         .add(egui::DragValue::new(&mut scene.grid_offset_y).speed(1.0))
                         .changed()
                     {
                         scene_changed = true;
                     }
-                }
+                });
+            }
 
-                ui.separator();
-                ui.label("Map:");
+            ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.map_path_input)
-                        .hint_text("Path or drop PNG/JPEG/WebP")
-                        .desired_width(180.0),
+                        .hint_text("Map path or drop image")
+                        .desired_width(160.0),
                 );
-                if ui.button("Load Map").clicked() {
+                if ui.button(format!("{} Map", icons::IMAGE)).clicked() {
                     load_map_clicked = true;
                 }
+            });
 
-                ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(80.0));
-                if ui.button("+ Token").clicked() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_token_label).desired_width(130.0));
+                if ui
+                    .add(theme::primary_button(format!("{} Token", icons::PLUS)))
+                    .clicked()
+                {
                     spawn_clicked = true;
                 }
-            }
+            });
         });
 
         if scene_changed {
@@ -885,63 +1165,109 @@ impl AtelierApp {
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
         if !self.peers.is_empty() {
-            ui.heading(format!("Lobby Peers ({})", self.peers.len()));
-            for peer in &self.peers {
-                let role = if peer.is_gm { "GM" } else { "Player" };
-                ui.label(format!("• {} [{role}]", peer.nickname));
-            }
-            ui.separator();
+            theme::subcard_frame().show(ui, |ui| {
+                ui.label(theme::section_title(&format!(
+                    "{}  Lobby Peers ({})",
+                    icons::USERS,
+                    self.peers.len()
+                )));
+                ui.add_space(4.0);
+                for peer in &self.peers {
+                    ui.horizontal(|ui| {
+                        let (badge, color) = if peer.is_gm {
+                            ("GM", theme::ACCENT_BRASS)
+                        } else {
+                            ("Player", theme::ACCENT_SAPPHIRE)
+                        };
+                        ui.label(egui::RichText::new("●").size(10.0).color(theme::STATUS_OK));
+                        ui.label(&peer.nickname);
+                        ui.label(egui::RichText::new(badge).size(11.0).color(color));
+                    });
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        self.render_scene_controls(ui);
+        if !self.is_remote_player {
+            ui.add_space(8.0);
         }
 
         if !self.is_remote_player {
             if let Some(selected_id) = self.canvas.selected_token_id {
                 let mut token_updated = false;
                 let mut delete_requested = false;
-                if let Some(token) = self
-                    .snapshot
-                    .as_mut()
-                    .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
-                {
-                    ui.heading("Selected Token");
-                    ui.horizontal(|ui| {
-                        ui.label("Label:");
-                        if ui.text_edit_singleline(&mut token.label).changed() {
-                            token_updated = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Size (cells):");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut token.size)
-                                    .speed(0.1)
-                                    .range(0.5..=4.0),
-                            )
-                            .changed()
-                        {
-                            token_updated = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Color:");
-                        for (hex, name) in [
-                            ("#3b82f6", "Blue"),
-                            ("#22c55e", "Green"),
-                            ("#ef4444", "Red"),
-                            ("#eab308", "Gold"),
-                            ("#a855f7", "Purple"),
-                        ] {
-                            if ui.selectable_label(token.color == hex, name).clicked() {
-                                token.color = hex.to_string();
+                theme::subcard_frame().show(ui, |ui| {
+                    if let Some(token) = self
+                        .snapshot
+                        .as_mut()
+                        .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
+                    {
+                        ui.label(theme::section_title(&format!(
+                            "{}  Selected Token",
+                            icons::SLIDERS
+                        )));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Label"));
+                            if ui.text_edit_singleline(&mut token.label).changed() {
                                 token_updated = true;
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Size"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut token.size)
+                                        .speed(0.1)
+                                        .range(0.5..=4.0),
+                                )
+                                .changed()
+                            {
+                                token_updated = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Color"));
+                            for (hex, name) in [
+                                ("#3b82f6", "Blue"),
+                                ("#22c55e", "Green"),
+                                ("#ef4444", "Red"),
+                                ("#eab308", "Gold"),
+                                ("#a855f7", "Purple"),
+                            ] {
+                                let swatch = canvas::parse_hex_color(hex);
+                                let selected = token.color == hex;
+                                let btn = egui::Button::new("")
+                                    .fill(swatch)
+                                    .stroke(egui::Stroke::new(
+                                        if selected { 2.0_f32 } else { 1.0_f32 },
+                                        if selected {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            theme::BORDER_SUBTLE
+                                        },
+                                    ))
+                                    .min_size(egui::vec2(20.0, 20.0));
+                                if ui.add(btn).on_hover_text(name).clicked() {
+                                    token.color = hex.to_string();
+                                    token_updated = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if ui
+                            .add(theme::danger_button(format!(
+                                "{} Delete Token",
+                                icons::TRASH
+                            )))
+                            .clicked()
+                        {
+                            delete_requested = true;
                         }
-                    });
-                    if ui.button("Delete Token").clicked() {
-                        delete_requested = true;
                     }
-                    ui.separator();
-                }
+                });
+                ui.add_space(8.0);
 
                 if token_updated {
                     if let (Some(store), Some(snap)) = (&self.store, &self.snapshot) {
@@ -983,34 +1309,52 @@ impl AtelierApp {
             }
         }
 
-        ui.heading("Dice & Session Log");
-        let mut roll_triggered = false;
-        if !self.is_remote_player {
+        theme::subcard_frame().show(ui, |ui| {
+            ui.label(theme::section_title(&format!(
+                "{}  Dice & Session Log",
+                icons::DICE_FIVE
+            )));
+            ui.add_space(4.0);
+            let mut roll_triggered = false;
+            if !self.is_remote_player {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Actor"));
+                    ui.add(egui::TextEdit::singleline(&mut self.actor_input).desired_width(120.0));
+                });
+            }
             ui.horizontal(|ui| {
-                ui.label("Actor:");
-                ui.add(egui::TextEdit::singleline(&mut self.actor_input).desired_width(80.0));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.dice_input)
+                        .font(egui::FontId::monospace(12.5))
+                        .desired_width(150.0),
+                );
+                if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || ui
+                        .add(theme::primary_button(format!("{} Roll", icons::DICE_FIVE)))
+                        .clicked()
+                {
+                    roll_triggered = true;
+                }
             });
-        }
-        ui.horizontal(|ui| {
-            ui.label("Dice:");
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.dice_input).desired_width(140.0));
-            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Roll").clicked()
-            {
-                roll_triggered = true;
+            if roll_triggered {
+                self.submit_roll();
             }
         });
-        if roll_triggered {
-            self.submit_roll();
-        }
 
-        ui.separator();
+        ui.add_space(8.0);
         if let Some(snap) = &self.snapshot {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for entry in snap.log_entries.iter().rev() {
-                        ui.label(format!("[{}] {}: {}", entry.kind, entry.actor, entry.content));
+                        theme::subcard_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&entry.actor);
+                                ui.label(theme::muted(format!("[{}]", entry.kind)));
+                            });
+                            ui.label(theme::mono(&entry.content));
+                        });
+                        ui.add_space(4.0);
                     }
                 });
         }
@@ -1181,5 +1525,29 @@ mod tests {
         assert!(app.saved_lobbies.list().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_or_leaving_returns_to_launcher_idle_state() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_launcher_test_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Close Test"),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        assert!(app.snapshot.is_some());
+        assert!(app.store.is_some());
+
+        app.close_campaign();
+        assert!(app.snapshot.is_none());
+        assert!(app.store.is_none());
+        assert!(app.host_ticket.is_none());
+        assert!(!app.is_remote_player);
+
+        let _ = fs::remove_file(&path);
     }
 }

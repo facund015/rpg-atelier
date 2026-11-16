@@ -1,6 +1,7 @@
+use crate::theme;
 use atelier_core::campaign::{AssetRecord, SceneRecord, TokenRecord};
 use atelier_core::grid::{measure_distance, snap_to_cell_center, GridKind};
-use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
+use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
@@ -142,7 +143,7 @@ impl CanvasState {
         let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 28));
+        painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
 
         // Cursor-centered zoom.
         if response.hovered() {
@@ -328,7 +329,7 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, camera: &Camera2D, scene: &Sce
         return;
     }
 
-    let stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
+    let stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
     let world_min = camera.screen_to_world(rect.min, rect);
     let world_max = camera.screen_to_world(rect.max, rect);
 
@@ -399,24 +400,68 @@ fn draw_tokens(
         let center = camera.world_to_screen(Pos2::new(token.x, token.y), rect);
         let radius = token.size.max(0.25) * cell * 0.45 * camera.zoom;
         let fill = parse_hex_color(&token.color);
-        painter.circle_filled(center, radius, fill);
-
         let is_selected = selected_id == Some(token.id);
-        let border = if is_selected {
-            Stroke::new(2.5_f32, Color32::YELLOW)
-        } else {
-            Stroke::new(1.5_f32, Color32::WHITE)
-        };
-        painter.circle_stroke(center, radius, border);
 
-        painter.text(
-            center + Vec2::new(0.0, radius + 10.0),
-            egui::Align2::CENTER_TOP,
-            &token.label,
-            egui::FontId::proportional(13.0),
-            Color32::WHITE,
+        if is_selected {
+            painter.circle_stroke(
+                center,
+                radius + 3.5,
+                Stroke::new(2.0_f32, theme::ACCENT_BRASS),
+            );
+        }
+
+        painter.circle_filled(
+            center + Vec2::new(0.0, 2.0),
+            radius,
+            Color32::from_rgba_premultiplied(0, 0, 0, 95),
         );
+        painter.circle_filled(center, radius, fill);
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(
+                if is_selected { 2.0_f32 } else { 1.5_f32 },
+                if is_selected {
+                    theme::ACCENT_BRASS
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+            ),
+        );
+
+        if radius >= 12.0 {
+            let initials = token_initials(&token.label);
+            if !initials.is_empty() {
+                painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    initials,
+                    FontId::proportional((radius * 0.72).clamp(10.0, 18.0)),
+                    theme::TEXT_PRIMARY,
+                );
+            }
+        }
+
+        let label_galley = painter.layout_no_wrap(
+            token.label.clone(),
+            FontId::proportional(12.0),
+            theme::TEXT_PRIMARY,
+        );
+        let label_top = center + Vec2::new(0.0, radius + 7.0);
+        let label_pos = Pos2::new(label_top.x - label_galley.size().x * 0.5, label_top.y);
+        let pill = Rect::from_min_size(label_pos, label_galley.size()).expand2(Vec2::new(6.0, 2.0));
+        painter.rect_filled(pill, Rounding::same(4.0), theme::RULER_LABEL_BG);
+        painter.galley(label_pos, label_galley, theme::TEXT_PRIMARY);
     }
+}
+
+fn token_initials(label: &str) -> String {
+    label
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
 }
 
 fn draw_ruler(
@@ -429,9 +474,9 @@ fn draw_ruler(
 ) {
     let sa = camera.world_to_screen(a, rect);
     let sb = camera.world_to_screen(b, rect);
-    painter.line_segment([sa, sb], Stroke::new(2.5_f32, Color32::from_rgb(250, 204, 21)));
-    painter.circle_filled(sa, 4.0, Color32::from_rgb(250, 204, 21));
-    painter.circle_filled(sb, 4.0, Color32::from_rgb(250, 204, 21));
+    painter.line_segment([sa, sb], Stroke::new(2.5_f32, theme::RULER_GOLD));
+    painter.circle_filled(sa, 4.5, theme::RULER_GOLD);
+    painter.circle_filled(sb, 4.5, theme::RULER_GOLD);
 
     let (cells, units) = measure_distance(
         a.x,
@@ -442,14 +487,15 @@ fn draw_ruler(
         scene.unit_per_cell,
     );
     let label = format!("{units:.1} {} ({cells:.1} cells)", scene.unit_label);
-    let mid = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5 - 12.0);
-    painter.text(
-        mid,
-        egui::Align2::CENTER_BOTTOM,
-        label,
-        egui::FontId::proportional(14.0),
-        Color32::from_rgb(254, 240, 138),
+    let galley = painter.layout_no_wrap(label, FontId::monospace(12.5), theme::RULER_GOLD);
+    let anchor = Pos2::new(
+        (sa.x + sb.x) * 0.5 - galley.size().x * 0.5,
+        (sa.y + sb.y) * 0.5 - galley.size().y - 14.0,
     );
+    let pill = Rect::from_min_size(anchor, galley.size()).expand2(Vec2::new(8.0, 4.0));
+    painter.rect_filled(pill, Rounding::same(6.0), theme::RULER_LABEL_BG);
+    painter.rect_stroke(pill, Rounding::same(6.0), Stroke::new(1.0_f32, theme::RULER_GOLD));
+    painter.galley(anchor, galley, theme::RULER_GOLD);
 }
 
 pub fn parse_hex_color(hex: &str) -> Color32 {
@@ -505,5 +551,12 @@ mod tests {
         state.update_ruler_state(false, false, true, None);
         assert_eq!(state.ruler_start, None);
         assert_eq!(state.ruler_end, None);
+    }
+
+    #[test]
+    fn token_initials_extracts_up_to_two_letters() {
+        assert_eq!(token_initials("Goblin Scout"), "GS");
+        assert_eq!(token_initials("Hero"), "H");
+        assert_eq!(token_initials("   "), "");
     }
 }

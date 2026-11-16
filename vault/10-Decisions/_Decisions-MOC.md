@@ -25,3 +25,4 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-009 State Authority and Offline Drafts]] — GM canonical authority; own-character offline drafts with GM conflict resolution (`decided`)
 - [[DEC-010 Asset Sync and Caching]] — Smart P2P sync: hash dedup, active-scene priority, LRU cache (`decided`)
 - [[DEC-011 Open-Source License]] — `MIT OR Apache-2.0` dual license (`decided`)
+- [[DEC-012 UI Design Language and Visual Polish]] — Modern Dark Atelier palette, Launcher + Floating HUD, bundled `Inter` + `JetBrains Mono` + `egui-phosphor` (`decided`)
