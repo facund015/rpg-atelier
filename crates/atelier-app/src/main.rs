@@ -3,6 +3,7 @@ mod theme;
 
 use atelier_core::assets::prepare_map_image;
 use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
+use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
 use atelier_net::cache::LruDiskCache;
@@ -13,7 +14,7 @@ use canvas::{CanvasAction, CanvasState, CanvasTool};
 use eframe::egui;
 use egui_phosphor::regular as icons;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,6 +52,8 @@ struct AtelierApp {
     snapshot: Option<CampaignSnapshot>,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
+    saved_campaigns: SavedCampaignsStore,
+    campaigns_dir: PathBuf,
     drawer_open: bool,
     lobby_id_popup_open: bool,
     pending_return_to_launcher: bool,
@@ -78,9 +81,29 @@ impl AtelierApp {
                 SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
                     .expect("fallback saved lobbies path")
             });
+        let saved_campaigns_path = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_saved_campaigns_{}.json",
+                std::process::id()
+            ))
+        } else {
+            SavedCampaignsStore::default_path()
+        };
+        let campaigns_dir = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_campaigns_{}",
+                std::process::id()
+            ))
+        } else {
+            SavedCampaignsStore::default_campaigns_dir()
+        };
+        let saved_campaigns = SavedCampaignsStore::open(&saved_campaigns_path).unwrap_or_else(|_| {
+            SavedCampaignsStore::open(std::env::temp_dir().join("rpg_atelier_saved_campaigns.json"))
+                .expect("fallback saved campaigns path")
+        });
         Self {
             campaign_name_input: String::from("New Campaign"),
-            campaign_path_input: String::from("campaign.sqlite"),
+            campaign_path_input: String::new(),
             map_path_input: String::new(),
             new_token_label: String::from("Hero"),
             actor_input: String::from("GM"),
@@ -96,6 +119,8 @@ impl AtelierApp {
             snapshot: None,
             remote_assets: HashMap::new(),
             saved_lobbies,
+            saved_campaigns,
+            campaigns_dir,
             drawer_open: true,
             lobby_id_popup_open: false,
             pending_return_to_launcher: false,
@@ -112,12 +137,25 @@ impl AtelierApp {
         self.peers.clear();
         self.remote_assets.clear();
 
-        match CampaignStore::create(&self.campaign_path_input, &self.campaign_name_input) {
+        let target_path = if self.campaign_path_input.trim().is_empty() {
+            self.saved_campaigns
+                .next_path_for_name_in(&self.campaigns_dir, &self.campaign_name_input)
+        } else {
+            PathBuf::from(self.campaign_path_input.trim())
+        };
+
+        match CampaignStore::create(&target_path, &self.campaign_name_input) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
+                    let _ = self.saved_campaigns.upsert(
+                        snap.metadata.name.clone(),
+                        &target_path,
+                        current_unix_seconds(),
+                    );
                     self.status_message = format!(
                         "Created campaign '{}' at {}",
-                        snap.metadata.name, self.campaign_path_input
+                        snap.metadata.name,
+                        target_path.display()
                     );
                     self.snapshot = Some(snap);
                     self.store = Some(store);
@@ -130,6 +168,15 @@ impl AtelierApp {
     }
 
     fn open_campaign(&mut self) {
+        let raw = self.campaign_path_input.trim().to_string();
+        if raw.is_empty() {
+            self.status_message = String::from("Select a saved campaign card or enter a file path.");
+            return;
+        }
+        self.open_campaign_at(Path::new(&raw));
+    }
+
+    fn open_campaign_at(&mut self, path: &Path) {
         self.net.stop_all();
         self.is_remote_player = false;
         self.pending_join_id = None;
@@ -137,9 +184,14 @@ impl AtelierApp {
         self.peers.clear();
         self.remote_assets.clear();
 
-        match CampaignStore::open(&self.campaign_path_input) {
+        match CampaignStore::open(path) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
+                    let _ = self.saved_campaigns.upsert(
+                        snap.metadata.name.clone(),
+                        path,
+                        current_unix_seconds(),
+                    );
                     self.status_message = format!(
                         "Opened campaign '{}' ({} tokens, {} log entries)",
                         snap.metadata.name,
@@ -777,41 +829,46 @@ impl AtelierApp {
                                 icons::MAP_TRIFOLD,
                                 "Campaign Workspace",
                             ));
-                            ui.label(theme::muted("Host from a local SQLite campaign file."));
+                            ui.label(theme::muted(
+                                "Create a campaign or open one from Saved Campaigns below.",
+                            ));
                             ui.add_space(10.0);
-                            egui::Grid::new("launcher_campaign_grid")
-                                .num_columns(2)
-                                .spacing([8.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Campaign");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.campaign_name_input)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-                                    ui.label("File");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.campaign_path_input)
-                                            .font(egui::FontId::monospace(12.0))
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-                                });
-                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add(theme::primary_button(icons::PLUS, "Create"))
-                                    .clicked()
-                                {
-                                    self.create_campaign();
-                                }
-                                if ui
-                                    .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
-                                    .clicked()
-                                {
-                                    self.open_campaign();
-                                }
+                                ui.label("Name");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.campaign_name_input)
+                                        .hint_text("Campaign title")
+                                        .desired_width(f32::INFINITY),
+                                );
                             });
+                            ui.add_space(10.0);
+                            if ui
+                                .add(theme::primary_button(icons::PLUS, "Create Campaign"))
+                                .clicked()
+                            {
+                                self.create_campaign();
+                            }
+                            ui.add_space(8.0);
+                            egui::CollapsingHeader::new(theme::muted("Custom file path..."))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.campaign_path_input,
+                                            )
+                                            .hint_text("Leave blank to auto-save")
+                                            .font(egui::FontId::monospace(12.0))
+                                            .desired_width(190.0),
+                                        );
+                                        if ui
+                                            .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
+                                            .clicked()
+                                        {
+                                            self.open_campaign();
+                                        }
+                                    });
+                                });
                         });
 
                         theme::card_frame().show(&mut cols[1], |ui| {
@@ -858,6 +915,95 @@ impl AtelierApp {
                             }
                         });
                     });
+
+                    if !self.saved_campaigns.list().is_empty() {
+                        ui.add_space(16.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::section_icon_title(
+                                    icons::FOLDER_OPEN,
+                                    "Saved Campaigns",
+                                ));
+                                ui.label(theme::muted(format!(
+                                    "({} saved)",
+                                    self.saved_campaigns.list().len()
+                                )));
+                            });
+                            ui.add_space(8.0);
+
+                            let mut open_target: Option<SavedCampaign> = None;
+                            let mut remove_target: Option<PathBuf> = None;
+
+                            for campaign in self.saved_campaigns.list() {
+                                let exists = campaign.path.is_file();
+                                let file_label = campaign
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| campaign.path.display().to_string());
+                                let full_path = campaign.path.display().to_string();
+
+                                theme::subcard_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(&campaign.name);
+                                        if exists {
+                                            ui.label(theme::mono(&file_label))
+                                                .on_hover_text(&full_path);
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{file_label} (missing)"
+                                                ))
+                                                .size(12.0)
+                                                .color(theme::STATUS_DANGER),
+                                            )
+                                            .on_hover_text(&full_path);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::danger_button(
+                                                        icons::TRASH,
+                                                        "Remove",
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Remove from list (keeps .sqlite file on disk)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    remove_target = Some(campaign.path.clone());
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        exists,
+                                                        theme::primary_button(
+                                                            icons::FOLDER_OPEN,
+                                                            "Open",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_target = Some(campaign.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            if let Some(campaign) = open_target {
+                                self.open_campaign_at(&campaign.path);
+                            } else if let Some(path) = remove_target {
+                                if let Err(err) = self.saved_campaigns.remove(&path) {
+                                    self.status_message =
+                                        format!("Failed to remove saved campaign: {err}");
+                                }
+                            }
+                        });
+                    }
 
                     if !self.saved_lobbies.list().is_empty() {
                         ui.add_space(16.0);
@@ -1771,5 +1917,51 @@ mod tests {
         });
         assert!(!app.is_joining_lobby());
         assert_eq!(app.status_message, "Timed out");
+    }
+
+    #[test]
+    fn saved_campaigns_auto_path_create_reopen_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_app_campaigns_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("saved_campaigns.json");
+        let campaigns_dir = dir.join("campaigns");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(&store_path).unwrap(),
+            campaigns_dir: campaigns_dir.clone(),
+            campaign_name_input: String::from("Waterdeep"),
+            ..Default::default()
+        };
+        assert!(app.campaign_path_input.is_empty());
+
+        app.create_campaign();
+        assert_eq!(app.saved_campaigns.list().len(), 1);
+        let first_path = app.saved_campaigns.list()[0].path.clone();
+        assert!(first_path.starts_with(&campaigns_dir));
+        assert!(first_path.is_file());
+
+        app.close_campaign();
+        app.campaign_name_input = String::from("Waterdeep");
+        app.create_campaign();
+        assert_eq!(app.saved_campaigns.list().len(), 2);
+        let second_path = app.saved_campaigns.list()[0].path.clone();
+        assert_ne!(first_path, second_path);
+
+        // Reopen the older card via open_campaign_at without typing any filename.
+        app.close_campaign();
+        app.open_campaign_at(&first_path);
+        assert_eq!(app.snapshot.as_ref().unwrap().metadata.name, "Waterdeep");
+
+        // Removing the card unbookmarks it while keeping the .sqlite file on disk.
+        app.close_campaign();
+        assert!(app.saved_campaigns.remove(&first_path).unwrap());
+        assert_eq!(app.saved_campaigns.list().len(), 1);
+        assert!(first_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
