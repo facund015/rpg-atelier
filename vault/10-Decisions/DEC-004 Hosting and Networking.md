@@ -2,7 +2,7 @@
 id: DEC-004
 type: decision
 status: decided
-crate_status: proposed
+crate_status: decided
 tags:
   - decision
   - networking
@@ -18,9 +18,8 @@ related:
 # DEC-004: Hosting and Networking
 
 ## Choice
-- **Decided**: Cloudless architecture where the GM hosts the lobby and campaign directly from their desktop client.
-- **Proposed transport**: `iroh` (pure-Rust QUIC P2P with public-key invite tickets and NAT hole-punching) plus `iroh-blobs` for asset sync.
-- **Alternative**: Embedded `quinn` or WebSocket server over LAN or Tailscale.
+- **Decided**: Cloudless architecture where the GM hosts the lobby and campaign directly from their desktop client using **`iroh`** (pure-Rust QUIC P2P with public-key invite tickets and NAT hole-punching) plus **`iroh-blobs`** for asset sync.
+- **Alternative considered**: Embedded `quinn` or WebSocket server over LAN or Tailscale.
 
 ## Rationale
 - Eliminates central campaign servers and cloud hosting costs.

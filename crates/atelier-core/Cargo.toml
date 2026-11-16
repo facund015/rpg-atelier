@@ -1,0 +1,10 @@
+[package]
+name = "atelier-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
