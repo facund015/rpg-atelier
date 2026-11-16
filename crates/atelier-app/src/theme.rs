@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, Frame, Margin, RichText, Rounding,
-    Shadow, Stroke, Style, Visuals,
+    self, text::LayoutJob, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
+    RichText, Rounding, Shadow, Stroke, Style, TextFormat, Visuals, WidgetText,
 };
 use std::sync::Arc;
 
@@ -35,6 +35,14 @@ const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.t
 const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
+fn phosphor_family() -> FontFamily {
+    FontFamily::Name(Arc::from("phosphor"))
+}
+
+fn semibold_family() -> FontFamily {
+    FontFamily::Name(Arc::from("semibold"))
+}
+
 /// Installs Modern Dark Atelier fonts, icons, and styling onto an egui context.
 pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
@@ -56,6 +64,11 @@ pub fn build_font_definitions() -> FontDefinitions {
         String::from("jetbrains-mono"),
         FontData::from_static(JETBRAINS_MONO_TTF),
     );
+    // Keep Phosphor in its own font family so Inter's PUA glyphs never shadow icon codepoints.
+    fonts.font_data.insert(
+        String::from("phosphor"),
+        egui_phosphor::Variant::Regular.font_data(),
+    );
 
     if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
         family.insert(0, String::from("inter-regular"));
@@ -64,11 +77,13 @@ pub fn build_font_definitions() -> FontDefinitions {
         family.insert(0, String::from("jetbrains-mono"));
     }
     fonts.families.insert(
-        FontFamily::Name(Arc::from("semibold")),
+        semibold_family(),
         vec![String::from("inter-semibold"), String::from("inter-regular")],
     );
+    fonts
+        .families
+        .insert(phosphor_family(), vec![String::from("phosphor")]);
 
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     fonts
 }
 
@@ -155,11 +170,67 @@ pub fn subcard_frame() -> Frame {
         .inner_margin(Margin::same(10.0))
 }
 
+fn build_icon_job(
+    icon: &str,
+    text: &str,
+    size: f32,
+    text_family: FontFamily,
+    color: Color32,
+) -> WidgetText {
+    let mut job = LayoutJob::default();
+    job.append(
+        icon,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(size, phosphor_family()),
+            color,
+            ..Default::default()
+        },
+    );
+    if !text.is_empty() {
+        job.append(
+            " ",
+            0.0,
+            TextFormat {
+                font_id: FontId::new(size, text_family.clone()),
+                color,
+                ..Default::default()
+            },
+        );
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: FontId::new(size, text_family),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    WidgetText::LayoutJob(job)
+}
+
+pub fn hero_title(icon: &str, text: &str) -> WidgetText {
+    build_icon_job(icon, text, 28.0, semibold_family(), ACCENT_BRASS)
+}
+
 pub fn section_title(text: &str) -> RichText {
     RichText::new(text)
-        .family(FontFamily::Name(Arc::from("semibold")))
+        .family(semibold_family())
         .size(14.5)
         .color(TEXT_PRIMARY)
+}
+
+pub fn section_icon_title(icon: &str, text: &str) -> WidgetText {
+    build_icon_job(icon, text, 14.5, semibold_family(), TEXT_PRIMARY)
+}
+
+pub fn icon_text(icon: &str, text: &str) -> WidgetText {
+    build_icon_job(icon, text, 13.5, FontFamily::Proportional, Color32::PLACEHOLDER)
+}
+
+pub fn muted_icon(icon: &str, text: &str) -> WidgetText {
+    build_icon_job(icon, text, 12.5, FontFamily::Proportional, TEXT_MUTED)
 }
 
 pub fn muted(text: impl Into<String>) -> RichText {
@@ -173,20 +244,23 @@ pub fn mono(text: impl Into<String>) -> RichText {
         .color(TEXT_PRIMARY)
 }
 
-pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(TEXT_ON_ACCENT).strong())
+pub fn primary_button(icon: &str, label: &str) -> egui::Button<'static> {
+    let text = build_icon_job(icon, label, 13.5, semibold_family(), TEXT_ON_ACCENT);
+    egui::Button::new(text)
         .fill(ACCENT_BRASS)
         .stroke(Stroke::new(1.0_f32, ACCENT_BRASS))
 }
 
-pub fn secondary_accent_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(TEXT_PRIMARY).strong())
+pub fn secondary_accent_button(icon: &str, label: &str) -> egui::Button<'static> {
+    let text = build_icon_job(icon, label, 13.5, semibold_family(), TEXT_PRIMARY);
+    egui::Button::new(text)
         .fill(ACCENT_SAPPHIRE_BG)
         .stroke(Stroke::new(1.0_f32, ACCENT_SAPPHIRE))
 }
 
-pub fn danger_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(STATUS_DANGER))
+pub fn danger_button(icon: &str, label: &str) -> egui::Button<'static> {
+    let text = build_icon_job(icon, label, 13.5, semibold_family(), STATUS_DANGER);
+    egui::Button::new(text)
         .fill(STATUS_DANGER_BG)
         .stroke(Stroke::new(1.0_f32, STATUS_DANGER))
 }
@@ -202,10 +276,32 @@ mod tests {
         assert!(defs.font_data.contains_key("inter-semibold"));
         assert!(defs.font_data.contains_key("jetbrains-mono"));
         assert!(defs.font_data.contains_key("phosphor"));
+        assert_eq!(defs.families.get(&phosphor_family()), Some(&vec![String::from("phosphor")]));
 
         let ctx = egui::Context::default();
         install(&ctx);
         assert_eq!(ctx.style().visuals.panel_fill, BG_PANEL);
         assert_eq!(ctx.style().visuals.window_fill, BG_CARD);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|f| {
+                for icon in [
+                    egui_phosphor::regular::MAP_TRIFOLD,
+                    egui_phosphor::regular::BROADCAST,
+                    egui_phosphor::regular::FOLDER_OPEN,
+                    egui_phosphor::regular::DICE_FIVE,
+                ] {
+                    let job = match icon_text(icon, "") {
+                        WidgetText::LayoutJob(j) => j,
+                        _ => unreachable!(),
+                    };
+                    let galley = f.layout_job(job);
+                    assert!(
+                        galley.size().x > 0.0,
+                        "expected Phosphor icon {icon:?} to lay out with positive width"
+                    );
+                }
+            });
+        });
     }
 }
