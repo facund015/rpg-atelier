@@ -207,6 +207,17 @@ fn show_full_width_frame<R>(
     })
 }
 
+pub fn action_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let row_w = ui.available_width();
+    let row_h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_w, row_h),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add_contents,
+    )
+    .inner
+}
+
 pub fn color_swatch_button(swatch: Color32, selected: bool) -> egui::Button<'static> {
     egui::Button::new("")
         .fill(swatch)
