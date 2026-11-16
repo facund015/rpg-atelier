@@ -1,0 +1,1002 @@
+use crate::cache::{LruDiskCache, DEFAULT_CACHE_MAX_BYTES};
+use crate::protocol::{
+    read_frame, validate_nickname, write_frame, AssetRef, ClientRequest, InviteTicket, PeerInfo,
+    ServerBroadcast, WireMessage,
+};
+use crate::ALPN_PROTOCOL;
+use atelier_core::campaign::CampaignSnapshot;
+use iroh::endpoint::{presets, Connection};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr};
+use iroh_blobs::store::mem::MemStore;
+use iroh_blobs::{BlobsProtocol, Hash as BlobHash};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{mpsc as std_mpsc, Arc};
+use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
+
+#[derive(Debug)]
+pub enum HostCommand {
+    UpdateSnapshot(CampaignSnapshot),
+    PublishMapAndSyncScene {
+        scene: atelier_core::campaign::SceneRecord,
+        asset_hash: String,
+        data: Vec<u8>,
+    },
+    Broadcast(ServerBroadcast),
+    Stop,
+}
+
+#[derive(Debug)]
+pub enum ClientCommand {
+    SendRequest(ClientRequest),
+    FetchAsset(AssetRef),
+    Disconnect,
+}
+
+#[derive(Debug)]
+pub enum NetEvent {
+    HostStarted {
+        ticket: String,
+    },
+    HostStopped,
+    PeerListUpdated {
+        peers: Vec<PeerInfo>,
+    },
+    RemoteMoveToken {
+        peer_id: String,
+        token_id: i64,
+        x: f32,
+        y: f32,
+    },
+    RemoteRollDice {
+        peer_id: String,
+        nickname: String,
+        expression: String,
+    },
+    ClientConnected {
+        snapshot: CampaignSnapshot,
+        peers: Vec<PeerInfo>,
+        active_asset: Option<AssetRef>,
+    },
+    ClientBroadcast(ServerBroadcast),
+    AssetReady {
+        hash: String,
+        bytes: Vec<u8>,
+    },
+    Disconnected {
+        reason: String,
+    },
+    Error(String),
+}
+
+pub type RepaintFn = Arc<dyn Fn() + Send + Sync>;
+
+pub struct NetBridge {
+    runtime: tokio::runtime::Runtime,
+    events_rx: std_mpsc::Receiver<NetEvent>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+    host_tx: Option<tokio_mpsc::UnboundedSender<HostCommand>>,
+    client_tx: Option<tokio_mpsc::UnboundedSender<ClientCommand>>,
+}
+
+impl NetBridge {
+    pub fn new(repaint: RepaintFn) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+        let (events_tx, events_rx) = std_mpsc::channel();
+        Ok(Self {
+            runtime,
+            events_rx,
+            events_tx,
+            repaint,
+            host_tx: None,
+            client_tx: None,
+        })
+    }
+
+    pub fn is_hosting(&self) -> bool {
+        self.host_tx.is_some()
+    }
+
+    pub fn is_client_connected(&self) -> bool {
+        self.client_tx.is_some()
+    }
+
+    pub fn poll_events(&self) -> Vec<NetEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn start_host(
+        &mut self,
+        initial_snapshot: CampaignSnapshot,
+        initial_asset: Option<(String, Vec<u8>)>,
+    ) {
+        self.stop_all();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        self.host_tx = Some(cmd_tx);
+        let events_tx = self.events_tx.clone();
+        let repaint = self.repaint.clone();
+
+        self.runtime.spawn(async move {
+            if let Err(err) =
+                run_host(initial_snapshot, initial_asset, cmd_rx, events_tx.clone(), repaint.clone()).await
+            {
+                let _ = events_tx.send(NetEvent::Error(format!("Host error: {err}")));
+                let _ = events_tx.send(NetEvent::HostStopped);
+                repaint();
+            }
+        });
+    }
+
+    pub fn send_host(&self, cmd: HostCommand) {
+        if let Some(tx) = &self.host_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn stop_host(&mut self) {
+        if let Some(tx) = self.host_tx.take() {
+            let _ = tx.send(HostCommand::Stop);
+        }
+    }
+
+    pub fn join_lobby(&mut self, nickname: String, raw_ticket: String, cache_dir: PathBuf) {
+        let valid_nick = match validate_nickname(&nickname) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = self.events_tx.send(NetEvent::Error(e.to_string()));
+                (self.repaint)();
+                return;
+            }
+        };
+        let ticket = match InviteTicket::decode(&raw_ticket) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = self.events_tx.send(NetEvent::Error(e.to_string()));
+                (self.repaint)();
+                return;
+            }
+        };
+
+        self.stop_all();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        self.client_tx = Some(cmd_tx);
+        let events_tx = self.events_tx.clone();
+        let repaint = self.repaint.clone();
+
+        self.runtime.spawn(async move {
+            if let Err(err) = run_client(
+                valid_nick,
+                ticket.addr,
+                cache_dir,
+                DEFAULT_CACHE_MAX_BYTES,
+                cmd_rx,
+                events_tx.clone(),
+                repaint.clone(),
+            )
+            .await
+            {
+                let _ = events_tx.send(NetEvent::Disconnected {
+                    reason: err,
+                });
+                repaint();
+            }
+        });
+    }
+
+    pub fn send_client(&self, cmd: ClientCommand) {
+        if let Some(tx) = &self.client_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn leave_lobby(&mut self) {
+        if let Some(tx) = self.client_tx.take() {
+            let _ = tx.send(ClientCommand::Disconnect);
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        self.stop_host();
+        self.leave_lobby();
+    }
+}
+
+impl Drop for NetBridge {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+struct ConnectedPeer {
+    info: PeerInfo,
+    tx: tokio_mpsc::UnboundedSender<WireMessage>,
+}
+
+struct HostShared {
+    snapshot: RwLock<CampaignSnapshot>,
+    active_asset: RwLock<Option<AssetRef>>,
+    blobs: MemStore,
+    peers: Mutex<HashMap<String, ConnectedPeer>>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+}
+
+impl HostShared {
+    async fn publish_asset(&self, asset_hash: String, data: Vec<u8>) -> Result<AssetRef, String> {
+        let tag = self
+            .blobs
+            .add_slice(&data)
+            .await
+            .map_err(|e| format!("blob add error: {e}"))?;
+        let asset_ref = AssetRef {
+            asset_hash,
+            blob_hash: tag.hash.to_string(),
+        };
+        *self.active_asset.write().await = Some(asset_ref.clone());
+        Ok(asset_ref)
+    }
+
+    async fn peer_list(&self) -> Vec<PeerInfo> {
+        let mut list = vec![PeerInfo {
+            id: String::from("gm"),
+            nickname: String::from("GM (Host)"),
+            is_gm: true,
+        }];
+        let peers = self.peers.lock().await;
+        for peer in peers.values() {
+            list.push(peer.info.clone());
+        }
+        list
+    }
+
+    async fn broadcast_all(&self, msg: WireMessage) {
+        let peers = self.peers.lock().await;
+        for peer in peers.values() {
+            let _ = peer.tx.send(msg.clone());
+        }
+    }
+
+    fn emit(&self, ev: NetEvent) {
+        let _ = self.events_tx.send(ev);
+        (self.repaint)();
+    }
+}
+
+#[derive(Clone)]
+struct AtelierProtocol {
+    shared: Arc<HostShared>,
+}
+
+impl std::fmt::Debug for AtelierProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtelierProtocol").finish()
+    }
+}
+
+impl ProtocolHandler for AtelierProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let peer_id = connection.remote_id().to_string();
+        let (mut send, mut recv) = connection.accept_bi().await?;
+
+        let hello = match read_frame(&mut recv).await {
+            Ok(Some(WireMessage::Hello { nickname })) => nickname,
+            _ => {
+                return Err(AcceptError::from_err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "expected Hello handshake",
+                )));
+            }
+        };
+
+        let Ok(clean_nick) = validate_nickname(&hello) else {
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "blank nickname",
+            )));
+        };
+
+        let (peer_tx, mut peer_rx) = tokio_mpsc::unbounded_channel::<WireMessage>();
+        let info = PeerInfo {
+            id: peer_id.clone(),
+            nickname: clean_nick.clone(),
+            is_gm: false,
+        };
+
+        {
+            let mut peers = self.shared.peers.lock().await;
+            peers.insert(
+                peer_id.clone(),
+                ConnectedPeer {
+                    info: info.clone(),
+                    tx: peer_tx.clone(),
+                },
+            );
+        }
+
+        let snapshot = self.shared.snapshot.read().await.clone();
+        let active_asset = self.shared.active_asset.read().await.clone();
+        let peers_snapshot = self.shared.peer_list().await;
+
+        let _ = peer_tx.send(WireMessage::Welcome {
+            snapshot,
+            peers: peers_snapshot.clone(),
+            active_asset,
+        });
+
+        self.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PeerListUpdated {
+                peers: peers_snapshot.clone(),
+            }))
+            .await;
+        self.shared.emit(NetEvent::PeerListUpdated {
+            peers: peers_snapshot,
+        });
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = peer_rx.recv().await {
+                if write_frame(&mut send, &msg).await.is_err() {
+                    break;
+                }
+            }
+            let _ = send.finish();
+        });
+
+        loop {
+            match read_frame(&mut recv).await {
+                Ok(Some(WireMessage::Request(req))) => match req {
+                    ClientRequest::MoveToken { token_id, x, y } => {
+                        self.shared.emit(NetEvent::RemoteMoveToken {
+                            peer_id: peer_id.clone(),
+                            token_id,
+                            x,
+                            y,
+                        });
+                    }
+                    ClientRequest::RollDice { expression } => {
+                        self.shared.emit(NetEvent::RemoteRollDice {
+                            peer_id: peer_id.clone(),
+                            nickname: clean_nick.clone(),
+                            expression,
+                        });
+                    }
+                },
+                Ok(Some(_)) => {
+                    let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                        reason: String::from("unauthorized administrative message"),
+                    }));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        writer_task.abort();
+        {
+            let mut peers = self.shared.peers.lock().await;
+            peers.remove(&peer_id);
+        }
+        let peers_after = self.shared.peer_list().await;
+        self.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PeerListUpdated {
+                peers: peers_after.clone(),
+            }))
+            .await;
+        self.shared.emit(NetEvent::PeerListUpdated {
+            peers: peers_after,
+        });
+
+        Ok(())
+    }
+}
+
+pub struct HostSessionHandle {
+    pub ticket: String,
+    router: Router,
+    shared: Arc<HostShared>,
+}
+
+async fn bind_host_with_preset(
+    initial_snapshot: CampaignSnapshot,
+    initial_asset: Option<(String, Vec<u8>)>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+    use_n0: bool,
+) -> Result<(HostSessionHandle, EndpointAddr), String> {
+    let endpoint = if use_n0 {
+        Endpoint::bind(presets::N0)
+            .await
+            .map_err(|e| format!("bind endpoint: {e}"))?
+    } else {
+        Endpoint::bind(presets::Minimal)
+            .await
+            .map_err(|e| format!("bind minimal endpoint: {e}"))?
+    };
+
+    if use_n0 {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.online()).await;
+    }
+
+    let blobs = MemStore::new();
+    let shared = Arc::new(HostShared {
+        snapshot: RwLock::new(initial_snapshot),
+        active_asset: RwLock::new(None),
+        blobs: blobs.clone(),
+        peers: Mutex::new(HashMap::new()),
+        events_tx,
+        repaint,
+    });
+
+    if let Some((asset_hash, data)) = initial_asset {
+        shared.publish_asset(asset_hash, data).await?;
+    }
+
+    let blobs_proto = BlobsProtocol::new(&blobs, None);
+    let atelier_proto = AtelierProtocol {
+        shared: shared.clone(),
+    };
+
+    let router = Router::builder(endpoint.clone())
+        .accept(ALPN_PROTOCOL, atelier_proto)
+        .accept(iroh_blobs::ALPN, blobs_proto)
+        .spawn();
+
+    let addr = endpoint.addr();
+    let ticket = InviteTicket::new(addr.clone())
+        .encode()
+        .map_err(|e| format!("encode ticket: {e}"))?;
+
+    Ok((
+        HostSessionHandle {
+            ticket,
+            router,
+            shared,
+        },
+        addr,
+    ))
+}
+
+async fn run_host(
+    initial_snapshot: CampaignSnapshot,
+    initial_asset: Option<(String, Vec<u8>)>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<HostCommand>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+) -> Result<(), String> {
+    let (handle, _) =
+        bind_host_with_preset(initial_snapshot, initial_asset, events_tx.clone(), repaint.clone(), true)
+            .await?;
+
+    let _ = events_tx.send(NetEvent::HostStarted {
+        ticket: handle.ticket.clone(),
+    });
+    let _ = events_tx.send(NetEvent::PeerListUpdated {
+        peers: handle.shared.peer_list().await,
+    });
+    repaint();
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            HostCommand::UpdateSnapshot(snap) => {
+                *handle.shared.snapshot.write().await = snap;
+            }
+            HostCommand::PublishMapAndSyncScene {
+                scene,
+                asset_hash,
+                data,
+            } => {
+                match handle.shared.publish_asset(asset_hash, data).await {
+                    Ok(asset_ref) => {
+                        {
+                            let mut snap = handle.shared.snapshot.write().await;
+                            if let Some(existing) = snap.scenes.iter_mut().find(|s| s.id == scene.id)
+                            {
+                                *existing = scene.clone();
+                            }
+                        }
+                        handle
+                            .shared
+                            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
+                                scene,
+                                active_asset: Some(asset_ref),
+                            }))
+                            .await;
+                    }
+                    Err(err) => handle.shared.emit(NetEvent::Error(err)),
+                }
+            }
+            HostCommand::Broadcast(broadcast) => {
+                if let ServerBroadcast::SceneUpdated {
+                    active_asset: Some(asset_ref),
+                    ..
+                } = &broadcast
+                {
+                    *handle.shared.active_asset.write().await = Some(asset_ref.clone());
+                }
+                handle
+                    .shared
+                    .broadcast_all(WireMessage::Broadcast(broadcast))
+                    .await;
+            }
+            HostCommand::Stop => {
+                handle
+                    .shared
+                    .broadcast_all(WireMessage::Broadcast(ServerBroadcast::HostClosed))
+                    .await;
+                break;
+            }
+        }
+    }
+
+    let _ = handle.router.shutdown().await;
+    let _ = events_tx.send(NetEvent::HostStopped);
+    repaint();
+    Ok(())
+}
+
+async fn run_client(
+    nickname: String,
+    host_addr: EndpointAddr,
+    cache_dir: PathBuf,
+    cache_max_bytes: u64,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<ClientCommand>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+) -> Result<(), String> {
+    run_client_with_preset(
+        nickname,
+        host_addr,
+        cache_dir,
+        cache_max_bytes,
+        &mut cmd_rx,
+        events_tx,
+        repaint,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_with_preset(
+    nickname: String,
+    host_addr: EndpointAddr,
+    cache_dir: PathBuf,
+    cache_max_bytes: u64,
+    cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ClientCommand>,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+    use_n0: bool,
+) -> Result<(), String> {
+    let endpoint = if use_n0 {
+        Endpoint::bind(presets::N0)
+            .await
+            .map_err(|e| format!("bind client endpoint: {e}"))?
+    } else {
+        Endpoint::bind(presets::Minimal)
+            .await
+            .map_err(|e| format!("bind minimal client endpoint: {e}"))?
+    };
+
+    let conn = endpoint
+        .connect(host_addr.clone(), ALPN_PROTOCOL)
+        .await
+        .map_err(|e| format!("connect host: {e}"))?;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open session stream: {e}"))?;
+
+    write_frame(&mut send, &WireMessage::Hello { nickname })
+        .await
+        .map_err(|e| format!("send hello: {e}"))?;
+
+    let welcome = read_frame(&mut recv)
+        .await
+        .map_err(|e| format!("read welcome: {e}"))?;
+    let Some(WireMessage::Welcome {
+        snapshot,
+        peers,
+        active_asset,
+    }) = welcome
+    else {
+        return Err(String::from("unexpected handshake response from host"));
+    };
+
+    let _ = events_tx.send(NetEvent::ClientConnected {
+        snapshot,
+        peers,
+        active_asset: active_asset.clone(),
+    });
+    repaint();
+
+    let cache = Arc::new(Mutex::new(
+        LruDiskCache::open(&cache_dir, cache_max_bytes)
+            .map_err(|e| format!("open asset cache: {e}"))?,
+    ));
+    let client_blobs = MemStore::new();
+
+    if let Some(asset_ref) = active_asset {
+        spawn_asset_fetch(
+            endpoint.clone(),
+            host_addr.clone(),
+            client_blobs.clone(),
+            cache.clone(),
+            asset_ref,
+            events_tx.clone(),
+            repaint.clone(),
+        );
+    }
+
+    let disconnect_reason;
+
+    loop {
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(ClientCommand::SendRequest(req)) => {
+                        if let Err(err) = write_frame(&mut send, &WireMessage::Request(req)).await {
+                            disconnect_reason = format!("send error: {err}");
+                            break;
+                        }
+                    }
+                    Some(ClientCommand::FetchAsset(asset_ref)) => {
+                        spawn_asset_fetch(
+                            endpoint.clone(),
+                            host_addr.clone(),
+                            client_blobs.clone(),
+                            cache.clone(),
+                            asset_ref,
+                            events_tx.clone(),
+                            repaint.clone(),
+                        );
+                    }
+                    Some(ClientCommand::Disconnect) | None => {
+                        disconnect_reason = String::from("Left lobby");
+                        break;
+                    }
+                }
+            }
+            frame = read_frame(&mut recv) => {
+                match frame {
+                    Ok(Some(WireMessage::Broadcast(broadcast))) => {
+                        if let ServerBroadcast::HostClosed = &broadcast {
+                            let _ = events_tx.send(NetEvent::ClientBroadcast(ServerBroadcast::HostClosed));
+                            disconnect_reason = String::from("Host closed the lobby");
+                            break;
+                        }
+                        if let ServerBroadcast::SceneUpdated { active_asset: Some(asset_ref), .. } = &broadcast {
+                            spawn_asset_fetch(
+                                endpoint.clone(),
+                                host_addr.clone(),
+                                client_blobs.clone(),
+                                cache.clone(),
+                                asset_ref.clone(),
+                                events_tx.clone(),
+                                repaint.clone(),
+                            );
+                        }
+                        let _ = events_tx.send(NetEvent::ClientBroadcast(broadcast));
+                        repaint();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        disconnect_reason = String::from("Host disconnected");
+                        break;
+                    }
+                    Err(err) => {
+                        disconnect_reason = format!("connection error: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = send.finish();
+    let _ = endpoint.close().await;
+    let _ = events_tx.send(NetEvent::Disconnected {
+        reason: disconnect_reason,
+    });
+    repaint();
+    Ok(())
+}
+
+fn spawn_asset_fetch(
+    endpoint: Endpoint,
+    host_addr: EndpointAddr,
+    client_blobs: MemStore,
+    cache: Arc<Mutex<LruDiskCache>>,
+    asset_ref: AssetRef,
+    events_tx: std_mpsc::Sender<NetEvent>,
+    repaint: RepaintFn,
+) {
+    tokio::spawn(async move {
+        // Check bounded local LRU cache first.
+        {
+            let mut guard = cache.lock().await;
+            if let Ok(Some(bytes)) = guard.get(&asset_ref.asset_hash) {
+                let _ = events_tx.send(NetEvent::AssetReady {
+                    hash: asset_ref.asset_hash,
+                    bytes,
+                });
+                repaint();
+                return;
+            }
+        }
+
+        let Ok(blob_hash) = asset_ref.blob_hash.parse::<BlobHash>() else {
+            let _ = events_tx.send(NetEvent::Error(format!(
+                "invalid blob hash '{}'",
+                asset_ref.blob_hash
+            )));
+            repaint();
+            return;
+        };
+
+        let downloader = client_blobs.downloader(&endpoint);
+        let download_res = downloader.download(blob_hash, Some(host_addr.id)).await;
+        if let Err(err) = download_res {
+            let _ = events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
+            repaint();
+            return;
+        }
+
+        match client_blobs.blobs().get_bytes(blob_hash).await {
+            Ok(bytes) => {
+                let raw = bytes.to_vec();
+                let mut guard = cache.lock().await;
+                if let Err(err) = guard.put(&asset_ref.asset_hash, &raw) {
+                    let _ = events_tx.send(NetEvent::Error(format!("cache write error: {err}")));
+                    repaint();
+                    return;
+                }
+                let _ = events_tx.send(NetEvent::AssetReady {
+                    hash: asset_ref.asset_hash,
+                    bytes: raw,
+                });
+                repaint();
+            }
+            Err(err) => {
+                let _ = events_tx.send(NetEvent::Error(format!("blob read error: {err}")));
+                repaint();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atelier_core::campaign::{CampaignMetadata, LogEntry, SceneRecord, TokenRecord};
+    use atelier_core::grid::GridKind;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NET_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    #[tokio::test]
+    async fn local_host_and_client_sync_tokens_logs_and_blobs() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_net_test_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let asset_bytes = b"fake-battlemap-image-payload-for-iroh-blobs-test".to_vec();
+        let asset_hash = blake3::hash(&asset_bytes).to_hex().to_string();
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Loopback Campaign"),
+                created_at: 1,
+            },
+            scenes: vec![SceneRecord {
+                id: 1,
+                name: String::from("Arena"),
+                grid_kind: GridKind::Square,
+                grid_size: 64.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: Some(asset_hash.clone()),
+            }],
+            tokens: vec![TokenRecord {
+                id: 1,
+                scene_id: 1,
+                label: String::from("Hero"),
+                x: 32.0,
+                y: 32.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+            }],
+            log_entries: vec![],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+
+        let (host, host_addr) = bind_host_with_preset(
+            snapshot,
+            Some((asset_hash.clone(), asset_bytes.clone())),
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_cache = cache_dir.clone();
+        let client_addr = host_addr.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("PlayerOne"),
+                client_addr,
+                client_cache,
+                1024 * 1024,
+                &mut client_cmd_rx,
+                client_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        // Wait for ClientConnected + AssetReady.
+        let mut connected = false;
+        let mut fetched_asset = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && (!connected || !fetched_asset) {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                match ev {
+                    NetEvent::ClientConnected { snapshot, .. } => {
+                        assert_eq!(snapshot.metadata.name, "Loopback Campaign");
+                        connected = true;
+                    }
+                    NetEvent::AssetReady { hash, bytes } => {
+                        assert_eq!(hash, asset_hash);
+                        assert_eq!(bytes, asset_bytes);
+                        fetched_asset = true;
+                    }
+                    NetEvent::Error(e) => panic!("unexpected client error: {e}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(connected, "client did not receive Welcome");
+        assert!(fetched_asset, "client did not fetch map blob");
+
+        // Player requests token move; host receives RemoteMoveToken and broadcasts TokenMoved.
+        client_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::MoveToken {
+                token_id: 1,
+                x: 96.0,
+                y: 96.0,
+            }))
+            .unwrap();
+
+        let mut host_saw_move = false;
+        let move_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < move_deadline && !host_saw_move {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteMoveToken { token_id, x, y, .. } = ev {
+                    assert_eq!(token_id, 1);
+                    assert!((x - 96.0).abs() < 1e-4);
+                    assert!((y - 96.0).abs() < 1e-4);
+                    host_saw_move = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(host_saw_move);
+
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::LogAppended {
+                entry: LogEntry {
+                    id: 1,
+                    kind: String::from("roll"),
+                    actor: String::from("PlayerOne"),
+                    content: String::from("1d20 => [d20:20] = 20"),
+                    created_at: 2,
+                },
+            }))
+            .await;
+
+        let mut client_saw_log = false;
+        let log_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < log_deadline && !client_saw_log {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::LogAppended { entry }) = ev {
+                    assert_eq!(entry.actor, "PlayerOne");
+                    client_saw_log = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(client_saw_log);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_unauthorized_admin_broadcast_from_client() {
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Auth Guard"),
+                created_at: 1,
+            },
+            scenes: vec![],
+            tokens: vec![TokenRecord {
+                id: 7,
+                scene_id: 1,
+                label: String::from("KeepMe"),
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+            }],
+            log_entries: vec![],
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) =
+            bind_host_with_preset(snapshot, None, host_ev_tx, repaint, false)
+                .await
+                .unwrap();
+
+        let rogue_ep = Endpoint::bind(presets::Minimal).await.unwrap();
+        let conn = rogue_ep.connect(host_addr, ALPN_PROTOCOL).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        write_frame(
+            &mut send,
+            &WireMessage::Hello {
+                nickname: String::from("RoguePlayer"),
+            },
+        )
+        .await
+        .unwrap();
+        let _welcome = read_frame(&mut recv).await.unwrap().unwrap();
+
+        // Rogue client tries to inject a GM-only TokenDeleted broadcast.
+        write_frame(
+            &mut send,
+            &WireMessage::Broadcast(ServerBroadcast::TokenDeleted { token_id: 7 }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_rejected = false;
+        for _ in 0..5 {
+            if let Some(WireMessage::Broadcast(ServerBroadcast::Rejected { .. })) =
+                read_frame(&mut recv).await.unwrap()
+            {
+                saw_rejected = true;
+                break;
+            }
+        }
+        assert!(saw_rejected, "host must reject unauthorized admin frame");
+        assert_eq!(host.shared.snapshot.read().await.tokens.len(), 1);
+
+        let _ = rogue_ep.close().await;
+        let _ = host.router.shutdown().await;
+    }
+}
