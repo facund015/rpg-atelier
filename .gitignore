@@ -1,5 +1,10 @@
 # Rust
 /target/
 
+# Local test campaign databases
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
 # Obsidian user-local workspace state
 vault/.obsidian/workspace*.json

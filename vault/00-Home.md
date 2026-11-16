@@ -18,4 +18,4 @@ tags:
 - [[_Open-Questions-MOC|Open Questions]] — Ordered design queue (`OPEN-NNN`)
 
 ## Current Focus
-All initial core questions (`OPEN-001`..`OPEN-005`) are resolved. Next: confirm proposed crates (`eframe`/`egui` + `wgpu`, `iroh`, `rusqlite`, `mlua`) and begin OpenSpec proposals for Map-first v0.1 (`DEC-006`).
+`v0-1-battlemap-canvas` (map import, pan/zoom, square/hex grids, ruler, token CRUD) is implemented and archived. Next core feature for [[DEC-006 MVP v0.1 Scope]]: `iroh` P2P lobby/sync (`v0-1-p2p-lobby`), followed by [[OPEN-006 UI Design Language and Visual Polish]].

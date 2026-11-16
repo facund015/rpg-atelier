@@ -24,8 +24,10 @@ Build a **Map-first (Owlbear-style)** vertical slice for v0.1.
 - **Battlemap Canvas**: Image upload (PNG/JPEG/WebP), smooth pan/zoom camera, configurable grid (square, hex, or none), and distance ruler.
 - **Tokens**: Spawn, move (grid-snap toggle), resize, label, and delete tokens with live state sync.
 - **Dice & Log**: Shared dice roller supporting standard modifiers and dice pools (for D&D, Pathfinder, and Cortex) plus session chat log.
-- **Local Persistence**: SQLite campaign store on GM machine; content-addressed local asset cache on players.
+- **Local Persistence**: SQLite campaign store (`rusqlite`) on GM machine; content-addressed local asset cache on players.
+- **Confirmed v0.1 Stack**: `eframe` + `wgpu`, `iroh` + `iroh-blobs`, `rusqlite`.
 
 ## Deferred Beyond v0.1
-- Multi-system character sheets (pending [[OPEN-002 System Pack Depth]]).
+- Multi-system character sheets (see [[DEC-008 System Pack Depth and Rollout]]).
 - Dynamic lighting, line-of-sight, and audio streaming.
+- `egui_dock`, peer-to-peer asset seeding, and scripting (`mlua` / `Rhai`).
