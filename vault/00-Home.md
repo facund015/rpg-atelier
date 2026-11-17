@@ -18,4 +18,4 @@ tags:
 - [[_Open-Questions-MOC|Open Questions]] — Ordered design queue (`OPEN-NNN`)
 
 ## Current Focus
-Map-first v0.1 core (`DEC-006`) and UI polish (`DEC-012`) are implemented and archived (`v0-1-workspace-scaffold`, `v0-1-battlemap-canvas`, `v0-1-p2p-lobby`, `v0-1-persistent-lobbies`, `v0-1-ui-polish`, `v0-1-saved-campaigns`, `v0-1-user-profile`, `v0-1-role-launcher`). Next priority: first system pack (`D&D` per [[DEC-008 System Pack Depth and Rollout]]).
+Map-first v0.1 core (`DEC-006`), UI polish (`DEC-012`), and the first system pack (`"dnd5e"` per [[DEC-008 System Pack Depth and Rollout]]) are implemented (`v0-1-*`, `v0-2-system-pack-dnd`). Next priority: second system pack validation (**Cortex** per [[DEC-008 System Pack Depth and Rollout]]) or offline character draft sync ([[DEC-009 State Authority and Offline Drafts]]).
