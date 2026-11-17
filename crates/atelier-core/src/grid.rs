@@ -69,6 +69,46 @@ pub fn snap_to_cell_center(
     }
 }
 
+/// Snaps a world coordinate to the nearest grid vertex (square intersection or pointy-top hex corner).
+pub fn snap_to_vertex(
+    x: f32,
+    y: f32,
+    grid: GridKind,
+    cell_size: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (f32, f32) {
+    let size = cell_size.max(8.0);
+    match grid {
+        GridKind::None => (x, y),
+        GridKind::Square => {
+            let col = ((x - offset_x) / size).round();
+            let row = ((y - offset_y) / size).round();
+            (offset_x + col * size, offset_y + row * size)
+        }
+        GridKind::Hex => {
+            let radius = size / 3.0_f32.sqrt();
+            let (cx, cy) = snap_to_cell_center(x, y, GridKind::Hex, size, offset_x, offset_y);
+            let mut best = (cx, cy);
+            let mut best_dist_sq = f32::INFINITY;
+            for idx in 0..6 {
+                let angle =
+                    std::f32::consts::FRAC_PI_6 + idx as f32 * std::f32::consts::FRAC_PI_3;
+                let vx = cx + radius * angle.cos();
+                let vy = cy + radius * angle.sin();
+                let dx = vx - x;
+                let dy = vy - y;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq < best_dist_sq {
+                    best_dist_sq = dist_sq;
+                    best = (vx, vy);
+                }
+            }
+            best
+        }
+    }
+}
+
 /// Computes straight-line distance in grid cells and scaled tabletop units.
 pub fn measure_distance(
     ax: f32,
@@ -140,5 +180,32 @@ mod tests {
         let (cells, feet) = measure_distance(0.0, 0.0, 192.0, 256.0, 64.0, 5.0);
         assert!((cells - 5.0).abs() < 1e-4);
         assert!((feet - 25.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn snaps_to_square_and_hex_vertices() {
+        // Square vertex with offset snaps to grid line intersection.
+        let (sx, sy) = snap_to_vertex(71.0, 132.0, GridKind::Square, 64.0, 10.0, 5.0);
+        assert!((sx - 74.0).abs() < 1e-4);
+        assert!((sy - 133.0).abs() < 1e-4);
+
+        // Pointy-top hex centered at (0, 0) has a corner at (radius * cos(30deg), radius * sin(30deg)) = (size/2, radius/2).
+        let size = 64.0;
+        let radius = size / 3.0_f32.sqrt();
+        let (hx, hy) = snap_to_vertex(
+            size * 0.5 - 2.0,
+            radius * 0.5 - 1.0,
+            GridKind::Hex,
+            size,
+            0.0,
+            0.0,
+        );
+        assert!((hx - size * 0.5).abs() < 1e-3);
+        assert!((hy - radius * 0.5).abs() < 1e-3);
+
+        // GridKind::None returns raw coordinates unchanged.
+        let (nx, ny) = snap_to_vertex(19.5, 42.25, GridKind::None, 64.0, 10.0, 10.0);
+        assert!((nx - 19.5).abs() < 1e-5);
+        assert!((ny - 42.25).abs() < 1e-5);
     }
 }
