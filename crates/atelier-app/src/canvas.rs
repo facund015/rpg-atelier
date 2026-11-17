@@ -722,6 +722,7 @@ mod tests {
             y: 100.0,
             size: 1.0,
             color: String::from("#3b82f6"),
+            actor_id: None,
         }];
 
         // At zoom 0.2x, world radius (~28.8) expands to at least 14px / 0.2 = 70 world units.

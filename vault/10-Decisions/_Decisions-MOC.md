@@ -26,3 +26,4 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-010 Asset Sync and Caching]] — Smart P2P sync: hash dedup, active-scene priority, LRU cache (`decided`)
 - [[DEC-011 Open-Source License]] — `MIT OR Apache-2.0` dual license (`decided`)
 - [[DEC-012 UI Design Language and Visual Polish]] — Modern Dark Atelier palette, Launcher + Floating HUD, bundled `Inter` + `JetBrains Mono` + `egui-phosphor` (`decided`)
+- [[DEC-013 D&D 5e SRD Rules Reference]] — `dandwiki.com/wiki/5e_SRD` canonical rules & 18-skill reference for `"dnd5e"` (`decided`)

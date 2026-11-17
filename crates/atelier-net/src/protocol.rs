@@ -1,4 +1,4 @@
-use atelier_core::campaign::{CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
+use atelier_core::campaign::{ActorRecord, CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -124,6 +124,16 @@ pub fn parse_lobby_target(raw: &str) -> Result<InviteTarget, ProtocolError> {
 pub enum ClientRequest {
     MoveToken { token_id: i64, x: f32, y: f32 },
     RollDice { expression: String },
+    UpdateActorSheet {
+        actor_id: i64,
+        name: String,
+        sheet_json: String,
+    },
+    RollActorCheck {
+        actor_id: i64,
+        action_label: String,
+        expression: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +152,8 @@ pub enum ServerBroadcast {
     TokenMoved { token_id: i64, x: f32, y: f32 },
     TokenUpdated { token: TokenRecord },
     TokenDeleted { token_id: i64 },
+    ActorUpserted { actor: ActorRecord },
+    ActorDeleted { actor_id: i64 },
     LogAppended { entry: LogEntry },
     PeerListUpdated { peers: Vec<PeerInfo> },
     Rejected { reason: String },
