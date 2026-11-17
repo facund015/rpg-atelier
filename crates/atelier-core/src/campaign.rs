@@ -77,6 +77,17 @@ pub struct ActorRecord {
     pub updated_at: i64,
 }
 
+/// Sentinel `owner_peer_id` granting shared character visibility and edit/roll access to all connected peers.
+pub const EVERYONE_OWNER_ID: &str = "*";
+
+/// Returns whether a peer with `peer_id` is allowed to view, edit, and roll for `actor`.
+pub fn actor_accessible_to(actor: &ActorRecord, peer_id: &str) -> bool {
+    matches!(
+        actor.owner_peer_id.as_deref(),
+        Some(id) if id == peer_id || id == EVERYONE_OWNER_ID
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRecord {
     pub hash: String,
