@@ -7,15 +7,19 @@ Provides an interactive 2D tabletop canvas with smooth pan/zoom camera navigatio
 ## Requirements
 
 ### Requirement: Pan and zoom the battlemap camera
-The application SHALL allow users to pan across the 2D tabletop canvas and zoom smoothly around the cursor position on both mice and trackpads (via pinch gestures, `Ctrl`/`Cmd` + scroll, or `Mouse` wheel zoom, alongside drag panning and a `Trackpad` / `Mouse` navigation toggle), plus reset the view to default framing.
+The application SHALL allow users to pan across the 2D tabletop canvas and zoom smoothly around the cursor position using `Auto` device detection (`MouseWheelUnit::Point` / 2D scroll / pinch zoom -> trackpad pan; `MouseWheelUnit::Line` discrete vertical wheel -> mouse zoom, latched per gesture) as well as manual `Trackpad` and `Mouse` overrides, drag panning, and view reset.
 
 #### Scenario: Zooming around the cursor
-- **WHEN** the user pinches to zoom, scrolls with `Ctrl`/`Cmd`, or scrolls the mouse wheel in `Mouse` mode over the battlemap canvas
+- **WHEN** the user pinches to zoom, scrolls with `Ctrl`/`Cmd`, or scrolls the mouse wheel in `Mouse` mode (or auto-detected mouse input in `Auto` mode) over the battlemap canvas
 - **THEN** the canvas scales smoothly within configured zoom bounds while keeping the world point under the cursor anchored
 
 #### Scenario: Panning and resetting the camera
-- **WHEN** the user drags with the pan gesture, two-finger scrolls in `Trackpad` mode, or activates the reset view control
+- **WHEN** the user drags with the pan gesture, two-finger scrolls in `Trackpad` or `Auto` mode, or activates the reset view control
 - **THEN** dragging or trackpad scrolling shifts the viewport offset smoothly and resetting restores the default zoom and origin
+
+#### Scenario: Auto-detecting mouse vs trackpad input with gesture latching
+- **WHEN** the user switches between diagonal/continuous trackpad swipes (`MouseWheelUnit::Point` or pinch) and discrete mouse wheel ticks (`MouseWheelUnit::Line`) in `Auto` mode
+- **THEN** the canvas automatically selects trackpad panning or mouse-wheel zooming while latching per gesture so swipes do not flicker mid-gesture, and manual `Trackpad`/`Mouse` overrides stay selectable
 
 ### Requirement: Import and display battlemap images
 The application SHALL allow loading PNG, JPEG, or WebP map images onto the active scene and render them behind the grid and token layers.
@@ -36,11 +40,15 @@ The application SHALL render a grid overlay over the battlemap configurable betw
 - **THEN** the canvas immediately redraws the matching grid geometry aligned with the configured offset
 
 ### Requirement: Measure distances with an interactive ruler
-The application SHALL provide a ruler tool that measures the straight-line distance between a start point and pointer position in grid cells and scaled tabletop units.
+The application SHALL provide a ruler tool that snaps endpoints to grid cell centers or grid vertices when grid snapping is enabled on square or hex grids (with free-form measurement when snap is disabled, `GridKind::None`, or `Alt` is held) and displays straight-line distance in grid cells and scaled tabletop units.
 
 #### Scenario: Measuring distance across the grid
 - **WHEN** the user activates the ruler tool and drags between two positions on the canvas
-- **THEN** the canvas draws a measurement line and displays the distance in both grid cells and configured tabletop units
+- **THEN** the canvas snaps endpoints to the selected target (`Center` or `Vertex`, flippable via `Shift` or the bottom HUD pill) when grid snap is active, draws a measurement line, and displays distance in grid cells and tabletop units
+
+#### Scenario: Measuring free-form when snap is disabled or Alt is held
+- **WHEN** `snap_to_grid` is off, `GridKind::None` is active, or the user holds `Alt` while measuring
+- **THEN** ruler endpoints track raw world pointer coordinates without grid snapping
 
 ### Requirement: Spawn, drag, snap, edit, and delete tokens
 The application SHALL allow creating tokens on the active scene, acquiring and dragging them reliably from initial pointer press with a minimum screen-space hit target and hover/grab feedback, snapping to grid optionally, editing their label, size, and color, and deleting them.

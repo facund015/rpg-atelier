@@ -1,9 +1,10 @@
 use crate::theme;
 use atelier_core::campaign::{AssetRecord, SceneRecord, TokenRecord};
-use atelier_core::grid::{measure_distance, snap_to_cell_center, GridKind};
+use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
 use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 
 const MIN_TOKEN_HIT_RADIUS_PX: f32 = 14.0;
+const INPUT_GESTURE_LATCH_SECS: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
@@ -13,8 +14,23 @@ pub enum CanvasTool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RulerSnapMode {
+    #[default]
+    Center,
+    Vertex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetectedInputDevice {
+    #[default]
+    Trackpad,
+    Mouse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasInputMode {
     #[default]
+    Auto,
     Trackpad,
     Mouse,
 }
@@ -78,7 +94,10 @@ pub struct CanvasState {
     pub camera: Camera2D,
     pub tool: CanvasTool,
     pub input_mode: CanvasInputMode,
+    pub detected_input_device: DetectedInputDevice,
+    last_scroll_gesture_time: f64,
     pub snap_to_grid: bool,
+    pub ruler_snap_mode: RulerSnapMode,
     pub selected_token_id: Option<i64>,
     pub hovered_token_id: Option<i64>,
     pub dragging_token_id: Option<i64>,
@@ -95,7 +114,10 @@ impl Default for CanvasState {
             camera: Camera2D::default(),
             tool: CanvasTool::Select,
             input_mode: CanvasInputMode::default(),
+            detected_input_device: DetectedInputDevice::default(),
+            last_scroll_gesture_time: -1.0,
             snap_to_grid: true,
+            ruler_snap_mode: RulerSnapMode::default(),
             selected_token_id: None,
             hovered_token_id: None,
             dragging_token_id: None,
@@ -162,21 +184,23 @@ impl CanvasState {
 
         painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
 
-        // Pinch-to-zoom, Ctrl/Cmd+scroll zoom, and trackpad/mouse scroll handling.
+        // Pinch-to-zoom, Ctrl/Cmd+scroll zoom, and auto/manual trackpad vs mouse scroll handling.
         if response.hovered() {
-            let (zoom_delta, scroll_delta, zoom_mod) = ui.input(|i| {
-                (
-                    i.zoom_delta(),
-                    i.smooth_scroll_delta,
-                    i.modifiers.command || i.modifiers.ctrl,
-                )
+            let (zoom_delta, scroll_delta, zoom_mod, now_secs, detected) = ui.input(|i| {
+                let zoom_delta = i.zoom_delta();
+                let scroll_delta = i.smooth_scroll_delta;
+                let zoom_mod = i.modifiers.command || i.modifiers.ctrl;
+                let detected = classify_scroll_events(&i.events, zoom_delta, scroll_delta);
+                (zoom_delta, scroll_delta, zoom_mod, i.time, detected)
             });
-            self.apply_wheel_and_pinch(
+            self.apply_wheel_and_pinch_with_device(
                 rect,
                 response.hover_pos(),
                 zoom_delta,
                 scroll_delta,
                 zoom_mod,
+                detected,
+                now_secs,
             );
         }
 
@@ -242,9 +266,12 @@ impl CanvasState {
                     }
                 }
                 CanvasTool::Ruler => {
+                    let (alt_held, shift_held) =
+                        ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
                     let pointer_world = response
                         .interact_pointer_pos()
-                        .map(|pos| self.camera.screen_to_world(pos, rect));
+                        .map(|pos| self.camera.screen_to_world(pos, rect))
+                        .map(|world| self.snap_ruler_world(world, scene, alt_held, shift_held));
                     self.update_ruler_state(
                         primary_down,
                         response.drag_started_by(egui::PointerButton::Primary),
@@ -272,6 +299,15 @@ impl CanvasState {
         actions
     }
 
+    pub fn effective_input_device(&self) -> DetectedInputDevice {
+        match self.input_mode {
+            CanvasInputMode::Auto => self.detected_input_device,
+            CanvasInputMode::Trackpad => DetectedInputDevice::Trackpad,
+            CanvasInputMode::Mouse => DetectedInputDevice::Mouse,
+        }
+    }
+
+    #[cfg(test)]
     fn apply_wheel_and_pinch(
         &mut self,
         rect: Rect,
@@ -280,10 +316,43 @@ impl CanvasState {
         scroll_delta: Vec2,
         zoom_modifier: bool,
     ) {
+        let detected = classify_scroll_events(&[], zoom_delta, scroll_delta);
+        self.apply_wheel_and_pinch_with_device(
+            rect,
+            pointer,
+            zoom_delta,
+            scroll_delta,
+            zoom_modifier,
+            detected,
+            self.last_scroll_gesture_time + INPUT_GESTURE_LATCH_SECS + 1.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_wheel_and_pinch_with_device(
+        &mut self,
+        rect: Rect,
+        pointer: Option<Pos2>,
+        zoom_delta: f32,
+        scroll_delta: Vec2,
+        zoom_modifier: bool,
+        detected: Option<(DetectedInputDevice, bool)>,
+        now_secs: f64,
+    ) {
+        if self.input_mode == CanvasInputMode::Auto {
+            if let Some((device, force_immediate)) = detected {
+                let cooldown_elapsed = self.last_scroll_gesture_time < 0.0
+                    || (now_secs - self.last_scroll_gesture_time) > INPUT_GESTURE_LATCH_SECS;
+                if force_immediate || cooldown_elapsed {
+                    self.detected_input_device = device;
+                }
+                self.last_scroll_gesture_time = now_secs;
+            }
+        }
         let anchor = pointer.unwrap_or_else(|| rect.center());
         if (zoom_delta - 1.0).abs() > 1e-3 {
             self.camera.zoom_at(anchor, rect, zoom_delta.clamp(0.5, 2.0));
-        } else if zoom_modifier || self.input_mode == CanvasInputMode::Mouse {
+        } else if zoom_modifier || self.effective_input_device() == DetectedInputDevice::Mouse {
             if scroll_delta.y.abs() > 0.01 {
                 let factor = (1.0 + scroll_delta.y * 0.0018).clamp(0.8, 1.25);
                 self.camera.zoom_at(anchor, rect, factor);
@@ -291,6 +360,41 @@ impl CanvasState {
         } else if scroll_delta.length_sq() > 1e-4 {
             self.camera.center -= scroll_delta / self.camera.zoom;
         }
+    }
+
+    fn snap_ruler_world(
+        &self,
+        world: Pos2,
+        scene: &SceneRecord,
+        free_measure: bool,
+        flip_target: bool,
+    ) -> Pos2 {
+        if free_measure || !self.snap_to_grid || scene.grid_kind == GridKind::None {
+            return world;
+        }
+        let target = match (self.ruler_snap_mode, flip_target) {
+            (RulerSnapMode::Center, false) | (RulerSnapMode::Vertex, true) => RulerSnapMode::Center,
+            (RulerSnapMode::Vertex, false) | (RulerSnapMode::Center, true) => RulerSnapMode::Vertex,
+        };
+        let (sx, sy) = match target {
+            RulerSnapMode::Center => snap_to_cell_center(
+                world.x,
+                world.y,
+                scene.grid_kind,
+                scene.grid_size,
+                scene.grid_offset_x,
+                scene.grid_offset_y,
+            ),
+            RulerSnapMode::Vertex => snap_to_vertex(
+                world.x,
+                world.y,
+                scene.grid_kind,
+                scene.grid_size,
+                scene.grid_offset_x,
+                scene.grid_offset_y,
+            ),
+        };
+        Pos2::new(sx, sy)
     }
 
     pub fn clear_ruler(&mut self) {
@@ -653,6 +757,41 @@ pub fn parse_hex_color(hex: &str) -> Color32 {
     Color32::from_rgb(59, 130, 246)
 }
 
+fn classify_scroll_events(
+    events: &[egui::Event],
+    zoom_delta: f32,
+    scroll_delta: Vec2,
+) -> Option<(DetectedInputDevice, bool)> {
+    if (zoom_delta - 1.0).abs() > 1e-3 || events.iter().any(|e| matches!(e, egui::Event::Zoom(_)))
+    {
+        return Some((DetectedInputDevice::Trackpad, true));
+    }
+    for ev in events {
+        if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+            return match unit {
+                egui::MouseWheelUnit::Point => {
+                    Some((DetectedInputDevice::Trackpad, delta.x.abs() > 1e-3))
+                }
+                egui::MouseWheelUnit::Line if delta.x.abs() < 1e-3 => {
+                    Some((DetectedInputDevice::Mouse, false))
+                }
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                    Some((DetectedInputDevice::Trackpad, true))
+                }
+            };
+        }
+    }
+    if scroll_delta.x.abs() > 1e-3 {
+        Some((DetectedInputDevice::Trackpad, true))
+    } else if scroll_delta.y.abs() >= 20.0 && scroll_delta.y.fract().abs() < 1e-3 {
+        Some((DetectedInputDevice::Mouse, false))
+    } else if scroll_delta.length_sq() > 1e-4 {
+        Some((DetectedInputDevice::Trackpad, false))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,34 +891,137 @@ mod tests {
     }
 
     #[test]
+    fn ruler_snaps_to_centers_vertices_and_free_measure() {
+        let mut scene = SceneRecord {
+            id: 1,
+            name: String::from("Square"),
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 10.0,
+            grid_offset_y: 5.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+        };
+        let mut state = CanvasState {
+            tool: CanvasTool::Ruler,
+            snap_to_grid: true,
+            ruler_snap_mode: RulerSnapMode::Center,
+            ..Default::default()
+        };
+
+        // Square cell center (`(71, 132)` sits inside col=0, row=1 with center `(42, 101)`).
+        let c = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, false);
+        assert!((c.x - 42.0).abs() < 1e-4 && (c.y - 101.0).abs() < 1e-4);
+
+        // Holding Shift temporarily flips Center -> Vertex.
+        let v_shift = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, true);
+        assert!((v_shift.x - 74.0).abs() < 1e-4 && (v_shift.y - 133.0).abs() < 1e-4);
+
+        // Explicit Vertex mode snaps square and hex corners.
+        state.ruler_snap_mode = RulerSnapMode::Vertex;
+        let v = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, false);
+        assert!((v.x - 74.0).abs() < 1e-4 && (v.y - 133.0).abs() < 1e-4);
+
+        scene.grid_kind = GridKind::Hex;
+        scene.grid_offset_x = 0.0;
+        scene.grid_offset_y = 0.0;
+        let radius = 64.0 / 3.0_f32.sqrt();
+        let hv = state.snap_ruler_world(Pos2::new(30.0, radius * 0.5 - 1.0), &scene, false, false);
+        assert!((hv.x - 32.0).abs() < 1e-3 && (hv.y - radius * 0.5).abs() < 1e-3);
+
+        // Alt held, snap off, or GridKind::None leaves raw pointer coordinates intact.
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, true, false),
+            Pos2::new(19.5, 42.25)
+        );
+        state.snap_to_grid = false;
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            Pos2::new(19.5, 42.25)
+        );
+        state.snap_to_grid = true;
+        scene.grid_kind = GridKind::None;
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            Pos2::new(19.5, 42.25)
+        );
+    }
+
+    #[test]
     fn trackpad_and_mouse_input_modes_pan_and_zoom_cleanly() {
         let viewport = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0));
         let mut state = CanvasState::default();
-        assert_eq!(state.input_mode, CanvasInputMode::Trackpad);
+        assert_eq!(state.input_mode, CanvasInputMode::Auto);
+        assert_eq!(state.effective_input_device(), DetectedInputDevice::Trackpad);
 
-        // Trackpad mode: plain two-finger scroll pans without zooming.
-        state.apply_wheel_and_pinch(
+        // Auto mode with diagonal trackpad Point swipe pans without zooming.
+        let trackpad_events = [egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(30.0, -20.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        state.apply_wheel_and_pinch_with_device(
             viewport,
             Some(Pos2::new(400.0, 300.0)),
             1.0,
             Vec2::new(30.0, -20.0),
             false,
+            classify_scroll_events(&trackpad_events, 1.0, Vec2::new(30.0, -20.0)),
+            1.0,
         );
         assert!((state.camera.zoom - 1.0).abs() < 1e-5);
         assert!((state.camera.center.x + 30.0).abs() < 1e-4);
         assert!((state.camera.center.y - 20.0).abs() < 1e-4);
 
-        // Trackpad pinch (zoom_delta) zooms around pointer without drifting from scroll.
-        state.apply_wheel_and_pinch(
+        // Rapid vertical frame within 0.25s gesture latch stays Trackpad without flickering to Mouse zoom.
+        let line_events = [egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 2.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        state.apply_wheel_and_pinch_with_device(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.0,
+            Vec2::new(0.0, 40.0),
+            false,
+            classify_scroll_events(&line_events, 1.0, Vec2::new(0.0, 40.0)),
+            1.1,
+        );
+        assert_eq!(state.effective_input_device(), DetectedInputDevice::Trackpad);
+        assert!((state.camera.zoom - 1.0).abs() < 1e-5);
+
+        // Discrete Line mouse wheel after cooldown (>0.25s) switches Auto to Mouse zoom.
+        state.apply_wheel_and_pinch_with_device(
+            viewport,
+            Some(Pos2::new(400.0, 300.0)),
+            1.0,
+            Vec2::new(0.0, 100.0),
+            false,
+            classify_scroll_events(&line_events, 1.0, Vec2::new(0.0, 100.0)),
+            1.5,
+        );
+        assert_eq!(state.effective_input_device(), DetectedInputDevice::Mouse);
+        assert!(state.camera.zoom > 1.0);
+
+        // Pinch gesture switches immediately back to Trackpad while zooming cleanly.
+        let zoom_before_pinch = state.camera.zoom;
+        state.apply_wheel_and_pinch_with_device(
             viewport,
             Some(Pos2::new(400.0, 300.0)),
             1.25,
             Vec2::new(50.0, 50.0),
             false,
+            classify_scroll_events(&[], 1.25, Vec2::new(50.0, 50.0)),
+            1.55,
         );
-        assert!((state.camera.zoom - 1.25).abs() < 1e-4);
+        assert_eq!(state.effective_input_device(), DetectedInputDevice::Trackpad);
+        assert!((state.camera.zoom - zoom_before_pinch * 1.25).abs() < 1e-4);
 
-        // Ctrl/Cmd + scroll zooms even in Trackpad mode.
+        // Ctrl/Cmd + scroll zooms even in manual Trackpad mode.
+        state.input_mode = CanvasInputMode::Trackpad;
+        let zoom_before_ctrl = state.camera.zoom;
         state.apply_wheel_and_pinch(
             viewport,
             Some(Pos2::new(400.0, 300.0)),
@@ -787,11 +1029,11 @@ mod tests {
             Vec2::new(0.0, 100.0),
             true,
         );
-        assert!(state.camera.zoom > 1.25);
+        assert!(state.camera.zoom > zoom_before_ctrl);
 
-        // Mouse mode: plain scroll wheel zooms.
+        // Manual Mouse override forces wheel zoom regardless of event stream.
         state.input_mode = CanvasInputMode::Mouse;
-        let zoom_before = state.camera.zoom;
+        let zoom_before_mouse = state.camera.zoom;
         state.apply_wheel_and_pinch(
             viewport,
             Some(Pos2::new(400.0, 300.0)),
@@ -799,6 +1041,6 @@ mod tests {
             Vec2::new(0.0, 100.0),
             false,
         );
-        assert!(state.camera.zoom > zoom_before);
+        assert!(state.camera.zoom > zoom_before_mouse);
     }
 }
