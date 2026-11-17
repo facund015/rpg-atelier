@@ -2,12 +2,15 @@ mod canvas;
 mod theme;
 
 use atelier_core::assets::prepare_map_image;
-use atelier_core::campaign::{AssetRecord, CampaignSnapshot, CampaignStore};
+use atelier_core::campaign::{ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore};
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
 use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
+};
+use atelier_core::system_pack::{
+    builtin_pack, FieldKind, RollMode, SystemPack, DEFAULT_SYSTEM_ID,
 };
 use atelier_net::cache::LruDiskCache;
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
@@ -45,14 +48,24 @@ enum LauncherRole {
     Player,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DrawerTab {
+    #[default]
+    Play,
+    Characters,
+}
+
 struct AtelierApp {
     launcher_role: Option<LauncherRole>,
+    drawer_tab: DrawerTab,
     campaign_name_input: String,
     campaign_path_input: String,
     map_path_input: String,
     new_token_label: String,
+    new_actor_name: String,
     actor_input: String,
     dice_input: String,
+    actor_roll_mode: RollMode,
     ticket_input: String,
     pending_join_id: Option<String>,
     host_ticket: Option<String>,
@@ -61,6 +74,8 @@ struct AtelierApp {
     status_message: String,
     store: Option<CampaignStore>,
     snapshot: Option<CampaignSnapshot>,
+    active_pack: Option<SystemPack>,
+    selected_actor_id: Option<i64>,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
     saved_campaigns: SavedCampaignsStore,
@@ -132,12 +147,15 @@ impl AtelierApp {
         });
         Self {
             launcher_role: None,
+            drawer_tab: DrawerTab::default(),
             campaign_name_input: String::from("New Campaign"),
             campaign_path_input: String::new(),
             map_path_input: String::new(),
             new_token_label: String::from("Hero"),
+            new_actor_name: String::new(),
             actor_input: String::from("GM"),
             dice_input: String::from("2d20kh1+5"),
+            actor_roll_mode: RollMode::default(),
             ticket_input: String::new(),
             pending_join_id: None,
             host_ticket: None,
@@ -146,6 +164,8 @@ impl AtelierApp {
             status_message: format!("Ready ({protocol}) — create/open a campaign or join a lobby."),
             store: None,
             snapshot: None,
+            active_pack: None,
+            selected_actor_id: None,
             remote_assets: HashMap::new(),
             saved_lobbies,
             saved_campaigns,
@@ -193,6 +213,8 @@ impl AtelierApp {
                         target_path.display()
                     );
                     self.launcher_role = Some(LauncherRole::Gm);
+                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
                     self.canvas = CanvasState::default();
@@ -236,6 +258,8 @@ impl AtelierApp {
                     );
                     self.campaign_name_input = snap.metadata.name.clone();
                     self.launcher_role = Some(LauncherRole::Gm);
+                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
                     self.canvas = CanvasState::default();
@@ -406,6 +430,8 @@ impl AtelierApp {
         self.pending_join_id = None;
         self.pending_return_to_launcher = false;
         self.snapshot = None;
+        self.active_pack = None;
+        self.selected_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
@@ -421,10 +447,186 @@ impl AtelierApp {
         self.lobby_id_popup_open = false;
         self.store = None;
         self.snapshot = None;
+        self.active_pack = None;
+        self.selected_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
         self.status_message = String::from("Returned to Launcher.");
+    }
+
+    fn load_pack_for_system(&mut self, system_id: &str) {
+        match builtin_pack(system_id) {
+            Ok(pack) => self.active_pack = Some(pack),
+            Err(err) => {
+                self.status_message = format!("Pack load fallback ({err})");
+                self.active_pack = builtin_pack(DEFAULT_SYSTEM_ID).ok();
+            }
+        }
+    }
+
+    fn local_peer_id(&self) -> String {
+        peer_id_for_secret_key(&self.user_profiles.active().secret_key)
+    }
+
+    fn can_edit_actor(&self, actor: &ActorRecord) -> bool {
+        !self.is_remote_player
+            || actor.owner_peer_id.as_deref() == Some(self.local_peer_id().as_str())
+    }
+
+    fn create_actor(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let default_sheet_json = self
+            .active_pack
+            .as_ref()
+            .and_then(|p| serde_json::to_string(&p.default_sheet()).ok())
+            .unwrap_or_else(|| String::from("{}"));
+        let name = if self.new_actor_name.trim().is_empty() {
+            "New Character"
+        } else {
+            self.new_actor_name.trim()
+        };
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        match store.create_actor(name, None, &default_sheet_json) {
+            Ok(actor) => {
+                self.selected_actor_id = Some(actor.id);
+                self.new_actor_name.clear();
+                snap.actors.push(actor.clone());
+                self.status_message = format!("Created character '{}'", actor.name);
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::ActorUpserted { actor },
+                    ));
+                }
+            }
+            Err(err) => self.status_message = format!("Character create error: {err}"),
+        }
+    }
+
+    fn apply_actor_update(&mut self, actor: ActorRecord) {
+        if self.is_remote_player {
+            if self.can_edit_actor(&actor) {
+                if let Some(snap) = &mut self.snapshot {
+                    if let Some(existing) = snap.actors.iter_mut().find(|a| a.id == actor.id) {
+                        *existing = actor.clone();
+                    }
+                    sync_linked_token_labels(snap, &actor);
+                }
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::UpdateActorSheet {
+                        actor_id: actor.id,
+                        name: actor.name,
+                        sheet_json: actor.sheet_json,
+                    },
+                ));
+            }
+            return;
+        }
+
+        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            match store.update_actor(&actor) {
+                Ok(saved) => {
+                    if let Some(existing) = snap.actors.iter_mut().find(|a| a.id == saved.id) {
+                        *existing = saved.clone();
+                    }
+                    sync_linked_token_labels(snap, &saved);
+                    if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::ActorUpserted { actor: saved },
+                        ));
+                    }
+                }
+                Err(err) => self.status_message = format!("Character save error: {err}"),
+            }
+        }
+    }
+
+    fn delete_actor(&mut self, actor_id: i64) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        if let Err(err) = store.delete_actor(actor_id) {
+            self.status_message = format!("Character delete error: {err}");
+            return;
+        }
+        snap.actors.retain(|a| a.id != actor_id);
+        for token in &mut snap.tokens {
+            if token.actor_id == Some(actor_id) {
+                token.actor_id = None;
+            }
+        }
+        if self.selected_actor_id == Some(actor_id) {
+            self.selected_actor_id = snap.actors.first().map(|a| a.id);
+        }
+        if self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            self.net.send_host(HostCommand::Broadcast(
+                ServerBroadcast::ActorDeleted { actor_id },
+            ));
+        }
+    }
+
+    fn trigger_actor_check(&mut self, actor: &ActorRecord, action_id: &str, action_label: &str) {
+        let Some(pack) = &self.active_pack else {
+            self.status_message = String::from("No system pack loaded.");
+            return;
+        };
+        let sheet = pack.parse_sheet(&actor.sheet_json);
+        let expression = match pack.build_roll_expression(&sheet, action_id, self.actor_roll_mode) {
+            Ok(expr) => expr,
+            Err(err) => {
+                self.status_message = format!("Check script error: {err}");
+                return;
+            }
+        };
+        let label = format!("{action_label} ({})", self.actor_roll_mode.label());
+
+        if self.is_remote_player {
+            if !self.can_edit_actor(actor) {
+                return;
+            }
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::RollActorCheck {
+                    actor_id: actor.id,
+                    action_label: label,
+                    expression,
+                },
+            ));
+            return;
+        }
+
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        match dice::evaluate(&expression) {
+            Ok(outcome) => {
+                let content = format!("[{label}] {}", outcome.summary());
+                if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
+                    snap.log_entries.push(entry.clone());
+                    self.status_message = format!("{} rolled {content}", actor.name);
+                    if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::LogAppended { entry },
+                        ));
+                    }
+                }
+            }
+            Err(err) => self.status_message = format!("Check roll error: {err}"),
+        }
     }
 
     fn import_map_from_path(&mut self, path: &Path) {
@@ -654,6 +856,65 @@ impl AtelierApp {
                     }
                 }
             }
+            NetEvent::RemoteUpdateActorSheet {
+                peer_id,
+                actor_id,
+                name,
+                sheet_json,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(existing) = snap.actors.iter().find(|a| {
+                        a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id.as_str())
+                    }) {
+                        let mut updated_req = existing.clone();
+                        updated_req.name = name;
+                        updated_req.sheet_json = sheet_json;
+                        if let Ok(saved) = store.update_actor(&updated_req) {
+                            if let Some(slot) = snap.actors.iter_mut().find(|a| a.id == saved.id) {
+                                *slot = saved.clone();
+                            }
+                            sync_linked_token_labels(snap, &saved);
+                            self.net
+                                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::ActorUpserted { actor: saved },
+                            ));
+                        }
+                    }
+                }
+            }
+            NetEvent::RemoteRollActorCheck {
+                peer_id,
+                actor_id,
+                action_label,
+                expression,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(actor) = snap.actors.iter().find(|a| {
+                        a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id.as_str())
+                    }) {
+                        let actor_name = actor.name.clone();
+                        if let Ok(outcome) = dice::evaluate(&expression) {
+                            let content = format!("[{action_label}] {}", outcome.summary());
+                            if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
+                                snap.log_entries.push(entry.clone());
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::LogAppended { entry },
+                                ));
+                                self.status_message = format!("{actor_name} rolled {content}");
+                            }
+                        }
+                    }
+                }
+            }
             NetEvent::ClientConnected {
                 snapshot, peers, ..
             } => {
@@ -678,6 +939,14 @@ impl AtelierApp {
                     }
                 }
                 self.launcher_role = Some(LauncherRole::Player);
+                self.load_pack_for_system(&snapshot.metadata.system_id);
+                let local_id = self.local_peer_id();
+                self.selected_actor_id = snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.owner_peer_id.as_deref() == Some(local_id.as_str()))
+                    .or_else(|| snapshot.actors.first())
+                    .map(|a| a.id);
                 self.snapshot = Some(snapshot);
                 self.peers = peers;
                 self.canvas = CanvasState::default();
@@ -730,6 +999,38 @@ impl AtelierApp {
                             self.canvas.selected_token_id = None;
                         }
                     }
+                    ServerBroadcast::ActorUpserted { actor } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            sync_linked_token_labels(snap, &actor);
+                            if let Some(existing) =
+                                snap.actors.iter_mut().find(|a| a.id == actor.id)
+                            {
+                                *existing = actor;
+                            } else {
+                                let new_id = actor.id;
+                                snap.actors.push(actor);
+                                if self.selected_actor_id.is_none() {
+                                    self.selected_actor_id = Some(new_id);
+                                }
+                            }
+                        }
+                    }
+                    ServerBroadcast::ActorDeleted { actor_id } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.actors.retain(|a| a.id != actor_id);
+                            for token in &mut snap.tokens {
+                                if token.actor_id == Some(actor_id) {
+                                    token.actor_id = None;
+                                }
+                            }
+                        }
+                        if self.selected_actor_id == Some(actor_id) {
+                            self.selected_actor_id = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.actors.first().map(|a| a.id));
+                        }
+                    }
                     ServerBroadcast::LogAppended { entry } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.log_entries.push(entry);
@@ -744,6 +1045,8 @@ impl AtelierApp {
                     ServerBroadcast::HostClosed => {
                         self.is_remote_player = false;
                         self.snapshot = None;
+                        self.active_pack = None;
+                        self.selected_actor_id = None;
                         self.peers.clear();
                         self.remote_assets.clear();
                         self.canvas = CanvasState::default();
@@ -1948,6 +2251,42 @@ impl AtelierApp {
             ui.add_space(8.0);
         }
 
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.columns(2, |cols| {
+                if cols[0]
+                    .selectable_label(
+                        self.drawer_tab == DrawerTab::Play,
+                        theme::icon_text(icons::GRID_FOUR, "Play"),
+                    )
+                    .clicked()
+                {
+                    self.drawer_tab = DrawerTab::Play;
+                }
+                let char_count = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.actors.len())
+                    .unwrap_or(0);
+                if cols[1]
+                    .selectable_label(
+                        self.drawer_tab == DrawerTab::Characters,
+                        theme::icon_text(icons::USERS, &format!("Chars ({char_count})")),
+                    )
+                    .clicked()
+                {
+                    self.drawer_tab = DrawerTab::Characters;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        match self.drawer_tab {
+            DrawerTab::Play => self.render_play_tab(ui),
+            DrawerTab::Characters => self.render_characters_tab(ui),
+        }
+    }
+
+    fn render_play_tab(&mut self, ui: &mut egui::Ui) {
         self.render_scene_controls(ui);
         if !self.is_remote_player {
             ui.add_space(8.0);
@@ -1957,6 +2296,12 @@ impl AtelierApp {
             if let Some(selected_id) = self.canvas.selected_token_id {
                 let mut token_updated = false;
                 let mut delete_requested = false;
+                let actors: Vec<ActorRecord> = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.actors.clone())
+                    .unwrap_or_default();
+
                 theme::show_full_width_subcard(ui, |ui| {
                     if let Some(token) = self
                         .snapshot
@@ -1970,13 +2315,14 @@ impl AtelierApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Label"));
-                            if ui
-                                .add(
+                            let label_resp = ui
+                                .add_enabled(
+                                    token.actor_id.is_none(),
                                     egui::TextEdit::singleline(&mut token.label)
                                         .desired_width(ui.available_width()),
                                 )
-                                .changed()
-                            {
+                                .on_disabled_hover_text("Synced to linked character");
+                            if label_resp.changed() {
                                 token_updated = true;
                             }
                         });
@@ -1993,6 +2339,40 @@ impl AtelierApp {
                                 token_updated = true;
                             }
                         });
+                        if !actors.is_empty() {
+                            let current_actor = token
+                                .actor_id
+                                .and_then(|aid| actors.iter().find(|a| a.id == aid))
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("Unlinked");
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Actor"));
+                                egui::ComboBox::from_id_salt("token_actor_link")
+                                    .selected_text(current_actor)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(&mut token.actor_id, None, "Unlinked")
+                                            .changed()
+                                        {
+                                            token_updated = true;
+                                        }
+                                        for actor in &actors {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut token.actor_id,
+                                                    Some(actor.id),
+                                                    &actor.name,
+                                                )
+                                                .changed()
+                                            {
+                                                token.label = actor.name.clone();
+                                                token_updated = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        }
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Color"));
                             for (hex, name) in [
@@ -2102,6 +2482,10 @@ impl AtelierApp {
         });
 
         ui.add_space(8.0);
+        self.render_session_log_list(ui);
+    }
+
+    fn render_session_log_list(&self, ui: &mut egui::Ui) {
         if let Some(snap) = &self.snapshot {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -2117,6 +2501,368 @@ impl AtelierApp {
                         ui.add_space(4.0);
                     }
                 });
+        }
+    }
+
+    fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
+        let pack_name = self
+            .active_pack
+            .as_ref()
+            .map(|p| p.manifest.name.clone())
+            .unwrap_or_else(|| String::from("System Pack"));
+        let actors: Vec<ActorRecord> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.actors.clone())
+            .unwrap_or_default();
+        let local_peer = self.local_peer_id();
+
+        let mut create_clicked = false;
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(icons::USERS, "Characters"));
+                ui.label(theme::muted(format!("({pack_name})")));
+            });
+            ui.add_space(4.0);
+
+            if !self.is_remote_player {
+                theme::action_row(ui, |ui| {
+                    if ui
+                        .add(theme::primary_button(icons::PLUS, "Create"))
+                        .clicked()
+                    {
+                        create_clicked = true;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_actor_name)
+                            .hint_text("Character name")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.add_space(6.0);
+            }
+
+            if actors.is_empty() {
+                ui.label(theme::muted(if self.is_remote_player {
+                    "No characters created by the GM yet."
+                } else {
+                    "Create a character sheet above to assign and roll checks."
+                }));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for actor in &actors {
+                        let selected = self.selected_actor_id == Some(actor.id);
+                        let is_yours = actor.owner_peer_id.as_deref() == Some(local_peer.as_str());
+                        let label = if is_yours && self.is_remote_player {
+                            format!("{} *", actor.name)
+                        } else {
+                            actor.name.clone()
+                        };
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.selected_actor_id = Some(actor.id);
+                        }
+                    }
+                });
+            }
+        });
+
+        if create_clicked {
+            self.create_actor();
+            return;
+        }
+
+        let Some(selected_actor) = self
+            .selected_actor_id
+            .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
+            .or_else(|| actors.first().cloned())
+        else {
+            ui.add_space(8.0);
+            self.render_session_log_list(ui);
+            return;
+        };
+
+        self.selected_actor_id = Some(selected_actor.id);
+        let can_edit = self.can_edit_actor(&selected_actor);
+        let mut updated_actor = selected_actor.clone();
+        let mut actor_changed = false;
+        let mut delete_actor_id: Option<i64> = None;
+        let mut trigger_check: Option<(String, String)> = None;
+
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("characters_sheet_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::show_full_width_subcard(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if can_edit {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut updated_actor.name)
+                                        .desired_width((ui.available_width() - 80.0).max(100.0)),
+                                )
+                                .changed()
+                            {
+                                actor_changed = true;
+                            }
+                        } else {
+                            ui.strong(&updated_actor.name);
+                        }
+                        if !self.is_remote_player {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(theme::danger_button(icons::TRASH, ""))
+                                        .on_hover_text("Delete character")
+                                        .clicked()
+                                    {
+                                        delete_actor_id = Some(updated_actor.id);
+                                    }
+                                },
+                            );
+                        }
+                    });
+
+                    if !self.is_remote_player {
+                        ui.add_space(4.0);
+                        let owner_label = updated_actor
+                            .owner_peer_id
+                            .as_deref()
+                            .map(|oid| {
+                                self.peers
+                                    .iter()
+                                    .find(|p| p.id == oid)
+                                    .map(|p| format!("{} ({})", p.nickname, shorten_lobby_id(oid)))
+                                    .unwrap_or_else(|| shorten_lobby_id(oid))
+                            })
+                            .unwrap_or_else(|| String::from("GM Only"));
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Owner"));
+                            egui::ComboBox::from_id_salt(("actor_owner", updated_actor.id))
+                                .selected_text(owner_label)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut updated_actor.owner_peer_id,
+                                            None,
+                                            "GM Only",
+                                        )
+                                        .changed()
+                                    {
+                                        actor_changed = true;
+                                    }
+                                    for peer in self.peers.iter().filter(|p| !p.is_gm) {
+                                        let label = format!(
+                                            "{} ({})",
+                                            peer.nickname,
+                                            shorten_lobby_id(&peer.id)
+                                        );
+                                        if ui
+                                            .selectable_value(
+                                                &mut updated_actor.owner_peer_id,
+                                                Some(peer.id.clone()),
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            actor_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                    } else if !can_edit {
+                        ui.label(theme::muted("Read-only (assigned to another player or GM)."));
+                    }
+                });
+
+                if let Some(pack) = &self.active_pack {
+                    let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                    let derived = pack.evaluate_derived(&sheet).unwrap_or_default();
+
+                    for (sec_idx, section) in pack.manifest.sections.iter().enumerate() {
+                        ui.add_space(6.0);
+                        theme::show_full_width_subcard(ui, |ui| {
+                            egui::CollapsingHeader::new(theme::section_title(&section.label))
+                                .default_open(sec_idx < 2)
+                                .show(ui, |ui| {
+                                    for field in &section.fields {
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::muted(&field.label));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if let Some(derived_id) = &field.derived_id {
+                                                        let d_val = derived
+                                                            .get(derived_id)
+                                                            .copied()
+                                                            .unwrap_or(0);
+                                                        let text = match &field.kind {
+                                                            FieldKind::Int { .. } => {
+                                                                format!("({d_val:+})")
+                                                            }
+                                                            _ => format!("{d_val:+}"),
+                                                        };
+                                                        ui.add_sized(
+                                                            [36.0, ui.spacing().interact_size.y],
+                                                            egui::Label::new(theme::mono(text)),
+                                                        );
+                                                    }
+                                                    match &field.kind {
+                                                    FieldKind::Int { min, max, default } => {
+                                                        let mut val = sheet
+                                                            .get(&field.id)
+                                                            .and_then(|v| v.as_i64())
+                                                            .unwrap_or(*default);
+                                                        if can_edit {
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(&mut val)
+                                                                        .range(*min..=*max),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                sheet.insert(
+                                                                    field.id.clone(),
+                                                                    serde_json::Value::from(val),
+                                                                );
+                                                                actor_changed = true;
+                                                            }
+                                                        } else {
+                                                            ui.label(theme::mono(val.to_string()));
+                                                        }
+                                                    }
+                                                    FieldKind::Bool { default } => {
+                                                        let mut val = sheet
+                                                            .get(&field.id)
+                                                            .and_then(|v| v.as_bool())
+                                                            .unwrap_or(*default);
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_edit,
+                                                                egui::Checkbox::new(&mut val, ""),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            sheet.insert(
+                                                                field.id.clone(),
+                                                                serde_json::Value::from(val),
+                                                            );
+                                                            actor_changed = true;
+                                                        }
+                                                    }
+                                                    FieldKind::Text { default } => {
+                                                        let mut val = sheet
+                                                            .get(&field.id)
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or(default)
+                                                            .to_string();
+                                                        if can_edit
+                                                            && ui
+                                                                .add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut val,
+                                                                    )
+                                                                    .desired_width(120.0),
+                                                                )
+                                                                .changed()
+                                                        {
+                                                            sheet.insert(
+                                                                field.id.clone(),
+                                                                serde_json::Value::from(val),
+                                                            );
+                                                            actor_changed = true;
+                                                        } else if !can_edit {
+                                                            ui.label(val);
+                                                        }
+                                                    }
+                                                    FieldKind::DerivedInt => {
+                                                        let val = derived
+                                                            .get(&field.id)
+                                                            .copied()
+                                                            .unwrap_or(0);
+                                                        ui.label(theme::mono(format!("{val:+}")));
+                                                    }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        });
+                    }
+
+                    if actor_changed {
+                        if let Ok(json) = serde_json::to_string(&sheet) {
+                            updated_actor.sheet_json = json;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    theme::show_full_width_subcard(ui, |ui| {
+                        ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for mode in [
+                                RollMode::Normal,
+                                RollMode::Advantage,
+                                RollMode::Disadvantage,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.actor_roll_mode,
+                                    mode,
+                                    mode.label(),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let mut groups: Vec<&str> = Vec::new();
+                        for action in &pack.manifest.roll_actions {
+                            if !groups.contains(&action.group.as_str()) {
+                                groups.push(action.group.as_str());
+                            }
+                        }
+                        for group in groups {
+                            egui::CollapsingHeader::new(theme::section_title(group))
+                                .id_salt(("roll_group", updated_actor.id, group))
+                                .default_open(group == "Combat")
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for action in pack
+                                        .manifest
+                                        .roll_actions
+                                        .iter()
+                                        .filter(|a| a.group == group)
+                                    {
+                                        let width = ui.available_width();
+                                        if ui
+                                            .add_enabled(
+                                                can_edit,
+                                                egui::Button::new(&action.label)
+                                                    .min_size(egui::vec2(width, 0.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_check =
+                                                Some((action.id.clone(), action.label.clone()));
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                }
+            });
+
+        if let Some(id) = delete_actor_id {
+            self.delete_actor(id);
+            return;
+        }
+        if actor_changed && !updated_actor.name.trim().is_empty() {
+            self.apply_actor_update(updated_actor.clone());
+        }
+        if let Some((action_id, action_label)) = trigger_check {
+            self.trigger_actor_check(&updated_actor, &action_id, &action_label);
         }
     }
 }
@@ -2153,6 +2899,14 @@ fn render_copy_id_popup(
     let over_button = pointer.is_some_and(|p| anchor_rect.expand(4.0).contains(p));
     let over_popup = pointer.is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
     anchor_hovered || over_button || over_popup || popup_focused
+}
+
+fn sync_linked_token_labels(snap: &mut CampaignSnapshot, actor: &ActorRecord) {
+    for token in &mut snap.tokens {
+        if token.actor_id == Some(actor.id) {
+            token.label = actor.name.clone();
+        }
+    }
 }
 
 fn current_unix_seconds() -> u64 {
@@ -2219,6 +2973,7 @@ mod tests {
             metadata: CampaignMetadata {
                 id: 1,
                 name: String::from("Remote Table"),
+                system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
             },
             scenes: vec![SceneRecord {
@@ -2240,7 +2995,9 @@ mod tests {
                 y: 32.0,
                 size: 1.0,
                 color: String::from("#3b82f6"),
+                actor_id: None,
             }],
+            actors: vec![],
             log_entries: vec![],
         };
 
@@ -2300,10 +3057,12 @@ mod tests {
             metadata: CampaignMetadata {
                 id: 1,
                 name: String::from("Harbor Watch"),
+                system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
             },
             scenes: vec![],
             tokens: vec![],
+            actors: vec![],
             log_entries: vec![],
         };
         app.handle_net_event(NetEvent::ClientConnected {
@@ -2744,6 +3503,114 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn characters_tab_dnd5e_sheet_edit_token_link_and_adv_roll() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_chars_test_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Hero Campaign"),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Lyra"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        assert_eq!(
+            app.active_pack.as_ref().map(|p| p.manifest.id.as_str()),
+            Some("dnd5e")
+        );
+
+        app.create_actor();
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(actor.name, "Lyra");
+
+        let mut sheet = app
+            .active_pack
+            .as_ref()
+            .unwrap()
+            .parse_sheet(&actor.sheet_json);
+        sheet.insert(String::from("level"), serde_json::Value::from(5));
+        sheet.insert(String::from("dex"), serde_json::Value::from(16));
+        sheet.insert(String::from("prof_stealth"), serde_json::Value::from(true));
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        actor.owner_peer_id = Some(app.local_peer_id());
+        app.apply_actor_update(actor.clone());
+
+        let saved_actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let pack = app.active_pack.as_ref().unwrap();
+        let parsed = pack.parse_sheet(&saved_actor.sheet_json);
+        let derived = pack.evaluate_derived(&parsed).unwrap();
+        assert_eq!(derived.get("proficiency_bonus").copied(), Some(3));
+        assert_eq!(derived.get("dex_mod").copied(), Some(3));
+        assert_eq!(derived.get("stealth_bonus").copied(), Some(6));
+
+        app.actor_roll_mode = RollMode::Advantage;
+        app.trigger_actor_check(&saved_actor, "skill_stealth", "Stealth");
+        let last_log = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .last()
+            .expect("roll log");
+        assert_eq!(last_log.actor, "Lyra");
+        assert!(last_log.content.contains("[Stealth (Adv)] 2d20kh1+6"));
+
+        app.new_token_label = String::from("Lyra Token");
+        app.spawn_token();
+        let mut token = app.snapshot.as_ref().unwrap().tokens[0].clone();
+        token.actor_id = Some(saved_actor.id);
+        app.store.as_ref().unwrap().update_token(&token).unwrap();
+        app.snapshot.as_mut().unwrap().tokens[0] = token;
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().tokens[0].actor_id,
+            Some(saved_actor.id)
+        );
+
+        let mut renamed = saved_actor.clone();
+        renamed.name = String::from("Lyra Shadowfoot");
+        app.apply_actor_update(renamed);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().tokens[0].label,
+            "Lyra Shadowfoot"
+        );
+
+        app.drawer_tab = DrawerTab::Characters;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::SidePanel::right("chars_tab_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+
+        let mut remote_check_actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        app.is_remote_player = true;
+        assert!(app.can_edit_actor(&remote_check_actor));
+        remote_check_actor.owner_peer_id = Some(String::from("other-peer"));
+        assert!(!app.can_edit_actor(&remote_check_actor));
+        app.is_remote_player = false;
+
+        let actor_id = remote_check_actor.id;
+        app.delete_actor(actor_id);
+        let snap = app.snapshot.as_ref().unwrap();
+        assert!(snap.actors.is_empty());
+        assert_eq!(snap.tokens[0].actor_id, None);
+
+        drop(app);
         let _ = fs::remove_file(&path);
     }
 }

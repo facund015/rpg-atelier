@@ -2,7 +2,7 @@
 id: DEC-008
 type: decision
 status: decided
-scripting_crate: proposed
+scripting_crate: decided
 tags:
   - decision
   - multi-system
@@ -17,7 +17,7 @@ related:
 # DEC-008: System Pack Depth and Rollout
 
 ## Choice
-- **End Goal**: Support full **scripted rules engines** via data-driven system packs (declarative sheet/data schemas plus sandboxed scripting, e.g., `mlua` or `Rhai` proposed, for derived stats, roll mechanics, conditions, and automation).
+- **End Goal**: Support full **scripted rules engines** via data-driven system packs (declarative sheet/data schemas plus sandboxed scripting with **`rhai`**, selected for pure-Rust portability across Windows 11, macOS ARM, and Linux with built-in execution limits) for derived stats and roll formulas.
 - **Architectural Rule**: Keep the core engine strictly system-agnostic—never hardcode system rules into core Rust structs.
 - **Implementation Order**:
   1. **D&D** first.
