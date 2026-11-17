@@ -1,0 +1,99 @@
+{
+  "id": "dnd5e",
+  "name": "D&D 5e Starter",
+  "version": "0.2.0",
+  "sections": [
+    {
+      "id": "vitals",
+      "label": "Vitals",
+      "fields": [
+        { "id": "level", "label": "Level", "kind": "int", "min": 1, "max": 20, "default": 1 },
+        { "id": "proficiency_bonus", "label": "Proficiency", "kind": "derived_int" },
+        { "id": "ac", "label": "Armor Class", "kind": "int", "min": 1, "max": 30, "default": 10 },
+        { "id": "hp", "label": "Current HP", "kind": "int", "min": 0, "max": 999, "default": 10 },
+        { "id": "max_hp", "label": "Max HP", "kind": "int", "min": 1, "max": 999, "default": 10 }
+      ]
+    },
+    {
+      "id": "abilities",
+      "label": "Abilities",
+      "fields": [
+        { "id": "str", "label": "STR", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "str_mod" },
+        { "id": "dex", "label": "DEX", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "dex_mod" },
+        { "id": "con", "label": "CON", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "con_mod" },
+        { "id": "int", "label": "INT", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "int_mod" },
+        { "id": "wis", "label": "WIS", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "wis_mod" },
+        { "id": "cha", "label": "CHA", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "cha_mod" }
+      ]
+    },
+    {
+      "id": "saving_throws",
+      "label": "Saving Throws",
+      "fields": [
+        { "id": "prof_save_str", "label": "Strength", "kind": "bool", "default": false, "derived_id": "save_str_bonus" },
+        { "id": "prof_save_dex", "label": "Dexterity", "kind": "bool", "default": false, "derived_id": "save_dex_bonus" },
+        { "id": "prof_save_con", "label": "Constitution", "kind": "bool", "default": false, "derived_id": "save_con_bonus" },
+        { "id": "prof_save_int", "label": "Intelligence", "kind": "bool", "default": false, "derived_id": "save_int_bonus" },
+        { "id": "prof_save_wis", "label": "Wisdom", "kind": "bool", "default": false, "derived_id": "save_wis_bonus" },
+        { "id": "prof_save_cha", "label": "Charisma", "kind": "bool", "default": false, "derived_id": "save_cha_bonus" }
+      ]
+    },
+    {
+      "id": "skills",
+      "label": "Skills",
+      "fields": [
+        { "id": "prof_acrobatics", "label": "Acrobatics (DEX)", "kind": "bool", "default": false, "derived_id": "acrobatics_bonus" },
+        { "id": "prof_animal_handling", "label": "Animal Handling (WIS)", "kind": "bool", "default": false, "derived_id": "animal_handling_bonus" },
+        { "id": "prof_arcana", "label": "Arcana (INT)", "kind": "bool", "default": false, "derived_id": "arcana_bonus" },
+        { "id": "prof_athletics", "label": "Athletics (STR)", "kind": "bool", "default": false, "derived_id": "athletics_bonus" },
+        { "id": "prof_deception", "label": "Deception (CHA)", "kind": "bool", "default": false, "derived_id": "deception_bonus" },
+        { "id": "prof_history", "label": "History (INT)", "kind": "bool", "default": false, "derived_id": "history_bonus" },
+        { "id": "prof_insight", "label": "Insight (WIS)", "kind": "bool", "default": false, "derived_id": "insight_bonus" },
+        { "id": "prof_intimidation", "label": "Intimidation (CHA)", "kind": "bool", "default": false, "derived_id": "intimidation_bonus" },
+        { "id": "prof_investigation", "label": "Investigation (INT)", "kind": "bool", "default": false, "derived_id": "investigation_bonus" },
+        { "id": "prof_medicine", "label": "Medicine (WIS)", "kind": "bool", "default": false, "derived_id": "medicine_bonus" },
+        { "id": "prof_nature", "label": "Nature (INT)", "kind": "bool", "default": false, "derived_id": "nature_bonus" },
+        { "id": "prof_perception", "label": "Perception (WIS)", "kind": "bool", "default": false, "derived_id": "perception_bonus" },
+        { "id": "prof_performance", "label": "Performance (CHA)", "kind": "bool", "default": false, "derived_id": "performance_bonus" },
+        { "id": "prof_persuasion", "label": "Persuasion (CHA)", "kind": "bool", "default": false, "derived_id": "persuasion_bonus" },
+        { "id": "prof_religion", "label": "Religion (INT)", "kind": "bool", "default": false, "derived_id": "religion_bonus" },
+        { "id": "prof_sleight_of_hand", "label": "Sleight of Hand (DEX)", "kind": "bool", "default": false, "derived_id": "sleight_of_hand_bonus" },
+        { "id": "prof_stealth", "label": "Stealth (DEX)", "kind": "bool", "default": false, "derived_id": "stealth_bonus" },
+        { "id": "prof_survival", "label": "Survival (WIS)", "kind": "bool", "default": false, "derived_id": "survival_bonus" }
+      ]
+    }
+  ],
+  "roll_actions": [
+    { "id": "initiative", "label": "Initiative (DEX)", "group": "Combat" },
+    { "id": "check_str", "label": "Strength", "group": "Abilities" },
+    { "id": "check_dex", "label": "Dexterity", "group": "Abilities" },
+    { "id": "check_con", "label": "Constitution", "group": "Abilities" },
+    { "id": "check_int", "label": "Intelligence", "group": "Abilities" },
+    { "id": "check_wis", "label": "Wisdom", "group": "Abilities" },
+    { "id": "check_cha", "label": "Charisma", "group": "Abilities" },
+    { "id": "save_str", "label": "Strength Save", "group": "Saving Throws" },
+    { "id": "save_dex", "label": "Dexterity Save", "group": "Saving Throws" },
+    { "id": "save_con", "label": "Constitution Save", "group": "Saving Throws" },
+    { "id": "save_int", "label": "Intelligence Save", "group": "Saving Throws" },
+    { "id": "save_wis", "label": "Wisdom Save", "group": "Saving Throws" },
+    { "id": "save_cha", "label": "Charisma Save", "group": "Saving Throws" },
+    { "id": "skill_acrobatics", "label": "Acrobatics", "group": "Skills" },
+    { "id": "skill_animal_handling", "label": "Animal Handling", "group": "Skills" },
+    { "id": "skill_arcana", "label": "Arcana", "group": "Skills" },
+    { "id": "skill_athletics", "label": "Athletics", "group": "Skills" },
+    { "id": "skill_deception", "label": "Deception", "group": "Skills" },
+    { "id": "skill_history", "label": "History", "group": "Skills" },
+    { "id": "skill_insight", "label": "Insight", "group": "Skills" },
+    { "id": "skill_intimidation", "label": "Intimidation", "group": "Skills" },
+    { "id": "skill_investigation", "label": "Investigation", "group": "Skills" },
+    { "id": "skill_medicine", "label": "Medicine", "group": "Skills" },
+    { "id": "skill_nature", "label": "Nature", "group": "Skills" },
+    { "id": "skill_perception", "label": "Perception", "group": "Skills" },
+    { "id": "skill_performance", "label": "Performance", "group": "Skills" },
+    { "id": "skill_persuasion", "label": "Persuasion", "group": "Skills" },
+    { "id": "skill_religion", "label": "Religion", "group": "Skills" },
+    { "id": "skill_sleight_of_hand", "label": "Sleight of Hand", "group": "Skills" },
+    { "id": "skill_stealth", "label": "Stealth", "group": "Skills" },
+    { "id": "skill_survival", "label": "Survival", "group": "Skills" }
+  ]
+}

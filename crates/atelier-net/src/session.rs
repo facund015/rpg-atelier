@@ -54,6 +54,18 @@ pub enum NetEvent {
         nickname: String,
         expression: String,
     },
+    RemoteUpdateActorSheet {
+        peer_id: String,
+        actor_id: i64,
+        name: String,
+        sheet_json: String,
+    },
+    RemoteRollActorCheck {
+        peer_id: String,
+        actor_id: i64,
+        action_label: String,
+        expression: String,
+    },
     ClientConnected {
         snapshot: CampaignSnapshot,
         peers: Vec<PeerInfo>,
@@ -287,6 +299,13 @@ impl HostShared {
         let _ = self.events_tx.send(ev);
         (self.repaint)();
     }
+
+    async fn is_actor_owner(&self, actor_id: i64, peer_id: &str) -> bool {
+        let snap = self.snapshot.read().await;
+        snap.actors
+            .iter()
+            .any(|a| a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id))
+    }
 }
 
 #[derive(Clone)]
@@ -389,6 +408,42 @@ impl ProtocolHandler for AtelierProtocol {
                             nickname: clean_nick.clone(),
                             expression,
                         });
+                    }
+                    ClientRequest::UpdateActorSheet {
+                        actor_id,
+                        name,
+                        sheet_json,
+                    } => {
+                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteUpdateActorSheet {
+                                peer_id: peer_id.clone(),
+                                actor_id,
+                                name,
+                                sheet_json,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        }
+                    }
+                    ClientRequest::RollActorCheck {
+                        actor_id,
+                        action_label,
+                        expression,
+                    } => {
+                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteRollActorCheck {
+                                peer_id: peer_id.clone(),
+                                actor_id,
+                                action_label,
+                                expression,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        }
                     }
                 },
                 Ok(Some(_)) => {
@@ -832,8 +887,11 @@ fn spawn_asset_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atelier_core::campaign::{CampaignMetadata, LogEntry, SceneRecord, TokenRecord};
+    use atelier_core::campaign::{
+        ActorRecord, CampaignMetadata, LogEntry, SceneRecord, TokenRecord,
+    };
     use atelier_core::grid::GridKind;
+    use atelier_core::system_pack::DEFAULT_SYSTEM_ID;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -856,6 +914,7 @@ mod tests {
                 id: 1,
                 name: String::from("Loopback Campaign"),
                 created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
             },
             scenes: vec![SceneRecord {
                 id: 1,
@@ -876,8 +935,10 @@ mod tests {
                 y: 32.0,
                 size: 1.0,
                 color: String::from("#3b82f6"),
+                actor_id: None,
             }],
             log_entries: vec![],
+            actors: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1001,6 +1062,7 @@ mod tests {
                 id: 1,
                 name: String::from("Auth Guard"),
                 created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
             },
             scenes: vec![],
             tokens: vec![TokenRecord {
@@ -1011,8 +1073,10 @@ mod tests {
                 y: 0.0,
                 size: 1.0,
                 color: String::from("#3b82f6"),
+                actor_id: None,
             }],
             log_entries: vec![],
+            actors: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1074,10 +1138,12 @@ mod tests {
                 id: 1,
                 name: String::from("Persistent Host"),
                 created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
             },
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
+            actors: vec![],
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1110,10 +1176,12 @@ mod tests {
                 id: 1,
                 name: String::from("Profile Identity"),
                 created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
             },
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
+            actors: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1192,5 +1260,182 @@ mod tests {
 
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn enforces_actor_ownership_for_sheet_edits_and_rolls() {
+        let key_owner = [71u8; 32];
+        let key_other = [72u8; 32];
+        let owner_peer_id = crate::protocol::peer_id_for_secret_key(&key_owner);
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Actor Ownership"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![ActorRecord {
+                id: 10,
+                name: String::from("Lyra"),
+                owner_peer_id: Some(owner_peer_id),
+                sheet_json: String::from(r#"{"level":1}"#),
+                created_at: 1,
+                updated_at: 1,
+            }],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [70u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_actor_auth_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        // Authorized owner updates sheet and triggers check.
+        let (owner_cmd_tx, mut owner_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (owner_ev_tx, owner_ev_rx) = std_mpsc::channel();
+        let addr1 = host_addr.clone();
+        let cache1 = cache_dir.clone();
+        let rep1 = repaint.clone();
+        let t1 = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("LyraPlayer"),
+                String::from("#22c55e"),
+                key_owner,
+                InviteTarget::Addr(addr1),
+                cache1,
+                1024 * 1024,
+                &mut owner_cmd_rx,
+                owner_ev_tx,
+                rep1,
+                false,
+            )
+            .await
+        });
+
+        let mut owner_ready = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !owner_ready {
+            while let Ok(ev) = owner_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientConnected { .. }) {
+                    owner_ready = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(owner_ready);
+
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::UpdateActorSheet {
+                actor_id: 10,
+                name: String::from("Lyra"),
+                sheet_json: String::from(r#"{"level":5}"#),
+            }))
+            .unwrap();
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::RollActorCheck {
+                actor_id: 10,
+                action_label: String::from("Stealth"),
+                expression: String::from("2d20kh1+6"),
+            }))
+            .unwrap();
+
+        let mut saw_update = false;
+        let mut saw_roll = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (!saw_update || !saw_roll) {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                match ev {
+                    NetEvent::RemoteUpdateActorSheet { actor_id: 10, .. } => {
+                        saw_update = true;
+                    }
+                    NetEvent::RemoteRollActorCheck { actor_id: 10, .. } => {
+                        saw_roll = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(saw_update && saw_roll);
+
+        // Other player is rejected without emitting remote sheet update.
+        let (other_cmd_tx, mut other_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (other_ev_tx, other_ev_rx) = std_mpsc::channel();
+        let t2 = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Rogue"),
+                String::from("#ef4444"),
+                key_other,
+                InviteTarget::Addr(host_addr),
+                cache_dir.clone(),
+                1024 * 1024,
+                &mut other_cmd_rx,
+                other_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        let mut other_ready = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !other_ready {
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientConnected { .. }) {
+                    other_ready = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(other_ready);
+
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::UpdateActorSheet {
+                actor_id: 10,
+                name: String::from("Hacked"),
+                sheet_json: String::from("{}"),
+            }))
+            .unwrap();
+
+        let mut saw_reject = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !saw_reject {
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
+                    saw_reject = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(saw_reject);
+        while let Ok(ev) = host_ev_rx.try_recv() {
+            assert!(!matches!(
+                ev,
+                NetEvent::RemoteUpdateActorSheet { .. } | NetEvent::RemoteRollActorCheck { .. }
+            ));
+        }
+
+        let _ = owner_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = other_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = t1.await;
+        let _ = t2.await;
+        let _ = host.router.shutdown().await;
     }
 }

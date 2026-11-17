@@ -1,5 +1,6 @@
 use crate::assets::PreparedImage;
 use crate::grid::GridKind;
+use crate::system_pack::DEFAULT_SYSTEM_ID;
 use rand::RngCore;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -15,6 +16,8 @@ pub enum StorageError {
     BlankCampaignName,
     #[error("token label must not be blank")]
     BlankTokenLabel,
+    #[error("character name must not be blank")]
+    BlankActorName,
     #[error("campaign file does not exist: {0}")]
     FileNotFound(String),
     #[error("invalid or incompatible campaign database: {0}")]
@@ -25,11 +28,17 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+fn default_system_id() -> String {
+    DEFAULT_SYSTEM_ID.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignMetadata {
     pub id: i64,
     pub name: String,
     pub created_at: i64,
+    #[serde(default = "default_system_id")]
+    pub system_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +63,18 @@ pub struct TokenRecord {
     pub y: f32,
     pub size: f32,
     pub color: String,
+    #[serde(default)]
+    pub actor_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorRecord {
+    pub id: i64,
+    pub name: String,
+    pub owner_peer_id: Option<String>,
+    pub sheet_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +101,8 @@ pub struct CampaignSnapshot {
     pub scenes: Vec<SceneRecord>,
     pub tokens: Vec<TokenRecord>,
     pub log_entries: Vec<LogEntry>,
+    #[serde(default)]
+    pub actors: Vec<ActorRecord>,
 }
 
 #[derive(Debug)]
@@ -88,7 +111,7 @@ pub struct CampaignStore {
 }
 
 impl CampaignStore {
-    /// Creates a new schema v3 campaign database at `path` with the given `name`.
+    /// Creates a new schema v4 campaign database at `path` with the given `name`.
     pub fn create(path: impl AsRef<Path>, name: &str) -> Result<Self, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -113,7 +136,8 @@ impl CampaignStore {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 name TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                host_secret_key BLOB
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e'
             );
             CREATE TABLE IF NOT EXISTS assets (
                 hash TEXT PRIMARY KEY,
@@ -141,7 +165,16 @@ impl CampaignStore {
                 y REAL NOT NULL DEFAULT 0.0,
                 size REAL NOT NULL DEFAULT 1.0,
                 color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER,
                 FOREIGN KEY (scene_id) REFERENCES scenes(id)
+            );
+            CREATE TABLE IF NOT EXISTS actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                sheet_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS log_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -161,8 +194,8 @@ impl CampaignStore {
             params![SCHEMA_VERSION],
         )?;
         conn.execute(
-            "INSERT OR REPLACE INTO campaigns (id, name, created_at, host_secret_key) VALUES (1, ?1, ?2, ?3)",
-            params![trimmed, now, secret_key.as_slice()],
+            "INSERT OR REPLACE INTO campaigns (id, name, created_at, host_secret_key, system_id) VALUES (1, ?1, ?2, ?3, ?4)",
+            params![trimmed, now, secret_key.as_slice(), DEFAULT_SYSTEM_ID],
         )?;
 
         let scene_count: i64 =
@@ -223,6 +256,9 @@ impl CampaignStore {
         if version < 3 {
             migrate_v2_to_v3(&mut conn)?;
         }
+        if version < 4 {
+            migrate_v3_to_v4(&mut conn)?;
+        }
 
         Ok(Self { conn })
     }
@@ -247,13 +283,14 @@ impl CampaignStore {
 
     pub fn load_snapshot(&self) -> Result<CampaignSnapshot, StorageError> {
         let metadata = self.conn.query_row(
-            "SELECT id, name, created_at FROM campaigns WHERE id = 1",
+            "SELECT id, name, created_at, system_id FROM campaigns WHERE id = 1",
             [],
             |r| {
                 Ok(CampaignMetadata {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     created_at: r.get(2)?,
+                    system_id: r.get(3)?,
                 })
             },
         )?;
@@ -279,7 +316,7 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut token_stmt = self.conn.prepare(
-            "SELECT id, scene_id, label, x, y, size, color FROM tokens ORDER BY id ASC",
+            "SELECT id, scene_id, label, x, y, size, color, actor_id FROM tokens ORDER BY id ASC",
         )?;
         let tokens = token_stmt
             .query_map([], |r| {
@@ -291,6 +328,7 @@ impl CampaignStore {
                     y: r.get(4)?,
                     size: r.get(5)?,
                     color: r.get(6)?,
+                    actor_id: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -310,11 +348,28 @@ impl CampaignStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut actor_stmt = self.conn.prepare(
+            "SELECT id, name, owner_peer_id, sheet_json, created_at, updated_at FROM actors ORDER BY id ASC",
+        )?;
+        let actors = actor_stmt
+            .query_map([], |r| {
+                Ok(ActorRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_peer_id: r.get(2)?,
+                    sheet_json: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(CampaignSnapshot {
             metadata,
             scenes,
             tokens,
             log_entries,
+            actors,
         })
     }
 
@@ -383,7 +438,7 @@ impl CampaignStore {
         }
         let clamped_size = size.max(0.25);
         self.conn.execute(
-            "INSERT INTO tokens (scene_id, label, x, y, size, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO tokens (scene_id, label, x, y, size, color, actor_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
             params![scene_id, trimmed, x, y, clamped_size, color],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -395,6 +450,7 @@ impl CampaignStore {
             y,
             size: clamped_size,
             color: color.to_string(),
+            actor_id: None,
         })
     }
 
@@ -412,13 +468,14 @@ impl CampaignStore {
             return Err(StorageError::BlankTokenLabel);
         }
         self.conn.execute(
-            "UPDATE tokens SET label = ?1, x = ?2, y = ?3, size = ?4, color = ?5 WHERE id = ?6",
+            "UPDATE tokens SET label = ?1, x = ?2, y = ?3, size = ?4, color = ?5, actor_id = ?6 WHERE id = ?7",
             params![
                 trimmed,
                 token.x,
                 token.y,
                 token.size.max(0.25),
                 token.color,
+                token.actor_id,
                 token.id
             ],
         )?;
@@ -428,6 +485,79 @@ impl CampaignStore {
     pub fn delete_token(&self, token_id: i64) -> Result<(), StorageError> {
         self.conn
             .execute("DELETE FROM tokens WHERE id = ?1", params![token_id])?;
+        Ok(())
+    }
+
+    pub fn create_actor(
+        &self,
+        name: &str,
+        owner_peer_id: Option<&str>,
+        sheet_json: &str,
+    ) -> Result<ActorRecord, StorageError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::BlankActorName);
+        }
+        let clean_owner = owner_peer_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = unix_timestamp();
+        self.conn.execute(
+            "INSERT INTO actors (name, owner_peer_id, sheet_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![trimmed, clean_owner, sheet_json, now, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(ActorRecord {
+            id,
+            name: trimmed.to_string(),
+            owner_peer_id: clean_owner,
+            sheet_json: sheet_json.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_actor(&self, actor: &ActorRecord) -> Result<ActorRecord, StorageError> {
+        let trimmed = actor.name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::BlankActorName);
+        }
+        let clean_owner = actor
+            .owner_peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = unix_timestamp();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, updated_at = ?4 WHERE id = ?5",
+            params![trimmed, clean_owner, actor.sheet_json, now, actor.id],
+        )?;
+        tx.execute(
+            "UPDATE tokens SET label = ?1 WHERE actor_id = ?2",
+            params![trimmed, actor.id],
+        )?;
+        tx.commit()?;
+        Ok(ActorRecord {
+            id: actor.id,
+            name: trimmed.to_string(),
+            owner_peer_id: clean_owner,
+            sheet_json: actor.sheet_json.clone(),
+            created_at: actor.created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_actor(&self, actor_id: i64) -> Result<(), StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE tokens SET actor_id = NULL WHERE actor_id = ?1",
+            params![actor_id],
+        )?;
+        tx.execute("DELETE FROM actors WHERE id = ?1", params![actor_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -486,6 +616,27 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StorageError> {
         params![key.as_slice()],
     )?;
     tx.execute("UPDATE schema_meta SET version = 3", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        ALTER TABLE campaigns ADD COLUMN system_id TEXT NOT NULL DEFAULT 'dnd5e';
+        ALTER TABLE tokens ADD COLUMN actor_id INTEGER;
+        CREATE TABLE IF NOT EXISTS actors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            owner_peer_id TEXT,
+            sheet_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        UPDATE schema_meta SET version = 4;
+        ",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -730,6 +881,78 @@ mod tests {
 
         let reopened = CampaignStore::open(&path).unwrap();
         assert_eq!(reopened.host_secret_key().unwrap(), k1);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_and_persists_actors_and_token_links() {
+        let path = temp_db_path("migrate_v3_actors");
+        {
+            let conn = Connection::open(&path).unwrap();
+            let key = [7u8; 32];
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_meta (version INTEGER NOT NULL);
+                CREATE TABLE campaigns (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, created_at INTEGER NOT NULL, host_secret_key BLOB);
+                CREATE TABLE assets (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL);
+                CREATE TABLE scenes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, grid_kind TEXT NOT NULL DEFAULT 'square', grid_size REAL NOT NULL DEFAULT 64.0, grid_offset_x REAL NOT NULL DEFAULT 0.0, grid_offset_y REAL NOT NULL DEFAULT 0.0, unit_per_cell REAL NOT NULL DEFAULT 5.0, unit_label TEXT NOT NULL DEFAULT 'ft', map_asset_hash TEXT);
+                CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, scene_id INTEGER NOT NULL, label TEXT NOT NULL, x REAL NOT NULL DEFAULT 0.0, y REAL NOT NULL DEFAULT 0.0, size REAL NOT NULL DEFAULT 1.0, color TEXT NOT NULL DEFAULT '#3b82f6');
+                CREATE TABLE log_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO schema_meta (version) VALUES (3);
+                INSERT INTO scenes (name, grid_kind, grid_size) VALUES ('Gate', 'square', 64.0);
+                ",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO campaigns (id, name, created_at, host_secret_key) VALUES (1, 'V3 Table', 3000, ?1)",
+                params![key.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens (scene_id, label, x, y, size, color) VALUES (1, 'Lyra', 10.0, 20.0, 1.0, '#22c55e')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = CampaignStore::open(&path).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.metadata.system_id, DEFAULT_SYSTEM_ID);
+        assert_eq!(snap.tokens[0].actor_id, None);
+        assert!(snap.actors.is_empty());
+
+        assert!(matches!(
+            store.create_actor("   ", None, "{}"),
+            Err(StorageError::BlankActorName)
+        ));
+        let mut actor = store
+            .create_actor("Lyra Vance", Some("peer_lyra"), r#"{"dex":16,"level":5}"#)
+            .unwrap();
+
+        let mut token = snap.tokens[0].clone();
+        token.actor_id = Some(actor.id);
+        store.update_token(&token).unwrap();
+
+        actor.name = String::from("Lyra Renamed");
+        actor.sheet_json = String::from(r#"{"dex":18,"level":5}"#);
+        let updated = store.update_actor(&actor).unwrap();
+        assert_eq!(updated.owner_peer_id.as_deref(), Some("peer_lyra"));
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let snap2 = reopened.load_snapshot().unwrap();
+        assert_eq!(snap2.actors.len(), 1);
+        assert_eq!(snap2.actors[0].name, "Lyra Renamed");
+        assert_eq!(snap2.actors[0].owner_peer_id.as_deref(), Some("peer_lyra"));
+        assert_eq!(snap2.actors[0].sheet_json, r#"{"dex":18,"level":5}"#);
+        assert_eq!(snap2.tokens[0].actor_id, Some(snap2.actors[0].id));
+        assert_eq!(snap2.tokens[0].label, "Lyra Renamed");
+
+        reopened.delete_actor(snap2.actors[0].id).unwrap();
+        let snap3 = reopened.load_snapshot().unwrap();
+        assert!(snap3.actors.is_empty());
+        assert_eq!(snap3.tokens[0].actor_id, None);
         drop(reopened);
         let _ = fs::remove_file(&path);
     }
