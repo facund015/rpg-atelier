@@ -83,8 +83,8 @@ The system SHALL bind a connecting player client's peer-to-peer endpoint using t
 - **THEN** the host receives the newly selected profile's distinct public peer identifier, display name, and accent color
 
 ### Requirement: Synchronize character actors and enforce peer ownership under GM authority
-The system SHALL replicate actor creation, sheet edits, owner assignment, and deletion across connected peers while permitting connected players to modify or trigger character-sheet rolls only for actors assigned to their authenticated peer identifier (`PeerInfo.id`).
+The system SHALL replicate actor state privately per owner peer (`owner_peer_id == Some(peer_id)`) or publicly when assigned to `"Everyone"` (`*`) so the GM sees all actors while each player sees only their own and shared actors, and SHALL allow players to create actors assigned to themselves and edit/roll accessible actors.
 
-#### Scenario: Player updates and rolls from their assigned character while unauthorized edits are rejected
-- **WHEN** a Game Master assigns an actor's `owner_peer_id` to a connected player's persistent `PeerInfo.id`, and that player updates a sheet field or triggers an actor roll, while another client attempts to edit an unassigned or other player's actor or create/delete actors
-- **THEN** the host persists and broadcasts updates for the assigned player's own actor, logs scripted roll results under the actor name, and rejects unauthorized actor creation, deletion, or unowned sheet edits cleanly
+#### Scenario: Player creates, views, updates, and rolls private characters while other players' sheets stay hidden
+- **WHEN** a player creates a character or is assigned an actor by the GM while another peer creates or owns a different actor and attempts to edit an unowned actor
+- **THEN** the host assigns ownership strictly from `PeerInfo.id`, delivers each actor's snapshot and updates only to its owning peer (plus GM), and rejects edits to unowned actors cleanly
