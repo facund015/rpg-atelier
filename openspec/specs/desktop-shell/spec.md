@@ -21,22 +21,22 @@ The application SHALL allow the user to create a new local campaign by name (aut
 - **THEN** the application creates the campaign database at an auto-generated or specified path, records it in the saved campaigns list, and displays the active campaign workspace
 
 ### Requirement: Submit dice rolls and record them in the session log
-The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, and persist the roll to the campaign log.
+The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, and display log timestamps converted to the client's local OS timezone.
 
 #### Scenario: Rolling dice from the session panel
 - **WHEN** the user enters `2d20kh1+5` in the active campaign dice input and triggers a roll
 - **THEN** the application appends the evaluated roll breakdown and total to the visible session log and saves it locally
 
 ### Requirement: Display battlemap canvas alongside session side panel
-When a campaign is open or a remote lobby is connected, the application SHALL display a full-bleed interactive battlemap canvas overlaid with non-overlapping floating HUD pills (truncating overflow or stacking cleanly on narrow viewports) and a collapsible right session drawer whose cards, inputs, and session log entries align to uniform panel widths.
+When a campaign is open or a remote lobby is connected, the application SHALL display a full-bleed battlemap canvas overlaid with non-overlapping floating HUD pills, a collapsible `Dice & Session Log` bar anchored below the Hosting/Connected HUD (showing only dice input and the latest log entry when collapsed, and a scrollable history when expanded), and a right drawer (`[Play | Characters]` for GM; direct `Characters` view without a `Play` tab for connected players).
 
 #### Scenario: Opening a campaign displays the tabletop workspace
 - **WHEN** the user creates or opens a campaign in the desktop application
-- **THEN** the central area renders the full-bleed battlemap canvas with floating navigation, lobby, and tool pills while the collapsible right drawer keeps uniform-width inspector, dice roller, and session log cards accessible
+- **THEN** the central area renders the full-bleed battlemap canvas with floating navigation, lobby, collapsible dice/session-log, and tool pills while the collapsible right drawer keeps uniform-width scene/token controls and character sheets accessible
 
 #### Scenario: Top HUD bars avoid overlap across narrow and wide viewports
 - **WHEN** a hosted or joined session runs across narrow, medium, or wide window sizes with long campaign names, player names, or roll status messages
-- **THEN** the top-left and top-right HUD pills never intersect each other and stay bounded within the canvas viewport
+- **THEN** the top-left, top-right, and dice-log HUD bars never intersect each other and stay bounded within the canvas viewport
 
 ### Requirement: Provide GM Host and Player Join lobby controls in the desktop shell
 The application SHALL provide lobby controls on the Launcher and in-session top-right HUD allowing a Game Master to host, copy, and inspect a persistent Lobby ID in a hover popup, or allowing a player without a local campaign file to join a hosted session using their active profile without duplicating in-flight join requests.
@@ -100,7 +100,7 @@ The application SHALL initialize a cohesive dark obsidian slate theme with warm 
 - **THEN** panels, full-width cards, form inputs, color swatches, floating HUD pills, buttons, and monospace technical values (Lobby IDs, dice rolls, zoom/distance readouts) render with uniform margins, radii, and crisp vector glyphs
 
 ### Requirement: Inspect, edit, link, and roll character sheets from the session drawer
-When a campaign is open or a remote lobby is connected, the session side panel SHALL offer a `[Play | Characters]` switcher where users can browse characters, create/delete/assign actors or link them to selected tokens (GM), view Rhai-computed derived stats, edit permitted sheet fields, and trigger one-click Normal, Advantage, or Disadvantage checks that record results in the shared session log.
+When a campaign is open or a remote lobby is connected, users SHALL browse permitted characters (GM sees all; players see only their own plus `"Everyone"`), create new characters (self-assigned for players; GM-assigned for GM), delete/assign (`GM Only`, `Everyone`, or peer)/link actors (GM), edit permitted sheets, and trigger checks logged to the session.
 
 #### Scenario: Triggering a scripted D&D check roll from the Characters drawer tab
 - **WHEN** a user opens the `Characters` view in the right drawer, selects an actor they own (or any actor as GM), selects `Advantage`, and triggers an ability or skill check

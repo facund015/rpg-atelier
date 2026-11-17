@@ -54,6 +54,11 @@ pub enum NetEvent {
         nickname: String,
         expression: String,
     },
+    RemoteCreateActor {
+        peer_id: String,
+        name: String,
+        sheet_json: String,
+    },
     RemoteUpdateActorSheet {
         peer_id: String,
         actor_id: i64,
@@ -295,6 +300,31 @@ impl HostShared {
         }
     }
 
+    async fn broadcast_server_message(&self, broadcast: ServerBroadcast) {
+        match broadcast {
+            ServerBroadcast::ActorUpserted { actor } => {
+                let peers = self.peers.lock().await;
+                let deleted_id = actor.id;
+                for (peer_id, peer) in peers.iter() {
+                    let msg = if atelier_core::campaign::actor_accessible_to(&actor, peer_id) {
+                        ServerBroadcast::ActorUpserted {
+                            actor: actor.clone(),
+                        }
+                    } else {
+                        // Hide unassigned or other players' characters from non-owners.
+                        ServerBroadcast::ActorDeleted {
+                            actor_id: deleted_id,
+                        }
+                    };
+                    let _ = peer.tx.send(WireMessage::Broadcast(msg));
+                }
+            }
+            other => {
+                self.broadcast_all(WireMessage::Broadcast(other)).await;
+            }
+        }
+    }
+
     fn emit(&self, ev: NetEvent) {
         let _ = self.events_tx.send(ev);
         (self.repaint)();
@@ -304,8 +334,16 @@ impl HostShared {
         let snap = self.snapshot.read().await;
         snap.actors
             .iter()
-            .any(|a| a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id))
+            .any(|a| a.id == actor_id && atelier_core::campaign::actor_accessible_to(a, peer_id))
     }
+}
+
+fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot {
+    let mut filtered = snap.clone();
+    filtered
+        .actors
+        .retain(|a| atelier_core::campaign::actor_accessible_to(a, peer_id));
+    filtered
 }
 
 #[derive(Clone)]
@@ -363,7 +401,7 @@ impl ProtocolHandler for AtelierProtocol {
             );
         }
 
-        let snapshot = self.shared.snapshot.read().await.clone();
+        let snapshot = snapshot_for_peer(&*self.shared.snapshot.read().await, &peer_id);
         let active_asset = self.shared.active_asset.read().await.clone();
         let peers_snapshot = self.shared.peer_list().await;
 
@@ -408,6 +446,19 @@ impl ProtocolHandler for AtelierProtocol {
                             nickname: clean_nick.clone(),
                             expression,
                         });
+                    }
+                    ClientRequest::CreateActor { name, sheet_json } => {
+                        if name.trim().is_empty() {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("character name must not be blank"),
+                            }));
+                        } else {
+                            self.shared.emit(NetEvent::RemoteCreateActor {
+                                peer_id: peer_id.clone(),
+                                name,
+                                sheet_json,
+                            });
+                        }
                     }
                     ClientRequest::UpdateActorSheet {
                         actor_id,
@@ -608,10 +659,7 @@ async fn run_host(
                 {
                     *handle.shared.active_asset.write().await = Some(asset_ref.clone());
                 }
-                handle
-                    .shared
-                    .broadcast_all(WireMessage::Broadcast(broadcast))
-                    .await;
+                handle.shared.broadcast_server_message(broadcast).await;
             }
             HostCommand::Stop => {
                 handle
@@ -1329,17 +1377,17 @@ mod tests {
             .await
         });
 
-        let mut owner_ready = false;
+        let mut owner_actors_on_connect = None;
         let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while tokio::time::Instant::now() < dl && !owner_ready {
+        while tokio::time::Instant::now() < dl && owner_actors_on_connect.is_none() {
             while let Ok(ev) = owner_ev_rx.try_recv() {
-                if matches!(ev, NetEvent::ClientConnected { .. }) {
-                    owner_ready = true;
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    owner_actors_on_connect = Some(snapshot.actors);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
-        assert!(owner_ready);
+        assert_eq!(owner_actors_on_connect.as_ref().map(Vec::len), Some(1));
 
         owner_cmd_tx
             .send(ClientCommand::SendRequest(ClientRequest::UpdateActorSheet {
@@ -1394,17 +1442,102 @@ mod tests {
             .await
         });
 
-        let mut other_ready = false;
+        let mut other_actors_on_connect = None;
         let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while tokio::time::Instant::now() < dl && !other_ready {
+        while tokio::time::Instant::now() < dl && other_actors_on_connect.is_none() {
             while let Ok(ev) = other_ev_rx.try_recv() {
-                if matches!(ev, NetEvent::ClientConnected { .. }) {
-                    other_ready = true;
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    other_actors_on_connect = Some(snapshot.actors);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
-        assert!(other_ready);
+        assert_eq!(other_actors_on_connect, Some(Vec::new()));
+
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::CreateActor {
+                name: String::from("Kael"),
+                sheet_json: String::from(r#"{"level":1}"#),
+            }))
+            .unwrap();
+        let other_id = iroh::SecretKey::from_bytes(&key_other).public().to_string();
+        let mut saw_create = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !saw_create {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteCreateActor { peer_id, name, .. } = ev {
+                    assert_eq!(peer_id, other_id);
+                    assert_eq!(name, "Kael");
+                    saw_create = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(saw_create);
+
+        let kael = atelier_core::campaign::ActorRecord {
+            id: 11,
+            name: String::from("Kael"),
+            owner_peer_id: Some(other_id),
+            sheet_json: String::from(r#"{"level":1}"#),
+            created_at: 1,
+            updated_at: 1,
+        };
+        host.shared
+            .broadcast_server_message(ServerBroadcast::ActorUpserted { actor: kael })
+            .await;
+        let mut other_saw_kael = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !other_saw_kael {
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::ActorUpserted { actor }) = ev {
+                    assert_eq!(actor.id, 11);
+                    other_saw_kael = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(other_saw_kael);
+        while let Ok(ev) = owner_ev_rx.try_recv() {
+            assert!(!matches!(
+                ev,
+                NetEvent::ClientBroadcast(ServerBroadcast::ActorUpserted { .. })
+            ));
+        }
+
+        // Actors assigned to "Everyone" broadcast to every connected peer.
+        let shared = atelier_core::campaign::ActorRecord {
+            id: 12,
+            name: String::from("Party Wagon"),
+            owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
+            sheet_json: String::from("{}"),
+            created_at: 1,
+            updated_at: 1,
+        };
+        host.shared
+            .broadcast_server_message(ServerBroadcast::ActorUpserted { actor: shared })
+            .await;
+        let mut owner_saw_shared = false;
+        let mut other_saw_shared = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (!owner_saw_shared || !other_saw_shared) {
+            while let Ok(ev) = owner_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::ActorUpserted { actor }) = ev {
+                    if actor.id == 12 {
+                        owner_saw_shared = true;
+                    }
+                }
+            }
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::ActorUpserted { actor }) = ev {
+                    if actor.id == 12 {
+                        other_saw_shared = true;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(owner_saw_shared && other_saw_shared);
 
         other_cmd_tx
             .send(ClientCommand::SendRequest(ClientRequest::UpdateActorSheet {
