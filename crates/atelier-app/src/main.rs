@@ -2,7 +2,10 @@ mod canvas;
 mod theme;
 
 use atelier_core::assets::prepare_map_image;
-use atelier_core::campaign::{ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore};
+use atelier_core::campaign::{
+    actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
+    EVERYONE_OWNER_ID,
+};
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind};
@@ -87,6 +90,7 @@ struct AtelierApp {
     profile_color_input: String,
     profile_id_popup: Option<String>,
     drawer_open: bool,
+    dice_log_expanded: bool,
     lobby_id_popup_open: bool,
     pending_return_to_launcher: bool,
     canvas: CanvasState,
@@ -177,6 +181,7 @@ impl AtelierApp {
             profile_color_input: String::from(DEFAULT_PROFILE_COLOR),
             profile_id_popup: None,
             drawer_open: true,
+            dice_log_expanded: false,
             lobby_id_popup_open: false,
             pending_return_to_launcher: false,
             canvas: CanvasState::default(),
@@ -470,14 +475,10 @@ impl AtelierApp {
     }
 
     fn can_edit_actor(&self, actor: &ActorRecord) -> bool {
-        !self.is_remote_player
-            || actor.owner_peer_id.as_deref() == Some(self.local_peer_id().as_str())
+        !self.is_remote_player || actor_accessible_to(actor, &self.local_peer_id())
     }
 
     fn create_actor(&mut self) {
-        if self.is_remote_player {
-            return;
-        }
         let default_sheet_json = self
             .active_pack
             .as_ref()
@@ -487,11 +488,25 @@ impl AtelierApp {
             "New Character"
         } else {
             self.new_actor_name.trim()
-        };
+        }
+        .to_string();
+
+        if self.is_remote_player {
+            self.new_actor_name.clear();
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::CreateActor {
+                    name,
+                    sheet_json: default_sheet_json,
+                },
+            ));
+            self.status_message = String::from("Creating character...");
+            return;
+        }
+
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
-        match store.create_actor(name, None, &default_sheet_json) {
+        match store.create_actor(&name, None, &default_sheet_json) {
             Ok(actor) => {
                 self.selected_actor_id = Some(actor.id);
                 self.new_actor_name.clear();
@@ -856,6 +871,39 @@ impl AtelierApp {
                     }
                 }
             }
+            NetEvent::RemoteCreateActor {
+                peer_id,
+                name,
+                sheet_json,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let default_sheet_json = self
+                    .active_pack
+                    .as_ref()
+                    .and_then(|p| serde_json::to_string(&p.default_sheet()).ok())
+                    .unwrap_or_else(|| String::from("{}"));
+                let clean_sheet_json = if serde_json::from_str::<serde_json::Value>(&sheet_json)
+                    .is_ok_and(|v| v.is_object())
+                {
+                    sheet_json
+                } else {
+                    default_sheet_json
+                };
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Ok(actor) =
+                        store.create_actor(&name, Some(&peer_id), &clean_sheet_json)
+                    {
+                        snap.actors.push(actor.clone());
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::ActorUpserted { actor },
+                        ));
+                    }
+                }
+            }
             NetEvent::RemoteUpdateActorSheet {
                 peer_id,
                 actor_id,
@@ -866,9 +914,11 @@ impl AtelierApp {
                     return;
                 }
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Some(existing) = snap.actors.iter().find(|a| {
-                        a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id.as_str())
-                    }) {
+                    if let Some(existing) = snap
+                        .actors
+                        .iter()
+                        .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                    {
                         let mut updated_req = existing.clone();
                         updated_req.name = name;
                         updated_req.sheet_json = sheet_json;
@@ -896,9 +946,11 @@ impl AtelierApp {
                     return;
                 }
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Some(actor) = snap.actors.iter().find(|a| {
-                        a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id.as_str())
-                    }) {
+                    if let Some(actor) = snap
+                        .actors
+                        .iter()
+                        .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                    {
                         let actor_name = actor.name.clone();
                         if let Ok(outcome) = dice::evaluate(&expression) {
                             let content = format!("[{action_label}] {}", outcome.summary());
@@ -939,6 +991,8 @@ impl AtelierApp {
                     }
                 }
                 self.launcher_role = Some(LauncherRole::Player);
+                self.drawer_tab = DrawerTab::Characters;
+                self.dice_log_expanded = false;
                 self.load_pack_for_system(&snapshot.metadata.system_id);
                 let local_id = self.local_peer_id();
                 self.selected_actor_id = snapshot
@@ -1009,9 +1063,7 @@ impl AtelierApp {
                             } else {
                                 let new_id = actor.id;
                                 snap.actors.push(actor);
-                                if self.selected_actor_id.is_none() {
-                                    self.selected_actor_id = Some(new_id);
-                                }
+                                self.selected_actor_id = Some(new_id);
                             }
                         }
                     }
@@ -1993,7 +2045,7 @@ impl AtelierApp {
             (inner_left_max - actions_reserve).max(80.0)
         };
 
-        egui::Area::new(egui::Id::new("hud_top_left"))
+        let left_area = egui::Area::new(egui::Id::new("hud_top_left"))
             .order(egui::Order::Foreground)
             .fixed_pos(top_left_pos)
             .constrain_to(canvas_rect)
@@ -2045,6 +2097,14 @@ impl AtelierApp {
                     });
                 });
             });
+
+        self.render_dice_log_bar(
+            ctx,
+            canvas_rect,
+            right_rect,
+            left_area.response.rect,
+            row1_budget,
+        );
 
         if copy_button_hovered {
             self.lobby_id_popup_open = true;
@@ -2120,6 +2180,114 @@ impl AtelierApp {
                     });
                 });
             });
+    }
+
+    fn render_dice_log_bar(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        right_rect: egui::Rect,
+        left_rect: egui::Rect,
+        row1_budget: f32,
+    ) {
+        let dice_top_y = if row1_budget >= 260.0 {
+            right_rect.bottom() + 8.0
+        } else {
+            left_rect
+                .bottom()
+                .max(right_rect.bottom() + 8.0 + right_rect.height())
+                + 8.0
+        };
+        let bar_w = (canvas_rect.width() - 28.0).clamp(180.0, 310.0);
+        let max_body_h = (canvas_rect.max.y - dice_top_y - 120.0).max(80.0);
+        let pos = egui::pos2(canvas_rect.max.x - 14.0, dice_top_y);
+        let mut roll_triggered = false;
+
+        egui::Area::new(egui::Id::new("hud_dice_log_bar"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .default_size(egui::vec2(bar_w, 80.0))
+            .fixed_pos(pos)
+            .constrain_to(canvas_rect)
+            .show(ctx, |ui| {
+                theme::hud_pill_frame().show(ui, |ui| {
+                    ui.set_width(bar_w);
+                    theme::action_row(ui, |ui| {
+                        let (caret_icon, caret_hint) = if self.dice_log_expanded {
+                            (icons::CARET_UP, "Collapse session log")
+                        } else {
+                            (icons::CARET_DOWN, "Expand session log")
+                        };
+                        if ui
+                            .button(theme::icon_text(caret_icon, ""))
+                            .on_hover_text(caret_hint)
+                            .clicked()
+                        {
+                            self.dice_log_expanded = !self.dice_log_expanded;
+                        }
+                        if ui
+                            .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
+                            .clicked()
+                        {
+                            roll_triggered = true;
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.dice_input)
+                                .font(egui::FontId::monospace(12.5))
+                                .desired_width(ui.available_width()),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            roll_triggered = true;
+                        }
+                    });
+
+                    if !self.dice_log_expanded {
+                        if let Some(last) = self.snapshot.as_ref().and_then(|s| s.log_entries.last())
+                        {
+                            ui.add_space(4.0);
+                            render_log_entry_contents(ui, last);
+                        } else {
+                            ui.add_space(4.0);
+                            ui.label(theme::muted("No session log entries yet."));
+                        }
+                    } else {
+                        if !self.is_remote_player {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Actor"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.actor_input)
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                        }
+                        ui.add_space(4.0);
+                        if let Some(snap) = &self.snapshot {
+                            if snap.log_entries.is_empty() {
+                                ui.label(theme::muted("No session log entries yet."));
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("hud_dice_log_scroll")
+                                    .min_scrolled_height(max_body_h.min(240.0))
+                                    .max_height(max_body_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for entry in snap.log_entries.iter().rev() {
+                                            theme::show_full_width_subcard(ui, |ui| {
+                                                render_log_entry_contents(ui, entry);
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                });
+            });
+
+        if roll_triggered {
+            self.submit_roll();
+        }
     }
 
     fn render_scene_controls(&mut self, ui: &mut egui::Ui) {
@@ -2251,38 +2419,42 @@ impl AtelierApp {
             ui.add_space(8.0);
         }
 
-        theme::show_full_width_subcard(ui, |ui| {
-            ui.columns(2, |cols| {
-                if cols[0]
-                    .selectable_label(
-                        self.drawer_tab == DrawerTab::Play,
-                        theme::icon_text(icons::GRID_FOUR, "Play"),
-                    )
-                    .clicked()
-                {
-                    self.drawer_tab = DrawerTab::Play;
-                }
-                let char_count = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.actors.len())
-                    .unwrap_or(0);
-                if cols[1]
-                    .selectable_label(
-                        self.drawer_tab == DrawerTab::Characters,
-                        theme::icon_text(icons::USERS, &format!("Chars ({char_count})")),
-                    )
-                    .clicked()
-                {
-                    self.drawer_tab = DrawerTab::Characters;
-                }
+        if self.is_remote_player {
+            self.render_characters_tab(ui);
+        } else {
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .selectable_label(
+                            self.drawer_tab == DrawerTab::Play,
+                            theme::icon_text(icons::GRID_FOUR, "Play"),
+                        )
+                        .clicked()
+                    {
+                        self.drawer_tab = DrawerTab::Play;
+                    }
+                    let char_count = self
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.actors.len())
+                        .unwrap_or(0);
+                    if cols[1]
+                        .selectable_label(
+                            self.drawer_tab == DrawerTab::Characters,
+                            theme::icon_text(icons::USERS, &format!("Chars ({char_count})")),
+                        )
+                        .clicked()
+                    {
+                        self.drawer_tab = DrawerTab::Characters;
+                    }
+                });
             });
-        });
-        ui.add_space(8.0);
+            ui.add_space(8.0);
 
-        match self.drawer_tab {
-            DrawerTab::Play => self.render_play_tab(ui),
-            DrawerTab::Characters => self.render_characters_tab(ui),
+            match self.drawer_tab {
+                DrawerTab::Play => self.render_play_tab(ui),
+                DrawerTab::Characters => self.render_characters_tab(ui),
+            }
         }
     }
 
@@ -2444,64 +2616,24 @@ impl AtelierApp {
                 }
             }
         }
-
-        theme::show_full_width_subcard(ui, |ui| {
-            ui.label(theme::section_icon_title(
-                icons::DICE_FIVE,
-                "Dice & Session Log",
-            ));
-            ui.add_space(4.0);
-            let mut roll_triggered = false;
-            if !self.is_remote_player {
-                ui.horizontal(|ui| {
-                    ui.label(theme::muted("Actor"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.actor_input)
-                            .desired_width(ui.available_width()),
-                    );
-                });
-            }
-            theme::action_row(ui, |ui| {
-                let btn_clicked = ui
-                    .add(theme::primary_button(icons::DICE_FIVE, "Roll"))
-                    .clicked();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.dice_input)
-                        .font(egui::FontId::monospace(12.5))
-                        .desired_width(ui.available_width()),
-                );
-                if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || btn_clicked
-                {
-                    roll_triggered = true;
-                }
-            });
-            if roll_triggered {
-                self.submit_roll();
-            }
-        });
-
-        ui.add_space(8.0);
-        self.render_session_log_list(ui);
     }
 
-    fn render_session_log_list(&self, ui: &mut egui::Ui) {
-        if let Some(snap) = &self.snapshot {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for entry in snap.log_entries.iter().rev() {
-                        theme::show_full_width_subcard(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&entry.actor);
-                                ui.label(theme::muted(format!("[{}]", entry.kind)));
-                            });
-                            ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
-        }
+    fn visible_actors(&self) -> Vec<ActorRecord> {
+        let local_peer = self.local_peer_id();
+        self.snapshot
+            .as_ref()
+            .map(|s| {
+                if self.is_remote_player {
+                    s.actors
+                        .iter()
+                        .filter(|a| actor_accessible_to(a, &local_peer))
+                        .cloned()
+                        .collect()
+                } else {
+                    s.actors.clone()
+                }
+            })
+            .unwrap_or_default()
     }
 
     fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
@@ -2510,12 +2642,7 @@ impl AtelierApp {
             .as_ref()
             .map(|p| p.manifest.name.clone())
             .unwrap_or_else(|| String::from("System Pack"));
-        let actors: Vec<ActorRecord> = self
-            .snapshot
-            .as_ref()
-            .map(|s| s.actors.clone())
-            .unwrap_or_default();
-        let local_peer = self.local_peer_id();
+        let actors = self.visible_actors();
 
         let mut create_clicked = false;
         theme::show_full_width_subcard(ui, |ui| {
@@ -2525,26 +2652,24 @@ impl AtelierApp {
             });
             ui.add_space(4.0);
 
-            if !self.is_remote_player {
-                theme::action_row(ui, |ui| {
-                    if ui
-                        .add(theme::primary_button(icons::PLUS, "Create"))
-                        .clicked()
-                    {
-                        create_clicked = true;
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_actor_name)
-                            .hint_text("Character name")
-                            .desired_width(ui.available_width()),
-                    );
-                });
-                ui.add_space(6.0);
-            }
+            theme::action_row(ui, |ui| {
+                if ui
+                    .add(theme::primary_button(icons::PLUS, "Create"))
+                    .clicked()
+                {
+                    create_clicked = true;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_actor_name)
+                        .hint_text("Character name")
+                        .desired_width(ui.available_width()),
+                );
+            });
+            ui.add_space(6.0);
 
             if actors.is_empty() {
                 ui.label(theme::muted(if self.is_remote_player {
-                    "No characters created by the GM yet."
+                    "Create your character above or wait for the GM to assign one."
                 } else {
                     "Create a character sheet above to assign and roll checks."
                 }));
@@ -2552,13 +2677,7 @@ impl AtelierApp {
                 ui.horizontal_wrapped(|ui| {
                     for actor in &actors {
                         let selected = self.selected_actor_id == Some(actor.id);
-                        let is_yours = actor.owner_peer_id.as_deref() == Some(local_peer.as_str());
-                        let label = if is_yours && self.is_remote_player {
-                            format!("{} *", actor.name)
-                        } else {
-                            actor.name.clone()
-                        };
-                        if ui.selectable_label(selected, label).clicked() {
+                        if ui.selectable_label(selected, &actor.name).clicked() {
                             self.selected_actor_id = Some(actor.id);
                         }
                     }
@@ -2576,8 +2695,6 @@ impl AtelierApp {
             .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
             .or_else(|| actors.first().cloned())
         else {
-            ui.add_space(8.0);
-            self.render_session_log_list(ui);
             return;
         };
 
@@ -2626,17 +2743,16 @@ impl AtelierApp {
 
                     if !self.is_remote_player {
                         ui.add_space(4.0);
-                        let owner_label = updated_actor
-                            .owner_peer_id
-                            .as_deref()
-                            .map(|oid| {
-                                self.peers
-                                    .iter()
-                                    .find(|p| p.id == oid)
-                                    .map(|p| format!("{} ({})", p.nickname, shorten_lobby_id(oid)))
-                                    .unwrap_or_else(|| shorten_lobby_id(oid))
-                            })
-                            .unwrap_or_else(|| String::from("GM Only"));
+                        let owner_label = match updated_actor.owner_peer_id.as_deref() {
+                            None => String::from("GM Only"),
+                            Some(EVERYONE_OWNER_ID) => String::from("Everyone"),
+                            Some(oid) => self
+                                .peers
+                                .iter()
+                                .find(|p| p.id == oid)
+                                .map(|p| format!("{} ({})", p.nickname, shorten_lobby_id(oid)))
+                                .unwrap_or_else(|| shorten_lobby_id(oid)),
+                        };
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Owner"));
                             egui::ComboBox::from_id_salt(("actor_owner", updated_actor.id))
@@ -2648,6 +2764,16 @@ impl AtelierApp {
                                             &mut updated_actor.owner_peer_id,
                                             None,
                                             "GM Only",
+                                        )
+                                        .changed()
+                                    {
+                                        actor_changed = true;
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut updated_actor.owner_peer_id,
+                                            Some(EVERYONE_OWNER_ID.to_string()),
+                                            "Everyone",
                                         )
                                         .changed()
                                     {
@@ -2899,6 +3025,33 @@ fn render_copy_id_popup(
     let over_button = pointer.is_some_and(|p| anchor_rect.expand(4.0).contains(p));
     let over_popup = pointer.is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
     anchor_hovered || over_button || over_popup || popup_focused
+}
+
+fn render_log_entry_contents(ui: &mut egui::Ui, entry: &atelier_core::campaign::LogEntry) {
+    let local_time = format_local_log_timestamp(entry.created_at);
+    let full_time = format_local_log_datetime(entry.created_at);
+    ui.horizontal(|ui| {
+        ui.strong(&entry.actor);
+        ui.label(theme::muted(format!("[{}] · {local_time}", entry.kind)))
+            .on_hover_text(full_time);
+    });
+    ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
+}
+
+fn format_local_log_timestamp(utc_secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(utc_secs, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| String::from("--:--:--"))
+}
+
+fn format_local_log_datetime(utc_secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(utc_secs, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
+        .unwrap_or_else(|| String::from("Unknown timestamp"))
 }
 
 fn sync_linked_token_labels(snap: &mut CampaignSnapshot, actor: &ActorRecord) {
@@ -3480,11 +3633,17 @@ mod tests {
 
             let left_id = egui::Id::new("hud_top_left");
             let right_id = egui::Id::new("hud_top_right");
+            let dice_id = egui::Id::new("hud_dice_log_bar");
             let left_rect = ctx.memory(|m| m.area_rect(left_id)).unwrap();
             let right_rect = ctx.memory(|m| m.area_rect(right_id)).unwrap();
+            let dice_rect = ctx.memory(|m| m.area_rect(dice_id)).unwrap();
             assert!(
                 !left_rect.intersects(right_rect),
                 "HUD bars overlapped at {w}x{h}: left={left_rect:?}, right={right_rect:?}"
+            );
+            assert!(
+                !dice_rect.intersects(left_rect) && !dice_rect.intersects(right_rect),
+                "Dice log bar overlapped top HUD at {w}x{h}: dice={dice_rect:?}, left={left_rect:?}, right={right_rect:?}"
             );
 
             assert!(
@@ -3502,6 +3661,65 @@ mod tests {
                 "Log cards differed in width: {log_card_widths:?}"
             );
         }
+
+        // Verify collapsed vs expanded dice log bar height across multiple frames and player side panel renders Characters directly.
+        app.dice_log_expanded = false;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let canvas_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
+                    app.render_hud_overlays(ctx, canvas_rect);
+                },
+            );
+        }
+        let collapsed_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        let top_right_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_top_right")))
+            .unwrap();
+        assert!(
+            collapsed_rect.height() < 120.0 && !collapsed_rect.intersects(top_right_rect),
+            "Collapsed dice log bar inflated or overlapped HUD: collapsed={collapsed_rect:?}, right={top_right_rect:?}"
+        );
+
+        app.dice_log_expanded = true;
+        app.is_remote_player = true;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let canvas_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
+                    app.render_hud_overlays(ctx, canvas_rect);
+                    egui::SidePanel::right("player_side_panel")
+                        .exact_width(310.0)
+                        .show(ctx, |ui| app.render_side_panel(ui));
+                },
+            );
+        }
+        let expanded_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        assert!(
+            expanded_rect.height() > collapsed_rect.height()
+                && !expanded_rect.intersects(top_right_rect),
+            "Expanded dice log bar height/overlap invalid: expanded={expanded_rect:?}, collapsed={collapsed_rect:?}, right={top_right_rect:?}"
+        );
 
         let _ = fs::remove_file(&path);
     }
@@ -3612,5 +3830,75 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn characters_are_private_to_owners_and_players_create_their_own() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_private_chars_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut gm = AtelierApp {
+            campaign_name_input: String::from("Private Table"),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("GM Secret NPC"),
+            ..Default::default()
+        };
+        gm.create_campaign();
+        gm.create_actor();
+        gm.handle_net_event(NetEvent::RemoteCreateActor {
+            peer_id: String::from("peer-alice"),
+            name: String::from("Alice Hero"),
+            sheet_json: String::from("{}"),
+        });
+
+        // GM sees all actors (GM NPC + Alice Hero).
+        assert_eq!(gm.visible_actors().len(), 2);
+
+        // Simulated player view sees only actors assigned to their peer ID.
+        let alice_id = gm.local_peer_id();
+        gm.handle_net_event(NetEvent::RemoteCreateActor {
+            peer_id: alice_id.clone(),
+            name: String::from("Local Player Hero"),
+            sheet_json: String::from("{}"),
+        });
+        assert_eq!(gm.visible_actors().len(), 3);
+        // Shared ("Everyone") character becomes visible and editable to all players.
+        gm.new_actor_name = String::from("Shared Party Loot");
+        gm.is_remote_player = false;
+        gm.create_actor();
+        let mut shared = gm.snapshot.as_ref().unwrap().actors.last().unwrap().clone();
+        shared.owner_peer_id = Some(EVERYONE_OWNER_ID.to_string());
+        gm.apply_actor_update(shared);
+
+        gm.is_remote_player = true;
+        let visible_to_player = gm.visible_actors();
+        assert_eq!(visible_to_player.len(), 2);
+        assert_eq!(visible_to_player[0].name, "Local Player Hero");
+        assert_eq!(visible_to_player[0].owner_peer_id.as_deref(), Some(alice_id.as_str()));
+        assert_eq!(visible_to_player[1].name, "Shared Party Loot");
+        assert!(gm.can_edit_actor(&visible_to_player[1]));
+
+        drop(gm);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn log_timestamps_convert_utc_to_local_timezone() {
+        let utc_secs = 1_700_000_000_i64;
+        let expected_dt = chrono::DateTime::<chrono::Utc>::from_timestamp(utc_secs, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(
+            format_local_log_timestamp(utc_secs),
+            expected_dt.format("%H:%M:%S").to_string()
+        );
+        assert_eq!(
+            format_local_log_datetime(utc_secs),
+            expected_dt.format("%Y-%m-%d %H:%M:%S %:z").to_string()
+        );
     }
 }
