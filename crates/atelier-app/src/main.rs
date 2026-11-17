@@ -21,7 +21,9 @@ use atelier_net::protocol::{
     parse_lobby_target, peer_id_for_secret_key, ClientRequest, PeerInfo, ServerBroadcast,
 };
 use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
-use canvas::{CanvasAction, CanvasInputMode, CanvasState, CanvasTool};
+use canvas::{
+    CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, RulerSnapMode,
+};
 use eframe::egui;
 use egui_phosphor::regular as icons;
 use std::collections::HashMap;
@@ -2147,25 +2149,52 @@ impl AtelierApp {
                             &mut self.canvas.snap_to_grid,
                             theme::icon_text(icons::MAGNET, "Snap"),
                         );
+                        if self.canvas.tool == CanvasTool::Ruler && self.canvas.snap_to_grid {
+                            let target_label = match self.canvas.ruler_snap_mode {
+                                RulerSnapMode::Center => "Center",
+                                RulerSnapMode::Vertex => "Vertex",
+                            };
+                            if ui
+                                .button(target_label)
+                                .on_hover_text(
+                                    "Ruler snap target: Center or Vertex (hold Shift to toggle temporarily, Alt for free measure).",
+                                )
+                                .clicked()
+                            {
+                                self.canvas.ruler_snap_mode = match self.canvas.ruler_snap_mode {
+                                    RulerSnapMode::Center => RulerSnapMode::Vertex,
+                                    RulerSnapMode::Vertex => RulerSnapMode::Center,
+                                };
+                            }
+                        }
                         ui.separator();
+                        let detected_label = match self.canvas.effective_input_device() {
+                            DetectedInputDevice::Trackpad => "Trackpad",
+                            DetectedInputDevice::Mouse => "Mouse",
+                        };
                         let (mode_label, mode_hint) = match self.canvas.input_mode {
+                            CanvasInputMode::Auto => (
+                                format!("Auto ({detected_label})"),
+                                "Auto-detects Trackpad pan vs Mouse wheel zoom per gesture. Click to force Trackpad.",
+                            ),
                             CanvasInputMode::Trackpad => (
-                                "Trackpad",
-                                "Trackpad: two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms. Click to switch to Mouse mode.",
+                                String::from("Trackpad"),
+                                "Trackpad: two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms. Click to force Mouse.",
                             ),
                             CanvasInputMode::Mouse => (
-                                "Mouse",
-                                "Mouse: scroll wheel zooms around cursor. Click to switch to Trackpad mode.",
+                                String::from("Mouse"),
+                                "Mouse: scroll wheel zooms around cursor. Click to switch to Auto detection.",
                             ),
                         };
                         if ui
-                            .button(theme::icon_text(icons::CURSOR, mode_label))
+                            .button(theme::icon_text(icons::CURSOR, &mode_label))
                             .on_hover_text(mode_hint)
                             .clicked()
                         {
                             self.canvas.input_mode = match self.canvas.input_mode {
+                                CanvasInputMode::Auto => CanvasInputMode::Trackpad,
                                 CanvasInputMode::Trackpad => CanvasInputMode::Mouse,
-                                CanvasInputMode::Mouse => CanvasInputMode::Trackpad,
+                                CanvasInputMode::Mouse => CanvasInputMode::Auto,
                             };
                         }
                         ui.separator();
