@@ -2,6 +2,17 @@
   "id": "dnd5e",
   "name": "D&D 5e Starter",
   "version": "0.2.0",
+  "scene_defaults": {
+    "grid_kind": "square",
+    "grid_size": 64.0,
+    "unit_per_cell": 5.0,
+    "unit_label": "ft"
+  },
+  "roll_modes": [
+    { "id": "normal", "label": "Normal" },
+    { "id": "advantage", "label": "Adv" },
+    { "id": "disadvantage", "label": "Disadv" }
+  ],
   "sections": [
     {
       "id": "vitals",

@@ -1,14 +1,18 @@
 use crate::assets::PreparedImage;
 use crate::grid::GridKind;
-use crate::system_pack::DEFAULT_SYSTEM_ID;
+use crate::system_pack::{
+    builtin_pack, builtin_pack_sources, FieldKind, PackError, PackManifest, SystemPack,
+    DEFAULT_SYSTEM_ID,
+};
 use rand::RngCore;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -22,6 +26,8 @@ pub enum StorageError {
     FileNotFound(String),
     #[error("invalid or incompatible campaign database: {0}")]
     InvalidDatabase(String),
+    #[error("system pack error: {0}")]
+    SystemPack(#[from] PackError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
@@ -122,12 +128,17 @@ pub struct CampaignStore {
 }
 
 impl CampaignStore {
-    /// Creates a new schema v4 campaign database at `path` with the given `name`.
-    pub fn create(path: impl AsRef<Path>, name: &str) -> Result<Self, StorageError> {
+    /// Creates a new schema v5 campaign database at `path` formatted for the chosen `system_id`.
+    pub fn create(path: impl AsRef<Path>, name: &str, system_id: &str) -> Result<Self, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankCampaignName);
         }
+        let system_key = system_id.trim();
+        let pack = builtin_pack(system_key)?;
+        let (manifest_json, script_src) = builtin_pack_sources(system_key)?;
+        let sheet_table = sheet_table_name(&pack.manifest.id)?;
+        let sheet_ddl = create_sheet_table_sql(&sheet_table, &pack.manifest)?;
 
         if let Some(parent) = path
             .as_ref()
@@ -148,7 +159,15 @@ impl CampaignStore {
                 name TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 host_secret_key BLOB,
-                system_id TEXT NOT NULL DEFAULT 'dnd5e'
+                system_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                system_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                pack_version TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                script_src TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS assets (
                 hash TEXT PRIMARY KEY,
@@ -160,12 +179,12 @@ impl CampaignStore {
             CREATE TABLE IF NOT EXISTS scenes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
-                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_kind TEXT NOT NULL DEFAULT 'none',
                 grid_size REAL NOT NULL DEFAULT 64.0,
                 grid_offset_x REAL NOT NULL DEFAULT 0.0,
                 grid_offset_y REAL NOT NULL DEFAULT 0.0,
-                unit_per_cell REAL NOT NULL DEFAULT 5.0,
-                unit_label TEXT NOT NULL DEFAULT 'ft',
+                unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
                 map_asset_hash TEXT
             );
             CREATE TABLE IF NOT EXISTS tokens (
@@ -196,6 +215,7 @@ impl CampaignStore {
             );
             ",
         )?;
+        conn.execute_batch(&sheet_ddl)?;
 
         let now = unix_timestamp();
         let secret_key = generate_secret_key();
@@ -206,15 +226,31 @@ impl CampaignStore {
         )?;
         conn.execute(
             "INSERT OR REPLACE INTO campaigns (id, name, created_at, host_secret_key, system_id) VALUES (1, ?1, ?2, ?3, ?4)",
-            params![trimmed, now, secret_key.as_slice(), DEFAULT_SYSTEM_ID],
+            params![trimmed, now, secret_key.as_slice(), pack.manifest.id],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO system_config (id, system_id, pack_name, pack_version, manifest_json, script_src) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            params![
+                pack.manifest.id,
+                pack.manifest.name,
+                pack.manifest.version,
+                manifest_json,
+                script_src
+            ],
         )?;
 
         let scene_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM scenes", [], |r| r.get(0))?;
         if scene_count == 0 {
+            let defaults = &pack.manifest.scene_defaults;
             conn.execute(
-                "INSERT INTO scenes (name, grid_kind, grid_size) VALUES ('Default Scene', 'square', 64.0)",
-                [],
+                "INSERT INTO scenes (name, grid_kind, grid_size, unit_per_cell, unit_label) VALUES ('Default Scene', ?1, ?2, ?3, ?4)",
+                params![
+                    defaults.grid_kind,
+                    defaults.grid_size,
+                    defaults.unit_per_cell,
+                    defaults.unit_label
+                ],
             )?;
         }
 
@@ -269,6 +305,9 @@ impl CampaignStore {
         }
         if version < 4 {
             migrate_v3_to_v4(&mut conn)?;
+        }
+        if version < 5 {
+            migrate_v4_to_v5(&mut conn)?;
         }
 
         Ok(Self { conn })
@@ -514,11 +553,15 @@ impl CampaignStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let now = unix_timestamp();
-        self.conn.execute(
+        let pack = self.active_pack()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO actors (name, owner_peer_id, sheet_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![trimmed, clean_owner, sheet_json, now, now],
         )?;
-        let id = self.conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        sync_actor_to_system_table(&tx, &pack, id, sheet_json)?;
+        tx.commit()?;
         Ok(ActorRecord {
             id,
             name: trimmed.to_string(),
@@ -541,6 +584,7 @@ impl CampaignStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let now = unix_timestamp();
+        let pack = self.active_pack()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, updated_at = ?4 WHERE id = ?5",
@@ -550,6 +594,7 @@ impl CampaignStore {
             "UPDATE tokens SET label = ?1 WHERE actor_id = ?2",
             params![trimmed, actor.id],
         )?;
+        sync_actor_to_system_table(&tx, &pack, actor.id, &actor.sheet_json)?;
         tx.commit()?;
         Ok(ActorRecord {
             id: actor.id,
@@ -562,14 +607,33 @@ impl CampaignStore {
     }
 
     pub fn delete_actor(&self, actor_id: i64) -> Result<(), StorageError> {
+        let system_id: String = self.conn.query_row(
+            "SELECT system_id FROM campaigns WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let table = sheet_table_name(&system_id)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE tokens SET actor_id = NULL WHERE actor_id = ?1",
             params![actor_id],
         )?;
+        tx.execute(
+            &format!("DELETE FROM \"{table}\" WHERE actor_id = ?1"),
+            params![actor_id],
+        )?;
         tx.execute("DELETE FROM actors WHERE id = ?1", params![actor_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn active_pack(&self) -> Result<SystemPack, StorageError> {
+        let system_id: String = self.conn.query_row(
+            "SELECT system_id FROM campaigns WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(builtin_pack(&system_id)?)
     }
 
     pub fn append_log(
@@ -652,6 +716,165 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
+    let system_id: String =
+        conn.query_row("SELECT system_id FROM campaigns WHERE id = 1", [], |r| r.get(0))?;
+    let pack = builtin_pack(&system_id)?;
+    let (manifest_json, script_src) = builtin_pack_sources(&system_id)?;
+    let sheet_table = sheet_table_name(&pack.manifest.id)?;
+    let sheet_ddl = create_sheet_table_sql(&sheet_table, &pack.manifest)?;
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS system_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            system_id TEXT NOT NULL,
+            pack_name TEXT NOT NULL,
+            pack_version TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            script_src TEXT NOT NULL
+        );
+        ",
+    )?;
+    tx.execute_batch(&sheet_ddl)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO system_config (id, system_id, pack_name, pack_version, manifest_json, script_src) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        params![
+            pack.manifest.id,
+            pack.manifest.name,
+            pack.manifest.version,
+            manifest_json,
+            script_src
+        ],
+    )?;
+
+    let existing_actors: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, sheet_json FROM actors")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (actor_id, sheet_json) in existing_actors {
+        sync_actor_to_system_table(&tx, &pack, actor_id, &sheet_json)?;
+    }
+
+    tx.execute("UPDATE schema_meta SET version = 5", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ColumnKind {
+    Int,
+    Bool,
+    Text,
+}
+
+fn validate_sql_ident(raw: &str) -> Result<&str, StorageError> {
+    let mut chars = raw.chars();
+    let valid_start = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+    let valid_rest = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if valid_start && valid_rest {
+        Ok(raw)
+    } else {
+        Err(StorageError::InvalidDatabase(format!(
+            "unsafe SQL identifier '{raw}'"
+        )))
+    }
+}
+
+fn sheet_table_name(system_id: &str) -> Result<String, StorageError> {
+    let clean = validate_sql_ident(system_id.trim())?;
+    Ok(format!("{clean}_sheets"))
+}
+
+fn pack_sheet_columns(manifest: &PackManifest) -> Result<Vec<(String, ColumnKind)>, StorageError> {
+    let mut cols = Vec::new();
+    for section in &manifest.sections {
+        for field in &section.fields {
+            let kind = match field.kind {
+                FieldKind::Int { .. } | FieldKind::Die { .. } => Some(ColumnKind::Int),
+                FieldKind::Bool { .. } => Some(ColumnKind::Bool),
+                FieldKind::Text { .. } => Some(ColumnKind::Text),
+                FieldKind::DerivedInt | FieldKind::DerivedText => None,
+            };
+            if let Some(col_kind) = kind {
+                let col_name = validate_sql_ident(&field.id)?.to_string();
+                cols.push((col_name, col_kind));
+            }
+            if let Some(toggle_id) = &field.pool_toggle_id {
+                let col_name = validate_sql_ident(toggle_id)?.to_string();
+                cols.push((col_name, ColumnKind::Bool));
+            }
+        }
+    }
+    Ok(cols)
+}
+
+fn create_sheet_table_sql(
+    table_name: &str,
+    manifest: &PackManifest,
+) -> Result<String, StorageError> {
+    let clean_table = validate_sql_ident(table_name)?;
+    let cols = pack_sheet_columns(manifest)?;
+    let mut col_defs = vec![String::from("actor_id INTEGER PRIMARY KEY")];
+    for (name, kind) in cols {
+        let sql_ty = match kind {
+            ColumnKind::Int | ColumnKind::Bool => "INTEGER NOT NULL",
+            ColumnKind::Text => "TEXT NOT NULL",
+        };
+        col_defs.push(format!("\"{name}\" {sql_ty}"));
+    }
+    Ok(format!(
+        "CREATE TABLE IF NOT EXISTS \"{clean_table}\" ({});",
+        col_defs.join(", ")
+    ))
+}
+
+fn sync_actor_to_system_table(
+    conn: &Connection,
+    pack: &SystemPack,
+    actor_id: i64,
+    sheet_json: &str,
+) -> Result<(), StorageError> {
+    let table = sheet_table_name(&pack.manifest.id)?;
+    let cols = pack_sheet_columns(&pack.manifest)?;
+    let parsed = pack.parse_sheet(sheet_json);
+
+    let mut col_names = vec![String::from("\"actor_id\"")];
+    let mut placeholders = vec![String::from("?1")];
+    let mut values = vec![SqlValue::Integer(actor_id)];
+
+    for (idx, (col_name, kind)) in cols.into_iter().enumerate() {
+        col_names.push(format!("\"{col_name}\""));
+        placeholders.push(format!("?{}", idx + 2));
+        let raw = parsed.get(&col_name);
+        let sql_val = match kind {
+            ColumnKind::Int => SqlValue::Integer(raw.and_then(|v| v.as_i64()).unwrap_or(0)),
+            ColumnKind::Bool => {
+                let b = raw.and_then(|v| v.as_bool()).unwrap_or(false);
+                SqlValue::Integer(i64::from(b))
+            }
+            ColumnKind::Text => SqlValue::Text(
+                raw.and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+        };
+        values.push(sql_val);
+    }
+
+    let sql = format!(
+        "INSERT OR REPLACE INTO \"{table}\" ({}) VALUES ({})",
+        col_names.join(", "),
+        placeholders.join(", ")
+    );
+    conn.execute(&sql, params_from_iter(values))?;
+    Ok(())
+}
+
 fn generate_secret_key() -> [u8; 32] {
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
@@ -700,11 +923,13 @@ mod tests {
     #[test]
     fn creates_and_loads_valid_campaign() {
         let path = temp_db_path("create");
-        let store = CampaignStore::create(&path, "Northern Keep").unwrap();
+        let store = CampaignStore::create(&path, "Northern Keep", "dnd5e").unwrap();
         let snap = store.load_snapshot().unwrap();
         assert_eq!(snap.metadata.name, "Northern Keep");
+        assert_eq!(snap.metadata.system_id, "dnd5e");
         assert_eq!(snap.scenes.len(), 1);
         assert_eq!(snap.scenes[0].grid_kind, GridKind::Square);
+        assert_eq!(snap.scenes[0].unit_label, "ft");
         assert!(snap.tokens.is_empty());
         assert!(snap.log_entries.is_empty());
         drop(store);
@@ -714,7 +939,7 @@ mod tests {
     #[test]
     fn rejects_blank_campaign_name_without_creating_file() {
         let path = temp_db_path("blank");
-        let err = CampaignStore::create(&path, "   ").unwrap_err();
+        let err = CampaignStore::create(&path, "   ", "dnd5e").unwrap_err();
         assert!(matches!(err, StorageError::BlankCampaignName));
         assert!(!path.exists());
     }
@@ -723,7 +948,7 @@ mod tests {
     fn persists_log_entries_across_reopen() {
         let path = temp_db_path("reopen");
         {
-            let store = CampaignStore::create(&path, "Cortex Prime Tales").unwrap();
+            let store = CampaignStore::create(&path, "Cortex Prime Tales", "cortex").unwrap();
             store
                 .append_log("roll", "GM", "2d20kh1+5 => [18, 4] + 5 = 23")
                 .unwrap();
@@ -732,6 +957,7 @@ mod tests {
         let reopened = CampaignStore::open(&path).unwrap();
         let snap = reopened.load_snapshot().unwrap();
         assert_eq!(snap.metadata.name, "Cortex Prime Tales");
+        assert_eq!(snap.metadata.system_id, "cortex");
         assert_eq!(snap.log_entries.len(), 1);
         assert_eq!(snap.log_entries[0].kind, "roll");
         assert_eq!(snap.log_entries[0].actor, "GM");
@@ -795,7 +1021,7 @@ mod tests {
         let path = temp_db_path("assets_tokens");
         let img = prepare_map_image(&sample_png_bytes()).unwrap();
         {
-            let store = CampaignStore::create(&path, "Map Test").unwrap();
+            let store = CampaignStore::create(&path, "Map Test", "dnd5e").unwrap();
             let h1 = store.store_asset(&img).unwrap();
             let h2 = store.store_asset(&img).unwrap();
             assert_eq!(h1, h2);
@@ -846,7 +1072,7 @@ mod tests {
     fn persists_host_secret_key_across_reopen_without_exposing_in_snapshot() {
         let path = temp_db_path("host_key");
         let key1 = {
-            let store = CampaignStore::create(&path, "Keyed Table").unwrap();
+            let store = CampaignStore::create(&path, "Keyed Table", "dnd5e").unwrap();
             let k = store.host_secret_key().unwrap();
             assert_ne!(k, [0u8; 32]);
             let snap = store.load_snapshot().unwrap();
@@ -966,5 +1192,110 @@ mod tests {
         assert_eq!(snap3.tokens[0].actor_id, None);
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn formats_sqlite_by_chosen_system_and_migrates_v4_to_v5() {
+        let missing_sys_path = temp_db_path("missing_sys");
+        assert!(matches!(
+            CampaignStore::create(&missing_sys_path, "No System", ""),
+            Err(StorageError::SystemPack(PackError::UnknownSystem(_)))
+        ));
+        assert!(!missing_sys_path.exists());
+        assert!(matches!(
+            CampaignStore::create(&missing_sys_path, "Bad System", "not_a_pack"),
+            Err(StorageError::SystemPack(PackError::UnknownSystem(_)))
+        ));
+        assert!(!missing_sys_path.exists());
+
+        // Creating a Cortex campaign formats scene_defaults, system_config, and cortex_sheets.
+        let cortex_path = temp_db_path("cortex_formatted");
+        {
+            let store = CampaignStore::create(&cortex_path, "Starlight", "cortex").unwrap();
+            let snap = store.load_snapshot().unwrap();
+            assert_eq!(snap.metadata.system_id, "cortex");
+            assert_eq!(snap.scenes[0].grid_kind, GridKind::None);
+            assert_eq!(snap.scenes[0].unit_label, "zone");
+            assert!((snap.scenes[0].unit_per_cell - 1.0).abs() < 1e-4);
+
+            let cfg_sys: String = store
+                .conn
+                .query_row("SELECT system_id FROM system_config WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(cfg_sys, "cortex");
+
+            let actor = store
+                .create_actor(
+                    "Kai",
+                    None,
+                    r#"{"agility":10,"pool_agility":true,"dist_1_name":"Rebel Pilot"}"#,
+                )
+                .unwrap();
+            let (agility, pool_agility, dist1): (i64, i64, String) = store
+                .conn
+                .query_row(
+                    "SELECT agility, pool_agility, dist_1_name FROM cortex_sheets WHERE actor_id = ?1",
+                    params![actor.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(agility, 10);
+            assert_eq!(pool_agility, 1);
+            assert_eq!(dist1, "Rebel Pilot");
+
+            store.delete_actor(actor.id).unwrap();
+            let remaining: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM cortex_sheets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+        let _ = fs::remove_file(&cortex_path);
+
+        // Opening an existing v4 campaign migrates cleanly to v5 and backfills dnd5e_sheets.
+        let v4_path = temp_db_path("migrate_v4_to_v5");
+        {
+            let conn = Connection::open(&v4_path).unwrap();
+            let key = generate_secret_key();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_meta (version INTEGER NOT NULL);
+                CREATE TABLE campaigns (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, created_at INTEGER NOT NULL, host_secret_key BLOB, system_id TEXT NOT NULL DEFAULT 'dnd5e');
+                CREATE TABLE assets (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL);
+                CREATE TABLE scenes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, grid_kind TEXT NOT NULL DEFAULT 'square', grid_size REAL NOT NULL DEFAULT 64.0, grid_offset_x REAL NOT NULL DEFAULT 0.0, grid_offset_y REAL NOT NULL DEFAULT 0.0, unit_per_cell REAL NOT NULL DEFAULT 5.0, unit_label TEXT NOT NULL DEFAULT 'ft', map_asset_hash TEXT);
+                CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, scene_id INTEGER NOT NULL, label TEXT NOT NULL, x REAL NOT NULL DEFAULT 0.0, y REAL NOT NULL DEFAULT 0.0, size REAL NOT NULL DEFAULT 1.0, color TEXT NOT NULL DEFAULT '#3b82f6', actor_id INTEGER);
+                CREATE TABLE actors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner_peer_id TEXT, sheet_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                CREATE TABLE log_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO schema_meta (version) VALUES (4);
+                INSERT INTO scenes (name) VALUES ('Dungeon');
+                INSERT INTO actors (id, name, owner_peer_id, sheet_json, created_at, updated_at) VALUES (7, 'Bryn', 'peer_1', '{\"level\":4,\"dex\":16}', 100, 100);
+                ",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id) VALUES (1, 'V4 Keep', 4000, ?1, 'dnd5e')",
+                params![key.as_slice()],
+            )
+            .unwrap();
+        }
+        let store = CampaignStore::open(&v4_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        let (level, dex): (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT level, dex FROM dnd5e_sheets WHERE actor_id = 7",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((level, dex), (4, 16));
+        drop(store);
+        let _ = fs::remove_file(&v4_path);
     }
 }

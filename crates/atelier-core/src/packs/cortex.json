@@ -1,0 +1,78 @@
+{
+  "id": "cortex",
+  "name": "Cortex Prime",
+  "version": "0.1.0",
+  "scene_defaults": {
+    "grid_kind": "none",
+    "grid_size": 64.0,
+    "unit_per_cell": 1.0,
+    "unit_label": "zone"
+  },
+  "roll_modes": [
+    { "id": "keep2", "label": "Keep 2" },
+    { "id": "keep3", "label": "Keep 3 (1 PP)" }
+  ],
+  "sections": [
+    {
+      "id": "pool_resources",
+      "label": "Resources & Active Pool",
+      "fields": [
+        { "id": "plot_points", "label": "Plot Points", "kind": "int", "min": 0, "max": 99, "default": 1 },
+        { "id": "pool_summary", "label": "Selected Pool", "kind": "derived_text" },
+        { "id": "bonus_die", "label": "Asset / Bonus Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_bonus_die" }
+      ]
+    },
+    {
+      "id": "attributes",
+      "label": "Attributes",
+      "fields": [
+        { "id": "agility", "label": "Agility", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_agility", "pool_toggle_default": true },
+        { "id": "alertness", "label": "Alertness", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_alertness" },
+        { "id": "intelligence", "label": "Intelligence", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_intelligence" },
+        { "id": "strength", "label": "Strength", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_strength" },
+        { "id": "vitality", "label": "Vitality", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_vitality" },
+        { "id": "willpower", "label": "Willpower", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_willpower" }
+      ]
+    },
+    {
+      "id": "skills",
+      "label": "Skills",
+      "fields": [
+        { "id": "craft", "label": "Craft", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_craft" },
+        { "id": "fight", "label": "Fight", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_fight" },
+        { "id": "focus", "label": "Focus", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_focus" },
+        { "id": "influence", "label": "Influence", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_influence" },
+        { "id": "move", "label": "Move", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_move" },
+        { "id": "notice", "label": "Notice", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_notice", "pool_toggle_default": true },
+        { "id": "sneak", "label": "Sneak", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_sneak" },
+        { "id": "survive", "label": "Survive", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_survive" }
+      ]
+    },
+    {
+      "id": "distinctions",
+      "label": "Distinctions",
+      "fields": [
+        { "id": "dist_1_name", "label": "Distinction 1", "kind": "text", "default": "Capable Adventurer" },
+        { "id": "dist_1_die", "label": "Distinction 1 Die", "kind": "die", "options": [4, 8], "default": 8, "pool_toggle_id": "pool_dist_1", "pool_toggle_default": true },
+        { "id": "dist_2_name", "label": "Distinction 2", "kind": "text", "default": "Quick Thinker" },
+        { "id": "dist_2_die", "label": "Distinction 2 Die", "kind": "die", "options": [4, 8], "default": 8, "pool_toggle_id": "pool_dist_2" },
+        { "id": "dist_3_name", "label": "Distinction 3", "kind": "text", "default": "Unfinished Business" },
+        { "id": "dist_3_die", "label": "Distinction 3 Die", "kind": "die", "options": [4, 8], "default": 8, "pool_toggle_id": "pool_dist_3" }
+      ]
+    },
+    {
+      "id": "stress",
+      "label": "Stress & Complications",
+      "fields": [
+        { "id": "stress_physical", "label": "Physical Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+        { "id": "stress_mental", "label": "Mental Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+        { "id": "stress_social", "label": "Social Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
+      ]
+    }
+  ],
+  "roll_actions": [
+    { "id": "roll_pool", "label": "Roll Selected Pool", "group": "Dice Pool" },
+    { "id": "roll_difficulty_2d8", "label": "Difficulty Pool (2d8)", "group": "GM / Opposition" },
+    { "id": "roll_crisis_3d6", "label": "Crisis Pool (3d6)", "group": "GM / Opposition" }
+  ]
+}
