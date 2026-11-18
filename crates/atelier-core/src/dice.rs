@@ -29,10 +29,18 @@ pub enum Term {
     Constant(i32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolDirectives {
+    pub keep_highest: Option<u32>,
+    pub exclude_face: Option<i32>,
+    pub compute_effect: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiceExpression {
     pub raw: String,
     pub terms: Vec<Term>,
+    pub pool: Option<PoolDirectives>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +48,7 @@ pub struct DieRoll {
     pub sides: u32,
     pub value: i32,
     pub kept: bool,
+    pub excluded: bool,
     pub sign: i32,
 }
 
@@ -49,6 +58,9 @@ pub struct RollOutcome {
     pub rolls: Vec<DieRoll>,
     pub modifier: i32,
     pub total: i32,
+    pub effect_sides: Option<u32>,
+    pub excluded_face: Option<i32>,
+    pub excluded_count: usize,
 }
 
 impl RollOutcome {
@@ -58,7 +70,9 @@ impl RollOutcome {
             .iter()
             .map(|r| {
                 let prefix = if r.sign < 0 { "-" } else { "" };
-                if r.kept {
+                if r.excluded {
+                    format!("!{prefix}d{}:{}!", r.sides, r.value)
+                } else if r.kept {
                     format!("{prefix}d{}:{}", r.sides, r.value)
                 } else {
                     format!("~{prefix}d{}:{}~", r.sides, r.value)
@@ -74,13 +88,24 @@ impl RollOutcome {
             String::new()
         };
 
-        format!(
+        let mut out = format!(
             "{} => [{}]{} = {}",
             self.expression,
             dice_parts.join(", "),
             mod_part,
             self.total
-        )
+        );
+        if let Some(effect) = self.effect_sides {
+            out.push_str(&format!(" | Effect d{effect}"));
+        }
+        if self.excluded_count > 0 {
+            if let Some(face) = self.excluded_face {
+                out.push_str(&format!(" | Excluded({face}): {}", self.excluded_count));
+            } else {
+                out.push_str(&format!(" | Excluded: {}", self.excluded_count));
+            }
+        }
+        out
     }
 }
 
@@ -90,6 +115,76 @@ pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
         return Err(DiceError::EmptyExpression);
     }
 
+    if compact.len() >= 5 && compact[..5].eq_ignore_ascii_case("pool(") {
+        return parse_pool_expression(&compact);
+    }
+
+    let terms = parse_plain_terms(&compact)?;
+    Ok(DiceExpression {
+        raw: compact,
+        terms,
+        pool: None,
+    })
+}
+
+fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
+    if !compact.ends_with(')') {
+        return Err(DiceError::InvalidSyntax(compact.to_string()));
+    }
+    let body = &compact[5..compact.len() - 1];
+    let mut parts = body.split(';');
+    let inner = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DiceError::InvalidSyntax(compact.to_string()))?;
+
+    let terms = parse_plain_terms(inner)?;
+    if !terms.iter().any(|t| matches!(t, Term::Dice { .. })) {
+        return Err(DiceError::InvalidSyntax(compact.to_string()));
+    }
+
+    let mut pool = PoolDirectives {
+        keep_highest: None,
+        exclude_face: None,
+        compute_effect: false,
+    };
+
+    for dir in parts {
+        if dir.is_empty() {
+            return Err(DiceError::InvalidSyntax(compact.to_string()));
+        }
+        let lower = dir.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("keep=") {
+            let k: u32 = val
+                .parse()
+                .map_err(|_| DiceError::InvalidSyntax(dir.to_string()))?;
+            if k == 0 {
+                return Err(DiceError::InvalidBounds(dir.to_string()));
+            }
+            pool.keep_highest = Some(k);
+        } else if let Some(val) = lower.strip_prefix("exclude=") {
+            let face: i32 = val
+                .parse()
+                .map_err(|_| DiceError::InvalidSyntax(dir.to_string()))?;
+            if face <= 0 {
+                return Err(DiceError::InvalidBounds(dir.to_string()));
+            }
+            pool.exclude_face = Some(face);
+        } else if lower == "effect" {
+            pool.compute_effect = true;
+        } else {
+            return Err(DiceError::InvalidSyntax(dir.to_string()));
+        }
+    }
+
+    Ok(DiceExpression {
+        raw: compact.to_string(),
+        terms,
+        pool: Some(pool),
+    })
+}
+
+fn parse_plain_terms(compact: &str) -> Result<Vec<Term>, DiceError> {
     let mut terms = Vec::new();
     let bytes = compact.as_bytes();
     let mut i = 0;
@@ -98,7 +193,7 @@ pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
         let mut sign = 1i32;
         if bytes[i] == b'+' {
             if i == 0 && bytes.len() == 1 {
-                return Err(DiceError::InvalidSyntax(compact));
+                return Err(DiceError::InvalidSyntax(compact.to_string()));
             }
             i += 1;
         } else if bytes[i] == b'-' {
@@ -109,7 +204,7 @@ pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
         }
 
         if i >= bytes.len() {
-            return Err(DiceError::InvalidSyntax(compact));
+            return Err(DiceError::InvalidSyntax(compact.to_string()));
         }
 
         let start = i;
@@ -118,16 +213,13 @@ pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
         }
         let token = &compact[start..i];
         if token.is_empty() {
-            return Err(DiceError::InvalidSyntax(compact));
+            return Err(DiceError::InvalidSyntax(compact.to_string()));
         }
 
         terms.push(parse_term(sign, token)?);
     }
 
-    Ok(DiceExpression {
-        raw: compact,
-        terms,
-    })
+    Ok(terms)
 }
 
 fn parse_term(sign: i32, token: &str) -> Result<Term, DiceError> {
@@ -246,13 +338,14 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
                 }
 
                 for ((_, value), kept) in term_rolls.drain(..).zip(kept_flags) {
-                    if kept {
+                    if kept && expr.pool.is_none() {
                         total += sign * value;
                     }
                     all_rolls.push(DieRoll {
                         sides,
                         value,
                         kept,
+                        excluded: false,
                         sign,
                     });
                 }
@@ -260,12 +353,84 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
         }
     }
 
-    Ok(RollOutcome {
+    let mut outcome = RollOutcome {
         expression: expr.raw,
         rolls: all_rolls,
         modifier,
         total,
-    })
+        effect_sides: None,
+        excluded_face: None,
+        excluded_count: 0,
+    };
+
+    if let Some(pool) = expr.pool {
+        apply_pool_directives(&mut outcome, pool);
+    }
+
+    Ok(outcome)
+}
+
+fn apply_pool_directives(outcome: &mut RollOutcome, pool: PoolDirectives) {
+    outcome.excluded_face = pool.exclude_face;
+    if let Some(ex_val) = pool.exclude_face {
+        for roll in &mut outcome.rolls {
+            if roll.value == ex_val {
+                roll.excluded = true;
+                roll.kept = false;
+                outcome.excluded_count += 1;
+            }
+        }
+    }
+
+    if let Some(k) = pool.keep_highest {
+        let mut candidates: Vec<usize> = outcome
+            .rolls
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.excluded)
+            .map(|(idx, _)| idx)
+            .collect();
+        for &idx in &candidates {
+            outcome.rolls[idx].kept = false;
+        }
+        candidates.sort_by(|&a_idx, &b_idx| {
+            let a = &outcome.rolls[a_idx];
+            let b = &outcome.rolls[b_idx];
+            b.value
+                .cmp(&a.value)
+                .then_with(|| {
+                    if pool.compute_effect {
+                        a.sides.cmp(&b.sides)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a_idx.cmp(&b_idx))
+        });
+        for idx in candidates.into_iter().take(k as usize) {
+            outcome.rolls[idx].kept = true;
+        }
+    }
+
+    outcome.total = outcome.modifier
+        + outcome
+            .rolls
+            .iter()
+            .filter(|r| r.kept && !r.excluded)
+            .map(|r| r.sign * r.value)
+            .sum::<i32>();
+
+    if pool.compute_effect {
+        outcome.effect_sides = Some(
+            outcome
+                .rolls
+                .iter()
+                .filter(|r| !r.excluded && !r.kept)
+                .map(|r| r.sides)
+                .max()
+                .unwrap_or(4),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +515,119 @@ mod tests {
             parse_expression("not_dice"),
             Err(DiceError::InvalidSyntax(_))
         ));
+        assert!(matches!(
+            parse_expression("pool(;keep=2)"),
+            Err(DiceError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_expression("pool(d8;keep=0)"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+    }
+
+    #[test]
+    fn evaluates_pool_keep_exclude_tiebreak_and_effect_die() {
+        let mut outcome = RollOutcome {
+            expression: String::from("pool(d8+d10+d6+d12;keep=2;exclude=1;effect)"),
+            rolls: vec![
+                DieRoll {
+                    sides: 8,
+                    value: 5,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 10,
+                    value: 5,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 6,
+                    value: 1,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 12,
+                    value: 7,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+            ],
+            modifier: 0,
+            total: 0,
+            effect_sides: None,
+            excluded_face: None,
+            excluded_count: 0,
+        };
+        apply_pool_directives(
+            &mut outcome,
+            PoolDirectives {
+                keep_highest: Some(2),
+                exclude_face: Some(1),
+                compute_effect: true,
+            },
+        );
+        // Keeps d12:7 and tied d8:5 (smaller die size kept so d10:5 remains Effect d10); d6:1 excluded.
+        assert_eq!(outcome.total, 12);
+        assert_eq!(outcome.effect_sides, Some(10));
+        assert_eq!(outcome.excluded_count, 1);
+        assert!(outcome.rolls[0].kept);
+        assert!(!outcome.rolls[1].kept);
+        assert!(outcome.rolls[2].excluded);
+        assert!(outcome.rolls[3].kept);
+        assert!(outcome.summary().contains("| Effect d10 | Excluded(1): 1"));
+
+        // When all dice roll the excluded face, total is 0 and effect die falls back to d4.
+        let mut all_excluded = RollOutcome {
+            expression: String::from("pool(d8+d6;keep=2;exclude=1;effect)"),
+            rolls: vec![
+                DieRoll {
+                    sides: 8,
+                    value: 1,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 6,
+                    value: 1,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                },
+            ],
+            modifier: 0,
+            total: 0,
+            effect_sides: None,
+            excluded_face: None,
+            excluded_count: 0,
+        };
+        apply_pool_directives(
+            &mut all_excluded,
+            PoolDirectives {
+                keep_highest: Some(2),
+                exclude_face: Some(1),
+                compute_effect: true,
+            },
+        );
+        assert_eq!(all_excluded.total, 0);
+        assert_eq!(all_excluded.effect_sides, Some(4));
+        assert_eq!(all_excluded.excluded_count, 2);
+
+        // End-to-end random pool evaluation through evaluate_with_rng.
+        let mut rng = StdRng::seed_from_u64(17);
+        let rolled =
+            evaluate_with_rng("pool(d8 + d10 + d6 + d8; keep=2; exclude=1; effect)", &mut rng)
+                .unwrap();
+        assert_eq!(rolled.rolls.len(), 4);
+        assert!(rolled.effect_sides.is_some());
+        assert!(rolled.rolls.iter().filter(|r| r.kept).count() <= 2);
+        assert!(rolled.rolls.iter().all(|r| !(r.excluded && r.kept)));
     }
 }
