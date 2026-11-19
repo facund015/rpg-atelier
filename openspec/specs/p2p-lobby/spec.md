@@ -18,7 +18,7 @@ The application SHALL allow a Game Master with an open campaign to start and sto
 - **THEN** connected players are notified of disconnect cleanly and local campaign data remains intact on disk
 
 ### Requirement: Join a GM-hosted lobby using an invite ticket
-The application SHALL allow a player on any supported desktop platform to join a live campaign session using their active user profile and the Game Master's invite ticket.
+The application SHALL allow a player on any supported desktop platform to join a live campaign session using their active user profile and the Game Master's invite ticket, and SHALL allow canceling an in-flight connection attempt cleanly.
 
 #### Scenario: Player connects with a valid ticket
 - **WHEN** a player with a valid active user profile submits a valid invite ticket
@@ -27,6 +27,10 @@ The application SHALL allow a player on any supported desktop platform to join a
 #### Scenario: Rejecting blank nickname or malformed ticket
 - **WHEN** a player attempts to join with a blank display name or an invalid invite ticket
 - **THEN** the client reports a clear connection or validation error without crashing
+
+#### Scenario: Canceling an in-flight join attempt
+- **WHEN** a player cancels an in-flight lobby connection attempt before the session handshake finishes
+- **THEN** the client aborts the in-flight connection task cleanly and ignores any late events from the cancelled attempt
 
 ### Requirement: Synchronize live scene, token, and dice roll state under GM authority
 The system SHALL replicate scene grid/map updates, token spawns/moves/updates/deletions, and dice roll log entries across all connected session peers while enforcing GM authority on administrative actions.
