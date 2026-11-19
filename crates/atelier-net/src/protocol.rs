@@ -1,4 +1,6 @@
-use atelier_core::campaign::{ActorRecord, CampaignSnapshot, LogEntry, SceneRecord, TokenRecord};
+use atelier_core::campaign::{
+    ActorRecord, CampaignSnapshot, LogEntry, OppositionChallenge, SceneRecord, TokenRecord,
+};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -137,6 +139,8 @@ pub enum ClientRequest {
         actor_id: i64,
         action_label: String,
         expression: String,
+        #[serde(default)]
+        challenge_id: Option<i64>,
     },
 }
 
@@ -158,6 +162,7 @@ pub enum ServerBroadcast {
     TokenDeleted { token_id: i64 },
     ActorUpserted { actor: ActorRecord },
     ActorDeleted { actor_id: i64 },
+    ChallengeQueueUpdated { queue: Vec<OppositionChallenge> },
     LogAppended { entry: LogEntry },
     PeerListUpdated { peers: Vec<PeerInfo> },
     Rejected { reason: String },
@@ -172,7 +177,7 @@ pub enum WireMessage {
         accent_color: String,
     },
     Welcome {
-        snapshot: CampaignSnapshot,
+        snapshot: Box<CampaignSnapshot>,
         peers: Vec<PeerInfo>,
         active_asset: Option<AssetRef>,
     },

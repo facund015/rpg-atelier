@@ -121,6 +121,16 @@ pub struct SystemConfigRecord {
     pub script_src: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OppositionChallenge {
+    pub id: i64,
+    pub target_actor_id: Option<i64>,
+    pub label: String,
+    pub target: i32,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
@@ -131,6 +141,8 @@ pub struct CampaignSnapshot {
     pub actors: Vec<ActorRecord>,
     #[serde(default)]
     pub system_config: Option<SystemConfigRecord>,
+    #[serde(default)]
+    pub opposition_queue: Vec<OppositionChallenge>,
 }
 
 #[derive(Debug)]
@@ -462,6 +474,7 @@ impl CampaignStore {
             log_entries,
             actors,
             system_config,
+            opposition_queue: Vec::new(),
         })
     }
 
@@ -847,6 +860,9 @@ fn sheet_table_name(system_id: &str) -> Result<String, StorageError> {
 fn pack_sheet_columns(manifest: &PackManifest) -> Result<Vec<(String, ColumnKind)>, StorageError> {
     let mut cols = Vec::new();
     for section in &manifest.sections {
+        if section.gm_only {
+            continue;
+        }
         for field in &section.fields {
             let kind = match field.kind {
                 FieldKind::Int { .. } | FieldKind::Die { .. } => Some(ColumnKind::Int),
@@ -1339,7 +1355,7 @@ mod tests {
             };
             assert!(cols.contains(&String::from("val_duty")));
             assert!(cols.contains(&String::from("relationships_list")));
-            assert!(cols.contains(&String::from("doom_pool_dice")));
+            assert!(!cols.contains(&String::from("doom_pool_dice")));
             assert!(!cols.contains(&String::from("physical")));
             assert!(!cols.contains(&String::from("craft")));
 

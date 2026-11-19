@@ -22,7 +22,6 @@
       "fields": [
         { "id": "plot_points", "label": "Plot Points", "kind": "int", "min": 0, "max": 99, "default": 1 },
         { "id": "pool_summary", "label": "Selected Pool", "kind": "derived_text" },
-        { "id": "target_difficulty", "label": "Target Difficulty", "kind": "int", "min": 0, "max": 99, "default": 0 },
         { "id": "step_shift", "label": "SFX Step Shift", "kind": "int", "min": -2, "max": 2, "default": 0 },
         { "id": "double_die", "label": "SFX Double / Extra Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
         { "id": "scale_die", "label": "Scale Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
@@ -574,6 +573,7 @@
                 "id": "gm_opposition",
                 "label": "GM & Opposition",
                 "pool_group": "opposition",
+                "gm_only": true,
                 "fields": [
                   { "id": "gm_bank_pp", "label": "GM Bank PP", "kind": "int", "min": 0, "max": 99, "default": 1 },
                   { "id": "opp_extra_dice", "label": "Opposition Traits", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
@@ -581,11 +581,11 @@
               }
             ],
             "roll_actions": [
-              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition" },
-              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition" },
-              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition" },
-              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition" },
-              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition" }
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
             ]
           },
           {
@@ -597,17 +597,18 @@
                 "id": "gm_opposition",
                 "label": "GM & Opposition",
                 "pool_group": "opposition",
+                "gm_only": true,
                 "fields": [
                   { "id": "opp_extra_dice", "label": "Opposition Traits", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
                 ]
               }
             ],
             "roll_actions": [
-              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition" },
-              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition" },
-              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition" },
-              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition" },
-              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition" }
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
             ]
           },
           {
@@ -619,6 +620,7 @@
                 "id": "gm_opposition",
                 "label": "GM & Doom Pool",
                 "pool_group": "gm_pools",
+                "gm_only": true,
                 "fields": [
                   {
                     "id": "doom_pool_dice",
@@ -636,7 +638,7 @@
               }
             ],
             "roll_actions": [
-              { "id": "roll_doom_pool", "label": "Roll Doom Pool", "group": "GM / Opposition" }
+              { "id": "roll_doom_pool", "label": "Roll Doom Pool", "group": "GM / Opposition", "gm_only": true }
             ]
           },
           {
@@ -648,6 +650,7 @@
                 "id": "gm_opposition",
                 "label": "GM & Crisis Pools",
                 "pool_group": "gm_pools",
+                "gm_only": true,
                 "fields": [
                   {
                     "id": "crisis_pool_dice",
@@ -665,12 +668,12 @@
               }
             ],
             "roll_actions": [
-              { "id": "roll_crisis_pool", "label": "Roll Crisis Pool", "group": "GM / Opposition" },
-              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition" },
-              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition" },
-              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition" },
-              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition" },
-              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition" }
+              { "id": "roll_crisis_pool", "label": "Roll Crisis Pool", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
             ]
           }
         ]
