@@ -52,6 +52,17 @@ fn bump_group(counts, group) {
     counts
 }
 
+fn die_to_step(sides) {
+    switch sides {
+        4 => 1,
+        6 => 2,
+        8 => 3,
+        10 => 4,
+        12 => 5,
+        _ => 0,
+    }
+}
+
 fn shift_die(sides, delta) {
     let ladder = [4, 6, 8, 10, 12];
     let idx = 0;
@@ -125,7 +136,7 @@ fn push_list_item(st, item, group) {
         return st;
     }
     st.dice = push_die_n(st.dice, sides, cnt);
-    if group == "roles" || group == "relationships" || group == "powers" {
+    if group == "roles" || group == "relationships" || group == "powers" || group == "specialties" {
         st.counts = bump_group(st.counts, group);
     }
     st
@@ -153,7 +164,9 @@ fn process_die_field(st, sheet, id, group, toggle_id) {
     d.push(sides);
     st.dice = d;
     if group == "stress" {
-        if sides == 4 {
+        if id == "stress_corrupted" || id == "trauma_corrupted" {
+            st.corrupted_used = true;
+        } else if sides == 4 {
             st.pp_gain += 1;
         } else {
             st.pp_cost += 1;
@@ -195,6 +208,29 @@ fn process_distinction_choice(st, sheet, id) {
     st
 }
 
+fn process_value_choice(st, sheet, id) {
+    let mode = get_str(sheet, id, "off");
+    if mode != "use" && mode != "question" {
+        return st;
+    }
+    let die_key = id;
+    die_key.replace("_pool", "");
+    let sides = get_int(sheet, die_key, 0);
+    if sides < 4 {
+        return st;
+    }
+    if mode == "question" {
+        st.dice = push_die_n(st.dice, sides, 3);
+        st.questioned = true;
+    } else {
+        let d = st.dice;
+        d.push(sides);
+        st.dice = d;
+    }
+    st.counts = bump_group(st.counts, "values");
+    st
+}
+
 fn process_field(st, sheet, meta) {
     let id = meta.id;
     let group = meta.pool_group;
@@ -210,6 +246,9 @@ fn process_field(st, sheet, meta) {
     }
     if kind == "choice" && group == "distinctions" {
         return process_distinction_choice(st, sheet, id);
+    }
+    if kind == "choice" && group == "values" {
+        return process_value_choice(st, sheet, id);
     }
     if kind == "trait_list" && id in sheet {
         return add_item_list(st, sheet[id], group);
@@ -254,6 +293,9 @@ fn collect_state(sheet) {
         pp_gain: 0,
         counts: #{},
         shaken: false,
+        questioned: false,
+        corrupted_used: false,
+        exclude_twos: false,
         free_extra_keep: 0
     };
 
@@ -284,6 +326,15 @@ fn collect_state(sheet) {
         st.dice = d;
         st.free_extra_keep = 1;
     }
+
+    let opp_s = get_int(sheet, "opp_stress_die", 0);
+    if opp_s >= 4 {
+        let d = st.dice;
+        d.push(opp_s);
+        st.dice = d;
+    }
+
+    st.exclude_twos = get_bool(sheet, "exclude_twos");
 
     let shift = get_int(sheet, "step_shift", 0);
     st.dice = apply_highest_step_shift(st.dice, shift);
@@ -351,6 +402,39 @@ fn compute_life_points(sheet) {
     top_two_die_sum(sheet)
 }
 
+fn compute_value_stats(sheet) {
+    let steps = 0;
+    let max_die = 0;
+    let has_values = false;
+    if !("_fields" in sheet) {
+        return #{ steps: 0, max_die: 0, has_values: false };
+    }
+    for meta in sheet["_fields"] {
+        if meta.pool_group == "values" && meta.kind == "die" {
+            has_values = true;
+            let v = get_int(sheet, meta.id, 0);
+            steps += die_to_step(v);
+            if v > max_die {
+                max_die = v;
+            }
+        }
+    }
+    #{ steps: steps, max_die: max_die, has_values: has_values }
+}
+
+fn format_catalyst_status(cat_sides, vstats) {
+    if cat_sides < 4 {
+        return "Off (PC)";
+    }
+    if vstats.has_values && cat_sides > vstats.max_die {
+        return "Exceeds max Value d" + vstats.max_die;
+    }
+    if cat_sides == 12 {
+        return "d12 (Twist Ready)";
+    }
+    "Active d" + cat_sides
+}
+
 fn format_pool_summary(st) {
     let summary = "No dice selected";
     if st.dice.len() > 0 && st.extra_terms.len() > 0 {
@@ -364,6 +448,9 @@ fn format_pool_summary(st) {
     if st.pp_gain > 0 { summary += " | +" + st.pp_gain + " PP"; }
     if st.pp_cost > 0 { summary += " | -" + st.pp_cost + " PP"; }
     if st.shaken { summary += " | Shaken (Keep 1)"; }
+    if st.questioned { summary += " | Questioned (step down + growth)"; }
+    if st.corrupted_used { summary += " | Corrupted (0 PP)"; }
+    if st.exclude_twos { summary += " | Exclude 1-2"; }
     if st.opp_dice.len() > 0 { summary += " | Opp: " + join_dice(st.opp_dice); }
     summary
 }
@@ -371,15 +458,26 @@ fn format_pool_summary(st) {
 fn compute_derived(sheet) {
     let st = collect_state(sheet);
     let summary = format_pool_summary(st);
-    let harm = cfg_str(sheet, "harm_mod", "");
+    let out = #{ pool_summary: summary };
+    let vstats = compute_value_stats(sheet);
 
-    if harm == "life_points_ablative" {
-        return #{
-            pool_summary: summary,
-            life_points_max: compute_life_points(sheet)
-        };
+    if cfg_str(sheet, "value_set", "") == "heroic6" {
+        let txt = "" + vstats.steps + "/15 steps";
+        if vstats.steps != 15 {
+            txt += " (!)";
+        }
+        out["value_steps_summary"] = txt;
     }
-    if harm == "life_points_threshold" {
+
+    if cfg_bool(sheet, "use_catalyst_die") {
+        let cat_sides = get_int(sheet, "catalyst_die", 0);
+        out["catalyst_status"] = format_catalyst_status(cat_sides, vstats);
+    }
+
+    let harm = cfg_str(sheet, "harm_mod", "");
+    if harm == "life_points_ablative" {
+        out["life_points_max"] = compute_life_points(sheet);
+    } else if harm == "life_points_threshold" {
         let lp_max = compute_life_points(sheet);
         let w = get_int(sheet, "lp_wounds", 0);
         let s = get_int(sheet, "lp_stun", 0);
@@ -390,14 +488,11 @@ fn compute_derived(sheet) {
         } else {
             "Active"
         };
-        return #{
-            pool_summary: summary,
-            life_points_max: lp_max,
-            lp_status: status
-        };
+        out["life_points_max"] = lp_max;
+        out["lp_status"] = status;
     }
 
-    #{ pool_summary: summary }
+    out
 }
 
 fn build_player_pool_expr(sheet, st, mode, target_override) {
@@ -413,11 +508,18 @@ fn build_player_pool_expr(sheet, st, mode, target_override) {
         ";keep=all"
     } else {
         let base_keep = switch mode {
+            "keep1" => 1,
             "keep3" => 3,
             "keep4" => 4,
             _ => 2,
         };
         ";keep=" + (base_keep + st.free_extra_keep)
+    };
+
+    let ex_part = if st.exclude_twos {
+        ";exclude_max=2"
+    } else {
+        ";exclude=1"
     };
 
     let eff_part = if no_effect {
@@ -448,7 +550,7 @@ fn build_player_pool_expr(sheet, st, mode, target_override) {
     let out = "pool(";
     out += join_dice(st.dice);
     out += keep_part;
-    out += ";exclude=1";
+    out += ex_part;
     out += eff_part;
     out += extra_part;
     out += target_part;
@@ -535,10 +637,18 @@ fn build_roll(sheet, action_id, mode) {
         return opp_pool_expr(sheet, dice);
     }
 
+    if action_id == "roll_challenge_pool" {
+        let dice = collect_list_dice(sheet, "challenge_pool_dice", st.opp_dice);
+        if dice.len() == 0 { throw "no active challenge pool dice"; }
+        return opp_pool_expr(sheet, dice);
+    }
+
     if action_id == "roll_growth_pool" {
         let dice = collect_list_dice(sheet, "growth_pool_dice", []);
-        if dice.len() == 0 { throw "no active growth pool dice"; }
-        return "pool(" + join_dice(dice) + ";keep=2)";
+        if dice.len() < 2 { throw "select at least 2 growth pool dice"; }
+        let target = get_int(sheet, "_target", get_int(sheet, "target_difficulty", 0));
+        let target_part = if target > 0 { ";target=" + target } else { "" };
+        return "pool(" + join_dice(dice) + ";keep=2;exclude=1" + target_part + ")";
     }
 
     throw "unknown roll action: " + action_id;

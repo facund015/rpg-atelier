@@ -71,6 +71,8 @@ pub enum NetEvent {
         action_label: String,
         expression: String,
         challenge_id: Option<i64>,
+        push_as_contest: bool,
+        contest_target_actor_id: Option<i64>,
     },
     ClientConnected {
         snapshot: Box<CampaignSnapshot>,
@@ -514,6 +516,8 @@ impl ProtocolHandler for AtelierProtocol {
                         action_label,
                         expression,
                         challenge_id,
+                        push_as_contest,
+                        contest_target_actor_id,
                     } => {
                         if self.shared.is_actor_owner(actor_id, &peer_id).await {
                             self.shared.emit(NetEvent::RemoteRollActorCheck {
@@ -522,6 +526,8 @@ impl ProtocolHandler for AtelierProtocol {
                                 action_label,
                                 expression,
                                 challenge_id,
+                                push_as_contest,
+                                contest_target_actor_id,
                             });
                         } else {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -1445,6 +1451,8 @@ mod tests {
                 action_label: String::from("Stealth"),
                 expression: String::from("2d20kh1+6"),
                 challenge_id: Some(1),
+                push_as_contest: true,
+                contest_target_actor_id: Some(11),
             }))
             .unwrap();
 
@@ -1457,7 +1465,12 @@ mod tests {
                     NetEvent::RemoteUpdateActorSheet { actor_id: 10, .. } => {
                         saw_update = true;
                     }
-                    NetEvent::RemoteRollActorCheck { actor_id: 10, .. } => {
+                    NetEvent::RemoteRollActorCheck {
+                        actor_id: 10,
+                        push_as_contest: true,
+                        contest_target_actor_id: Some(11),
+                        ..
+                    } => {
                         saw_roll = true;
                     }
                     _ => {}
@@ -1587,6 +1600,7 @@ mod tests {
         let ch_private = OppositionChallenge {
             id: 1,
             target_actor_id: Some(10),
+            source_actor_id: None,
             label: String::from("Ambush"),
             target: 11,
             summary: String::from("pool(2d8) = 11"),
@@ -1594,6 +1608,7 @@ mod tests {
         let ch_open = OppositionChallenge {
             id: 2,
             target_actor_id: None,
+            source_actor_id: None,
             label: String::from("Hazard"),
             target: 8,
             summary: String::from("pool(2d6) = 8"),
@@ -1629,18 +1644,28 @@ mod tests {
                 sheet_json: String::from("{}"),
             }))
             .unwrap();
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::RollActorCheck {
+                actor_id: 10,
+                action_label: String::from("Unauthorized Contest"),
+                expression: String::from("2d8"),
+                challenge_id: None,
+                push_as_contest: true,
+                contest_target_actor_id: None,
+            }))
+            .unwrap();
 
-        let mut saw_reject = false;
+        let mut reject_count = 0usize;
         let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while tokio::time::Instant::now() < dl && !saw_reject {
+        while tokio::time::Instant::now() < dl && reject_count < 2 {
             while let Ok(ev) = other_ev_rx.try_recv() {
                 if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
-                    saw_reject = true;
+                    reject_count += 1;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
-        assert!(saw_reject);
+        assert_eq!(reject_count, 2);
         while let Ok(ev) = host_ev_rx.try_recv() {
             assert!(!matches!(
                 ev,
