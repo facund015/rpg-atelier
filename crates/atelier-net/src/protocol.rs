@@ -141,6 +141,10 @@ pub enum ClientRequest {
         expression: String,
         #[serde(default)]
         challenge_id: Option<i64>,
+        #[serde(default)]
+        push_as_contest: bool,
+        #[serde(default)]
+        contest_target_actor_id: Option<i64>,
     },
 }
 

@@ -228,8 +228,17 @@ pub struct PackOptionGroup {
     pub options: Vec<PackOptionDef>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackSetupPreset {
+    pub id: String,
+    pub label: String,
+    pub selection: PackSelection,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackSetupSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<PackSetupPreset>,
     pub groups: Vec<PackOptionGroup>,
 }
 
@@ -737,7 +746,7 @@ mod tests {
         let pack = builtin_pack("cortex").unwrap();
         assert_eq!(pack.manifest.scene_defaults.grid_kind, "none");
         assert_eq!(pack.manifest.scene_defaults.unit_label, "zone");
-        assert_eq!(pack.manifest.roll_modes.len(), 4);
+        assert_eq!(pack.manifest.roll_modes.len(), 5);
         assert_eq!(pack.manifest.setup, None);
 
         let mut sheet = pack.default_sheet();
@@ -871,7 +880,7 @@ mod tests {
         let growth_expr = pack_a
             .build_roll_expression(&sheet_a, "roll_growth_pool", "keep2")
             .unwrap();
-        assert_eq!(growth_expr, "pool(d6+d6;keep=2)");
+        assert_eq!(growth_expr, "pool(d6+d6;keep=2;exclude=1)");
 
         // Variant B: classic6 + skills + rated distinctions + life_points_threshold + static_difficulty + action_based.
         let mut sel_b = default_pack_selection("cortex").unwrap();
@@ -973,6 +982,148 @@ mod tests {
         assert_eq!(d_out.rolls.len(), 6);
         assert_eq!(d_out.extra_rolls.len(), 3);
         assert!(d_out.rolls.iter().filter(|r| r.kept).count() <= 1);
+    }
+
+    #[test]
+    fn cortex_presets_and_heroic_narrative_modules_evaluate() {
+        let setup = builtin_pack_setup("cortex").unwrap().expect("cortex setup");
+        assert!(setup.presets.len() >= 2);
+        for preset in &setup.presets {
+            validate_pack_selection(&setup, &preset.selection).unwrap();
+            let (pack, _, _) = assemble_pack("cortex", &preset.selection).unwrap();
+            assert_eq!(pack.manifest.setup, None);
+        }
+
+        let heroic_preset = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "values_stress_challenges")
+            .expect("values_stress_challenges preset");
+        let (pack, _, _) = assemble_pack("cortex", &heroic_preset.selection).unwrap();
+        let mut sheet = pack.default_sheet();
+
+        let init_derived = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            init_derived.get("value_steps_summary"),
+            Some(&DerivedValue::Text(String::from("15/15 steps")))
+        );
+        assert_eq!(
+            init_derived.get("catalyst_status"),
+            Some(&DerivedValue::Text(String::from("Off (PC)")))
+        );
+        assert_eq!(
+            init_derived.get("pool_summary"),
+            Some(&DerivedValue::Text(String::from("3 dice: d8+d10+d8")))
+        );
+
+        // Questioning a Value adds 3x dice + Questioned tag; shut-down 0 Value adds nothing.
+        sheet.insert(String::from("val_devotion_pool"), Value::from("off"));
+        sheet.insert(String::from("val_justice_pool"), Value::from("question"));
+        sheet.insert(String::from("val_truth"), Value::from(0));
+        sheet.insert(String::from("val_truth_pool"), Value::from("question"));
+        // Corrupted stress & trauma toggle at 0 PP; other stress tracks still cost 1 PP; opponent stress die is 0 PP.
+        sheet.insert(String::from("stress_corrupted"), Value::from(8));
+        sheet.insert(String::from("pool_stress_corrupted"), Value::from(true));
+        sheet.insert(String::from("trauma_corrupted"), Value::from(6));
+        sheet.insert(String::from("pool_trauma_corrupted"), Value::from(true));
+        sheet.insert(String::from("opp_stress_die"), Value::from(8));
+        // Surrendered goal & relationship asset are free; 2 active specialties cost -1 PP.
+        sheet.insert(
+            String::from("goals_list"),
+            serde_json::json!([{ "name": "Escape Tower", "die": 8, "count": 1, "note": "Liberty", "active": true }]),
+        );
+        sheet.insert(
+            String::from("relationship_assets_list"),
+            serde_json::json!([{ "name": "Kael", "die": 8, "count": 1, "note": "Ally", "active": true }]),
+        );
+        sheet.insert(
+            String::from("specialties_list"),
+            serde_json::json!([
+                { "name": "Swordplay", "die": 8, "count": 1, "note": "", "active": true },
+                { "name": "Stealth", "die": 6, "count": 1, "note": "", "active": true }
+            ]),
+        );
+        sheet.insert(String::from("exclude_twos"), Value::from(true));
+
+        let q_derived = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            q_derived.get("value_steps_summary"),
+            Some(&DerivedValue::Text(String::from("14/15 steps (!)")))
+        );
+        let q_summary = match q_derived.get("pool_summary") {
+            Some(DerivedValue::Text(s)) => s.as_str(),
+            other => panic!("unexpected pool_summary: {other:?}"),
+        };
+        assert!(q_summary.starts_with("12 dice: "));
+        assert!(q_summary.contains("-1 PP"));
+        assert!(!q_summary.contains("-2 PP"));
+        assert!(!q_summary.contains("-3 PP"));
+        assert!(q_summary.contains("Questioned (step down + growth)"));
+        assert!(q_summary.contains("Corrupted (0 PP)"));
+        assert!(q_summary.contains("Exclude 1-2"));
+
+        // Non-corrupted stress costs 1 PP more.
+        sheet.insert(String::from("stress_afraid"), Value::from(6));
+        sheet.insert(String::from("pool_stress_afraid"), Value::from(true));
+        let afraid_derived = pack.evaluate_derived_values(&sheet).unwrap();
+        assert!(matches!(
+            afraid_derived.get("pool_summary"),
+            Some(DerivedValue::Text(s)) if s.contains("-2 PP")
+        ));
+
+        let keep1_expr = pack
+            .build_roll_expression(&sheet, "roll_pool", "keep1")
+            .unwrap();
+        assert!(keep1_expr.contains(";keep=1;exclude_max=2;effect)"));
+
+        // Catalyst cap validation against max Value rating.
+        sheet.insert(String::from("catalyst_die"), Value::from(12));
+        let cat_over = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            cat_over.get("catalyst_status"),
+            Some(&DerivedValue::Text(String::from("Exceeds max Value d10")))
+        );
+        sheet.insert(String::from("val_devotion"), Value::from(12));
+        let cat_ok = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            cat_ok.get("catalyst_status"),
+            Some(&DerivedValue::Text(String::from("d12 (Twist Ready)")))
+        );
+
+        // Combined GM Bank & Challenge Pool never mixes challenge dice into diff_* tests.
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "roll_challenge_pool", "keep2")
+                .unwrap(),
+            "pool(d8+d8+d8;keep=2;exclude=1;effect)"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "diff_challenging", "keep2")
+                .unwrap(),
+            "pool(d8+d8;keep=2;exclude=1;effect)"
+        );
+
+        // Growth pool requires >= 2 dice, excludes 1s, and honors _target.
+        sheet.insert(
+            String::from("growth_pool_dice"),
+            serde_json::json!([{ "name": "Growth", "die": 8, "count": 1, "note": "", "active": true }]),
+        );
+        assert!(matches!(
+            pack.build_roll_expression(&sheet, "roll_growth_pool", "keep2"),
+            Err(PackError::ScriptRuntime(_))
+        ));
+        sheet.insert(
+            String::from("growth_pool_dice"),
+            serde_json::json!([
+                { "name": "G1", "die": 8, "count": 1, "note": "", "active": true },
+                { "name": "G2", "die": 10, "count": 1, "note": "", "active": true }
+            ]),
+        );
+        sheet.insert(String::from("_target"), Value::from(11));
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "roll_growth_pool", "keep2")
+                .unwrap(),
+            "pool(d8+d10;keep=2;exclude=1;target=11)"
+        );
     }
 
     #[test]

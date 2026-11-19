@@ -91,6 +91,8 @@ struct AtelierApp {
     opposition_static_target: i32,
     opposition_dice_input: String,
     apply_queued_challenge: bool,
+    push_roll_as_contest: bool,
+    contest_target_actor_id: Option<i64>,
     next_challenge_id: i64,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
@@ -191,6 +193,8 @@ impl AtelierApp {
             opposition_static_target: 0,
             opposition_dice_input: String::from("2d6"),
             apply_queued_challenge: true,
+            push_roll_as_contest: false,
+            contest_target_actor_id: None,
             next_challenge_id: 1,
             remote_assets: HashMap::new(),
             saved_lobbies,
@@ -482,6 +486,8 @@ impl AtelierApp {
         self.active_pack = None;
         self.gm_sheet.clear();
         self.selected_actor_id = None;
+        self.push_roll_as_contest = false;
+        self.contest_target_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
@@ -500,6 +506,8 @@ impl AtelierApp {
         self.active_pack = None;
         self.gm_sheet.clear();
         self.selected_actor_id = None;
+        self.push_roll_as_contest = false;
+        self.contest_target_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
@@ -669,11 +677,49 @@ impl AtelierApp {
             .map(|s| {
                 s.opposition_queue
                     .iter()
-                    .filter(|c| c.target_actor_id.is_none() || c.target_actor_id == Some(actor_id))
+                    .filter(|c| {
+                        (c.target_actor_id.is_none() || c.target_actor_id == Some(actor_id))
+                            && c.source_actor_id != Some(actor_id)
+                    })
                     .cloned()
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn push_contest_challenge(
+        &mut self,
+        source_actor_id: i64,
+        source_actor_name: &str,
+        outcome: &dice::RollOutcome,
+        matched_challenge: Option<&OppositionChallenge>,
+        target_hint: Option<i64>,
+    ) -> bool {
+        let matched_target = matched_challenge.map(|c| c.target);
+        if outcome.all_excluded
+            || outcome.total <= 0
+            || !beat_queued_challenge(outcome, matched_target)
+        {
+            return false;
+        }
+        let target_actor_id = matched_challenge
+            .and_then(|c| c.source_actor_id)
+            .filter(|&sid| sid != source_actor_id)
+            .or_else(|| target_hint.filter(|&tid| tid != source_actor_id));
+        let challenge = OppositionChallenge {
+            id: self.next_challenge_id,
+            target_actor_id,
+            source_actor_id: Some(source_actor_id),
+            label: format!("Contest: {source_actor_name}"),
+            target: outcome.total,
+            summary: outcome.summary(),
+        };
+        self.next_challenge_id += 1;
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.push(challenge);
+            return true;
+        }
+        false
     }
 
     fn broadcast_challenge_queue(&self) {
@@ -793,6 +839,7 @@ impl AtelierApp {
         let challenge = OppositionChallenge {
             id: self.next_challenge_id,
             target_actor_id: self.opposition_target_actor_id,
+            source_actor_id: None,
             label: label.clone(),
             target: target_val,
             summary: summary.clone(),
@@ -864,41 +911,65 @@ impl AtelierApp {
                     action_label: label,
                     expression,
                     challenge_id: active_challenge.map(|c| c.id),
+                    push_as_contest: self.push_roll_as_contest,
+                    contest_target_actor_id: None,
                 },
             ));
             return;
         }
 
-        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
-            return;
-        };
-        match dice::evaluate(&expression) {
-            Ok(outcome) => {
-                let target_note = if outcome.target.is_none() {
-                    active_challenge
-                        .as_ref()
-                        .map(|ch| format_challenge_target_note(&outcome, ch.target))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let content = format!("[{label}] {}{}", outcome.summary(), target_note);
-                if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
-                    snap.log_entries.push(entry.clone());
-                    self.status_message = format!("{} rolled {content}", actor.name);
-                    if self.net.is_hosting() {
-                        self.net
-                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
-                        self.net.send_host(HostCommand::Broadcast(
-                            ServerBroadcast::LogAppended { entry },
-                        ));
-                    }
-                    if let Some(ch) = active_challenge {
-                        self.remove_challenge(ch.id);
+        let matched_challenge = active_challenge;
+        let push_contest = self.push_roll_as_contest;
+        let contest_target_hint = self.contest_target_actor_id;
+        let mut queue_changed = false;
+        let mut evaluated_outcome = None;
+        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            match dice::evaluate(&expression) {
+                Ok(outcome) => {
+                    let target_note = if outcome.target.is_none() {
+                        matched_challenge
+                            .as_ref()
+                            .map(|ch| format_challenge_target_note(&outcome, ch.target))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let content = format!("[{label}] {}{}", outcome.summary(), target_note);
+                    if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
+                        snap.log_entries.push(entry.clone());
+                        if let Some(ch) = &matched_challenge {
+                            snap.opposition_queue.retain(|c| c.id != ch.id);
+                            queue_changed = true;
+                        }
+                        self.status_message = format!("{} rolled {content}", actor.name);
+                        if self.net.is_hosting() {
+                            self.net
+                                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::LogAppended { entry },
+                            ));
+                        }
+                        evaluated_outcome = Some(outcome);
                     }
                 }
+                Err(err) => self.status_message = format!("Check roll error: {err}"),
             }
-            Err(err) => self.status_message = format!("Check roll error: {err}"),
+        }
+        if let Some(outcome) = evaluated_outcome {
+            if push_contest
+                && self.push_contest_challenge(
+                    actor.id,
+                    &actor.name,
+                    &outcome,
+                    matched_challenge.as_ref(),
+                    contest_target_hint,
+                )
+            {
+                queue_changed = true;
+            }
+            if queue_changed {
+                self.broadcast_challenge_queue();
+            }
         }
     }
 
@@ -1200,11 +1271,14 @@ impl AtelierApp {
                 action_label,
                 expression,
                 challenge_id,
+                push_as_contest,
+                contest_target_actor_id,
             } => {
                 if self.is_remote_player {
                     return;
                 }
-                let mut dequeued = false;
+                let mut queue_changed = false;
+                let mut contest_payload = None;
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     if let Some(actor) = snap
                         .actors
@@ -1212,20 +1286,29 @@ impl AtelierApp {
                         .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
                     {
                         let actor_name = actor.name.clone();
-                        let matched_target = challenge_id.and_then(|cid| {
+                        let matched_challenge = challenge_id.and_then(|cid| {
                             snap.opposition_queue
                                 .iter()
                                 .find(|c| {
                                     c.id == cid
                                         && (c.target_actor_id.is_none()
                                             || c.target_actor_id == Some(actor_id))
+                                        && c.source_actor_id != Some(actor_id)
                                 })
-                                .map(|c| c.target)
+                                .cloned()
+                        });
+                        let safe_target_hint = contest_target_actor_id.filter(|&tid| {
+                            tid != actor_id
+                                && snap
+                                    .actors
+                                    .iter()
+                                    .any(|a| a.id == tid && actor_accessible_to(a, &peer_id))
                         });
                         if let Ok(outcome) = dice::evaluate(&expression) {
                             let target_note = if outcome.target.is_none() {
-                                matched_target
-                                    .map(|t| format_challenge_target_note(&outcome, t))
+                                matched_challenge
+                                    .as_ref()
+                                    .map(|c| format_challenge_target_note(&outcome, c.target))
                                     .unwrap_or_default()
                             } else {
                                 String::new()
@@ -1234,11 +1317,9 @@ impl AtelierApp {
                                 format!("[{action_label}] {}{}", outcome.summary(), target_note);
                             if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
                                 snap.log_entries.push(entry.clone());
-                                if let Some(cid) = challenge_id {
-                                    if matched_target.is_some() {
-                                        snap.opposition_queue.retain(|c| c.id != cid);
-                                        dequeued = true;
-                                    }
+                                if let Some(ch) = &matched_challenge {
+                                    snap.opposition_queue.retain(|c| c.id != ch.id);
+                                    queue_changed = true;
                                 }
                                 self.net
                                     .send_host(HostCommand::UpdateSnapshot(snap.clone()));
@@ -1246,11 +1327,32 @@ impl AtelierApp {
                                     ServerBroadcast::LogAppended { entry },
                                 ));
                                 self.status_message = format!("{actor_name} rolled {content}");
+                                if push_as_contest {
+                                    contest_payload = Some((
+                                        actor_name,
+                                        outcome,
+                                        matched_challenge,
+                                        safe_target_hint,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-                if dequeued {
+                if let Some((actor_name, outcome, matched_challenge, safe_target_hint)) =
+                    contest_payload
+                {
+                    if self.push_contest_challenge(
+                        actor_id,
+                        &actor_name,
+                        &outcome,
+                        matched_challenge.as_ref(),
+                        safe_target_hint,
+                    ) {
+                        queue_changed = true;
+                    }
+                }
+                if queue_changed {
                     self.broadcast_challenge_queue();
                 }
             }
@@ -3757,7 +3859,7 @@ impl AtelierApp {
                         ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
                         if !pack.manifest.roll_modes.is_empty() {
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 for mode in &pack.manifest.roll_modes {
                                     ui.selectable_value(
                                         &mut self.actor_roll_mode_id,
@@ -3766,6 +3868,63 @@ impl AtelierApp {
                                     );
                                 }
                             });
+                        }
+                        ui.add_space(4.0);
+                        ui.add_enabled(
+                            can_edit,
+                            egui::Checkbox::new(
+                                &mut self.push_roll_as_contest,
+                                "Push roll as Contest",
+                            ),
+                        );
+                        if self.push_roll_as_contest {
+                            let replying_to_contest = self.apply_queued_challenge
+                                && actor_challenges
+                                    .first()
+                                    .and_then(|c| c.source_actor_id)
+                                    .is_some();
+                            if replying_to_contest {
+                                ui.label(theme::muted(
+                                    "Reply escalates back to challenger if you beat target",
+                                ));
+                            } else if !self.is_remote_player {
+                                let target_label = match self.contest_target_actor_id {
+                                    Some(tid) if tid != updated_actor.id => actors
+                                        .iter()
+                                        .find(|a| a.id == tid)
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_else(|| String::from("All / Open")),
+                                    _ => String::from("All / Open"),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Contest Target"));
+                                    egui::ComboBox::from_id_salt((
+                                        "actor_contest_target",
+                                        updated_actor.id,
+                                    ))
+                                    .selected_text(target_label)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.contest_target_actor_id,
+                                            None,
+                                            "All / Open",
+                                        );
+                                        for target in actors
+                                            .iter()
+                                            .filter(|a| a.id != updated_actor.id)
+                                        {
+                                            ui.selectable_value(
+                                                &mut self.contest_target_actor_id,
+                                                Some(target.id),
+                                                &target.name,
+                                            );
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.label(theme::muted("Posts open Contest target for GM / opponents"));
+                            }
                         }
                         ui.add_space(4.0);
                         let mut groups: Vec<&str> = Vec::new();
@@ -3823,6 +3982,17 @@ fn render_pack_setup_ui(
     spec: &PackSetupSpec,
     selection: &mut PackSelection,
 ) {
+    if !spec.presets.is_empty() {
+        ui.label(theme::muted("Presets"));
+        ui.horizontal_wrapped(|ui| {
+            for preset in &spec.presets {
+                if ui.small_button(&preset.label).clicked() {
+                    *selection = preset.selection.clone();
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
     for group in &spec.groups {
         if !is_group_active(group, selection) {
             continue;
@@ -4023,6 +4193,16 @@ fn render_trait_list_field(
             *actor_changed = true;
         }
     }
+}
+
+fn beat_queued_challenge(outcome: &dice::RollOutcome, matched_target: Option<i32>) -> bool {
+    if outcome.all_excluded {
+        return false;
+    }
+    if let Some(won) = outcome.beat_target {
+        return won;
+    }
+    matched_target.is_none_or(|t| outcome.total >= t)
 }
 
 fn format_challenge_target_note(outcome: &dice::RollOutcome, target: i32) -> String {
@@ -5173,5 +5353,197 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&mod_path);
+    }
+
+    #[test]
+    fn cortex_heroic_preset_presets_ui_and_bidirectional_contests() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_cortex_contest_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let setup = atelier_core::system_pack::builtin_pack_setup("cortex")
+            .unwrap()
+            .expect("cortex setup");
+        let heroic_preset = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "values_stress_challenges")
+            .expect("heroic preset");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Heroic Contests"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_pack_selection: heroic_preset.selection.clone(),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+
+        // Render Launcher with Presets UI and create campaign.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let launcher_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(launcher_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_gm_launcher(ui);
+            });
+        });
+
+        app.create_campaign();
+        assert_eq!(
+            app.active_pack.as_ref().unwrap().manifest.roll_modes.len(),
+            5
+        );
+
+        app.new_actor_name = String::from("Kael");
+        app.create_actor();
+        let mut kael = app.snapshot.as_ref().unwrap().actors[0].clone();
+        kael.owner_peer_id = Some(String::from("peer_a"));
+        app.apply_actor_update(kael.clone());
+
+        app.new_actor_name = String::from("Rowan");
+        app.create_actor();
+        let mut rowan = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.name == "Rowan")
+            .unwrap()
+            .clone();
+        rowan.owner_peer_id = None;
+        let mut rowan_sheet = app
+            .active_pack
+            .as_ref()
+            .unwrap()
+            .parse_sheet(&rowan.sheet_json);
+        rowan_sheet.insert(String::from("catalyst_die"), serde_json::Value::from(8));
+        rowan.sheet_json = serde_json::to_string(&rowan_sheet).unwrap();
+        app.apply_actor_update(rowan.clone());
+
+        // Botched (all_excluded) roll never pushes a Contest even with push_as_contest enabled.
+        app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: kael.id,
+            action_label: String::from("Botched Contest"),
+            expression: String::from("pool(2d1+10;keep=2;exclude=1;effect)"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: None,
+        });
+        assert!(app.snapshot.as_ref().unwrap().opposition_queue.is_empty());
+
+        // Remote peer initiating an open Contest with an inaccessible private actor target hint falls back to None.
+        app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: kael.id,
+            action_label: String::from("Roll Selected Pool (Keep 2)"),
+            expression: String::from("pool(2d1+10;keep=2;effect)"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: Some(rowan.id),
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let first_ch = app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert_eq!(first_ch.label, "Contest: Kael");
+        assert_eq!(first_ch.source_actor_id, Some(kael.id));
+        assert_eq!(first_ch.target_actor_id, None);
+        assert_eq!(first_ch.target, 12);
+        // Source actor must not see its own pushed open Contest; GM-only Catalyst sees it.
+        assert!(app.visible_challenges_for_actor(kael.id).is_empty());
+        assert_eq!(app.visible_challenges_for_actor(rowan.id).len(), 1);
+
+        // Catalyst replies against #1 via push_contest_challenge -> beats target, dequeues #1, escalates back to Kael.
+        let win_outcome = dice::evaluate("pool(2d1+14;keep=2;target=12;margin_step=5)").unwrap();
+        assert_eq!(win_outcome.total, 16);
+        assert_eq!(win_outcome.beat_target, Some(true));
+        app.snapshot
+            .as_mut()
+            .unwrap()
+            .opposition_queue
+            .retain(|c| c.id != first_ch.id);
+        assert!(app.push_contest_challenge(
+            rowan.id,
+            &rowan.name,
+            &win_outcome,
+            Some(&first_ch),
+            None,
+        ));
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let reply_ch = app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert_eq!(reply_ch.label, "Contest: Rowan");
+        assert_eq!(reply_ch.source_actor_id, Some(rowan.id));
+        assert_eq!(reply_ch.target_actor_id, Some(kael.id));
+        assert_eq!(app.visible_challenges_for_actor(kael.id).len(), 1);
+        assert!(app.visible_challenges_for_actor(rowan.id).is_empty());
+
+        // Remote reply from Kael beating Rowan's Contest authoritatively targets GM-only Rowan back.
+        app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: kael.id,
+            action_label: String::from("Escalate"),
+            expression: String::from("pool(2d1+17;keep=2;target=16;margin_step=5)"),
+            challenge_id: Some(reply_ch.id),
+            push_as_contest: true,
+            contest_target_actor_id: None,
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let escalated = app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert_eq!(escalated.target_actor_id, Some(rowan.id));
+        assert_eq!(escalated.source_actor_id, Some(kael.id));
+        assert_eq!(escalated.target, 19);
+
+        // Failing a high target (#1 target 99) via trigger_actor_check dequeues without escalating.
+        app.clear_challenges();
+        app.opposition_target_actor_id = Some(rowan.id);
+        app.opposition_label_input = String::from("Impossible");
+        app.raise_gm_opposition(None, None, Some(99));
+        app.apply_queued_challenge = true;
+        app.push_roll_as_contest = true;
+        app.trigger_actor_check(&rowan, "roll_pool", "Roll Selected Pool");
+        assert!(app.snapshot.as_ref().unwrap().opposition_queue.is_empty());
+
+        // Headless render of Characters & Play tabs with wrapped roll modes, Contest controls, and Challenge Pool.
+        app.selected_actor_id = Some(kael.id);
+        app.drawer_tab = DrawerTab::Characters;
+        let char_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(char_input, |ctx| {
+            egui::SidePanel::right("heroic_chars_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+
+        app.drawer_tab = DrawerTab::Play;
+        let play_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(play_input, |ctx| {
+            egui::SidePanel::right("heroic_play_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+
+        drop(app);
+        let _ = fs::remove_file(&path);
     }
 }

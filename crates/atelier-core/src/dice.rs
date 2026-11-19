@@ -33,6 +33,7 @@ pub enum Term {
 pub struct PoolDirectives {
     pub keep_highest: Option<u32>,
     pub exclude_face: Option<i32>,
+    pub exclude_max: Option<i32>,
     pub effect_count: u32,
     pub target: Option<i32>,
     pub tie_wins: bool,
@@ -71,7 +72,12 @@ pub struct RollOutcome {
     pub beat_target: Option<bool>,
     pub margin_steps: u32,
     pub excluded_face: Option<i32>,
+    pub excluded_max: Option<i32>,
     pub excluded_count: usize,
+}
+
+fn is_excluded_face(value: i32, exclude_face: Option<i32>, exclude_max: Option<i32>) -> bool {
+    exclude_face == Some(value) || exclude_max.is_some_and(|max_face| value <= max_face)
 }
 
 fn format_die_roll(r: &DieRoll) -> String {
@@ -142,7 +148,9 @@ impl RollOutcome {
             out.push_str(&format!(" | Effect {}", eff_parts.join(", ")));
         }
         if self.excluded_count > 0 {
-            if let Some(face) = self.excluded_face {
+            if let Some(max_f) = self.excluded_max {
+                out.push_str(&format!(" | Excluded(<={max_f}): {}", self.excluded_count));
+            } else if let Some(face) = self.excluded_face {
                 out.push_str(&format!(" | Excluded({face}): {}", self.excluded_count));
             } else {
                 out.push_str(&format!(" | Excluded: {}", self.excluded_count));
@@ -189,6 +197,7 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
     let mut pool = PoolDirectives {
         keep_highest: None,
         exclude_face: None,
+        exclude_max: None,
         effect_count: 0,
         target: None,
         tie_wins: false,
@@ -221,6 +230,14 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
                 return Err(DiceError::InvalidBounds(dir.to_string()));
             }
             pool.exclude_face = Some(face);
+        } else if let Some(val) = lower.strip_prefix("exclude_max=") {
+            let max_face: i32 = val
+                .parse()
+                .map_err(|_| DiceError::InvalidSyntax(dir.to_string()))?;
+            if max_face <= 0 {
+                return Err(DiceError::InvalidBounds(dir.to_string()));
+            }
+            pool.exclude_max = Some(max_face);
         } else if lower == "effect" {
             pool.effect_count = 1;
         } else if let Some(val) = lower.strip_prefix("effect=") {
@@ -385,6 +402,7 @@ fn roll_dice_term<R: Rng + ?Sized>(
     sides: u32,
     keep: KeepSelector,
     exclude_face: Option<i32>,
+    exclude_max: Option<i32>,
     rng: &mut R,
 ) -> Vec<DieRoll> {
     let mut rolls: Vec<DieRoll> = (0..count as usize)
@@ -394,7 +412,7 @@ fn roll_dice_term<R: Rng + ?Sized>(
                 sides,
                 value,
                 kept: false,
-                excluded: exclude_face == Some(value),
+                excluded: is_excluded_face(value, exclude_face, exclude_max),
                 sign,
             }
         })
@@ -468,7 +486,7 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
                 sides,
                 keep,
             } => {
-                let rolled = roll_dice_term(sign, count, sides, keep, None, rng);
+                let rolled = roll_dice_term(sign, count, sides, keep, None, None, rng);
                 if expr.pool.is_none() {
                     total += rolled
                         .iter()
@@ -498,6 +516,7 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
                             sides,
                             keep,
                             pool.exclude_face,
+                            pool.exclude_max,
                             rng,
                         );
                         extra_rolls.extend(rolled);
@@ -521,6 +540,7 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
         beat_target: None,
         margin_steps: 0,
         excluded_face: None,
+        excluded_max: None,
         excluded_count: 0,
     };
 
@@ -533,6 +553,7 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
 
 fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.excluded_face = pool.exclude_face;
+    outcome.excluded_max = pool.exclude_max;
     outcome.all_excluded = false;
     outcome.effect_dice.clear();
     outcome.effect_overflow = 0;
@@ -541,9 +562,9 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.beat_target = None;
     outcome.margin_steps = 0;
 
-    if let Some(ex_val) = pool.exclude_face {
+    if pool.exclude_face.is_some() || pool.exclude_max.is_some() {
         for roll in &mut outcome.rolls {
-            if roll.value == ex_val {
+            if is_excluded_face(roll.value, pool.exclude_face, pool.exclude_max) {
                 roll.excluded = true;
                 roll.kept = false;
             }
@@ -552,7 +573,7 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.excluded_count = outcome.rolls.iter().filter(|r| r.excluded).count()
         + outcome.extra_rolls.iter().filter(|r| r.excluded).count();
 
-    if pool.exclude_face.is_some()
+    if (pool.exclude_face.is_some() || pool.exclude_max.is_some())
         && !outcome.rolls.is_empty()
         && outcome.rolls.iter().all(|r| r.excluded)
     {
@@ -757,6 +778,7 @@ mod tests {
             beat_target: None,
             margin_steps: 0,
             excluded_face: None,
+            excluded_max: None,
             excluded_count: 0,
         };
 
@@ -798,6 +820,7 @@ mod tests {
             &PoolDirectives {
                 keep_highest: Some(2),
                 exclude_face: Some(1),
+                exclude_max: None,
                 effect_count: 1,
                 target: None,
                 tie_wins: false,
@@ -842,6 +865,7 @@ mod tests {
             &PoolDirectives {
                 keep_highest: Some(2),
                 exclude_face: Some(1),
+                exclude_max: None,
                 effect_count: 1,
                 target: None,
                 tie_wins: false,
@@ -878,6 +902,7 @@ mod tests {
             &PoolDirectives {
                 keep_highest: Some(2),
                 exclude_face: Some(1),
+                exclude_max: None,
                 effect_count: 1,
                 target: Some(7),
                 tie_wins: false,
@@ -951,6 +976,7 @@ mod tests {
             beat_target: None,
             margin_steps: 0,
             excluded_face: None,
+            excluded_max: None,
             excluded_count: 0,
         };
         let parsed = parse_expression(
@@ -1007,6 +1033,7 @@ mod tests {
             beat_target: None,
             margin_steps: 0,
             excluded_face: None,
+            excluded_max: None,
             excluded_count: 0,
         };
         let parsed_ov = parse_expression(
@@ -1050,6 +1077,7 @@ mod tests {
             beat_target: None,
             margin_steps: 0,
             excluded_face: None,
+            excluded_max: None,
             excluded_count: 0,
         };
         let p_strict = parse_expression("pool(d8+d6;keep=2;target=9)").unwrap();
@@ -1102,5 +1130,112 @@ mod tests {
             parse_expression("pool(d8;extra=)"),
             Err(DiceError::InvalidSyntax(_))
         ));
+    }
+
+    #[test]
+    fn evaluates_pool_exclude_max_threshold() {
+        assert!(matches!(
+            parse_expression("pool(d8;exclude_max=0)"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+
+        let mut outcome = RollOutcome {
+            expression: String::from("pool(d12+d10+d8+d6;keep=2;exclude_max=2;effect)"),
+            rolls: vec![
+                DieRoll {
+                    sides: 12,
+                    value: 2,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 10,
+                    value: 1,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 8,
+                    value: 7,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 6,
+                    value: 5,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+            ],
+            extra_rolls: Vec::new(),
+            modifier: 0,
+            total: 0,
+            effect_sides: None,
+            effect_dice: Vec::new(),
+            effect_overflow: 0,
+            all_excluded: false,
+            target: None,
+            beat_target: None,
+            margin_steps: 0,
+            excluded_face: None,
+            excluded_max: None,
+            excluded_count: 0,
+        };
+        let parsed =
+            parse_expression("pool(d12+d10+d8+d6;keep=2;exclude_max=2;effect)").unwrap();
+        apply_pool_directives(&mut outcome, parsed.pool.as_ref().unwrap());
+        assert_eq!(outcome.excluded_count, 2);
+        assert!(!outcome.all_excluded);
+        assert_eq!(outcome.total, 12);
+        assert_eq!(outcome.effect_dice, vec![4]);
+        assert!(outcome.summary().contains("| Effect d4 | Excluded(<=2): 2"));
+
+        // When every main die rolls <= 2, pool fails with all_excluded.
+        let mut botch = RollOutcome {
+            expression: String::from("pool(d8+d6;keep=2;exclude_max=2;effect;target=7)"),
+            rolls: vec![
+                DieRoll {
+                    sides: 8,
+                    value: 2,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+                DieRoll {
+                    sides: 6,
+                    value: 1,
+                    kept: false,
+                    excluded: false,
+                    sign: 1,
+                },
+            ],
+            extra_rolls: Vec::new(),
+            modifier: 0,
+            total: 99,
+            effect_sides: Some(6),
+            effect_dice: vec![6],
+            effect_overflow: 0,
+            all_excluded: false,
+            target: None,
+            beat_target: None,
+            margin_steps: 0,
+            excluded_face: None,
+            excluded_max: None,
+            excluded_count: 0,
+        };
+        let parsed_botch =
+            parse_expression("pool(d8+d6;keep=2;exclude_max=2;effect;target=7)").unwrap();
+        apply_pool_directives(&mut botch, parsed_botch.pool.as_ref().unwrap());
+        assert!(botch.all_excluded);
+        assert_eq!(botch.total, 0);
+        assert!(botch.effect_dice.is_empty());
+        assert_eq!(botch.beat_target, Some(false));
+        assert!(botch
+            .summary()
+            .contains("(vs 7: Fail) | All Excluded | Excluded(<=2): 2"));
     }
 }
