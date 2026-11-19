@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -73,12 +73,18 @@ pub struct TokenRecord {
     pub actor_id: Option<i64>,
 }
 
+fn default_actor_rev() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorRecord {
     pub id: i64,
     pub name: String,
     pub owner_peer_id: Option<String>,
     pub sheet_json: String,
+    #[serde(default = "default_actor_rev")]
+    pub rev: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -241,6 +247,7 @@ impl CampaignStore {
                 name TEXT NOT NULL,
                 owner_peer_id TEXT,
                 sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -347,6 +354,9 @@ impl CampaignStore {
         if version < 5 {
             migrate_v4_to_v5(&mut conn)?;
         }
+        if version < 6 {
+            migrate_v5_to_v6(&mut conn)?;
+        }
 
         Ok(Self { conn })
     }
@@ -437,7 +447,7 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut actor_stmt = self.conn.prepare(
-            "SELECT id, name, owner_peer_id, sheet_json, created_at, updated_at FROM actors ORDER BY id ASC",
+            "SELECT id, name, owner_peer_id, sheet_json, rev, created_at, updated_at FROM actors ORDER BY id ASC",
         )?;
         let actors = actor_stmt
             .query_map([], |r| {
@@ -446,8 +456,9 @@ impl CampaignStore {
                     name: r.get(1)?,
                     owner_peer_id: r.get(2)?,
                     sheet_json: r.get(3)?,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
+                    rev: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -624,6 +635,7 @@ impl CampaignStore {
             name: trimmed.to_string(),
             owner_peer_id: clean_owner,
             sheet_json: sheet_json.to_string(),
+            rev: 1,
             created_at: now,
             updated_at: now,
         })
@@ -644,9 +656,12 @@ impl CampaignStore {
         let pack = self.active_pack()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, updated_at = ?4 WHERE id = ?5",
+            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, rev = rev + 1, updated_at = ?4 WHERE id = ?5",
             params![trimmed, clean_owner, actor.sheet_json, now, actor.id],
         )?;
+        let new_rev: i64 = tx
+            .query_row("SELECT rev FROM actors WHERE id = ?1", params![actor.id], |r| r.get(0))
+            .unwrap_or(actor.rev + 1);
         tx.execute(
             "UPDATE tokens SET label = ?1 WHERE actor_id = ?2",
             params![trimmed, actor.id],
@@ -658,6 +673,7 @@ impl CampaignStore {
             name: trimmed.to_string(),
             owner_peer_id: clean_owner,
             sheet_json: actor.sheet_json.clone(),
+            rev: new_rev,
             created_at: actor.created_at,
             updated_at: now,
         })
@@ -829,6 +845,27 @@ fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
     }
 
     tx.execute("UPDATE schema_meta SET version = 5", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v5_to_v6(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    let has_rev: bool = {
+        let mut stmt = tx.prepare("PRAGMA table_info(actors)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "rev")
+    };
+    if !has_rev {
+        tx.execute(
+            "ALTER TABLE actors ADD COLUMN rev INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    tx.execute("DELETE FROM schema_meta", [])?;
+    tx.execute("INSERT INTO schema_meta (version) VALUES (6)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -1428,7 +1465,7 @@ mod tests {
             .conn
             .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, SCHEMA_VERSION);
         let (level, dex): (i64, i64) = store
             .conn
             .query_row(
@@ -1543,5 +1580,63 @@ mod tests {
             assert_eq!((lv, str_mod, ath_rank.as_str(), fright), (5, 4, "master", 0));
         }
         let _ = fs::remove_file(&pf_path);
+    }
+
+    #[test]
+    fn migrates_v5_to_v6_and_increments_actor_revision_on_update() {
+        let v5_path = temp_db_path("v5_to_v6");
+        {
+            let conn = Connection::open(&v5_path).unwrap();
+            let (pack, manifest_json, script_src) =
+                assemble_pack("dnd5e", &default_pack_selection("dnd5e").unwrap()).unwrap();
+            let sheet_ddl = create_sheet_table_sql("dnd5e_sheets", &pack.manifest).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_meta (version INTEGER NOT NULL);
+                CREATE TABLE campaigns (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, created_at INTEGER NOT NULL, host_secret_key BLOB, system_id TEXT NOT NULL DEFAULT 'dnd5e');
+                CREATE TABLE system_config (id INTEGER PRIMARY KEY CHECK (id = 1), system_id TEXT NOT NULL, pack_name TEXT NOT NULL, pack_version TEXT NOT NULL, manifest_json TEXT NOT NULL, script_src TEXT NOT NULL);
+                CREATE TABLE assets (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL);
+                CREATE TABLE scenes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, grid_kind TEXT NOT NULL DEFAULT 'square', grid_size REAL NOT NULL DEFAULT 64.0, grid_offset_x REAL NOT NULL DEFAULT 0.0, grid_offset_y REAL NOT NULL DEFAULT 0.0, unit_per_cell REAL NOT NULL DEFAULT 5.0, unit_label TEXT NOT NULL DEFAULT 'ft', map_asset_hash TEXT);
+                CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, scene_id INTEGER NOT NULL, label TEXT NOT NULL, x REAL NOT NULL DEFAULT 0.0, y REAL NOT NULL DEFAULT 0.0, size REAL NOT NULL DEFAULT 1.0, color TEXT NOT NULL DEFAULT '#3b82f6', actor_id INTEGER);
+                CREATE TABLE actors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner_peer_id TEXT, sheet_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                CREATE TABLE log_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO schema_meta VALUES (5);
+                INSERT INTO campaigns VALUES (1, 'Migrated V5', 100, X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', 'dnd5e');
+                INSERT INTO scenes (name) VALUES ('Scene 1');
+                INSERT INTO actors VALUES (12, 'Lyra', 'peer_lyra', '{\"level\":2,\"dex\":16}', 100, 100);
+                ",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO system_config VALUES (1, 'dnd5e', ?1, ?2, ?3, ?4)",
+                params![pack.manifest.name, pack.manifest.version, manifest_json, script_src],
+            )
+            .unwrap();
+            conn.execute_batch(&sheet_ddl).unwrap();
+        }
+
+        let store = CampaignStore::open(&v5_path).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.actors[0].rev, 1);
+
+        let mut updated = snap.actors[0].clone();
+        updated.sheet_json = String::from(r#"{"level":3,"dex":18}"#);
+        let saved_v2 = store.update_actor(&updated).unwrap();
+        assert_eq!(saved_v2.rev, 2);
+
+        let mut updated2 = saved_v2.clone();
+        updated2.name = String::from("Lyra Vance");
+        let saved_v3 = store.update_actor(&updated2).unwrap();
+        assert_eq!(saved_v3.rev, 3);
+
+        drop(store);
+        let reopened = CampaignStore::open(&v5_path).unwrap();
+        let reloaded = reopened.load_snapshot().unwrap();
+        assert_eq!(reloaded.actors[0].rev, 3);
+        assert_eq!(reloaded.actors[0].name, "Lyra Vance");
+
+        drop(reopened);
+        let _ = fs::remove_file(&v5_path);
     }
 }
