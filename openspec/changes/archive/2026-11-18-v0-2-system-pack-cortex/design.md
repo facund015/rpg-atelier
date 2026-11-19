@@ -5,7 +5,7 @@
 `atelier-core::system_pack` currently loads declarative JSON + Rhai manifests for `"dnd5e"` (`DEC-008`), synced across P2P via `CampaignMetadata.system_id`. However, three d20-era assumptions remain:
 1. `RollMode` (`Normal / Advantage / Disadvantage`) is hardcoded in Rust (`system_pack.rs` and `main.rs`).
 2. `CampaignStore::create` silently defaults to `DEFAULT_SYSTEM_ID` (`"dnd5e"`), initializes a hardcoded `5.0 ft` square scene, only stores `actors.sheet_json` without system-formatted SQL tables, and offers no GM system selector in the Launcher.
-3. `atelier-core::dice` evaluates heterogeneous sums (`d8+d10+d6`) by summing every die, lacking pool-wide keep-highest selection, excluded-face handling (hitches on `1`), and unkept effect-die calculation.
+3. `atelier-core::dice` evaluates heterogeneous sums (`d8+d10+d6`) by summing every die, lacking pool-wide keep-highest selection, excluded-face filtering (`exclude=1`), and unkept effect-die calculation.
 
 ## Goals / Non-Goals
 

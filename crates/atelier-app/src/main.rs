@@ -13,7 +13,9 @@ use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
 };
 use atelier_core::system_pack::{
-    builtin_pack, builtin_systems, DerivedValue, FieldKind, SystemPack, DEFAULT_SYSTEM_ID,
+    builtin_pack, builtin_pack_setup, builtin_systems, default_pack_selection, is_group_active,
+    validate_pack_selection, DerivedValue, FieldKind, OptionSelection, PackSelection,
+    PackSetupSpec, SystemPack, TraitListItem, DEFAULT_SYSTEM_ID,
 };
 use atelier_net::cache::LruDiskCache;
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
@@ -65,6 +67,7 @@ struct AtelierApp {
     drawer_tab: DrawerTab,
     campaign_name_input: String,
     campaign_system_id: Option<String>,
+    campaign_pack_selection: PackSelection,
     campaign_path_input: String,
     map_path_input: String,
     new_token_label: String,
@@ -157,6 +160,7 @@ impl AtelierApp {
             drawer_tab: DrawerTab::default(),
             campaign_name_input: String::from("New Campaign"),
             campaign_system_id: None,
+            campaign_pack_selection: HashMap::new(),
             campaign_path_input: String::new(),
             map_path_input: String::new(),
             new_token_label: String::from("Hero"),
@@ -219,7 +223,18 @@ impl AtelierApp {
             PathBuf::from(self.campaign_path_input.trim())
         };
 
-        match CampaignStore::create(&target_path, &self.campaign_name_input, &system_id) {
+        let selection = if self.campaign_pack_selection.is_empty() {
+            default_pack_selection(&system_id).unwrap_or_default()
+        } else {
+            self.campaign_pack_selection.clone()
+        };
+
+        match CampaignStore::create_with_options(
+            &target_path,
+            &self.campaign_name_input,
+            &system_id,
+            &selection,
+        ) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
                     let _ = self.saved_campaigns.upsert(
@@ -233,7 +248,7 @@ impl AtelierApp {
                         target_path.display()
                     );
                     self.launcher_role = Some(LauncherRole::Gm);
-                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
@@ -278,7 +293,7 @@ impl AtelierApp {
                     );
                     self.campaign_name_input = snap.metadata.name.clone();
                     self.launcher_role = Some(LauncherRole::Gm);
-                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
@@ -475,8 +490,20 @@ impl AtelierApp {
         self.status_message = String::from("Returned to Launcher.");
     }
 
-    fn load_pack_for_system(&mut self, system_id: &str) {
-        match builtin_pack(system_id) {
+    fn load_pack_for_snapshot(&mut self, snap: &CampaignSnapshot) {
+        if let Some(cfg) = &snap.system_config {
+            match SystemPack::compile(&cfg.manifest_json, &cfg.script_src) {
+                Ok(pack) => {
+                    self.actor_roll_mode_id = pack.default_roll_mode_id();
+                    self.active_pack = Some(pack);
+                    return;
+                }
+                Err(err) => {
+                    self.status_message = format!("Persisted pack load fallback ({err})");
+                }
+            }
+        }
+        match builtin_pack(&snap.metadata.system_id) {
             Ok(pack) => {
                 self.actor_roll_mode_id = pack.default_roll_mode_id();
                 self.active_pack = Some(pack);
@@ -1026,7 +1053,7 @@ impl AtelierApp {
                 self.launcher_role = Some(LauncherRole::Player);
                 self.drawer_tab = DrawerTab::Characters;
                 self.dice_log_expanded = false;
-                self.load_pack_for_system(&snapshot.metadata.system_id);
+                self.load_pack_for_snapshot(&snapshot);
                 let local_id = self.local_peer_id();
                 self.selected_actor_id = snapshot
                     .actors
@@ -1491,6 +1518,7 @@ impl AtelierApp {
                 );
             });
             ui.add_space(6.0);
+            let prev_system = self.campaign_system_id.clone();
             ui.horizontal(|ui| {
                 ui.label("System");
                 let selected_label = self
@@ -1516,14 +1544,53 @@ impl AtelierApp {
                         }
                     });
             });
+            if self.campaign_system_id != prev_system {
+                self.campaign_pack_selection = self
+                    .campaign_system_id
+                    .as_deref()
+                    .and_then(|id| default_pack_selection(id).ok())
+                    .unwrap_or_default();
+            }
+            let mut setup_error: Option<String> = None;
+            if let Some(spec) = self
+                .campaign_system_id
+                .as_deref()
+                .and_then(|id| builtin_pack_setup(id).ok().flatten())
+            {
+                ui.add_space(6.0);
+                theme::show_full_width_subcard(ui, |ui| {
+                    egui::CollapsingHeader::new(theme::section_title("System Modules"))
+                        .id_salt((
+                            "system_modules",
+                            self.campaign_system_id.as_deref().unwrap_or(""),
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            render_pack_setup_ui(ui, &spec, &mut self.campaign_pack_selection);
+                        });
+                });
+                if let Err(err) = validate_pack_selection(&spec, &self.campaign_pack_selection) {
+                    let msg = err.to_string();
+                    ui.label(
+                        egui::RichText::new(&msg)
+                            .color(theme::STATUS_DANGER)
+                            .small(),
+                    );
+                    setup_error = Some(msg);
+                }
+            }
             ui.add_space(10.0);
             let has_system = self.campaign_system_id.is_some();
+            let can_create = has_system && setup_error.is_none();
             let create_resp = ui.add_enabled(
-                has_system,
+                can_create,
                 theme::primary_button(icons::PLUS, "Create Campaign"),
             );
             if !has_system {
-                create_resp.on_hover_text("Select a system pack above before creating a campaign.");
+                create_resp
+                    .on_hover_text("Select a system pack above before creating a campaign.");
+            } else if let Some(err) = setup_error {
+                create_resp.on_hover_text(err);
             } else if create_resp.clicked() {
                 self.create_campaign();
             }
@@ -2904,6 +2971,32 @@ impl AtelierApp {
                                 .default_open(sec_idx < 2)
                                 .show(ui, |ui| {
                                     for field in &section.fields {
+                                        if let FieldKind::TraitList {
+                                            die_options,
+                                            default_die,
+                                            pool_toggle,
+                                            has_count,
+                                            has_note,
+                                            default_items,
+                                        } = &field.kind
+                                        {
+                                            render_trait_list_field(
+                                                ui,
+                                                updated_actor.id,
+                                                &field.id,
+                                                &field.label,
+                                                die_options,
+                                                *default_die,
+                                                *pool_toggle,
+                                                *has_count,
+                                                *has_note,
+                                                default_items,
+                                                &mut sheet,
+                                                can_edit,
+                                                &mut actor_changed,
+                                            );
+                                            continue;
+                                        }
                                         ui.horizontal(|ui| {
                                             ui.label(theme::muted(&field.label));
                                             ui.with_layout(
@@ -3031,6 +3124,51 @@ impl AtelierApp {
                                                             )));
                                                         }
                                                     }
+                                                    FieldKind::Choice { options, default } => {
+                                                        let current = sheet
+                                                            .get(&field.id)
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or(default.as_str())
+                                                            .to_string();
+                                                        if can_edit {
+                                                            let mut picked = current.clone();
+                                                            let picked_label = options
+                                                                .iter()
+                                                                .find(|o| o.id == picked)
+                                                                .map(|o| o.label.as_str())
+                                                                .unwrap_or(picked.as_str());
+                                                            egui::ComboBox::from_id_salt((
+                                                                "sheet_choice",
+                                                                updated_actor.id,
+                                                                &field.id,
+                                                            ))
+                                                            .selected_text(picked_label)
+                                                            .width(120.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for opt in options {
+                                                                    ui.selectable_value(
+                                                                        &mut picked,
+                                                                        opt.id.clone(),
+                                                                        &opt.label,
+                                                                    );
+                                                                }
+                                                            });
+                                                            if picked != current {
+                                                                sheet.insert(
+                                                                    field.id.clone(),
+                                                                    serde_json::Value::from(picked),
+                                                                );
+                                                                actor_changed = true;
+                                                            }
+                                                        } else {
+                                                            let label = options
+                                                                .iter()
+                                                                .find(|o| o.id == current)
+                                                                .map(|o| o.label.as_str())
+                                                                .unwrap_or(current.as_str());
+                                                            ui.label(label);
+                                                        }
+                                                    }
                                                     FieldKind::DerivedInt => {
                                                         let val = match derived.get(&field.id) {
                                                             Some(DerivedValue::Int(v)) => *v,
@@ -3050,6 +3188,7 @@ impl AtelierApp {
                                                         };
                                                         ui.label(theme::mono(text));
                                                     }
+                                                    FieldKind::TraitList { .. } => {}
                                                     }
                                                     if let Some(toggle_id) = &field.pool_toggle_id {
                                                         let mut active = sheet
@@ -3154,6 +3293,213 @@ impl AtelierApp {
         }
         if let Some((action_id, action_label)) = trigger_check {
             self.trigger_actor_check(&updated_actor, &action_id, &action_label);
+        }
+    }
+}
+
+fn render_pack_setup_ui(
+    ui: &mut egui::Ui,
+    spec: &PackSetupSpec,
+    selection: &mut PackSelection,
+) {
+    for group in &spec.groups {
+        if !is_group_active(group, selection) {
+            continue;
+        }
+        ui.add_space(4.0);
+        match &group.selection {
+            OptionSelection::Single => {
+                let mut current = selection
+                    .get(&group.id)
+                    .and_then(|v| v.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let current_label = group
+                    .options
+                    .iter()
+                    .find(|o| o.id == current)
+                    .map(|o| o.label.as_str())
+                    .unwrap_or("Choose...");
+                let prev = current.clone();
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted(&group.label));
+                    egui::ComboBox::from_id_salt(("pack_setup_single", &group.id))
+                        .selected_text(current_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for opt in &group.options {
+                                ui.selectable_value(&mut current, opt.id.clone(), &opt.label);
+                            }
+                        });
+                });
+                if current != prev {
+                    selection.insert(group.id.clone(), vec![current]);
+                }
+            }
+            OptionSelection::Multi { min, max } => {
+                let picked = selection.entry(group.id.clone()).or_default();
+                ui.label(theme::muted(&group.label));
+                ui.horizontal_wrapped(|ui| {
+                    for opt in &group.options {
+                        let mut active = picked.iter().any(|id| id == &opt.id);
+                        if ui.checkbox(&mut active, &opt.label).changed() {
+                            if active {
+                                if !picked.iter().any(|id| id == &opt.id) {
+                                    picked.push(opt.id.clone());
+                                }
+                            } else {
+                                picked.retain(|id| id != &opt.id);
+                            }
+                        }
+                    }
+                });
+                if picked.len() < *min {
+                    ui.label(
+                        egui::RichText::new(format!("Select at least {min}"))
+                            .color(theme::STATUS_DANGER)
+                            .small(),
+                    );
+                } else if let Some(limit) = max {
+                    if picked.len() > *limit {
+                        ui.label(
+                            egui::RichText::new(format!("Select at most {limit}"))
+                                .color(theme::STATUS_DANGER)
+                                .small(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trait_list_field(
+    ui: &mut egui::Ui,
+    actor_id: i64,
+    field_id: &str,
+    field_label: &str,
+    die_options: &[u32],
+    default_die: u32,
+    pool_toggle: bool,
+    has_count: bool,
+    has_note: bool,
+    default_items: &[TraitListItem],
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    let mut items: Vec<TraitListItem> = sheet
+        .get(field_id)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| default_items.to_vec());
+    let mut list_changed = false;
+    let mut remove_idx: Option<usize> = None;
+
+    ui.horizontal(|ui| {
+        ui.label(theme::muted(field_label));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if can_edit && ui.small_button("+ Add").clicked() {
+                items.push(TraitListItem {
+                    name: format!("Item {}", items.len() + 1),
+                    die: default_die,
+                    count: 1,
+                    note: String::new(),
+                    active: pool_toggle,
+                });
+                list_changed = true;
+            }
+        });
+    });
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            if pool_toggle
+                && ui
+                    .add_enabled(can_edit, egui::Checkbox::new(&mut item.active, ""))
+                    .on_hover_text("Include in active pool")
+                    .changed()
+            {
+                list_changed = true;
+            }
+            if can_edit {
+                if ui
+                    .add(egui::TextEdit::singleline(&mut item.name).desired_width(104.0))
+                    .changed()
+                {
+                    list_changed = true;
+                }
+            } else {
+                ui.label(&item.name);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if can_edit && ui.small_button("x").on_hover_text("Remove").clicked() {
+                    remove_idx = Some(idx);
+                }
+                if !die_options.is_empty() {
+                    if can_edit {
+                        let mut picked = item.die;
+                        egui::ComboBox::from_id_salt(("trait_list_die", actor_id, field_id, idx))
+                            .selected_text(die_step_label(picked))
+                            .width(54.0)
+                            .show_ui(ui, |ui| {
+                                for &opt in die_options {
+                                    ui.selectable_value(&mut picked, opt, die_step_label(opt));
+                                }
+                            });
+                        if picked != item.die {
+                            item.die = picked;
+                            list_changed = true;
+                        }
+                    } else {
+                        ui.label(theme::mono(die_step_label(item.die)));
+                    }
+                }
+                if has_count {
+                    let mut cnt = item.count.max(1);
+                    if can_edit {
+                        if ui
+                            .add(egui::DragValue::new(&mut cnt).range(1..=6))
+                            .changed()
+                        {
+                            item.count = cnt;
+                            list_changed = true;
+                        }
+                    } else {
+                        ui.label(theme::mono(format!("{cnt}x")));
+                    }
+                }
+            });
+        });
+        if has_note {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                if can_edit {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut item.note)
+                                .hint_text("SFX / note")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
+                        list_changed = true;
+                    }
+                } else if !item.note.is_empty() {
+                    ui.label(theme::muted(&item.note));
+                }
+            });
+        }
+    }
+
+    if let Some(idx) = remove_idx {
+        items.remove(idx);
+        list_changed = true;
+    }
+    if list_changed {
+        if let Ok(val) = serde_json::to_value(&items) {
+            sheet.insert(field_id.to_string(), val);
+            *actor_changed = true;
         }
     }
 }
@@ -3326,6 +3672,7 @@ mod tests {
             }],
             actors: vec![],
             log_entries: vec![],
+            system_config: None,
         };
 
         app.handle_net_event(NetEvent::ClientConnected {
@@ -3391,6 +3738,7 @@ mod tests {
             tokens: vec![],
             actors: vec![],
             log_entries: vec![],
+            system_config: None,
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: snap,
@@ -4093,6 +4441,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         let mut app = AtelierApp {
+            launcher_role: Some(LauncherRole::Gm),
             campaign_name_input: String::from("Horizon Cortex"),
             campaign_path_input: path.display().to_string(),
             new_actor_name: String::from("Vera"),
@@ -4104,8 +4453,33 @@ mod tests {
         assert!(app.snapshot.is_none());
         assert!(!path.exists());
 
-        // Choosing Cortex creates a cortex-formatted campaign and loads the Cortex pack.
+        // Choosing Cortex with invalid <2 prime sets refuses creation cleanly.
         app.campaign_system_id = Some(String::from("cortex"));
+        let mut invalid_sel = default_pack_selection("cortex").unwrap();
+        invalid_sel.insert(String::from("prime_sets"), vec![String::from("values")]);
+        app.campaign_pack_selection = invalid_sel;
+        app.create_campaign();
+        assert!(app.snapshot.is_none());
+        assert!(!path.exists());
+
+        // Render GM Launcher with Cortex modules enabled headlessly.
+        app.campaign_pack_selection = default_pack_selection("cortex").unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let launcher_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(launcher_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_gm_launcher(ui);
+            });
+        });
+
+        // Creating default Cortex campaign loads triad + 19 skills + fixed d8 distinctions.
         app.create_campaign();
         assert_eq!(
             app.active_pack.as_ref().map(|p| p.manifest.id.as_str()),
@@ -4124,8 +4498,13 @@ mod tests {
             .as_ref()
             .unwrap()
             .parse_sheet(&actor.sheet_json);
-        sheet.insert(String::from("bonus_die"), serde_json::Value::from(10));
-        sheet.insert(String::from("pool_bonus_die"), serde_json::Value::from(true));
+        assert!(sheet.contains_key("physical"));
+        assert!(sheet.contains_key("notice"));
+        assert_eq!(sheet.get("dist_1_pool").and_then(|v| v.as_str()), Some("d8"));
+        sheet.insert(
+            String::from("temp_assets"),
+            serde_json::json!([{ "name": "Crowbar", "die": 8, "count": 1, "note": "", "active": true }]),
+        );
         actor.sheet_json = serde_json::to_string(&sheet).unwrap();
         app.apply_actor_update(actor.clone());
 
@@ -4139,27 +4518,96 @@ mod tests {
             .last()
             .expect("cortex roll log");
         assert!(last_log.content.contains("Keep 3 (1 PP)"));
-        assert!(last_log.content.contains("Effect d"));
+        assert!(last_log.content.contains("Effect d") || last_log.content.contains("All Excluded"));
+
+        app.trigger_actor_check(&actor, "diff_easy", "Easy (2d6)");
+        let diff_log = app.snapshot.as_ref().unwrap().log_entries.last().unwrap();
+        assert!(diff_log.content.contains("Easy (2d6)"));
 
         app.drawer_tab = DrawerTab::Characters;
-        let ctx = egui::Context::default();
-        theme::install(&ctx);
-        let input = egui::RawInput {
+        let char_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1024.0, 720.0),
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let _ = ctx.run(char_input, |ctx| {
             egui::SidePanel::right("cortex_chars_tab_test")
                 .exact_width(310.0)
                 .show(ctx, |ui| {
                     app.render_side_panel(ui);
                 });
         });
-
         drop(app);
         let _ = fs::remove_file(&path);
+
+        // Custom modular Cortex campaign: values + relationships + doom_pool persists across reopen.
+        let mut mod_path = std::env::temp_dir();
+        mod_path.push(format!(
+            "rpg_atelier_cortex_modular_app_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&mod_path);
+
+        let mut mod_sel = default_pack_selection("cortex").unwrap();
+        mod_sel.insert(
+            String::from("prime_sets"),
+            vec![String::from("values"), String::from("relationships")],
+        );
+        mod_sel.insert(
+            String::from("gm_resource_mod"),
+            vec![String::from("doom_pool")],
+        );
+
+        let mut mod_app = AtelierApp {
+            campaign_name_input: String::from("Modular Drama"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_pack_selection: mod_sel,
+            campaign_path_input: mod_path.display().to_string(),
+            new_actor_name: String::from("Marin"),
+            ..Default::default()
+        };
+        mod_app.create_campaign();
+        mod_app.create_actor();
+        let mod_actor = mod_app.snapshot.as_ref().unwrap().actors[0].clone();
+        mod_app.trigger_actor_check(&mod_actor, "roll_doom_pool", "Roll Doom Pool");
+        assert!(mod_app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .last()
+            .unwrap()
+            .content
+            .contains("Roll Doom Pool"));
+        drop(mod_app);
+
+        let mut reopened = AtelierApp {
+            campaign_path_input: mod_path.display().to_string(),
+            ..Default::default()
+        };
+        reopened.open_campaign();
+        let re_pack = reopened.active_pack.as_ref().expect("reopened pack");
+        assert!(re_pack.manifest.sections.iter().any(|s| s.id == "values"));
+        assert!(re_pack.manifest.sections.iter().all(|s| s.id != "skills"));
+        reopened.drawer_tab = DrawerTab::Characters;
+        let mod_char_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(mod_char_input, |ctx| {
+            egui::SidePanel::right("cortex_modular_chars_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    reopened.render_side_panel(ui);
+                });
+        });
+
+        drop(reopened);
+        let _ = fs::remove_file(&mod_path);
     }
 }
