@@ -80,59 +80,61 @@ fn is_excluded_face(value: i32, exclude_face: Option<i32>, exclude_max: Option<i
     exclude_face == Some(value) || exclude_max.is_some_and(|max_face| value <= max_face)
 }
 
-fn format_die_roll(r: &DieRoll) -> String {
+fn format_die_value(r: &DieRoll) -> String {
     let prefix = if r.sign < 0 { "-" } else { "" };
-    if r.excluded {
-        format!("!{prefix}d{}:{}!", r.sides, r.value)
-    } else if r.kept {
-        format!("{prefix}d{}:{}", r.sides, r.value)
-    } else {
-        format!("~{prefix}d{}:{}~", r.sides, r.value)
-    }
+    format!("{prefix}d{}:{}", r.sides, r.value)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedRollSummary {
+    pub header: Option<String>,
+    pub headline_total: String,
+    pub target_result: Option<String>,
+    pub is_pass: bool,
+    pub is_fail: bool,
+    pub effect: Option<String>,
+    pub kept_dice: Vec<String>,
+    pub unkept_dice: Vec<String>,
+    pub excluded_dice: Vec<String>,
+    pub extra_kept: Vec<String>,
+    pub extra_other: Vec<String>,
+    pub modifier: Option<String>,
+    pub excluded_note: Option<String>,
+    pub expression: Option<String>,
 }
 
 impl RollOutcome {
     pub fn summary(&self) -> String {
-        let dice_parts: Vec<String> = self.rolls.iter().map(format_die_roll).collect();
-        let extra_part = if self.extra_rolls.is_empty() {
-            String::new()
-        } else {
-            let parts: Vec<String> = self.extra_rolls.iter().map(format_die_roll).collect();
-            format!(" + extra[{}]", parts.join(", "))
-        };
+        self.summary_with_target(None)
+    }
 
-        let mod_part = if self.modifier > 0 {
-            format!(" + {}", self.modifier)
-        } else if self.modifier < 0 {
-            format!(" - {}", self.modifier.abs())
+    pub fn summary_with_target(&self, fallback_target: Option<i32>) -> String {
+        let mut headline = if self.all_excluded {
+            String::from("All Excluded")
         } else {
-            String::new()
+            self.total.to_string()
         };
-
-        let mut out = format!(
-            "{} => [{}]{}{} = {}",
-            self.expression,
-            dice_parts.join(", "),
-            extra_part,
-            mod_part,
-            self.total
-        );
         if let Some(t) = self.target {
             if self.all_excluded || self.beat_target == Some(false) {
-                out.push_str(&format!(" (vs {t}: Fail)"));
+                headline.push_str(&format!(" (vs {t}: Fail)"));
             } else if self.margin_steps > 0 {
                 let margin = self.total - t;
-                out.push_str(&format!(
-                    " (vs {t}: +{margin}, +{} step)",
-                    self.margin_steps
-                ));
+                headline.push_str(&format!(" (vs {t}: +{margin}, +{} step)", self.margin_steps));
             } else {
-                out.push_str(&format!(" (vs {t}: Pass)"));
+                headline.push_str(&format!(" (vs {t}: Pass)"));
+            }
+        } else if let Some(t) = fallback_target {
+            let diff = self.total - t;
+            if self.all_excluded || self.total < t {
+                headline.push_str(&format!(" (vs {t}: Fail ({diff:+}))"));
+            } else {
+                headline.push_str(&format!(" (vs {t}: Pass ({diff:+}))"));
             }
         }
-        if self.all_excluded {
-            out.push_str(" | All Excluded");
-        } else if !self.effect_dice.is_empty() {
+
+        let mut parts = vec![headline];
+
+        if !self.all_excluded && !self.effect_dice.is_empty() {
             let eff_parts: Vec<String> = self
                 .effect_dice
                 .iter()
@@ -145,19 +147,281 @@ impl RollOutcome {
                     }
                 })
                 .collect();
-            out.push_str(&format!(" | Effect {}", eff_parts.join(", ")));
+            parts.push(format!("Effect {}", eff_parts.join(", ")));
         }
-        if self.excluded_count > 0 {
-            if let Some(max_f) = self.excluded_max {
-                out.push_str(&format!(" | Excluded(<={max_f}): {}", self.excluded_count));
-            } else if let Some(face) = self.excluded_face {
-                out.push_str(&format!(" | Excluded({face}): {}", self.excluded_count));
-            } else {
-                out.push_str(&format!(" | Excluded: {}", self.excluded_count));
+
+        let kept_main: Vec<String> = self
+            .rolls
+            .iter()
+            .filter(|r| !r.excluded && r.kept)
+            .map(format_die_value)
+            .collect();
+        let unkept_main: Vec<String> = self
+            .rolls
+            .iter()
+            .filter(|r| !r.excluded && !r.kept)
+            .map(format_die_value)
+            .collect();
+        let excluded_all: Vec<String> = self
+            .rolls
+            .iter()
+            .chain(self.extra_rolls.iter())
+            .filter(|r| r.excluded)
+            .map(format_die_value)
+            .collect();
+
+        if !kept_main.is_empty() {
+            let dice_label =
+                if unkept_main.is_empty() && excluded_all.is_empty() && self.extra_rolls.is_empty() {
+                    "Dice"
+                } else {
+                    "Kept"
+                };
+            parts.push(format!("{dice_label}: {}", kept_main.join(", ")));
+        }
+
+        if !self.extra_rolls.is_empty() {
+            let extra_kept: Vec<String> = self
+                .extra_rolls
+                .iter()
+                .filter(|r| !r.excluded && r.kept)
+                .map(format_die_value)
+                .collect();
+            let extra_unkept: Vec<String> = self
+                .extra_rolls
+                .iter()
+                .filter(|r| !r.excluded && !r.kept)
+                .map(format_die_value)
+                .collect();
+            if !extra_kept.is_empty() {
+                parts.push(format!("Extra: {}", extra_kept.join(", ")));
+            }
+            if !extra_unkept.is_empty() {
+                parts.push(format!("Extra Unkept: {}", extra_unkept.join(", ")));
             }
         }
-        out
+
+        if self.modifier != 0 {
+            parts.push(format!("Mod: {:+}", self.modifier));
+        }
+
+        if !unkept_main.is_empty() {
+            parts.push(format!("Unkept: {}", unkept_main.join(", ")));
+        }
+
+        if self.excluded_count > 0 {
+            let label = if let Some(max_f) = self.excluded_max {
+                format!("Excluded(<={max_f}): {}", self.excluded_count)
+            } else if let Some(face) = self.excluded_face {
+                format!("Excluded({face}): {}", self.excluded_count)
+            } else {
+                format!("Excluded: {}", self.excluded_count)
+            };
+            if excluded_all.is_empty() {
+                parts.push(label);
+            } else {
+                parts.push(format!("{label} [{}]", excluded_all.join(", ")));
+            }
+        }
+
+        if !self.expression.trim().is_empty() {
+            parts.push(format!("Expr: {}", self.expression.trim()));
+        }
+
+        parts.join(" | ")
     }
+}
+
+fn split_csv_items(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn parse_roll_log_content(content: &str) -> Option<ParsedRollSummary> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (header, rest) = if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some((hdr, body)) = after_open.split_once("] ") {
+            (Some(hdr.trim().to_string()), body.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+
+    if rest.starts_with("Static Target ") {
+        return Some(ParsedRollSummary {
+            header,
+            headline_total: rest.to_string(),
+            ..Default::default()
+        });
+    }
+
+    if rest.contains(" => [")
+        && !rest.contains(" | Kept: ")
+        && !rest.contains(" | Dice: ")
+        && !rest.contains(" | Expr: ")
+    {
+        return parse_legacy_roll_summary(header, rest);
+    }
+
+    let mut segments = rest.split(" | ");
+    let head = segments.next()?.trim();
+    let (headline_total, target_result) = if let Some((tot, tgt)) = head.split_once(" (") {
+        if let Some(inner) = tgt.strip_suffix(')') {
+            (tot.trim().to_string(), Some(inner.trim().to_string()))
+        } else {
+            (head.to_string(), None)
+        }
+    } else {
+        (head.to_string(), None)
+    };
+
+    if headline_total != "All Excluded" && headline_total.parse::<i32>().is_err() {
+        return None;
+    }
+
+    let mut parsed = ParsedRollSummary {
+        header,
+        headline_total,
+        target_result,
+        ..Default::default()
+    };
+
+    for seg in segments {
+        let seg = seg.trim();
+        if seg.starts_with("Effect ") {
+            parsed.effect = Some(seg.to_string());
+        } else if let Some(v) = seg
+            .strip_prefix("Dice: ")
+            .or_else(|| seg.strip_prefix("Kept: "))
+        {
+            parsed.kept_dice = split_csv_items(v);
+        } else if let Some(v) = seg.strip_prefix("Extra: ") {
+            parsed.extra_kept = split_csv_items(v);
+        } else if let Some(v) = seg.strip_prefix("Extra Unkept: ") {
+            parsed.extra_other = split_csv_items(v);
+        } else if let Some(v) = seg.strip_prefix("Unkept: ") {
+            parsed.unkept_dice = split_csv_items(v);
+        } else if let Some(v) = seg.strip_prefix("Mod: ") {
+            parsed.modifier = Some(v.trim().to_string());
+        } else if seg.starts_with("Excluded") {
+            if let Some((note, dice_part)) = seg.split_once(" [") {
+                parsed.excluded_note = Some(note.trim().to_string());
+                if let Some(inner) = dice_part.strip_suffix(']') {
+                    parsed.excluded_dice = split_csv_items(inner);
+                }
+            } else {
+                parsed.excluded_note = Some(seg.to_string());
+            }
+        } else if let Some(v) = seg.strip_prefix("Expr: ") {
+            parsed.expression = Some(v.trim().to_string());
+        }
+    }
+
+    finalize_verdict_flags(&mut parsed);
+    Some(parsed)
+}
+
+fn parse_legacy_roll_summary(header: Option<String>, rest: &str) -> Option<ParsedRollSummary> {
+    let (expr, rhs) = rest.split_once(" => [")?;
+    let (dice_raw, after_dice) = rhs.split_once(']')?;
+
+    let mut parsed = ParsedRollSummary {
+        header,
+        expression: Some(expr.trim().to_string()),
+        ..Default::default()
+    };
+
+    for token in split_csv_items(dice_raw) {
+        if let Some(inner) = token.strip_prefix('!').and_then(|s| s.strip_suffix('!')) {
+            parsed.excluded_dice.push(inner.to_string());
+        } else if let Some(inner) = token.strip_prefix('~').and_then(|s| s.strip_suffix('~')) {
+            parsed.unkept_dice.push(inner.to_string());
+        } else {
+            parsed.kept_dice.push(token);
+        }
+    }
+
+    let mut tail = after_dice.trim();
+    if let Some(after_extra) = tail.strip_prefix("+ extra[") {
+        if let Some((extra_raw, rem)) = after_extra.split_once(']') {
+            for token in split_csv_items(extra_raw) {
+                if let Some(inner) = token.strip_prefix('!').and_then(|s| s.strip_suffix('!')) {
+                    parsed.excluded_dice.push(inner.to_string());
+                } else if let Some(inner) = token.strip_prefix('~').and_then(|s| s.strip_suffix('~'))
+                {
+                    parsed.extra_other.push(inner.to_string());
+                } else {
+                    parsed.extra_kept.push(token);
+                }
+            }
+            tail = rem.trim();
+        }
+    }
+
+    let (mod_part, result_part) = tail.split_once('=')?;
+    let mod_trimmed = mod_part.trim();
+    if !mod_trimmed.is_empty() {
+        parsed.modifier = Some(mod_trimmed.replace(' ', ""));
+    }
+
+    let mut result_str = result_part.trim();
+    if result_str.ends_with(']') {
+        if let Some((before_note, note)) = result_str.rsplit_once(" [vs ") {
+            if let Some(inner) = note.strip_suffix(']') {
+                parsed.target_result = Some(format!("vs {inner}"));
+                result_str = before_note.trim();
+            }
+        }
+    }
+
+    let mut segments = result_str.split(" | ");
+    let head = segments.next()?.trim();
+    if let Some((tot, tgt)) = head.split_once(" (") {
+        parsed.headline_total = tot.trim().to_string();
+        if parsed.target_result.is_none() {
+            if let Some(inner) = tgt.strip_suffix(')') {
+                parsed.target_result = Some(inner.trim().to_string());
+            }
+        }
+    } else {
+        parsed.headline_total = head.to_string();
+    }
+
+    for seg in segments {
+        let seg = seg.trim();
+        if seg == "All Excluded" {
+            parsed.headline_total = String::from("All Excluded");
+        } else if seg.starts_with("Effect ") {
+            parsed.effect = Some(seg.to_string());
+        } else if seg.starts_with("Excluded") {
+            parsed.excluded_note = Some(seg.to_string());
+        }
+    }
+
+    finalize_verdict_flags(&mut parsed);
+    Some(parsed)
+}
+
+fn finalize_verdict_flags(parsed: &mut ParsedRollSummary) {
+    parsed.is_fail = parsed.headline_total == "All Excluded"
+        || parsed
+            .target_result
+            .as_deref()
+            .is_some_and(|t| t.contains(": Fail"));
+    parsed.is_pass = !parsed.is_fail
+        && parsed
+            .target_result
+            .as_deref()
+            .is_some_and(|t| t.contains(": Pass") || t.contains(": +"));
 }
 
 pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
@@ -838,7 +1102,10 @@ mod tests {
         assert!(!outcome.rolls[1].kept);
         assert!(outcome.rolls[2].excluded);
         assert!(outcome.rolls[3].kept);
-        assert!(outcome.summary().contains("| Effect d10 | Excluded(1): 1"));
+        assert!(outcome.summary().contains("| Effect d10 |"));
+        assert!(outcome.summary().contains("| Excluded(1): 1 [d6:1]"));
+        assert!(!outcome.summary().contains('!'));
+        assert!(!outcome.summary().contains('~'));
 
         // When no unkept non-excluded dice remain, effect die falls back to d4.
         let mut no_leftover = make_outcome(
@@ -916,8 +1183,8 @@ mod tests {
         assert!(all_excluded.effect_dice.is_empty());
         assert_eq!(all_excluded.beat_target, Some(false));
         assert_eq!(all_excluded.excluded_count, 2);
-        assert!(all_excluded.summary().contains("(vs 7: Fail)"));
-        assert!(all_excluded.summary().contains("| All Excluded"));
+        assert!(all_excluded.summary().starts_with("All Excluded (vs 7: Fail)"));
+        assert!(all_excluded.summary().contains("| Excluded(1): 2 [d8:1, d6:1]"));
 
         // End-to-end random pool evaluation through evaluate_with_rng.
         let mut rng = StdRng::seed_from_u64(17);
@@ -1120,7 +1387,12 @@ mod tests {
         if !extra_res.all_excluded {
             assert_eq!(extra_res.total, expected_total);
         }
-        assert!(extra_res.summary().contains(" + extra["));
+        let extra_summary = extra_res.summary();
+        assert!(
+            extra_summary.contains("| Extra: ")
+                || extra_summary.contains("| Extra Unkept: ")
+                || extra_summary.contains("| Excluded(1): ")
+        );
 
         assert!(matches!(
             parse_expression("pool(d8;effect=0)"),
@@ -1192,7 +1464,8 @@ mod tests {
         assert!(!outcome.all_excluded);
         assert_eq!(outcome.total, 12);
         assert_eq!(outcome.effect_dice, vec![4]);
-        assert!(outcome.summary().contains("| Effect d4 | Excluded(<=2): 2"));
+        assert!(outcome.summary().contains("| Effect d4 |"));
+        assert!(outcome.summary().contains("| Excluded(<=2): 2 [d12:2, d10:1]"));
 
         // When every main die rolls <= 2, pool fails with all_excluded.
         let mut botch = RollOutcome {
@@ -1236,6 +1509,46 @@ mod tests {
         assert_eq!(botch.beat_target, Some(false));
         assert!(botch
             .summary()
-            .contains("(vs 7: Fail) | All Excluded | Excluded(<=2): 2"));
+            .starts_with("All Excluded (vs 7: Fail) | Excluded(<=2): 2 [d8:2, d6:1]"));
+    }
+
+    #[test]
+    fn formats_and_parses_human_readable_roll_summaries_and_legacy_entries() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let std_roll = evaluate_with_rng("2d20kh1+5", &mut rng).unwrap();
+        let std_msg = format!("[Athletics (Advantage)] {}", std_roll.summary_with_target(Some(15)));
+        let parsed_std = parse_roll_log_content(&std_msg).expect("parsed standard roll");
+        assert_eq!(parsed_std.header.as_deref(), Some("Athletics (Advantage)"));
+        assert_eq!(parsed_std.headline_total, std_roll.total.to_string());
+        assert!(parsed_std.target_result.as_deref().unwrap().starts_with("vs 15:"));
+        assert_eq!(parsed_std.kept_dice.len(), 1);
+        assert_eq!(parsed_std.unkept_dice.len(), 1);
+        assert_eq!(parsed_std.modifier.as_deref(), Some("+5"));
+        assert_eq!(parsed_std.expression.as_deref(), Some("2d20kh1+5"));
+
+        // Legacy `=> [...]` log entry remains parseable without raw sigils.
+        let legacy = "[Keep 3 (1 PP)] pool(d12+d10+d8+d6;keep=2;exclude=1;effect) => [d12:9, ~d8:3~, !d6:1!] + extra[d6:5, ~d4:2~] + 1 = 15 (vs 10: +5, +1 step) | Effect d10 | Excluded(1): 1";
+        let parsed_legacy = parse_roll_log_content(legacy).expect("parsed legacy roll");
+        assert_eq!(parsed_legacy.header.as_deref(), Some("Keep 3 (1 PP)"));
+        assert_eq!(parsed_legacy.headline_total, "15");
+        assert_eq!(parsed_legacy.target_result.as_deref(), Some("vs 10: +5, +1 step"));
+        assert!(parsed_legacy.is_pass);
+        assert_eq!(parsed_legacy.effect.as_deref(), Some("Effect d10"));
+        assert_eq!(parsed_legacy.kept_dice, vec!["d12:9"]);
+        assert_eq!(parsed_legacy.unkept_dice, vec!["d8:3"]);
+        assert_eq!(parsed_legacy.excluded_dice, vec!["d6:1"]);
+        assert_eq!(parsed_legacy.extra_kept, vec!["d6:5"]);
+        assert_eq!(parsed_legacy.extra_other, vec!["d4:2"]);
+        assert_eq!(parsed_legacy.modifier.as_deref(), Some("+1"));
+        assert_eq!(parsed_legacy.excluded_note.as_deref(), Some("Excluded(1): 1"));
+
+        // Static opposition target entry parses cleanly too.
+        let static_opp = "[Opposition -> Vera: Trap] Static Target 11";
+        let parsed_opp = parse_roll_log_content(static_opp).expect("parsed static opp");
+        assert_eq!(parsed_opp.header.as_deref(), Some("Opposition -> Vera: Trap"));
+        assert_eq!(parsed_opp.headline_total, "Static Target 11");
+
+        // Arbitrary plain text returns None.
+        assert!(parse_roll_log_content("Session started.").is_none());
     }
 }
