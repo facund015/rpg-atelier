@@ -95,6 +95,7 @@ struct AtelierApp {
     actor_input: String,
     dice_input: String,
     actor_roll_mode_id: String,
+    actor_roll_action_id: String,
     ticket_input: String,
     pending_join_id: Option<String>,
     connected_lobby_id: Option<String>,
@@ -201,6 +202,7 @@ impl AtelierApp {
             actor_input: String::from("GM"),
             dice_input: String::from("2d20kh1+5"),
             actor_roll_mode_id: String::new(),
+            actor_roll_action_id: String::new(),
             ticket_input: String::new(),
             pending_join_id: None,
             connected_lobby_id: None,
@@ -572,9 +574,17 @@ impl AtelierApp {
         }
         if let Some(pack) = pack_opt {
             self.actor_roll_mode_id = pack.default_roll_mode_id();
+            self.actor_roll_action_id = pack
+                .manifest
+                .roll_actions
+                .iter()
+                .find(|a| !a.gm_only)
+                .map(|a| a.id.clone())
+                .unwrap_or_default();
             self.gm_sheet = pack.default_sheet();
             self.active_pack = Some(pack);
         } else {
+            self.actor_roll_action_id.clear();
             self.gm_sheet.clear();
             self.active_pack = None;
         }
@@ -4115,16 +4125,35 @@ impl AtelierApp {
                     ui.add_space(6.0);
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
-                        if !pack.manifest.roll_modes.is_empty() {
+                        if pack.manifest.roll_modes.len() > 1 {
+                            if !pack
+                                .manifest
+                                .roll_modes
+                                .iter()
+                                .any(|m| m.id == self.actor_roll_mode_id)
+                            {
+                                self.actor_roll_mode_id = pack.default_roll_mode_id();
+                            }
                             ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for mode in &pack.manifest.roll_modes {
-                                    ui.selectable_value(
-                                        &mut self.actor_roll_mode_id,
-                                        mode.id.clone(),
-                                        &mode.label,
-                                    );
-                                }
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Mode"));
+                                ui.add_enabled_ui(can_edit, |ui| {
+                                    egui::ComboBox::from_id_salt((
+                                        "actor_roll_mode",
+                                        updated_actor.id,
+                                    ))
+                                    .selected_text(pack.roll_mode_label(&self.actor_roll_mode_id))
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for mode in &pack.manifest.roll_modes {
+                                            ui.selectable_value(
+                                                &mut self.actor_roll_mode_id,
+                                                mode.id.clone(),
+                                                &mode.label,
+                                            );
+                                        }
+                                    });
+                                });
                             });
                         }
                         ui.add_space(4.0);
@@ -4184,39 +4213,75 @@ impl AtelierApp {
                                 ui.label(theme::muted("Posts open Contest target for GM / opponents"));
                             }
                         }
-                        ui.add_space(4.0);
-                        let mut groups: Vec<&str> = Vec::new();
-                        for action in pack.manifest.roll_actions.iter().filter(|a| !a.gm_only) {
-                            if !groups.contains(&action.group.as_str()) {
-                                groups.push(action.group.as_str());
+                        if let Some(selected_action) =
+                            resolve_actor_roll_action(pack, &self.actor_roll_action_id)
+                        {
+                            self.actor_roll_action_id = selected_action.id.clone();
+                            let mut groups: Vec<&str> = Vec::new();
+                            for action in pack.manifest.roll_actions.iter().filter(|a| !a.gm_only) {
+                                if !groups.contains(&action.group.as_str()) {
+                                    groups.push(action.group.as_str());
+                                }
                             }
-                        }
-                        for (group_idx, group) in groups.into_iter().enumerate() {
-                            egui::CollapsingHeader::new(theme::section_title(group))
-                                .id_salt(("roll_group", updated_actor.id, group))
-                                .default_open(group_idx == 0)
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    for action in pack
-                                        .manifest
-                                        .roll_actions
-                                        .iter()
-                                        .filter(|a| !a.gm_only && a.group == group)
-                                    {
-                                        let width = ui.available_width();
+                            let multi_group = groups.len() > 1;
+                            let selected_label = if multi_group {
+                                format!("{} — {}", selected_action.group, selected_action.label)
+                            } else {
+                                selected_action.label.clone()
+                            };
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Check"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
                                         if ui
                                             .add_enabled(
                                                 can_edit,
-                                                egui::Button::new(&action.label)
-                                                    .min_size(egui::vec2(width, 0.0)),
+                                                theme::primary_button(icons::DICE_FIVE, "Roll"),
                                             )
                                             .clicked()
                                         {
-                                            trigger_check =
-                                                Some((action.id.clone(), action.label.clone()));
+                                            trigger_check = Some((
+                                                selected_action.id.clone(),
+                                                selected_action.label.clone(),
+                                            ));
                                         }
-                                    }
-                                });
+                                        ui.add_enabled_ui(can_edit, |ui| {
+                                            egui::ComboBox::from_id_salt((
+                                                "actor_roll_action",
+                                                updated_actor.id,
+                                            ))
+                                            .selected_text(selected_label)
+                                            .width(ui.available_width())
+                                            .show_ui(ui, |ui| {
+                                                for (group_idx, group) in
+                                                    groups.into_iter().enumerate()
+                                                {
+                                                    if multi_group {
+                                                        if group_idx > 0 {
+                                                            ui.separator();
+                                                        }
+                                                        ui.label(theme::section_title(group));
+                                                    }
+                                                    for action in pack
+                                                        .manifest
+                                                        .roll_actions
+                                                        .iter()
+                                                        .filter(|a| !a.gm_only && a.group == group)
+                                                    {
+                                                        ui.selectable_value(
+                                                            &mut self.actor_roll_action_id,
+                                                            action.id.clone(),
+                                                            &action.label,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
+                            });
                         }
                     });
                 }
@@ -4825,6 +4890,17 @@ fn render_pack_sections(
                 });
         });
     }
+}
+
+fn resolve_actor_roll_action<'a>(
+    pack: &'a SystemPack,
+    current_id: &str,
+) -> Option<&'a atelier_core::system_pack::RollAction> {
+    pack.manifest
+        .roll_actions
+        .iter()
+        .find(|a| !a.gm_only && a.id == current_id)
+        .or_else(|| pack.manifest.roll_actions.iter().find(|a| !a.gm_only))
 }
 
 fn beat_queued_challenge(outcome: &dice::RollOutcome, matched_target: Option<i32>) -> bool {
@@ -6484,6 +6560,69 @@ mod tests {
             .unwrap();
         assert!(expanded_rect.width() <= 340.0);
         assert!(expanded_rect.height() > 120.0);
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checks_and_rolls_dropdown_selects_mode_and_action_and_triggers_roll() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_roll_dropdown_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Dropdown Rolls"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Kael"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+
+        let pack = app.active_pack.as_ref().unwrap();
+        let initial = resolve_actor_roll_action(pack, &app.actor_roll_action_id)
+            .expect("default non-gm action");
+        assert!(!initial.gm_only);
+        assert_eq!(app.actor_roll_action_id, initial.id);
+
+        // Falls back cleanly to the first non-GM action when id is unknown.
+        let fallback = resolve_actor_roll_action(pack, "nonexistent_action").unwrap();
+        assert_eq!(fallback.id, initial.id);
+
+        app.actor_roll_mode_id = String::from("advantage");
+        app.actor_roll_action_id = String::from("skill_stealth");
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::SidePanel::right("dropdown_rolls_chars")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_characters_tab(ui);
+                });
+        });
+
+        // Triggering the selected check respects selected mode and action id.
+        let actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let picked = resolve_actor_roll_action(
+            app.active_pack.as_ref().unwrap(),
+            &app.actor_roll_action_id,
+        )
+        .unwrap()
+        .clone();
+        app.trigger_actor_check(&actor, &picked.id, &picked.label);
+        let last_log = app.snapshot.as_ref().unwrap().log_entries.last().unwrap();
+        assert!(last_log.content.contains("[Stealth (Adv)]"));
+        assert!(last_log.content.contains("Expr: 2d20kh1"));
 
         drop(app);
         let _ = fs::remove_file(&path);
