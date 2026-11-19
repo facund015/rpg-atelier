@@ -935,15 +935,8 @@ impl AtelierApp {
         if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
             match dice::evaluate(&expression) {
                 Ok(outcome) => {
-                    let target_note = if outcome.target.is_none() {
-                        matched_challenge
-                            .as_ref()
-                            .map(|ch| format_challenge_target_note(&outcome, ch.target))
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let content = format!("[{label}] {}{}", outcome.summary(), target_note);
+                    let fallback_target = matched_challenge.as_ref().map(|ch| ch.target);
+                    let content = format!("[{label}] {}", outcome.summary_with_target(fallback_target));
                     if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
                         snap.log_entries.push(entry.clone());
                         if let Some(ch) = &matched_challenge {
@@ -1314,16 +1307,11 @@ impl AtelierApp {
                                     .any(|a| a.id == tid && actor_accessible_to(a, &peer_id))
                         });
                         if let Ok(outcome) = dice::evaluate(&expression) {
-                            let target_note = if outcome.target.is_none() {
-                                matched_challenge
-                                    .as_ref()
-                                    .map(|c| format_challenge_target_note(&outcome, c.target))
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            let content =
-                                format!("[{action_label}] {}{}", outcome.summary(), target_note);
+                            let fallback_target = matched_challenge.as_ref().map(|c| c.target);
+                            let content = format!(
+                                "[{action_label}] {}",
+                                outcome.summary_with_target(fallback_target)
+                            );
                             if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
                                 snap.log_entries.push(entry.clone());
                                 if let Some(ch) = &matched_challenge {
@@ -2756,7 +2744,7 @@ impl AtelierApp {
                         if let Some(last) = self.snapshot.as_ref().and_then(|s| s.log_entries.last())
                         {
                             ui.add_space(4.0);
-                            render_log_entry_contents(ui, last);
+                            render_log_entry_contents(ui, last, true);
                         } else {
                             ui.add_space(4.0);
                             ui.label(theme::muted("No session log entries yet."));
@@ -2785,7 +2773,7 @@ impl AtelierApp {
                                     .show(ui, |ui| {
                                         for entry in snap.log_entries.iter().rev() {
                                             theme::show_full_width_subcard(ui, |ui| {
-                                                render_log_entry_contents(ui, entry);
+                                                render_log_entry_contents(ui, entry, false);
                                             });
                                             ui.add_space(4.0);
                                         }
@@ -4224,16 +4212,6 @@ fn beat_queued_challenge(outcome: &dice::RollOutcome, matched_target: Option<i32
     matched_target.is_none_or(|t| outcome.total >= t)
 }
 
-fn format_challenge_target_note(outcome: &dice::RollOutcome, target: i32) -> String {
-    let diff = outcome.total - target;
-    let verdict = if outcome.total >= target {
-        "Pass"
-    } else {
-        "Fail"
-    };
-    format!(" [vs {target}: {verdict} ({diff:+})]")
-}
-
 fn die_step_label(sides: u32) -> String {
     if sides == 0 {
         String::from("None")
@@ -4276,15 +4254,225 @@ fn render_copy_id_popup(
     anchor_hovered || over_button || over_popup || popup_focused
 }
 
-fn render_log_entry_contents(ui: &mut egui::Ui, entry: &atelier_core::campaign::LogEntry) {
+fn render_log_pill(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    border: egui::Color32,
+    monospace: bool,
+) -> egui::Response {
+    let mut rich = egui::RichText::new(text.into()).size(11.5).color(fg);
+    if monospace {
+        rich = rich.family(egui::FontFamily::Monospace);
+    }
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(egui::Rounding::same(5.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| ui.label(rich))
+        .response
+}
+
+fn format_die_chip_label(raw: &str) -> String {
+    if let Some((die, val)) = raw.split_once(':') {
+        format!("{die}: {val}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn render_log_entry_contents(
+    ui: &mut egui::Ui,
+    entry: &atelier_core::campaign::LogEntry,
+    compact: bool,
+) {
+    const STATUS_OK_BG: egui::Color32 = egui::Color32::from_rgb(24, 56, 43);
+
     let local_time = format_local_log_timestamp(entry.created_at);
     let full_time = format_local_log_datetime(entry.created_at);
-    ui.horizontal(|ui| {
+    let parsed = dice::parse_roll_log_content(&entry.content);
+
+    ui.horizontal_wrapped(|ui| {
         ui.strong(&entry.actor);
-        ui.label(theme::muted(format!("[{}] · {local_time}", entry.kind)))
-            .on_hover_text(full_time);
+        ui.label(theme::muted(local_time))
+            .on_hover_text(format!("[{}] · {full_time}", entry.kind));
+        if compact {
+            if let Some(header) = parsed.as_ref().and_then(|p| p.header.as_deref()) {
+                ui.label(
+                    egui::RichText::new(header)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::ACCENT_SAPPHIRE),
+                );
+            }
+        }
     });
-    ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
+
+    let Some(parsed) = parsed else {
+        ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
+        return;
+    };
+
+    if !compact {
+        if let Some(header) = &parsed.header {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(header)
+                        .size(12.0)
+                        .strong()
+                        .color(theme::ACCENT_SAPPHIRE),
+                )
+                .wrap(),
+            );
+        }
+    }
+
+    let total_color = if parsed.is_fail {
+        theme::STATUS_DANGER
+    } else if parsed.is_pass {
+        theme::STATUS_OK
+    } else {
+        theme::ACCENT_BRASS
+    };
+
+    let chip_count = parsed.kept_dice.len()
+        + parsed.extra_kept.len()
+        + parsed.unkept_dice.len()
+        + parsed.extra_other.len()
+        + parsed.excluded_dice.len();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(&parsed.headline_total)
+                .size(if compact { 14.0 } else { 15.5 })
+                .strong()
+                .color(total_color),
+        );
+        if let Some(target) = &parsed.target_result {
+            let (fg, bg, border) = if parsed.is_fail {
+                (
+                    theme::STATUS_DANGER,
+                    theme::STATUS_DANGER_BG,
+                    theme::STATUS_DANGER,
+                )
+            } else {
+                (theme::STATUS_OK, STATUS_OK_BG, theme::STATUS_OK)
+            };
+            render_log_pill(ui, target, fg, bg, border, false);
+        }
+        if let Some(eff) = &parsed.effect {
+            render_log_pill(
+                ui,
+                eff,
+                theme::ACCENT_BRASS,
+                theme::ACCENT_BRASS_BG,
+                theme::ACCENT_BRASS,
+                false,
+            );
+        }
+        if compact && (chip_count > 4 || (chip_count == 0 && parsed.modifier.is_none())) {
+            let mut summary_bits = Vec::new();
+            let kept_total = parsed.kept_dice.len() + parsed.extra_kept.len();
+            if kept_total > 0 {
+                summary_bits.push(format!("{kept_total} kept"));
+            }
+            let unkept_total = parsed.unkept_dice.len() + parsed.extra_other.len();
+            if unkept_total > 0 {
+                summary_bits.push(format!("{unkept_total} unkept"));
+            }
+            if !parsed.excluded_dice.is_empty() {
+                summary_bits.push(format!("{} excluded", parsed.excluded_dice.len()));
+            }
+            if let Some(m) = &parsed.modifier {
+                summary_bits.push(format!("mod {m}"));
+            }
+            if !summary_bits.is_empty() {
+                ui.label(theme::muted(summary_bits.join(" · ")));
+            }
+        }
+    });
+
+    if (chip_count > 0 || parsed.modifier.is_some()) && (!compact || chip_count <= 4) {
+        ui.horizontal_wrapped(|ui| {
+            for die in &parsed.kept_dice {
+                render_log_pill(
+                    ui,
+                    format_die_chip_label(die),
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BORDER_STRONG,
+                    true,
+                );
+            }
+            for die in &parsed.extra_kept {
+                render_log_pill(
+                    ui,
+                    format!("+ {}", format_die_chip_label(die)),
+                    theme::TEXT_PRIMARY,
+                    theme::ACCENT_SAPPHIRE_BG,
+                    theme::ACCENT_SAPPHIRE,
+                    true,
+                );
+            }
+            if let Some(m) = &parsed.modifier {
+                render_log_pill(
+                    ui,
+                    m,
+                    theme::ACCENT_BRASS,
+                    theme::BG_PANEL,
+                    theme::BORDER_SUBTLE,
+                    true,
+                );
+            }
+            for die in parsed.unkept_dice.iter().chain(parsed.extra_other.iter()) {
+                render_log_pill(
+                    ui,
+                    format_die_chip_label(die),
+                    theme::TEXT_MUTED,
+                    theme::BG_INPUT,
+                    theme::BORDER_SUBTLE,
+                    true,
+                )
+                .on_hover_text("Unkept / dropped die");
+            }
+            for die in &parsed.excluded_dice {
+                render_log_pill(
+                    ui,
+                    format_die_chip_label(die),
+                    theme::STATUS_DANGER,
+                    theme::STATUS_DANGER_BG,
+                    theme::STATUS_DANGER,
+                    true,
+                )
+                .on_hover_text("Excluded die");
+            }
+        });
+    }
+
+    if !compact {
+        if let Some(note) = &parsed.excluded_note {
+            if parsed.excluded_dice.is_empty() {
+                ui.label(
+                    egui::RichText::new(note)
+                        .size(11.0)
+                        .color(theme::STATUS_DANGER),
+                );
+            }
+        }
+        if let Some(expr) = &parsed.expression {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(expr)
+                        .family(egui::FontFamily::Monospace)
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        }
+    }
 }
 
 fn format_local_log_timestamp(utc_secs: i64) -> String {
@@ -5080,7 +5268,8 @@ mod tests {
             .last()
             .expect("roll log");
         assert_eq!(last_log.actor, "Lyra");
-        assert!(last_log.content.contains("[Stealth (Adv)] 2d20kh1+6"));
+        assert!(last_log.content.contains("[Stealth (Adv)]"));
+        assert!(last_log.content.contains("Expr: 2d20kh1+6"));
 
         app.new_token_label = String::from("Lyra Token");
         app.spawn_token();
@@ -5605,6 +5794,68 @@ mod tests {
                     app.render_side_panel(ui);
                 });
         });
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn structured_roll_log_renders_hierarchy_for_pool_challenges_and_legacy_entries() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_structured_log_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Readable Logs"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        let store = app.store.as_ref().unwrap();
+        let snap = app.snapshot.as_mut().unwrap();
+        snap.log_entries.push(
+            store
+                .append_log(
+                    "roll",
+                    "Vera",
+                    "[Roll Selected Pool vs Climb Cliff] 17 (vs 10: +7, +1 step) | Effect d10 | Kept: d12:9, d8:8 | Unkept: d10:4 | Excluded(1): 1 [d6:1] | Expr: pool(d12+d10+d8+d6;keep=2;exclude=1;effect;target=10;margin_step=5)",
+                )
+                .unwrap(),
+        );
+        snap.log_entries.push(
+            store
+                .append_log(
+                    "roll",
+                    "GM",
+                    "[Legacy] 2d20kh1+5 => [d20:18, ~d20:4~] + 5 = 23",
+                )
+                .unwrap(),
+        );
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        app.dice_log_expanded = true;
+        for _ in 0..2 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                let canvas_rect =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
+                app.render_hud_overlays(ctx, canvas_rect);
+            });
+        }
+        let expanded_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        assert!(expanded_rect.width() <= 340.0);
+        assert!(expanded_rect.height() > 120.0);
 
         drop(app);
         let _ = fs::remove_file(&path);
