@@ -25,11 +25,11 @@ The application SHALL require the Game Master to select a system pack from regis
 - **THEN** `Create Campaign` stays disabled with an inline validation prompt while any module cardinality constraint is violated, and valid confirmation creates the modular SQLite database, records it in the saved campaigns list, and restores its assembled pack schema on create and reopen
 
 ### Requirement: Submit dice rolls and record them in the session log
-The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, and display log timestamps converted to the client's local OS timezone.
+The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, display log timestamps converted to the client's local OS timezone, and render roll entries with clear visual hierarchy (action/challenge header, primary total/verdict/effect outcome, styled kept/unkept/excluded die breakdown, and secondary expression details).
 
 #### Scenario: Rolling dice from the session panel
 - **WHEN** the user enters `2d20kh1+5` in the active campaign dice input and triggers a roll
-- **THEN** the application appends the evaluated roll breakdown and total to the visible session log and saves it locally
+- **THEN** the application appends the evaluated roll outcome to the session log, saves it locally, and renders the primary total, kept vs. unkept die breakdown, and expression details in the HUD log
 
 ### Requirement: Display battlemap canvas alongside session side panel
 When a campaign is open or a remote lobby is connected, the application SHALL display a full-bleed battlemap canvas overlaid with non-overlapping floating HUD pills, a collapsible `Dice & Session Log` bar anchored below the Hosting/Connected HUD (showing only dice input and the latest log entry when collapsed, and a scrollable history when expanded), and a right drawer (`[Play | Characters]` for GM; direct `Characters` view without a `Play` tab for connected players).
