@@ -5860,4 +5860,120 @@ mod tests {
         drop(app);
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn pathfinder_campaign_presets_gm_dc_and_four_degree_checks() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_pf_app_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let setup = builtin_pack_setup("pathfinder")
+            .unwrap()
+            .expect("pathfinder setup");
+        let gritty_preset = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "gritty_no_level")
+            .expect("gritty_no_level preset");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            launcher_role: Some(LauncherRole::Gm),
+            campaign_name_input: String::from("Borderlands Expedition"),
+            campaign_system_id: Some(String::from("pathfinder")),
+            campaign_pack_selection: gritty_preset.selection.clone(),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_launcher(ui);
+            });
+        });
+
+        app.create_campaign();
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .map(|s| s.metadata.system_id.as_str()),
+            Some("pathfinder")
+        );
+
+        // Create a character and configure proficiency + condition values.
+        app.new_actor_name = String::from("Kestrel");
+        app.create_actor();
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let pack = app.active_pack.as_ref().unwrap();
+        let mut sheet = pack.parse_sheet(&actor.sheet_json);
+        sheet.insert(String::from("level"), serde_json::Value::from(5));
+        sheet.insert(String::from("dex"), serde_json::Value::from(4));
+        sheet.insert(String::from("prof_stealth"), serde_json::Value::from("expert"));
+        sheet.insert(String::from("frightened"), serde_json::Value::from(1));
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        app.apply_actor_update(actor.clone());
+
+        // GM raises a level-based DC challenge into the Opposition Queue.
+        app.gm_sheet
+            .insert(String::from("gm_dc_level"), serde_json::Value::from(5));
+        app.gm_sheet
+            .insert(String::from("gm_dc_adjustment"), serde_json::Value::from(0));
+        app.opposition_label_input = String::from("Sentry Patrol");
+        app.raise_gm_opposition(Some(("gm_dc_by_level", "DC by Level")), None, None);
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        // Under Gritty (PWL), level 5 DC (20) - 5 = 15.
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue[0].target, 15);
+
+        // Render both Play and Characters drawer tabs headlessly.
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::SidePanel::right("pf_play_tab_test")
+                .exact_width(320.0)
+                .show(ctx, |ui| {
+                    app.render_play_tab(ui);
+                });
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::SidePanel::right("pf_chars_tab_test")
+                .exact_width(320.0)
+                .show(ctx, |ui| {
+                    app.render_characters_tab(ui);
+                });
+        });
+
+        // Trigger a Stealth check in Fortune mode against queued challenge #1.
+        app.actor_roll_mode_id = String::from("fortune");
+        app.apply_queued_challenge = true;
+        let actor_now = app.snapshot.as_ref().unwrap().actors[0].clone();
+        app.trigger_actor_check(&actor_now, "skill_stealth", "Stealth");
+        assert!(app.snapshot.as_ref().unwrap().opposition_queue.is_empty());
+
+        let last_log = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .last()
+            .expect("pathfinder roll log");
+        assert!(last_log.content.contains("[Stealth (Fortune (2d20kh1)) vs Sentry Patrol]"));
+        assert!(last_log.content.contains("vs 15: "));
+        assert!(
+            last_log.content.contains("Crit Pass")
+                || last_log.content.contains("Pass")
+                || last_log.content.contains("Fail")
+                || last_log.content.contains("Crit Fail")
+        );
+        assert!(last_log.content.contains(";degree_step=10;nat_shift)"));
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
 }

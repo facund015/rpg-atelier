@@ -1483,5 +1483,65 @@ mod tests {
             assert!(!cols.contains(&String::from("gm_bank_pp")));
         }
         let _ = fs::remove_file(&heroic_path);
+
+        // Creating a Pathfinder campaign formats pathfinder_sheets and syncs character updates cleanly.
+        let pf_path = temp_db_path("pathfinder_campaign");
+        {
+            let store = CampaignStore::create(&pf_path, "Frontier Expedition", "pathfinder").unwrap();
+            let snap = store.load_snapshot().unwrap();
+            assert_eq!(snap.metadata.system_id, "pathfinder");
+            assert!(snap.system_config.is_some());
+
+            let cols: Vec<String> = {
+                let mut stmt = store
+                    .conn
+                    .prepare("PRAGMA table_info(pathfinder_sheets)")
+                    .unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            for expected in [
+                "level",
+                "hero_points",
+                "dying",
+                "str",
+                "prof_armor",
+                "prof_melee",
+                "prof_athletics",
+                "prof_spell",
+                "frightened",
+                "off_guard",
+            ] {
+                assert!(
+                    cols.contains(&String::from(expected)),
+                    "missing column {expected}"
+                );
+            }
+            assert!(!cols.contains(&String::from("gm_dc_level")));
+
+            let mut actor = store
+                .create_actor(
+                    "Vanguard",
+                    None,
+                    r#"{"level":4,"str":3,"prof_athletics":"expert","frightened":1}"#,
+                )
+                .unwrap();
+            actor.sheet_json =
+                String::from(r#"{"level":5,"str":4,"prof_athletics":"master","frightened":0}"#);
+            store.update_actor(&actor).unwrap();
+
+            let (lv, str_mod, ath_rank, fright): (i64, i64, String, i64) = store
+                .conn
+                .query_row(
+                    "SELECT level, str, prof_athletics, frightened FROM pathfinder_sheets WHERE actor_id = ?1",
+                    params![actor.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!((lv, str_mod, ath_rank.as_str(), fright), (5, 4, "master", 0));
+        }
+        let _ = fs::remove_file(&pf_path);
     }
 }
