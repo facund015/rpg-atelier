@@ -135,6 +135,14 @@ pub enum ClientRequest {
         name: String,
         sheet_json: String,
     },
+    SubmitActorDraft {
+        actor_id: i64,
+        base_rev: i64,
+        base_name: String,
+        base_sheet_json: String,
+        draft_name: String,
+        draft_sheet_json: String,
+    },
     RollActorCheck {
         actor_id: i64,
         action_label: String,

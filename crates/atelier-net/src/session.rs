@@ -65,6 +65,16 @@ pub enum NetEvent {
         name: String,
         sheet_json: String,
     },
+    RemoteSubmitActorDraft {
+        peer_id: String,
+        nickname: String,
+        actor_id: i64,
+        base_rev: i64,
+        base_name: String,
+        base_sheet_json: String,
+        draft_name: String,
+        draft_sheet_json: String,
+    },
     RemoteRollActorCheck {
         peer_id: String,
         actor_id: i64,
@@ -399,6 +409,13 @@ impl HostShared {
             .iter()
             .any(|a| a.id == actor_id && atelier_core::campaign::actor_accessible_to(a, peer_id))
     }
+
+    async fn is_strict_actor_owner(&self, actor_id: i64, peer_id: &str) -> bool {
+        let snap = self.snapshot.read().await;
+        snap.actors
+            .iter()
+            .any(|a| a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id))
+    }
 }
 
 fn challenge_visible_to(
@@ -550,6 +567,35 @@ impl ProtocolHandler for AtelierProtocol {
                                 actor_id,
                                 name,
                                 sheet_json,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        }
+                    }
+                    ClientRequest::SubmitActorDraft {
+                        actor_id,
+                        base_rev,
+                        base_name,
+                        base_sheet_json,
+                        draft_name,
+                        draft_sheet_json,
+                    } => {
+                        if draft_name.trim().is_empty() {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("character name must not be blank"),
+                            }));
+                        } else if self.shared.is_strict_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteSubmitActorDraft {
+                                peer_id: peer_id.clone(),
+                                nickname: clean_nick.clone(),
+                                actor_id,
+                                base_rev,
+                                base_name,
+                                base_sheet_json,
+                                draft_name,
+                                draft_sheet_json,
                             });
                         } else {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -1443,6 +1489,7 @@ mod tests {
                 name: String::from("Lyra"),
                 owner_peer_id: Some(owner_peer_id),
                 sheet_json: String::from(r#"{"level":1}"#),
+                rev: 1,
                 created_at: 1,
                 updated_at: 1,
             }],
@@ -1602,6 +1649,7 @@ mod tests {
             name: String::from("Kael"),
             owner_peer_id: Some(other_id),
             sheet_json: String::from(r#"{"level":1}"#),
+            rev: 1,
             created_at: 1,
             updated_at: 1,
         };
@@ -1633,9 +1681,14 @@ mod tests {
             name: String::from("Party Wagon"),
             owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
             sheet_json: String::from("{}"),
+            rev: 1,
             created_at: 1,
             updated_at: 1,
         };
+        {
+            let mut guard = host.shared.snapshot.write().await;
+            guard.actors.push(shared.clone());
+        }
         host.shared
             .broadcast_server_message(ServerBroadcast::ActorUpserted { actor: shared })
             .await;
@@ -1719,10 +1772,42 @@ mod tests {
                 contest_target_actor_id: None,
             }))
             .unwrap();
+        // SubmitActorDraft rejects non-owners (actor 10) AND shared "*" actors (actor 12).
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 10,
+                base_rev: 1,
+                base_name: String::from("Lyra"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Hacked"),
+                draft_sheet_json: String::from("{}"),
+            }))
+            .unwrap();
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 12,
+                base_rev: 1,
+                base_name: String::from("Party Wagon"),
+                base_sheet_json: String::from("{}"),
+                draft_name: String::from("My Wagon"),
+                draft_sheet_json: String::from("{}"),
+            }))
+            .unwrap();
+        // Owner can submit an offline draft for their strictly owned character (actor 10).
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 10,
+                base_rev: 1,
+                base_name: String::from("Lyra"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Lyra Draft"),
+                draft_sheet_json: String::from(r#"{"level":2}"#),
+            }))
+            .unwrap();
 
         let mut reject_count = 0usize;
         let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while tokio::time::Instant::now() < dl && reject_count < 2 {
+        while tokio::time::Instant::now() < dl && reject_count < 4 {
             while let Ok(ev) = other_ev_rx.try_recv() {
                 if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
                     reject_count += 1;
@@ -1730,13 +1815,30 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
-        assert_eq!(reject_count, 2);
-        while let Ok(ev) = host_ev_rx.try_recv() {
-            assert!(!matches!(
-                ev,
-                NetEvent::RemoteUpdateActorSheet { .. } | NetEvent::RemoteRollActorCheck { .. }
-            ));
+        assert_eq!(reject_count, 4);
+
+        let mut owner_draft_received = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !owner_draft_received {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                assert!(!matches!(
+                    ev,
+                    NetEvent::RemoteUpdateActorSheet { .. } | NetEvent::RemoteRollActorCheck { .. }
+                ));
+                if let NetEvent::RemoteSubmitActorDraft {
+                    actor_id,
+                    draft_name,
+                    ..
+                } = ev
+                {
+                    assert_eq!(actor_id, 10);
+                    assert_eq!(draft_name, "Lyra Draft");
+                    owner_draft_received = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
+        assert!(owner_draft_received);
 
         let _ = owner_cmd_tx.send(ClientCommand::Disconnect);
         let _ = other_cmd_tx.send(ClientCommand::Disconnect);
