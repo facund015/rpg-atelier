@@ -1,5 +1,5 @@
 use crate::theme;
-use atelier_core::campaign::{AssetRecord, SceneRecord, TokenRecord};
+use atelier_core::campaign::{SceneRecord, TokenRecord};
 use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
 use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
 
@@ -134,41 +134,39 @@ pub enum CanvasAction {
     TokenMoved { token_id: i64, x: f32, y: f32 },
 }
 
-impl CanvasState {
-    pub fn ensure_map_texture(
-        &mut self,
-        ctx: &egui::Context,
-        asset: Option<&AssetRecord>,
-    ) -> Result<(), String> {
-        let Some(asset) = asset else {
-            self.map_texture = None;
-            return Ok(());
-        };
-        if self
-            .map_texture
-            .as_ref()
-            .is_some_and(|cached| cached.hash == asset.hash)
-        {
-            return Ok(());
-        }
+#[derive(Debug, Clone)]
+pub struct DecodedMapImage {
+    pub hash: String,
+    pub size: [u32; 2],
+    pub color_image: ColorImage,
+}
 
-        let decoded = image::load_from_memory(&asset.data).map_err(|e| e.to_string())?;
-        let rgba = decoded.to_rgba8();
-        let px_w = rgba.width();
-        let px_h = rgba.height();
-        let size = [px_w as usize, px_h as usize];
-        let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+pub fn decode_map_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let rgba = decoded.to_rgba8();
+    let px_w = rgba.width();
+    let px_h = rgba.height();
+    let size = [px_w as usize, px_h as usize];
+    let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Ok(DecodedMapImage {
+        hash: hash.to_string(),
+        size: [px_w, px_h],
+        color_image,
+    })
+}
+
+impl CanvasState {
+    pub fn upload_decoded_map(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
         let texture = ctx.load_texture(
-            format!("battlemap_{}", asset.hash),
-            color_image,
+            format!("battlemap_{}", decoded.hash),
+            decoded.color_image,
             egui::TextureOptions::LINEAR,
         );
         self.map_texture = Some(CachedMapTexture {
-            hash: asset.hash.clone(),
+            hash: decoded.hash,
             texture,
-            size: [px_w, px_h],
+            size: decoded.size,
         });
-        Ok(())
     }
 
     pub fn show(

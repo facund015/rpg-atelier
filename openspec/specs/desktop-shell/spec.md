@@ -14,7 +14,7 @@ The application SHALL start a native GPU-accelerated window on macOS ARM, Window
 - **THEN** a native window opens showing the campaign start controls and ready status
 
 ### Requirement: Create or open a campaign from the desktop shell
-The application SHALL require the Game Master to select a system pack from registered built-in packs and valid module options or one-click setup presets (when the chosen pack declares a `setup` specification) before confirming campaign creation, auto-assigning a local database file path unless a custom path is provided, and SHALL allow opening any existing campaign from its saved card or file path while compiling the active pack from its persisted `system_config` when present.
+The application SHALL require selecting a valid system pack and module options or preset before creating a campaign (auto-assigning a local database path unless specified), and SHALL open campaigns and decode battlemap images asynchronously off the UI thread with progress, Cancel controls, and stale-generation guards while restoring persisted system configuration.
 
 #### Scenario: Creating a campaign in the UI
 - **WHEN** the user enters a campaign name, leaves the system pack unselected initially, then selects `D&D 5e Starter` and confirms creation
@@ -23,6 +23,10 @@ The application SHALL require the Game Master to select a system pack from regis
 #### Scenario: Creating a campaign with a chosen modular system pack in the UI
 - **WHEN** the user enters a campaign name, selects `Cortex Prime`, applies a one-click preset or adjusts `System Modules` checkboxes or selectors (keeping setup valid), and confirms creation
 - **THEN** `Create Campaign` stays disabled with an inline validation prompt while any module cardinality constraint is violated, and valid confirmation creates the modular SQLite database, records it in the saved campaigns list, and restores its assembled pack schema on create and reopen
+
+#### Scenario: Opening a campaign and decoding a battlemap asynchronously without freezing the UI
+- **WHEN** the Game Master opens an existing campaign (or drops/switches a scene battlemap) containing image bytes to decode
+- **THEN** the UI thread remains responsive and displays a loading indicator with a `Cancel` action while SQLite opening, asset reading, and RGBA decoding run on a background worker thread, stale completions after cancellation or opening another campaign are ignored, and valid decoded `ColorImage` data uploads cleanly to GPU texture on the UI thread
 
 ### Requirement: Submit dice rolls and record them in the session log
 The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, display log timestamps converted to the client's local OS timezone, and render roll entries with clear visual hierarchy (action/challenge header, primary total/verdict/effect outcome, styled kept/unkept/excluded die breakdown, and secondary expression details).
