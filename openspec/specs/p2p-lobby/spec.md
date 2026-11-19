@@ -83,8 +83,8 @@ The system SHALL bind a connecting player client's peer-to-peer endpoint using t
 - **THEN** the host receives the newly selected profile's distinct public peer identifier, display name, and accent color
 
 ### Requirement: Synchronize character actors and enforce peer ownership under GM authority
-The system SHALL replicate actor state privately per owner peer (`owner_peer_id == Some(peer_id)`) or publicly when assigned to `"Everyone"` (`*`) so the GM sees all actors while each player sees only their own and shared actors, and SHALL allow players to create actors assigned to themselves and edit/roll accessible actors.
+The system SHALL include any persisted `system_config` and visibility-filtered `opposition_queue` in `CampaignSnapshot`, broadcast privacy-filtered `ChallengeQueueUpdated` updates, replicate actor state privately per owner peer (`owner_peer_id == Some(peer_id)`) or publicly when assigned to `"Everyone"` (`*`), and dequeue resolved targeted challenges when authorized peers roll against them.
 
 #### Scenario: Player creates, views, updates, and rolls private characters while other players' sheets stay hidden
-- **WHEN** a player creates a character or is assigned an actor by the GM while another peer creates or owns a different actor and attempts to edit an unowned actor
-- **THEN** the host assigns ownership strictly from `PeerInfo.id`, delivers each actor's snapshot and updates only to its owning peer (plus GM), and rejects edits to unowned actors cleanly
+- **WHEN** a player creates a character, receives targeted or open opposition challenges, or is assigned an actor by the GM while another peer owns a different actor and attempts unauthorized edits
+- **THEN** the host delivers `system_config`, actor state, and private-actor opposition challenges only to owning peers (plus `"All"` challenges to all peers), assigns ownership strictly from `PeerInfo.id`, and rejects edits to unowned actors cleanly

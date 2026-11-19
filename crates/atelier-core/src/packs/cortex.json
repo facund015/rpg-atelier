@@ -1,0 +1,794 @@
+{
+  "id": "cortex",
+  "name": "Cortex Prime",
+  "version": "0.2.0",
+  "scene_defaults": {
+    "grid_kind": "none",
+    "grid_size": 64.0,
+    "unit_per_cell": 1.0,
+    "unit_label": "zone"
+  },
+  "roll_modes": [
+    { "id": "keep2", "label": "Keep 2" },
+    { "id": "keep3", "label": "Keep 3 (1 PP)" },
+    { "id": "keep4", "label": "Keep 4 (2 PP)" },
+    { "id": "keep2_eff2", "label": "Keep 2 + 2 Eff (1 PP)" }
+  ],
+  "sections": [
+    {
+      "id": "pool_resources",
+      "label": "Resources & Active Pool",
+      "pool_group": "assets",
+      "fields": [
+        { "id": "plot_points", "label": "Plot Points", "kind": "int", "min": 0, "max": 99, "default": 1 },
+        { "id": "pool_summary", "label": "Selected Pool", "kind": "derived_text" },
+        { "id": "step_shift", "label": "SFX Step Shift", "kind": "int", "min": -2, "max": 2, "default": 0 },
+        { "id": "double_die", "label": "SFX Double / Extra Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+        { "id": "scale_die", "label": "Scale Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+        { "id": "temp_assets", "label": "Temporary Assets", "kind": "trait_list", "die_options": [6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_count": false, "has_note": false, "default_items": [] }
+      ]
+    }
+  ],
+  "roll_actions": [
+    { "id": "roll_pool", "label": "Roll Selected Pool", "group": "Dice Pool" }
+  ],
+  "setup": {
+    "groups": [
+      {
+        "id": "prime_sets",
+        "label": "Prime Trait Sets",
+        "mode": "multi",
+        "min": 2,
+        "options": [
+          {
+            "id": "attributes",
+            "label": "Attributes",
+            "default": true,
+            "config": { "use_attributes": true },
+            "sections": [
+              {
+                "id": "attributes",
+                "label": "Attributes",
+                "pool_group": "attributes",
+                "fields": []
+              }
+            ]
+          },
+          {
+            "id": "skills",
+            "label": "Skills",
+            "default": true,
+            "config": { "use_skills": true },
+            "sections": [
+              {
+                "id": "skills",
+                "label": "Skills",
+                "pool_group": "skills",
+                "fields": [
+                  { "id": "craft", "label": "Craft", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_craft" },
+                  { "id": "drive", "label": "Drive", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_drive" },
+                  { "id": "fight", "label": "Fight", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_fight" },
+                  { "id": "fix", "label": "Fix", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_fix" },
+                  { "id": "fly", "label": "Fly", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_fly" },
+                  { "id": "focus", "label": "Focus", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_focus" },
+                  { "id": "influence", "label": "Influence", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_influence" },
+                  { "id": "know", "label": "Know", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_know" },
+                  { "id": "labor", "label": "Labor", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_labor" },
+                  { "id": "move", "label": "Move", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_move" },
+                  { "id": "notice", "label": "Notice", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_notice", "pool_toggle_default": true },
+                  { "id": "operate", "label": "Operate", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_operate" },
+                  { "id": "perform", "label": "Perform", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_perform" },
+                  { "id": "shoot", "label": "Shoot", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_shoot" },
+                  { "id": "sneak", "label": "Sneak", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_sneak" },
+                  { "id": "survive", "label": "Survive", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_survive" },
+                  { "id": "throw", "label": "Throw", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_throw" },
+                  { "id": "treat", "label": "Treat", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_treat" },
+                  { "id": "trick", "label": "Trick", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_trick" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "roles",
+            "label": "Roles",
+            "sections": [
+              {
+                "id": "roles",
+                "label": "Roles",
+                "pool_group": "roles",
+                "fields": [
+                  {
+                    "id": "roles_list",
+                    "label": "Roles",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 6,
+                    "pool_toggle": true,
+                    "default_items": [
+                      { "name": "Role 1", "die": 10, "count": 1, "note": "", "active": true },
+                      { "name": "Role 2", "die": 8, "count": 1, "note": "", "active": false },
+                      { "name": "Role 3", "die": 6, "count": 1, "note": "", "active": false },
+                      { "name": "Role 4", "die": 6, "count": 1, "note": "", "active": false },
+                      { "name": "Role 5", "die": 4, "count": 1, "note": "", "active": false }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "affiliations",
+            "label": "Affiliations",
+            "sections": [
+              {
+                "id": "affiliations",
+                "label": "Affiliations",
+                "pool_group": "affiliations",
+                "fields": [
+                  { "id": "solo", "label": "Solo", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_solo", "pool_toggle_default": true },
+                  { "id": "buddy", "label": "Buddy", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_buddy" },
+                  { "id": "team", "label": "Team", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_team" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "values",
+            "label": "Values",
+            "sections": [
+              {
+                "id": "values",
+                "label": "Values",
+                "pool_group": "values",
+                "fields": [
+                  { "id": "val_duty", "label": "Duty", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 10, "pool_toggle_id": "pool_val_duty", "pool_toggle_default": true },
+                  { "id": "val_glory", "label": "Glory", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_glory" },
+                  { "id": "val_justice", "label": "Justice", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_justice" },
+                  { "id": "val_love", "label": "Love", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_love" },
+                  { "id": "val_power", "label": "Power", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_power" },
+                  { "id": "val_truth", "label": "Truth", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_val_truth" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "relationships",
+            "label": "Relationships",
+            "sections": [
+              {
+                "id": "relationships",
+                "label": "Relationships",
+                "pool_group": "relationships",
+                "fields": [
+                  {
+                    "id": "relationships_list",
+                    "label": "Relationships",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 6,
+                    "pool_toggle": true,
+                    "has_note": true,
+                    "default_items": [
+                      { "name": "Ally", "die": 8, "count": 1, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "powers",
+            "label": "Powers",
+            "sections": [
+              {
+                "id": "powers",
+                "label": "Powers",
+                "pool_group": "powers",
+                "fields": [
+                  {
+                    "id": "powers_list",
+                    "label": "Powers",
+                    "kind": "trait_list",
+                    "die_options": [6, 8, 10, 12],
+                    "default_die": 8,
+                    "pool_toggle": true,
+                    "has_note": true,
+                    "default_items": [
+                      { "name": "Power 1", "die": 8, "count": 1, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "resources",
+            "label": "Resources",
+            "sections": [
+              {
+                "id": "resources",
+                "label": "Resources",
+                "pool_group": "resources",
+                "fields": [
+                  {
+                    "id": "resources_list",
+                    "label": "Resources",
+                    "kind": "trait_list",
+                    "die_options": [6, 8, 10, 12],
+                    "default_die": 6,
+                    "pool_toggle": true,
+                    "has_count": true,
+                    "has_note": true,
+                    "default_items": [
+                      { "name": "Contact", "die": 6, "count": 2, "note": "", "active": false }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "attribute_set",
+        "label": "Attributes Style",
+        "mode": "single",
+        "when_selected": { "group": "prime_sets", "option": "attributes" },
+        "options": [
+          {
+            "id": "triad",
+            "label": "Default Triad (3)",
+            "default": true,
+            "sections": [
+              {
+                "id": "attributes",
+                "label": "Attributes",
+                "pool_group": "attributes",
+                "fields": [
+                  { "id": "physical", "label": "Physical", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_physical", "pool_toggle_default": true },
+                  { "id": "mental", "label": "Mental", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_mental" },
+                  { "id": "social", "label": "Social", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_social" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "classic6",
+            "label": "Classic Six (6)",
+            "sections": [
+              {
+                "id": "attributes",
+                "label": "Attributes",
+                "pool_group": "attributes",
+                "fields": [
+                  { "id": "agility", "label": "Agility", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_agility", "pool_toggle_default": true },
+                  { "id": "alertness", "label": "Alertness", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_alertness" },
+                  { "id": "intelligence", "label": "Intelligence", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_intelligence" },
+                  { "id": "strength", "label": "Strength", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_strength" },
+                  { "id": "vitality", "label": "Vitality", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_vitality" },
+                  { "id": "willpower", "label": "Willpower", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_willpower" }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "distinctions_mode",
+        "label": "Distinctions",
+        "mode": "single",
+        "options": [
+          {
+            "id": "fixed_d8",
+            "label": "Standard (d8 + Hinder)",
+            "default": true,
+            "config": { "distinctions_mode": "fixed_d8" },
+            "sections": [
+              {
+                "id": "distinctions",
+                "label": "Distinctions",
+                "pool_group": "distinctions",
+                "fields": [
+                  { "id": "dist_1_name", "label": "Distinction 1", "kind": "text", "default": "Distinction 1" },
+                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "d8" },
+                  { "id": "dist_2_name", "label": "Distinction 2", "kind": "text", "default": "Distinction 2" },
+                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
+                  { "id": "dist_3_name", "label": "Distinction 3", "kind": "text", "default": "Distinction 3" },
+                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "rated",
+            "label": "Rated (d4-d12)",
+            "config": { "distinctions_mode": "rated" },
+            "sections": [
+              {
+                "id": "distinctions",
+                "label": "Distinctions",
+                "pool_group": "distinctions",
+                "fields": [
+                  { "id": "dist_1_name", "label": "Distinction 1", "kind": "text", "default": "Distinction 1" },
+                  { "id": "dist_1_die", "label": "Distinction 1 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "use" },
+                  { "id": "dist_2_name", "label": "Distinction 2", "kind": "text", "default": "Distinction 2" },
+                  { "id": "dist_2_die", "label": "Distinction 2 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
+                  { "id": "dist_3_name", "label": "Distinction 3", "kind": "text", "default": "Distinction 3" },
+                  { "id": "dist_3_die", "label": "Distinction 3 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "statements_only",
+            "label": "Trait Statements Only",
+            "config": { "distinctions_mode": "statements_only" },
+            "sections": [
+              {
+                "id": "prime_statements",
+                "label": "Prime Statements",
+                "pool_group": "trait_statements",
+                "fields": [
+                  {
+                    "id": "prime_statements_list",
+                    "label": "Prime Statements",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 8,
+                    "pool_toggle": true,
+                    "has_note": true,
+                    "default_items": [
+                      { "name": "Statement 1", "die": 8, "count": 1, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "character_extras",
+        "label": "Character Extras",
+        "mode": "multi",
+        "min": 0,
+        "options": [
+          {
+            "id": "specialties",
+            "label": "Specialties",
+            "default": true,
+            "sections": [
+              {
+                "id": "specialties",
+                "label": "Specialties",
+                "pool_group": "specialties",
+                "fields": [
+                  { "id": "specialties_list", "label": "Specialties", "kind": "trait_list", "die_options": [6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "signature_assets",
+            "label": "Signature Assets",
+            "default": true,
+            "sections": [
+              {
+                "id": "signature_assets",
+                "label": "Signature Assets",
+                "pool_group": "signature_assets",
+                "fields": [
+                  { "id": "signature_assets_list", "label": "Signature Assets", "kind": "trait_list", "die_options": [6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "trait_statements",
+            "label": "Challenged Statements",
+            "sections": [
+              {
+                "id": "trait_statements",
+                "label": "Challenged Statements",
+                "pool_group": "trait_statements",
+                "fields": [
+                  { "id": "challenged_statements_list", "label": "Challenged Statements", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 8, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "talents",
+            "label": "Talents",
+            "sections": [
+              {
+                "id": "talents",
+                "label": "Talents",
+                "pool_group": "talents",
+                "fields": [
+                  { "id": "talents_list", "label": "Talents", "kind": "trait_list", "die_options": [], "default_die": 0, "pool_toggle": false, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "harm_mod",
+        "label": "Consequences & Harm",
+        "mode": "single",
+        "options": [
+          {
+            "id": "complications",
+            "label": "Complications",
+            "default": true,
+            "config": { "harm_mod": "complications" },
+            "sections": [
+              {
+                "id": "complications",
+                "label": "Complications",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "complications_list", "label": "Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "stress_pms",
+            "label": "Stress (3-Track) & Trauma",
+            "config": { "harm_mod": "stress_pms" },
+            "sections": [
+              {
+                "id": "stress",
+                "label": "Stress & Trauma",
+                "pool_group": "stress",
+                "fields": [
+                  { "id": "stress_physical", "label": "Physical Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_physical" },
+                  { "id": "stress_mental", "label": "Mental Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_mental" },
+                  { "id": "stress_social", "label": "Social Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_social" },
+                  { "id": "trauma_physical", "label": "Physical Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_mental", "label": "Mental Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_social", "label": "Social Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
+                ]
+              },
+              {
+                "id": "complications",
+                "label": "Complications",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "complications_list", "label": "Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "stress_five",
+            "label": "Stress (5-Track) & Trauma",
+            "config": { "harm_mod": "stress_five" },
+            "sections": [
+              {
+                "id": "stress",
+                "label": "Stress & Trauma",
+                "pool_group": "stress",
+                "fields": [
+                  { "id": "stress_afraid", "label": "Afraid Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
+                  { "id": "stress_angry", "label": "Angry Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
+                  { "id": "stress_exhausted", "label": "Exhausted Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
+                  { "id": "stress_injured", "label": "Injured Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
+                  { "id": "stress_insecure", "label": "Insecure Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
+                  { "id": "trauma_afraid", "label": "Afraid Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_angry", "label": "Angry Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_injured", "label": "Injured Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_insecure", "label": "Insecure Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
+                ]
+              },
+              {
+                "id": "complications",
+                "label": "Complications",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "complications_list", "label": "Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "shaken_stricken",
+            "label": "Shaken & Stricken",
+            "config": { "harm_mod": "shaken_stricken" },
+            "sections": [
+              {
+                "id": "shaken_stricken",
+                "label": "Shaken & Stricken",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "is_shaken", "label": "Shaken (Keep 1)", "kind": "bool", "default": false },
+                  { "id": "is_stricken", "label": "Stricken", "kind": "bool", "default": false },
+                  { "id": "complications_list", "label": "Trait Stress / Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "life_points_ablative",
+            "label": "Life Points (Ablative)",
+            "config": { "harm_mod": "life_points_ablative" },
+            "sections": [
+              {
+                "id": "life_points",
+                "label": "Life Points",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "life_points_max", "label": "Max Life Points", "kind": "derived_int" },
+                  { "id": "life_points_current", "label": "Current Life Points", "kind": "int", "min": -99, "max": 99, "default": 12 },
+                  { "id": "complications_list", "label": "Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "life_points_threshold",
+            "label": "Life Points (Threshold)",
+            "config": { "harm_mod": "life_points_threshold" },
+            "sections": [
+              {
+                "id": "life_points",
+                "label": "Life Points",
+                "pool_group": "complications",
+                "fields": [
+                  { "id": "life_points_max", "label": "Max Life Points", "kind": "derived_int" },
+                  { "id": "lp_stun", "label": "Stun", "kind": "int", "min": 0, "max": 99, "default": 0 },
+                  { "id": "lp_wounds", "label": "Wounds", "kind": "int", "min": 0, "max": 99, "default": 0 },
+                  { "id": "lp_status", "label": "Status", "kind": "derived_text" },
+                  { "id": "complications_list", "label": "Complications", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "gm_resource_mod",
+        "label": "Opposition & GM Pool",
+        "mode": "single",
+        "options": [
+          {
+            "id": "gm_bank",
+            "label": "GM Bank & Difficulty",
+            "default": true,
+            "config": { "gm_resource_mod": "gm_bank" },
+            "sections": [
+              {
+                "id": "gm_opposition",
+                "label": "GM & Opposition",
+                "pool_group": "opposition",
+                "gm_only": true,
+                "fields": [
+                  { "id": "gm_bank_pp", "label": "GM Bank PP", "kind": "int", "min": 0, "max": 99, "default": 1 },
+                  { "id": "opp_extra_dice", "label": "Opposition Traits", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
+            ]
+          },
+          {
+            "id": "no_bank",
+            "label": "No Bank",
+            "config": { "gm_resource_mod": "no_bank" },
+            "sections": [
+              {
+                "id": "gm_opposition",
+                "label": "GM & Opposition",
+                "pool_group": "opposition",
+                "gm_only": true,
+                "fields": [
+                  { "id": "opp_extra_dice", "label": "Opposition Traits", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
+            ]
+          },
+          {
+            "id": "doom_pool",
+            "label": "Doom Pool",
+            "config": { "gm_resource_mod": "doom_pool" },
+            "sections": [
+              {
+                "id": "gm_opposition",
+                "label": "GM & Doom Pool",
+                "pool_group": "gm_pools",
+                "gm_only": true,
+                "fields": [
+                  {
+                    "id": "doom_pool_dice",
+                    "label": "Doom Pool",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 6,
+                    "pool_toggle": true,
+                    "has_count": true,
+                    "default_items": [
+                      { "name": "Doom", "die": 6, "count": 2, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "roll_doom_pool", "label": "Roll Doom Pool", "group": "GM / Opposition", "gm_only": true }
+            ]
+          },
+          {
+            "id": "crisis_pools",
+            "label": "Crisis Pools",
+            "config": { "gm_resource_mod": "crisis_pools" },
+            "sections": [
+              {
+                "id": "gm_opposition",
+                "label": "GM & Crisis Pools",
+                "pool_group": "gm_pools",
+                "gm_only": true,
+                "fields": [
+                  {
+                    "id": "crisis_pool_dice",
+                    "label": "Crisis Pools",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 6,
+                    "pool_toggle": true,
+                    "has_count": true,
+                    "default_items": [
+                      { "name": "Crisis", "die": 6, "count": 3, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "roll_crisis_pool", "label": "Roll Crisis Pool", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "resolution_mods",
+        "label": "Resolution Mods",
+        "mode": "multi",
+        "min": 0,
+        "options": [
+          {
+            "id": "action_based",
+            "label": "Action-Based (Ties Win)",
+            "config": { "action_based": true }
+          },
+          {
+            "id": "add_all_dice",
+            "label": "Add All Dice",
+            "config": { "add_all_dice": true },
+            "replace_roll_modes": true,
+            "roll_modes": [
+              { "id": "keep_all", "label": "Add All Dice" }
+            ]
+          },
+          {
+            "id": "no_effect_dice",
+            "label": "No Effect Dice",
+            "config": { "no_effect_dice": true },
+            "exclude_roll_mode_ids": ["keep2_eff2"]
+          },
+          {
+            "id": "static_difficulty",
+            "label": "Static Difficulty (3-19)",
+            "config": { "static_difficulty": true }
+          },
+          {
+            "id": "hero_dice",
+            "label": "Hero Dice",
+            "config": { "hero_dice": true },
+            "sections": [
+              {
+                "id": "hero_dice",
+                "label": "Hero Dice",
+                "pool_group": "hero_dice",
+                "fields": [
+                  { "id": "hero_dice_list", "label": "Banked Hero Dice", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "growth_mod",
+        "label": "Advancement",
+        "mode": "single",
+        "options": [
+          {
+            "id": "none",
+            "label": "None",
+            "default": true,
+            "config": { "growth_mod": "none" }
+          },
+          {
+            "id": "session_records",
+            "label": "Session Records",
+            "config": { "growth_mod": "session_records" },
+            "sections": [
+              {
+                "id": "session_records",
+                "label": "Session Records",
+                "pool_group": "session_records",
+                "fields": [
+                  { "id": "session_records_list", "label": "Sessions", "kind": "trait_list", "die_options": [], "default_die": 0, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "growth_pool",
+            "label": "Growth Pool",
+            "config": { "growth_mod": "growth_pool" },
+            "sections": [
+              {
+                "id": "growth_pool",
+                "label": "Growth Pool",
+                "pool_group": "growth_pool",
+                "fields": [
+                  { "id": "growth_pool_dice", "label": "Growth Dice", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "roll_growth_pool", "label": "Roll Growth Pool", "group": "Advancement" }
+            ]
+          },
+          {
+            "id": "milestones",
+            "label": "Milestones & XP",
+            "config": { "growth_mod": "milestones" },
+            "sections": [
+              {
+                "id": "milestones",
+                "label": "Milestones & XP",
+                "pool_group": "milestones",
+                "fields": [
+                  { "id": "xp", "label": "XP", "kind": "int", "min": 0, "max": 999, "default": 0 },
+                  { "id": "milestone_personal", "label": "Personal Milestone", "kind": "text", "default": "" },
+                  { "id": "milestone_group", "label": "Group Milestone", "kind": "text", "default": "" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

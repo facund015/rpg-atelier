@@ -4,7 +4,7 @@ mod theme;
 use atelier_core::assets::prepare_map_image;
 use atelier_core::campaign::{
     actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
-    EVERYONE_OWNER_ID,
+    OppositionChallenge, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
@@ -13,7 +13,9 @@ use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
 };
 use atelier_core::system_pack::{
-    builtin_pack, FieldKind, RollMode, SystemPack, DEFAULT_SYSTEM_ID,
+    builtin_pack, builtin_pack_setup, builtin_systems, default_pack_selection, is_group_active,
+    validate_pack_selection, DerivedValue, FieldKind, OptionSelection, PackSelection,
+    PackSetupSpec, SystemPack, TraitListItem, DEFAULT_SYSTEM_ID,
 };
 use atelier_net::cache::LruDiskCache;
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
@@ -64,13 +66,15 @@ struct AtelierApp {
     launcher_role: Option<LauncherRole>,
     drawer_tab: DrawerTab,
     campaign_name_input: String,
+    campaign_system_id: Option<String>,
+    campaign_pack_selection: PackSelection,
     campaign_path_input: String,
     map_path_input: String,
     new_token_label: String,
     new_actor_name: String,
     actor_input: String,
     dice_input: String,
-    actor_roll_mode: RollMode,
+    actor_roll_mode_id: String,
     ticket_input: String,
     pending_join_id: Option<String>,
     host_ticket: Option<String>,
@@ -80,7 +84,14 @@ struct AtelierApp {
     store: Option<CampaignStore>,
     snapshot: Option<CampaignSnapshot>,
     active_pack: Option<SystemPack>,
+    gm_sheet: serde_json::Map<String, serde_json::Value>,
     selected_actor_id: Option<i64>,
+    opposition_target_actor_id: Option<i64>,
+    opposition_label_input: String,
+    opposition_static_target: i32,
+    opposition_dice_input: String,
+    apply_queued_challenge: bool,
+    next_challenge_id: i64,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
     saved_campaigns: SavedCampaignsStore,
@@ -155,13 +166,15 @@ impl AtelierApp {
             launcher_role: None,
             drawer_tab: DrawerTab::default(),
             campaign_name_input: String::from("New Campaign"),
+            campaign_system_id: None,
+            campaign_pack_selection: HashMap::new(),
             campaign_path_input: String::new(),
             map_path_input: String::new(),
             new_token_label: String::from("Hero"),
             new_actor_name: String::new(),
             actor_input: String::from("GM"),
             dice_input: String::from("2d20kh1+5"),
-            actor_roll_mode: RollMode::default(),
+            actor_roll_mode_id: String::new(),
             ticket_input: String::new(),
             pending_join_id: None,
             host_ticket: None,
@@ -171,7 +184,14 @@ impl AtelierApp {
             store: None,
             snapshot: None,
             active_pack: None,
+            gm_sheet: serde_json::Map::new(),
             selected_actor_id: None,
+            opposition_target_actor_id: None,
+            opposition_label_input: String::from("Opposition"),
+            opposition_static_target: 0,
+            opposition_dice_input: String::from("2d6"),
+            apply_queued_challenge: true,
+            next_challenge_id: 1,
             remote_assets: HashMap::new(),
             saved_lobbies,
             saved_campaigns,
@@ -192,6 +212,17 @@ impl AtelierApp {
     }
 
     fn create_campaign(&mut self) {
+        let Some(system_id) = self
+            .campaign_system_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.status_message = String::from("Select a system pack before creating a campaign.");
+            return;
+        };
+
         self.net.stop_all();
         self.is_remote_player = false;
         self.pending_join_id = None;
@@ -206,7 +237,18 @@ impl AtelierApp {
             PathBuf::from(self.campaign_path_input.trim())
         };
 
-        match CampaignStore::create(&target_path, &self.campaign_name_input) {
+        let selection = if self.campaign_pack_selection.is_empty() {
+            default_pack_selection(&system_id).unwrap_or_default()
+        } else {
+            self.campaign_pack_selection.clone()
+        };
+
+        match CampaignStore::create_with_options(
+            &target_path,
+            &self.campaign_name_input,
+            &system_id,
+            &selection,
+        ) {
             Ok(store) => match store.load_snapshot() {
                 Ok(snap) => {
                     let _ = self.saved_campaigns.upsert(
@@ -220,7 +262,7 @@ impl AtelierApp {
                         target_path.display()
                     );
                     self.launcher_role = Some(LauncherRole::Gm);
-                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
@@ -265,7 +307,7 @@ impl AtelierApp {
                     );
                     self.campaign_name_input = snap.metadata.name.clone();
                     self.launcher_role = Some(LauncherRole::Gm);
-                    self.load_pack_for_system(&snap.metadata.system_id);
+                    self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
@@ -438,6 +480,7 @@ impl AtelierApp {
         self.pending_return_to_launcher = false;
         self.snapshot = None;
         self.active_pack = None;
+        self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -455,6 +498,7 @@ impl AtelierApp {
         self.store = None;
         self.snapshot = None;
         self.active_pack = None;
+        self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.peers.clear();
         self.remote_assets.clear();
@@ -462,12 +506,36 @@ impl AtelierApp {
         self.status_message = String::from("Returned to Launcher.");
     }
 
-    fn load_pack_for_system(&mut self, system_id: &str) {
-        match builtin_pack(system_id) {
-            Ok(pack) => self.active_pack = Some(pack),
+    fn load_pack_for_snapshot(&mut self, snap: &CampaignSnapshot) {
+        if let Some(cfg) = &snap.system_config {
+            match SystemPack::compile(&cfg.manifest_json, &cfg.script_src) {
+                Ok(pack) => {
+                    self.actor_roll_mode_id = pack.default_roll_mode_id();
+                    self.gm_sheet = pack.default_sheet();
+                    self.active_pack = Some(pack);
+                    return;
+                }
+                Err(err) => {
+                    self.status_message = format!("Persisted pack load fallback ({err})");
+                }
+            }
+        }
+        match builtin_pack(&snap.metadata.system_id) {
+            Ok(pack) => {
+                self.actor_roll_mode_id = pack.default_roll_mode_id();
+                self.gm_sheet = pack.default_sheet();
+                self.active_pack = Some(pack);
+            }
             Err(err) => {
                 self.status_message = format!("Pack load fallback ({err})");
-                self.active_pack = builtin_pack(DEFAULT_SYSTEM_ID).ok();
+                if let Ok(fallback) = builtin_pack(DEFAULT_SYSTEM_ID) {
+                    self.actor_roll_mode_id = fallback.default_roll_mode_id();
+                    self.gm_sheet = fallback.default_sheet();
+                    self.active_pack = Some(fallback);
+                } else {
+                    self.gm_sheet.clear();
+                    self.active_pack = None;
+                }
             }
         }
     }
@@ -595,20 +663,196 @@ impl AtelierApp {
         }
     }
 
+    fn visible_challenges_for_actor(&self, actor_id: i64) -> Vec<OppositionChallenge> {
+        self.snapshot
+            .as_ref()
+            .map(|s| {
+                s.opposition_queue
+                    .iter()
+                    .filter(|c| c.target_actor_id.is_none() || c.target_actor_id == Some(actor_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn broadcast_challenge_queue(&self) {
+        if !self.net.is_hosting() {
+            return;
+        }
+        if let Some(snap) = &self.snapshot {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            self.net.send_host(HostCommand::Broadcast(
+                ServerBroadcast::ChallengeQueueUpdated {
+                    queue: snap.opposition_queue.clone(),
+                },
+            ));
+        }
+    }
+
+    fn push_challenge(&mut self, challenge: OppositionChallenge) {
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.push(challenge);
+        }
+        self.broadcast_challenge_queue();
+    }
+
+    fn remove_challenge(&mut self, challenge_id: i64) {
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.retain(|c| c.id != challenge_id);
+        }
+        self.broadcast_challenge_queue();
+    }
+
+    fn clear_challenges(&mut self) {
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.clear();
+        }
+        self.broadcast_challenge_queue();
+    }
+
+    fn raise_gm_opposition(
+        &mut self,
+        pack_action: Option<(&str, &str)>,
+        custom_expr: Option<&str>,
+        static_target: Option<i32>,
+    ) {
+        let mut target_name = String::from("All");
+        let target_complications = if let (Some(tid), Some(snap)) =
+            (self.opposition_target_actor_id, &self.snapshot)
+        {
+            if let Some(actor) = snap.actors.iter().find(|a| a.id == tid) {
+                target_name = actor.name.clone();
+                serde_json::from_str::<serde_json::Value>(&actor.sheet_json)
+                    .ok()
+                    .and_then(|v| v.get("complications_list").cloned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (target_val, summary, default_label) = if let Some((act_id, act_label)) = pack_action {
+            let Some(pack) = &self.active_pack else {
+                self.status_message = String::from("No system pack loaded.");
+                return;
+            };
+            let mut eval_sheet = self.gm_sheet.clone();
+            if let Some(comp) = target_complications {
+                eval_sheet.insert(String::from("complications_list"), comp);
+            }
+            let mode_id = if self.actor_roll_mode_id.is_empty() {
+                pack.default_roll_mode_id()
+            } else {
+                self.actor_roll_mode_id.clone()
+            };
+            let expr = match pack.build_roll_expression(&eval_sheet, act_id, &mode_id) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.status_message = format!("Opposition script error: {err}");
+                    return;
+                }
+            };
+            match dice::evaluate(&expr) {
+                Ok(outcome) => (
+                    outcome.target.unwrap_or(outcome.total),
+                    outcome.summary(),
+                    act_label.to_string(),
+                ),
+                Err(err) => {
+                    self.status_message = format!("Opposition roll error: {err}");
+                    return;
+                }
+            }
+        } else if let Some(expr) = custom_expr {
+            match dice::evaluate(expr) {
+                Ok(outcome) => (
+                    outcome.target.unwrap_or(outcome.total),
+                    outcome.summary(),
+                    expr.trim().to_string(),
+                ),
+                Err(err) => {
+                    self.status_message = format!("Opposition roll error: {err}");
+                    return;
+                }
+            }
+        } else if let Some(st) = static_target {
+            (st, format!("Static Target {st}"), String::from("Target"))
+        } else {
+            return;
+        };
+
+        let label_raw = self.opposition_label_input.trim();
+        let label = if label_raw.is_empty() {
+            default_label
+        } else {
+            label_raw.to_string()
+        };
+        let challenge = OppositionChallenge {
+            id: self.next_challenge_id,
+            target_actor_id: self.opposition_target_actor_id,
+            label: label.clone(),
+            target: target_val,
+            summary: summary.clone(),
+        };
+        self.next_challenge_id += 1;
+
+        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            let content = format!("[Opposition -> {target_name}: {label}] {summary}");
+            if let Ok(entry) = store.append_log("roll", "GM", &content) {
+                snap.log_entries.push(entry.clone());
+                self.status_message = format!("GM raised {label} (Target {target_val})");
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::LogAppended { entry }));
+                }
+            }
+        }
+        self.push_challenge(challenge);
+    }
+
     fn trigger_actor_check(&mut self, actor: &ActorRecord, action_id: &str, action_label: &str) {
         let Some(pack) = &self.active_pack else {
             self.status_message = String::from("No system pack loaded.");
             return;
         };
-        let sheet = pack.parse_sheet(&actor.sheet_json);
-        let expression = match pack.build_roll_expression(&sheet, action_id, self.actor_roll_mode) {
+        let active_challenge = if self.apply_queued_challenge {
+            self.visible_challenges_for_actor(actor.id)
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        let mut sheet = pack.parse_sheet(&actor.sheet_json);
+        if let Some(ch) = &active_challenge {
+            if ch.target > 0 {
+                sheet.insert(String::from("_target"), serde_json::Value::from(ch.target));
+            }
+        }
+        let mode_id = if self.actor_roll_mode_id.is_empty() {
+            pack.default_roll_mode_id()
+        } else {
+            self.actor_roll_mode_id.clone()
+        };
+        let expression = match pack.build_roll_expression(&sheet, action_id, &mode_id) {
             Ok(expr) => expr,
             Err(err) => {
                 self.status_message = format!("Check script error: {err}");
                 return;
             }
         };
-        let label = format!("{action_label} ({})", self.actor_roll_mode.label());
+        let mode_label = pack.roll_mode_label(&mode_id);
+        let base_label = if mode_label.is_empty() {
+            action_label.to_string()
+        } else {
+            format!("{action_label} ({mode_label})")
+        };
+        let label = match &active_challenge {
+            Some(ch) => format!("{base_label} vs {}", ch.label),
+            None => base_label,
+        };
 
         if self.is_remote_player {
             if !self.can_edit_actor(actor) {
@@ -619,6 +863,7 @@ impl AtelierApp {
                     actor_id: actor.id,
                     action_label: label,
                     expression,
+                    challenge_id: active_challenge.map(|c| c.id),
                 },
             ));
             return;
@@ -629,7 +874,15 @@ impl AtelierApp {
         };
         match dice::evaluate(&expression) {
             Ok(outcome) => {
-                let content = format!("[{label}] {}", outcome.summary());
+                let target_note = if outcome.target.is_none() {
+                    active_challenge
+                        .as_ref()
+                        .map(|ch| format_challenge_target_note(&outcome, ch.target))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let content = format!("[{label}] {}{}", outcome.summary(), target_note);
                 if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
                     snap.log_entries.push(entry.clone());
                     self.status_message = format!("{} rolled {content}", actor.name);
@@ -639,6 +892,9 @@ impl AtelierApp {
                         self.net.send_host(HostCommand::Broadcast(
                             ServerBroadcast::LogAppended { entry },
                         ));
+                    }
+                    if let Some(ch) = active_challenge {
+                        self.remove_challenge(ch.id);
                     }
                 }
             }
@@ -943,10 +1199,12 @@ impl AtelierApp {
                 actor_id,
                 action_label,
                 expression,
+                challenge_id,
             } => {
                 if self.is_remote_player {
                     return;
                 }
+                let mut dequeued = false;
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     if let Some(actor) = snap
                         .actors
@@ -954,10 +1212,34 @@ impl AtelierApp {
                         .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
                     {
                         let actor_name = actor.name.clone();
+                        let matched_target = challenge_id.and_then(|cid| {
+                            snap.opposition_queue
+                                .iter()
+                                .find(|c| {
+                                    c.id == cid
+                                        && (c.target_actor_id.is_none()
+                                            || c.target_actor_id == Some(actor_id))
+                                })
+                                .map(|c| c.target)
+                        });
                         if let Ok(outcome) = dice::evaluate(&expression) {
-                            let content = format!("[{action_label}] {}", outcome.summary());
+                            let target_note = if outcome.target.is_none() {
+                                matched_target
+                                    .map(|t| format_challenge_target_note(&outcome, t))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let content =
+                                format!("[{action_label}] {}{}", outcome.summary(), target_note);
                             if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
                                 snap.log_entries.push(entry.clone());
+                                if let Some(cid) = challenge_id {
+                                    if matched_target.is_some() {
+                                        snap.opposition_queue.retain(|c| c.id != cid);
+                                        dequeued = true;
+                                    }
+                                }
                                 self.net
                                     .send_host(HostCommand::UpdateSnapshot(snap.clone()));
                                 self.net.send_host(HostCommand::Broadcast(
@@ -967,6 +1249,9 @@ impl AtelierApp {
                             }
                         }
                     }
+                }
+                if dequeued {
+                    self.broadcast_challenge_queue();
                 }
             }
             NetEvent::ClientConnected {
@@ -995,7 +1280,7 @@ impl AtelierApp {
                 self.launcher_role = Some(LauncherRole::Player);
                 self.drawer_tab = DrawerTab::Characters;
                 self.dice_log_expanded = false;
-                self.load_pack_for_system(&snapshot.metadata.system_id);
+                self.load_pack_for_snapshot(&snapshot);
                 let local_id = self.local_peer_id();
                 self.selected_actor_id = snapshot
                     .actors
@@ -1003,7 +1288,7 @@ impl AtelierApp {
                     .find(|a| a.owner_peer_id.as_deref() == Some(local_id.as_str()))
                     .or_else(|| snapshot.actors.first())
                     .map(|a| a.id);
-                self.snapshot = Some(snapshot);
+                self.snapshot = Some(*snapshot);
                 self.peers = peers;
                 self.canvas = CanvasState::default();
             }
@@ -1085,6 +1370,11 @@ impl AtelierApp {
                                 .and_then(|s| s.actors.first().map(|a| a.id));
                         }
                     }
+                    ServerBroadcast::ChallengeQueueUpdated { queue } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.opposition_queue = queue;
+                        }
+                    }
                     ServerBroadcast::LogAppended { entry } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.log_entries.push(entry);
@@ -1100,6 +1390,7 @@ impl AtelierApp {
                         self.is_remote_player = false;
                         self.snapshot = None;
                         self.active_pack = None;
+                        self.gm_sheet.clear();
                         self.selected_actor_id = None;
                         self.peers.clear();
                         self.remote_assets.clear();
@@ -1459,11 +1750,81 @@ impl AtelierApp {
                         .desired_width(ui.available_width()),
                 );
             });
-            ui.add_space(10.0);
-            if ui
-                .add(theme::primary_button(icons::PLUS, "Create Campaign"))
-                .clicked()
+            ui.add_space(6.0);
+            let prev_system = self.campaign_system_id.clone();
+            ui.horizontal(|ui| {
+                ui.label("System");
+                let selected_label = self
+                    .campaign_system_id
+                    .as_deref()
+                    .and_then(|id| {
+                        builtin_systems()
+                            .iter()
+                            .find(|(k, _)| *k == id)
+                            .map(|(_, label)| *label)
+                    })
+                    .unwrap_or("Choose a system...");
+                egui::ComboBox::from_id_salt("gm_campaign_system")
+                    .selected_text(selected_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in builtin_systems() {
+                            ui.selectable_value(
+                                &mut self.campaign_system_id,
+                                Some(id.to_string()),
+                                label,
+                            );
+                        }
+                    });
+            });
+            if self.campaign_system_id != prev_system {
+                self.campaign_pack_selection = self
+                    .campaign_system_id
+                    .as_deref()
+                    .and_then(|id| default_pack_selection(id).ok())
+                    .unwrap_or_default();
+            }
+            let mut setup_error: Option<String> = None;
+            if let Some(spec) = self
+                .campaign_system_id
+                .as_deref()
+                .and_then(|id| builtin_pack_setup(id).ok().flatten())
             {
+                ui.add_space(6.0);
+                theme::show_full_width_subcard(ui, |ui| {
+                    egui::CollapsingHeader::new(theme::section_title("System Modules"))
+                        .id_salt((
+                            "system_modules",
+                            self.campaign_system_id.as_deref().unwrap_or(""),
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            render_pack_setup_ui(ui, &spec, &mut self.campaign_pack_selection);
+                        });
+                });
+                if let Err(err) = validate_pack_selection(&spec, &self.campaign_pack_selection) {
+                    let msg = err.to_string();
+                    ui.label(
+                        egui::RichText::new(&msg)
+                            .color(theme::STATUS_DANGER)
+                            .small(),
+                    );
+                    setup_error = Some(msg);
+                }
+            }
+            ui.add_space(10.0);
+            let has_system = self.campaign_system_id.is_some();
+            let can_create = has_system && setup_error.is_none();
+            let create_resp = ui.add_enabled(
+                can_create,
+                theme::primary_button(icons::PLUS, "Create Campaign"),
+            );
+            if !has_system {
+                create_resp
+                    .on_hover_text("Select a system pack above before creating a campaign.");
+            } else if let Some(err) = setup_error {
+                create_resp.on_hover_text(err);
+            } else if create_resp.clicked() {
                 self.create_campaign();
             }
             ui.add_space(8.0);
@@ -2481,7 +2842,14 @@ impl AtelierApp {
             ui.add_space(8.0);
 
             match self.drawer_tab {
-                DrawerTab::Play => self.render_play_tab(ui),
+                DrawerTab::Play => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("play_tab_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_play_tab(ui);
+                        });
+                }
                 DrawerTab::Characters => self.render_characters_tab(ui),
             }
         }
@@ -2644,6 +3012,247 @@ impl AtelierApp {
                     }
                 }
             }
+            ui.add_space(8.0);
+        }
+        self.render_gm_opposition_card(ui);
+    }
+
+    fn render_gm_opposition_card(&mut self, ui: &mut egui::Ui) {
+        if self.is_remote_player {
+            return;
+        }
+        let actors: Vec<ActorRecord> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.actors.clone())
+            .unwrap_or_default();
+        let queue: Vec<OppositionChallenge> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.opposition_queue.clone())
+            .unwrap_or_default();
+
+        let mut trigger_pack_action: Option<(String, String)> = None;
+        let mut trigger_custom = false;
+        let mut trigger_static = false;
+        let mut remove_id: Option<i64> = None;
+        let mut clear_all = false;
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(
+                    icons::DICE_FIVE,
+                    &format!("Opposition Queue ({})", queue.len()),
+                ));
+                if !queue.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            clear_all = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+
+            let target_label = match self.opposition_target_actor_id {
+                None => String::from("All Characters"),
+                Some(tid) => actors
+                    .iter()
+                    .find(|a| a.id == tid)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| String::from("All Characters")),
+            };
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Target"));
+                egui::ComboBox::from_id_salt("gm_opp_target_actor")
+                    .selected_text(target_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.opposition_target_actor_id,
+                            None,
+                            "All Characters",
+                        );
+                        for actor in &actors {
+                            ui.selectable_value(
+                                &mut self.opposition_target_actor_id,
+                                Some(actor.id),
+                                &actor.name,
+                            );
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Label"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.opposition_label_input)
+                        .hint_text("Challenge label")
+                        .desired_width(ui.available_width()),
+                );
+            });
+
+            let gm_sections: Vec<_> = self
+                .active_pack
+                .as_ref()
+                .map(|p| {
+                    p.manifest
+                        .sections
+                        .iter()
+                        .filter(|s| s.gm_only)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for section in &gm_sections {
+                ui.add_space(4.0);
+                for field in &section.fields {
+                    if let FieldKind::TraitList {
+                        die_options,
+                        default_die,
+                        pool_toggle,
+                        has_count,
+                        has_note,
+                        default_items,
+                    } = &field.kind
+                    {
+                        let mut changed = false;
+                        render_trait_list_field(
+                            ui,
+                            0,
+                            &field.id,
+                            &field.label,
+                            die_options,
+                            *default_die,
+                            *pool_toggle,
+                            *has_count,
+                            *has_note,
+                            default_items,
+                            &mut self.gm_sheet,
+                            true,
+                            &mut changed,
+                        );
+                        continue;
+                    }
+                    if let FieldKind::Int { min, max, default } = &field.kind {
+                        let mut val = self
+                            .gm_sheet
+                            .get(&field.id)
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(*default);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted(&field.label));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(egui::DragValue::new(&mut val).range(*min..=*max))
+                                        .changed()
+                                    {
+                                        self.gm_sheet.insert(
+                                            field.id.clone(),
+                                            serde_json::Value::from(val),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    }
+                }
+            }
+
+            let gm_actions: Vec<_> = self
+                .active_pack
+                .as_ref()
+                .map(|p| {
+                    p.manifest
+                        .roll_actions
+                        .iter()
+                        .filter(|a| a.gm_only)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !gm_actions.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for action in &gm_actions {
+                        if ui.button(&action.label).clicked() {
+                            trigger_pack_action = Some((action.id.clone(), action.label.clone()));
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Custom"));
+                ui.add(egui::DragValue::new(&mut self.opposition_static_target).range(0..=99));
+                if ui
+                    .add_enabled(
+                        self.opposition_static_target > 0,
+                        egui::Button::new("Raise Target"),
+                    )
+                    .clicked()
+                {
+                    trigger_static = true;
+                }
+            });
+            theme::action_row(ui, |ui| {
+                if ui.button("Roll Opp").clicked() {
+                    trigger_custom = true;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.opposition_dice_input)
+                        .font(egui::FontId::monospace(12.0))
+                        .hint_text("e.g. 2d8 or 1d20+5")
+                        .desired_width(ui.available_width()),
+                );
+            });
+
+            if !queue.is_empty() {
+                ui.add_space(6.0);
+                for (idx, ch) in queue.iter().enumerate() {
+                    let who = match ch.target_actor_id {
+                        None => String::from("All"),
+                        Some(tid) => actors
+                            .iter()
+                            .find(|a| a.id == tid)
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| format!("#{tid}")),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(theme::mono(format!(
+                            "#{}: {} -> {} (Beat {})",
+                            idx + 1,
+                            ch.label,
+                            who,
+                            ch.target
+                        )));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").on_hover_text("Dismiss").clicked() {
+                                remove_id = Some(ch.id);
+                            }
+                        });
+                    });
+                }
+            }
+        });
+
+        if clear_all {
+            self.clear_challenges();
+            return;
+        }
+        if let Some(cid) = remove_id {
+            self.remove_challenge(cid);
+        }
+        if let Some((act_id, act_label)) = trigger_pack_action {
+            self.raise_gm_opposition(Some((&act_id, &act_label)), None, None);
+        } else if trigger_static && self.opposition_static_target > 0 {
+            self.raise_gm_opposition(None, None, Some(self.opposition_static_target));
+        } else if trigger_custom {
+            let expr = self.opposition_dice_input.clone();
+            self.raise_gm_opposition(None, Some(&expr), None);
         }
     }
 
@@ -2730,6 +3339,7 @@ impl AtelierApp {
         self.selected_actor_id = Some(selected_actor.id);
         let can_edit = self.can_edit_actor(&selected_actor);
         let mut updated_actor = selected_actor.clone();
+        let actor_challenges = self.visible_challenges_for_actor(updated_actor.id);
         let mut actor_changed = false;
         let mut delete_actor_id: Option<i64> = None;
         let mut trigger_check: Option<(String, String)> = None;
@@ -2739,6 +3349,39 @@ impl AtelierApp {
             .id_salt("characters_sheet_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(front) = actor_challenges.first() {
+                    theme::show_full_width_subcard(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::DICE_FIVE,
+                                &format!("Opposition Queue ({})", actor_challenges.len()),
+                            ));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "#1 {} — Beat {}",
+                                front.label, front.target
+                            ))
+                            .strong()
+                            .color(theme::ACCENT_BRASS),
+                        );
+                        if !front.summary.is_empty() {
+                            ui.label(theme::mono(&front.summary));
+                        }
+                        ui.checkbox(&mut self.apply_queued_challenge, "Apply next roll to #1");
+                        for (idx, ch) in actor_challenges.iter().enumerate().skip(1) {
+                            ui.label(theme::muted(format!(
+                                "#{}: {} (Beat {})",
+                                idx + 1,
+                                ch.label,
+                                ch.target
+                            )));
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
                 theme::show_full_width_subcard(ui, |ui| {
                     ui.horizontal(|ui| {
                         if can_edit {
@@ -2834,30 +3477,63 @@ impl AtelierApp {
 
                 if let Some(pack) = &self.active_pack {
                     let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                    let derived = pack.evaluate_derived(&sheet).unwrap_or_default();
+                    let derived = pack.evaluate_derived_values(&sheet).unwrap_or_default();
 
-                    for (sec_idx, section) in pack.manifest.sections.iter().enumerate() {
+                    for (sec_idx, section) in pack
+                        .manifest
+                        .sections
+                        .iter()
+                        .filter(|s| !s.gm_only)
+                        .enumerate()
+                    {
                         ui.add_space(6.0);
                         theme::show_full_width_subcard(ui, |ui| {
                             egui::CollapsingHeader::new(theme::section_title(&section.label))
                                 .default_open(sec_idx < 2)
                                 .show(ui, |ui| {
                                     for field in &section.fields {
+                                        if let FieldKind::TraitList {
+                                            die_options,
+                                            default_die,
+                                            pool_toggle,
+                                            has_count,
+                                            has_note,
+                                            default_items,
+                                        } = &field.kind
+                                        {
+                                            render_trait_list_field(
+                                                ui,
+                                                updated_actor.id,
+                                                &field.id,
+                                                &field.label,
+                                                die_options,
+                                                *default_die,
+                                                *pool_toggle,
+                                                *has_count,
+                                                *has_note,
+                                                default_items,
+                                                &mut sheet,
+                                                can_edit,
+                                                &mut actor_changed,
+                                            );
+                                            continue;
+                                        }
                                         ui.horizontal(|ui| {
                                             ui.label(theme::muted(&field.label));
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     if let Some(derived_id) = &field.derived_id {
-                                                        let d_val = derived
-                                                            .get(derived_id)
-                                                            .copied()
-                                                            .unwrap_or(0);
-                                                        let text = match &field.kind {
-                                                            FieldKind::Int { .. } => {
-                                                                format!("({d_val:+})")
-                                                            }
-                                                            _ => format!("{d_val:+}"),
+                                                        let text = match derived.get(derived_id) {
+                                                            Some(DerivedValue::Text(s)) => s.clone(),
+                                                            Some(DerivedValue::Int(d_val)) => match &field.kind {
+                                                                FieldKind::Int { .. } => format!("({d_val:+})"),
+                                                                _ => format!("{d_val:+}"),
+                                                            },
+                                                            None => match &field.kind {
+                                                                FieldKind::Int { .. } => String::from("(+0)"),
+                                                                _ => String::from("+0"),
+                                                            },
                                                         };
                                                         ui.add_sized(
                                                             [36.0, ui.spacing().interact_size.y],
@@ -2932,13 +3608,135 @@ impl AtelierApp {
                                                             ui.label(val);
                                                         }
                                                     }
-                                                    FieldKind::DerivedInt => {
-                                                        let val = derived
+                                                    FieldKind::Die { options, default } => {
+                                                        let val = sheet
                                                             .get(&field.id)
-                                                            .copied()
-                                                            .unwrap_or(0);
+                                                            .and_then(|v| v.as_u64())
+                                                            .map(|n| n as u32)
+                                                            .unwrap_or(*default);
+                                                        if can_edit {
+                                                            let mut picked = val;
+                                                            egui::ComboBox::from_id_salt((
+                                                                "sheet_die",
+                                                                updated_actor.id,
+                                                                &field.id,
+                                                            ))
+                                                            .selected_text(die_step_label(picked))
+                                                            .width(64.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for &opt in options {
+                                                                    ui.selectable_value(
+                                                                        &mut picked,
+                                                                        opt,
+                                                                        die_step_label(opt),
+                                                                    );
+                                                                }
+                                                            });
+                                                            if picked != val {
+                                                                sheet.insert(
+                                                                    field.id.clone(),
+                                                                    serde_json::Value::from(picked),
+                                                                );
+                                                                actor_changed = true;
+                                                            }
+                                                        } else {
+                                                            ui.label(theme::mono(die_step_label(
+                                                                val,
+                                                            )));
+                                                        }
+                                                    }
+                                                    FieldKind::Choice { options, default } => {
+                                                        let current = sheet
+                                                            .get(&field.id)
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or(default.as_str())
+                                                            .to_string();
+                                                        if can_edit {
+                                                            let mut picked = current.clone();
+                                                            let picked_label = options
+                                                                .iter()
+                                                                .find(|o| o.id == picked)
+                                                                .map(|o| o.label.as_str())
+                                                                .unwrap_or(picked.as_str());
+                                                            egui::ComboBox::from_id_salt((
+                                                                "sheet_choice",
+                                                                updated_actor.id,
+                                                                &field.id,
+                                                            ))
+                                                            .selected_text(picked_label)
+                                                            .width(120.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for opt in options {
+                                                                    ui.selectable_value(
+                                                                        &mut picked,
+                                                                        opt.id.clone(),
+                                                                        &opt.label,
+                                                                    );
+                                                                }
+                                                            });
+                                                            if picked != current {
+                                                                sheet.insert(
+                                                                    field.id.clone(),
+                                                                    serde_json::Value::from(picked),
+                                                                );
+                                                                actor_changed = true;
+                                                            }
+                                                        } else {
+                                                            let label = options
+                                                                .iter()
+                                                                .find(|o| o.id == current)
+                                                                .map(|o| o.label.as_str())
+                                                                .unwrap_or(current.as_str());
+                                                            ui.label(label);
+                                                        }
+                                                    }
+                                                    FieldKind::DerivedInt => {
+                                                        let val = match derived.get(&field.id) {
+                                                            Some(DerivedValue::Int(v)) => *v,
+                                                            _ => 0,
+                                                        };
                                                         ui.label(theme::mono(format!("{val:+}")));
                                                     }
+                                                    FieldKind::DerivedText => {
+                                                        let text = match derived.get(&field.id) {
+                                                            Some(DerivedValue::Text(s)) => {
+                                                                s.as_str()
+                                                            }
+                                                            Some(DerivedValue::Int(v)) => {
+                                                                &v.to_string()
+                                                            }
+                                                            None => "",
+                                                        };
+                                                        ui.label(theme::mono(text));
+                                                    }
+                                                    FieldKind::TraitList { .. } => {}
+                                                    }
+                                                    if let Some(toggle_id) = &field.pool_toggle_id {
+                                                        let mut active = sheet
+                                                            .get(toggle_id)
+                                                            .and_then(|v| v.as_bool())
+                                                            .unwrap_or(
+                                                                field
+                                                                    .pool_toggle_default
+                                                                    .unwrap_or(false),
+                                                            );
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_edit,
+                                                                egui::Checkbox::new(
+                                                                    &mut active,
+                                                                    "",
+                                                                ),
+                                                            )
+                                                            .on_hover_text("Include in active pool")
+                                                            .changed()
+                                                        {
+                                                            sheet.insert(
+                                                                toggle_id.clone(),
+                                                                serde_json::Value::from(active),
+                                                            );
+                                                            actor_changed = true;
+                                                        }
                                                     }
                                                 },
                                             );
@@ -2957,38 +3755,36 @@ impl AtelierApp {
                     ui.add_space(6.0);
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for mode in [
-                                RollMode::Normal,
-                                RollMode::Advantage,
-                                RollMode::Disadvantage,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.actor_roll_mode,
-                                    mode,
-                                    mode.label(),
-                                );
-                            }
-                        });
+                        if !pack.manifest.roll_modes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for mode in &pack.manifest.roll_modes {
+                                    ui.selectable_value(
+                                        &mut self.actor_roll_mode_id,
+                                        mode.id.clone(),
+                                        &mode.label,
+                                    );
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
                         let mut groups: Vec<&str> = Vec::new();
-                        for action in &pack.manifest.roll_actions {
+                        for action in pack.manifest.roll_actions.iter().filter(|a| !a.gm_only) {
                             if !groups.contains(&action.group.as_str()) {
                                 groups.push(action.group.as_str());
                             }
                         }
-                        for group in groups {
+                        for (group_idx, group) in groups.into_iter().enumerate() {
                             egui::CollapsingHeader::new(theme::section_title(group))
                                 .id_salt(("roll_group", updated_actor.id, group))
-                                .default_open(group == "Combat")
+                                .default_open(group_idx == 0)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     for action in pack
                                         .manifest
                                         .roll_actions
                                         .iter()
-                                        .filter(|a| a.group == group)
+                                        .filter(|a| !a.gm_only && a.group == group)
                                     {
                                         let width = ui.available_width();
                                         if ui
@@ -3019,6 +3815,231 @@ impl AtelierApp {
         if let Some((action_id, action_label)) = trigger_check {
             self.trigger_actor_check(&updated_actor, &action_id, &action_label);
         }
+    }
+}
+
+fn render_pack_setup_ui(
+    ui: &mut egui::Ui,
+    spec: &PackSetupSpec,
+    selection: &mut PackSelection,
+) {
+    for group in &spec.groups {
+        if !is_group_active(group, selection) {
+            continue;
+        }
+        ui.add_space(4.0);
+        match &group.selection {
+            OptionSelection::Single => {
+                let mut current = selection
+                    .get(&group.id)
+                    .and_then(|v| v.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let current_label = group
+                    .options
+                    .iter()
+                    .find(|o| o.id == current)
+                    .map(|o| o.label.as_str())
+                    .unwrap_or("Choose...");
+                let prev = current.clone();
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted(&group.label));
+                    egui::ComboBox::from_id_salt(("pack_setup_single", &group.id))
+                        .selected_text(current_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for opt in &group.options {
+                                ui.selectable_value(&mut current, opt.id.clone(), &opt.label);
+                            }
+                        });
+                });
+                if current != prev {
+                    selection.insert(group.id.clone(), vec![current]);
+                }
+            }
+            OptionSelection::Multi { min, max } => {
+                let picked = selection.entry(group.id.clone()).or_default();
+                ui.label(theme::muted(&group.label));
+                ui.horizontal_wrapped(|ui| {
+                    for opt in &group.options {
+                        let mut active = picked.iter().any(|id| id == &opt.id);
+                        if ui.checkbox(&mut active, &opt.label).changed() {
+                            if active {
+                                if !picked.iter().any(|id| id == &opt.id) {
+                                    picked.push(opt.id.clone());
+                                }
+                            } else {
+                                picked.retain(|id| id != &opt.id);
+                            }
+                        }
+                    }
+                });
+                if picked.len() < *min {
+                    ui.label(
+                        egui::RichText::new(format!("Select at least {min}"))
+                            .color(theme::STATUS_DANGER)
+                            .small(),
+                    );
+                } else if let Some(limit) = max {
+                    if picked.len() > *limit {
+                        ui.label(
+                            egui::RichText::new(format!("Select at most {limit}"))
+                                .color(theme::STATUS_DANGER)
+                                .small(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trait_list_field(
+    ui: &mut egui::Ui,
+    actor_id: i64,
+    field_id: &str,
+    field_label: &str,
+    die_options: &[u32],
+    default_die: u32,
+    pool_toggle: bool,
+    has_count: bool,
+    has_note: bool,
+    default_items: &[TraitListItem],
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    let mut items: Vec<TraitListItem> = sheet
+        .get(field_id)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| default_items.to_vec());
+    let mut list_changed = false;
+    let mut remove_idx: Option<usize> = None;
+
+    ui.horizontal(|ui| {
+        ui.label(theme::muted(field_label));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if can_edit && ui.small_button("+ Add").clicked() {
+                items.push(TraitListItem {
+                    name: format!("Item {}", items.len() + 1),
+                    die: default_die,
+                    count: 1,
+                    note: String::new(),
+                    active: pool_toggle,
+                });
+                list_changed = true;
+            }
+        });
+    });
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            if pool_toggle
+                && ui
+                    .add_enabled(can_edit, egui::Checkbox::new(&mut item.active, ""))
+                    .on_hover_text("Include in active pool")
+                    .changed()
+            {
+                list_changed = true;
+            }
+            if can_edit {
+                if ui
+                    .add(egui::TextEdit::singleline(&mut item.name).desired_width(104.0))
+                    .changed()
+                {
+                    list_changed = true;
+                }
+            } else {
+                ui.label(&item.name);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if can_edit && ui.small_button("x").on_hover_text("Remove").clicked() {
+                    remove_idx = Some(idx);
+                }
+                if !die_options.is_empty() {
+                    if can_edit {
+                        let mut picked = item.die;
+                        egui::ComboBox::from_id_salt(("trait_list_die", actor_id, field_id, idx))
+                            .selected_text(die_step_label(picked))
+                            .width(54.0)
+                            .show_ui(ui, |ui| {
+                                for &opt in die_options {
+                                    ui.selectable_value(&mut picked, opt, die_step_label(opt));
+                                }
+                            });
+                        if picked != item.die {
+                            item.die = picked;
+                            list_changed = true;
+                        }
+                    } else {
+                        ui.label(theme::mono(die_step_label(item.die)));
+                    }
+                }
+                if has_count {
+                    let mut cnt = item.count.max(1);
+                    if can_edit {
+                        if ui
+                            .add(egui::DragValue::new(&mut cnt).range(1..=6))
+                            .changed()
+                        {
+                            item.count = cnt;
+                            list_changed = true;
+                        }
+                    } else {
+                        ui.label(theme::mono(format!("{cnt}x")));
+                    }
+                }
+            });
+        });
+        if has_note {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                if can_edit {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut item.note)
+                                .hint_text("SFX / note")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
+                        list_changed = true;
+                    }
+                } else if !item.note.is_empty() {
+                    ui.label(theme::muted(&item.note));
+                }
+            });
+        }
+    }
+
+    if let Some(idx) = remove_idx {
+        items.remove(idx);
+        list_changed = true;
+    }
+    if list_changed {
+        if let Ok(val) = serde_json::to_value(&items) {
+            sheet.insert(field_id.to_string(), val);
+            *actor_changed = true;
+        }
+    }
+}
+
+fn format_challenge_target_note(outcome: &dice::RollOutcome, target: i32) -> String {
+    let diff = outcome.total - target;
+    let verdict = if outcome.total >= target {
+        "Pass"
+    } else {
+        "Fail"
+    };
+    format!(" [vs {target}: {verdict} ({diff:+})]")
+}
+
+fn die_step_label(sides: u32) -> String {
+    if sides == 0 {
+        String::from("None")
+    } else {
+        format!("d{sides}")
     }
 }
 
@@ -3125,6 +4146,7 @@ mod tests {
 
         let mut app = AtelierApp {
             campaign_name_input: String::from("Test Table"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             actor_input: String::from("Aria"),
             dice_input: String::from("2d20kh1+5"),
@@ -3181,10 +4203,12 @@ mod tests {
             }],
             actors: vec![],
             log_entries: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
 
         app.handle_net_event(NetEvent::ClientConnected {
-            snapshot: snap,
+            snapshot: Box::new(snap),
             peers: vec![PeerInfo {
                 id: String::from("gm"),
                 nickname: String::from("GM"),
@@ -3246,9 +4270,11 @@ mod tests {
             tokens: vec![],
             actors: vec![],
             log_entries: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
         app.handle_net_event(NetEvent::ClientConnected {
-            snapshot: snap,
+            snapshot: Box::new(snap),
             peers: vec![],
             active_asset: None,
         });
@@ -3290,6 +4316,7 @@ mod tests {
 
         let mut app = AtelierApp {
             campaign_name_input: String::from("Close Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             ..Default::default()
         };
@@ -3316,6 +4343,7 @@ mod tests {
         theme::install(&ctx);
         let mut app = AtelierApp {
             campaign_name_input: String::from("Transition Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             ..Default::default()
         };
@@ -3362,6 +4390,7 @@ mod tests {
         theme::install(&ctx);
         let mut app = AtelierApp {
             campaign_name_input: String::from("Texture Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             ..Default::default()
         };
@@ -3444,6 +4473,7 @@ mod tests {
             saved_campaigns: SavedCampaignsStore::open(&store_path).unwrap(),
             campaigns_dir: campaigns_dir.clone(),
             campaign_name_input: String::from("Harbor Watch"),
+            campaign_system_id: Some(String::from("dnd5e")),
             ..Default::default()
         };
         assert!(app.campaign_path_input.is_empty());
@@ -3587,6 +4617,7 @@ mod tests {
         theme::install(&ctx);
         let mut app = AtelierApp {
             campaign_name_input: String::from("The Extremely Long Campaign Name That Could Clip"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             status_message: String::from(
                 "Very long diagnostic status message that used to collide with the right HUD pill",
@@ -3761,6 +4792,7 @@ mod tests {
 
         let mut app = AtelierApp {
             campaign_name_input: String::from("Hero Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             new_actor_name: String::from("Lyra"),
             ..Default::default()
@@ -3795,7 +4827,7 @@ mod tests {
         assert_eq!(derived.get("dex_mod").copied(), Some(3));
         assert_eq!(derived.get("stealth_bonus").copied(), Some(6));
 
-        app.actor_roll_mode = RollMode::Advantage;
+        app.actor_roll_mode_id = String::from("advantage");
         app.trigger_actor_check(&saved_actor, "skill_stealth", "Stealth");
         let last_log = app
             .snapshot
@@ -3872,6 +4904,7 @@ mod tests {
 
         let mut gm = AtelierApp {
             campaign_name_input: String::from("Private Table"),
+            campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: path.display().to_string(),
             new_actor_name: String::from("GM Secret NPC"),
             ..Default::default()
@@ -3929,5 +4962,216 @@ mod tests {
             format_local_log_datetime(utc_secs),
             expected_dt.format("%Y-%m-%d %H:%M:%S %:z").to_string()
         );
+    }
+
+    #[test]
+    fn gm_launcher_requires_system_and_cortex_campaign_renders_pool_rolls() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_cortex_app_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            launcher_role: Some(LauncherRole::Gm),
+            campaign_name_input: String::from("Horizon Cortex"),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Vera"),
+            ..Default::default()
+        };
+        // No system chosen -> create_campaign refuses to create anything.
+        assert!(app.campaign_system_id.is_none());
+        app.create_campaign();
+        assert!(app.snapshot.is_none());
+        assert!(!path.exists());
+
+        // Choosing Cortex with invalid <2 prime sets refuses creation cleanly.
+        app.campaign_system_id = Some(String::from("cortex"));
+        let mut invalid_sel = default_pack_selection("cortex").unwrap();
+        invalid_sel.insert(String::from("prime_sets"), vec![String::from("values")]);
+        app.campaign_pack_selection = invalid_sel;
+        app.create_campaign();
+        assert!(app.snapshot.is_none());
+        assert!(!path.exists());
+
+        // Render GM Launcher with Cortex modules enabled headlessly.
+        app.campaign_pack_selection = default_pack_selection("cortex").unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let launcher_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(launcher_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_gm_launcher(ui);
+            });
+        });
+
+        // Creating default Cortex campaign loads triad + 19 skills + fixed d8 distinctions.
+        app.create_campaign();
+        assert_eq!(
+            app.active_pack.as_ref().map(|p| p.manifest.id.as_str()),
+            Some("cortex")
+        );
+        assert_eq!(app.actor_roll_mode_id, "keep2");
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].unit_label,
+            "zone"
+        );
+
+        app.create_actor();
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut sheet = app
+            .active_pack
+            .as_ref()
+            .unwrap()
+            .parse_sheet(&actor.sheet_json);
+        assert!(sheet.contains_key("physical"));
+        assert!(sheet.contains_key("notice"));
+        assert_eq!(sheet.get("dist_1_pool").and_then(|v| v.as_str()), Some("d8"));
+        sheet.insert(
+            String::from("temp_assets"),
+            serde_json::json!([{ "name": "Crowbar", "die": 8, "count": 1, "note": "", "active": true }]),
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        app.apply_actor_update(actor.clone());
+
+        // GM raises queued difficulty & static opposition; player responds using chosen traits.
+        app.opposition_target_actor_id = Some(actor.id);
+        app.opposition_label_input = String::from("Climb Cliff");
+        app.raise_gm_opposition(Some(("diff_easy", "Easy (2d6)")), None, None);
+        app.opposition_label_input = String::from("Trap");
+        app.raise_gm_opposition(None, None, Some(11));
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 2);
+        let diff_log = app.snapshot.as_ref().unwrap().log_entries.last().unwrap();
+        assert!(diff_log.content.contains("Opposition -> Vera"));
+
+        app.actor_roll_mode_id = String::from("keep3");
+        app.trigger_actor_check(&actor, "roll_pool", "Roll Selected Pool");
+        let last_log = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .last()
+            .expect("cortex roll log");
+        assert!(last_log.content.contains("Keep 3 (1 PP)"));
+        assert!(last_log.content.contains("vs Climb Cliff"));
+        assert!(last_log.content.contains("vs "));
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().opposition_queue[0].label,
+            "Trap"
+        );
+
+        app.drawer_tab = DrawerTab::Play;
+        let play_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(play_input, |ctx| {
+            egui::SidePanel::right("cortex_play_tab_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+
+        app.drawer_tab = DrawerTab::Characters;
+        let char_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(char_input, |ctx| {
+            egui::SidePanel::right("cortex_chars_tab_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+        drop(app);
+        let _ = fs::remove_file(&path);
+
+        // Custom modular Cortex campaign: values + relationships + doom_pool persists across reopen.
+        let mut mod_path = std::env::temp_dir();
+        mod_path.push(format!(
+            "rpg_atelier_cortex_modular_app_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&mod_path);
+
+        let mut mod_sel = default_pack_selection("cortex").unwrap();
+        mod_sel.insert(
+            String::from("prime_sets"),
+            vec![String::from("values"), String::from("relationships")],
+        );
+        mod_sel.insert(
+            String::from("gm_resource_mod"),
+            vec![String::from("doom_pool")],
+        );
+
+        let mut mod_app = AtelierApp {
+            campaign_name_input: String::from("Modular Drama"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_pack_selection: mod_sel,
+            campaign_path_input: mod_path.display().to_string(),
+            new_actor_name: String::from("Marin"),
+            ..Default::default()
+        };
+        mod_app.create_campaign();
+        mod_app.create_actor();
+        let mod_actor = mod_app.snapshot.as_ref().unwrap().actors[0].clone();
+        mod_app.opposition_target_actor_id = Some(mod_actor.id);
+        mod_app.opposition_label_input = String::from("Doom Challenge");
+        mod_app.raise_gm_opposition(Some(("roll_doom_pool", "Roll Doom Pool")), None, None);
+        assert!(mod_app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .last()
+            .unwrap()
+            .content
+            .contains("Doom Challenge"));
+        assert_eq!(mod_app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        drop(mod_app);
+
+        let mut reopened = AtelierApp {
+            campaign_path_input: mod_path.display().to_string(),
+            ..Default::default()
+        };
+        reopened.open_campaign();
+        let re_pack = reopened.active_pack.as_ref().expect("reopened pack");
+        assert!(re_pack.manifest.sections.iter().any(|s| s.id == "values"));
+        assert!(re_pack.manifest.sections.iter().all(|s| s.id != "skills"));
+        reopened.drawer_tab = DrawerTab::Characters;
+        let mod_char_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(mod_char_input, |ctx| {
+            egui::SidePanel::right("cortex_modular_chars_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    reopened.render_side_panel(ui);
+                });
+        });
+
+        drop(reopened);
+        let _ = fs::remove_file(&mod_path);
     }
 }

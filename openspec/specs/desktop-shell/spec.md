@@ -14,11 +14,15 @@ The application SHALL start a native GPU-accelerated window on macOS ARM, Window
 - **THEN** a native window opens showing the campaign start controls and ready status
 
 ### Requirement: Create or open a campaign from the desktop shell
-The application SHALL allow the user to create a new local campaign by name (automatically assigning a local database file path unless a custom path is provided) or open an existing campaign from its saved card or file path and display its loaded name and session log.
+The application SHALL require the Game Master to select a system pack from registered built-in packs and valid module options (when the chosen pack declares a `setup` specification) before confirming campaign creation, auto-assigning a local database file path unless a custom path is provided, and SHALL allow opening any existing campaign from its saved card or file path while compiling the active pack from its persisted `system_config` when present.
 
 #### Scenario: Creating a campaign in the UI
-- **WHEN** the user enters a campaign name and confirms creation
-- **THEN** the application creates the campaign database at an auto-generated or specified path, records it in the saved campaigns list, and displays the active campaign workspace
+- **WHEN** the user enters a campaign name, leaves the system pack unselected initially, then selects `D&D 5e Starter` and confirms creation
+- **THEN** `Create Campaign` remains disabled until a system pack is selected, and confirming creates the system-formatted database, records it in the saved campaigns list, and opens the active campaign workspace
+
+#### Scenario: Creating a campaign with a chosen modular system pack in the UI
+- **WHEN** the user enters a campaign name, selects `Cortex Prime`, adjusts `System Modules` checkboxes or selectors (keeping setup valid), and confirms creation
+- **THEN** `Create Campaign` stays disabled with an inline validation prompt while any module cardinality constraint is violated, and valid confirmation creates the modular SQLite database, records it in the saved campaigns list, and restores its assembled pack schema on create and reopen
 
 ### Requirement: Submit dice rolls and record them in the session log
 The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, and display log timestamps converted to the client's local OS timezone.
@@ -100,8 +104,12 @@ The application SHALL initialize a cohesive dark obsidian slate theme with warm 
 - **THEN** panels, full-width cards, form inputs, color swatches, floating HUD pills, buttons, and monospace technical values (Lobby IDs, dice rolls, zoom/distance readouts) render with uniform margins, radii, and crisp vector glyphs
 
 ### Requirement: Inspect, edit, link, and roll character sheets from the session drawer
-When a campaign is open or a remote lobby is connected, users SHALL browse permitted characters (GM sees all; players see only their own plus `"Everyone"`), create new characters (self-assigned for players; GM-assigned for GM), delete/assign (`GM Only`, `Everyone`, or peer)/link actors (GM), edit permitted sheets, and trigger checks logged to the session.
+Users SHALL browse permitted actors, create/assign/delete actors per role permissions, edit permitted sheets (hiding `gm_only` sections and actions), respond against queued GM opposition from `Play`, and trigger checks with manifest roll modes.
 
 #### Scenario: Triggering a scripted D&D check roll from the Characters drawer tab
-- **WHEN** a user opens the `Characters` view in the right drawer, selects an actor they own (or any actor as GM), selects `Advantage`, and triggers an ability or skill check
+- **WHEN** a user opens the `Characters` view in a `"dnd5e"` campaign, selects an actor they own (or any actor as GM), selects `Advantage`, and triggers an ability or skill check
 - **THEN** the client evaluates the scripted check formula using the actor's live sheet values, appends the evaluated roll outcome to the session log, and syncs it across connected peers
+
+#### Scenario: GM raises queued opposition and targeted player resolves with chosen traits
+- **WHEN** the GM configures opposition in the `Play` tab (`Opposition Queue`) and raises one or more challenges targeting `"All Characters"` or a specific character
+- **THEN** the host logs and pushes each challenge to the queue, the targeted character's `Characters` drawer displays the queued target without exposing GM opposition controls on player sheets, and rolling against `#1` evaluates chosen traits against the target and dequeues `#1` cleanly
