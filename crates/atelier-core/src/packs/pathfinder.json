@@ -1,0 +1,691 @@
+{
+  "id": "pathfinder",
+  "name": "Pathfinder 2e",
+  "version": "0.2.0",
+  "scene_defaults": {
+    "grid_kind": "square",
+    "grid_size": 64.0,
+    "unit_per_cell": 5.0,
+    "unit_label": "ft"
+  },
+  "roll_modes": [
+    { "id": "normal", "label": "Normal" },
+    { "id": "map2", "label": "2nd Attack (MAP)" },
+    { "id": "map3", "label": "3rd+ Attack (MAP)" },
+    { "id": "fortune", "label": "Fortune (2d20kh1)" },
+    { "id": "misfortune", "label": "Misfortune (2d20kl1)" }
+  ],
+  "sections": [
+    {
+      "id": "vitals",
+      "label": "Vitals & Resources",
+      "fields": [
+        { "id": "level", "label": "Level", "kind": "int", "min": 0, "max": 20, "default": 1 },
+        { "id": "hp", "label": "Current HP", "kind": "int", "min": 0, "max": 999, "default": 15 },
+        { "id": "max_hp", "label": "Base Max HP", "kind": "int", "min": 1, "max": 999, "default": 15 },
+        { "id": "effective_max_hp", "label": "Effective Max HP", "kind": "derived_int" },
+        { "id": "temp_hp", "label": "Temp HP", "kind": "int", "min": 0, "max": 999, "default": 0 },
+        { "id": "hero_points", "label": "Hero Points", "kind": "int", "min": 0, "max": 3, "default": 1 },
+        { "id": "actions_remaining", "label": "Actions Left", "kind": "int", "min": 0, "max": 4, "default": 3 },
+        { "id": "speed", "label": "Speed (ft)", "kind": "int", "min": 0, "max": 200, "default": 25 },
+        { "id": "dying", "label": "Dying", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "recovery_dc", "label": "Recovery DC", "kind": "derived_int" },
+        { "id": "wounded", "label": "Wounded", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "doomed", "label": "Doomed", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "dying_threshold", "label": "Death Threshold", "kind": "derived_int" },
+        { "id": "target_dc", "label": "Target DC (0 = none)", "kind": "int", "min": 0, "max": 99, "default": 0 }
+      ]
+    },
+    {
+      "id": "attributes",
+      "label": "Attribute Modifiers",
+      "fields": [
+        { "id": "str", "label": "STR", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "str_mod" },
+        { "id": "dex", "label": "DEX", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "dex_mod" },
+        { "id": "con", "label": "CON", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "con_mod" },
+        { "id": "int", "label": "INT", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "int_mod" },
+        { "id": "wis", "label": "WIS", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "wis_mod" },
+        { "id": "cha", "label": "CHA", "kind": "int", "min": -5, "max": 10, "default": 0, "derived_id": "cha_mod" },
+        {
+          "id": "key_attribute",
+          "label": "Key Attribute",
+          "kind": "choice",
+          "default": "str",
+          "options": [
+            { "id": "str", "label": "Strength" },
+            { "id": "dex", "label": "Dexterity" },
+            { "id": "con", "label": "Constitution" },
+            { "id": "int", "label": "Intelligence" },
+            { "id": "wis", "label": "Wisdom" },
+            { "id": "cha", "label": "Charisma" }
+          ]
+        },
+        {
+          "id": "prof_class_dc",
+          "label": "Class DC Rank",
+          "kind": "choice",
+          "default": "trained",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "class_dc", "label": "Class DC", "kind": "derived_int" }
+      ]
+    },
+    {
+      "id": "defenses",
+      "label": "Defenses, Perception & Saves",
+      "fields": [
+        {
+          "id": "prof_armor",
+          "label": "Armor Rank",
+          "kind": "choice",
+          "default": "trained",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "armor_item_bonus", "label": "Armor Item", "kind": "int", "min": 0, "max": 10, "default": 0 },
+        { "id": "armor_dex_cap", "label": "Armor DEX Cap", "kind": "int", "min": 0, "max": 10, "default": 5 },
+        { "id": "armor_check_penalty", "label": "Armor Skill Penalty", "kind": "int", "min": -5, "max": 0, "default": 0 },
+        { "id": "shield_bonus", "label": "Shield Bonus", "kind": "int", "min": 0, "max": 4, "default": 2 },
+        { "id": "shield_raised", "label": "Shield Raised", "kind": "bool", "default": false },
+        { "id": "ac_total", "label": "Armor Class (AC)", "kind": "derived_int" },
+        {
+          "id": "prof_perception",
+          "label": "Perception",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "perception_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "perception_item_bonus", "label": "Perception Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "perception_dc", "label": "Perception DC", "kind": "derived_int" },
+        {
+          "id": "prof_fortitude",
+          "label": "Fortitude (CON)",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "save_fort_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_reflex",
+          "label": "Reflex (DEX)",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "save_ref_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_will",
+          "label": "Will (WIS)",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "save_will_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "save_item_bonus", "label": "Saves Item Bonus", "kind": "int", "min": 0, "max": 5, "default": 0 }
+      ]
+    },
+    {
+      "id": "strikes",
+      "label": "Weapon Strikes & MAP",
+      "fields": [
+        {
+          "id": "prof_melee",
+          "label": "Melee Strike Rank",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "melee_attack_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "melee_finesse", "label": "Melee Finesse", "kind": "bool", "default": false },
+        { "id": "melee_agile", "label": "Melee Agile", "kind": "bool", "default": false },
+        { "id": "melee_item_bonus", "label": "Melee Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "melee_damage_dice", "label": "Melee Dmg Dice", "kind": "int", "min": 1, "max": 4, "default": 1 },
+        { "id": "melee_damage_die", "label": "Melee Dmg Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+        { "id": "melee_damage_bonus", "label": "Melee Dmg Extra", "kind": "int", "min": -5, "max": 30, "default": 0 },
+        { "id": "melee_damage_summary", "label": "Melee Damage", "kind": "derived_text" },
+        {
+          "id": "prof_ranged",
+          "label": "Ranged Strike Rank",
+          "kind": "choice",
+          "default": "trained",
+          "derived_id": "ranged_attack_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "ranged_agile", "label": "Ranged Agile", "kind": "bool", "default": false },
+        { "id": "ranged_item_bonus", "label": "Ranged Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "ranged_damage_dice", "label": "Ranged Dmg Dice", "kind": "int", "min": 1, "max": 4, "default": 1 },
+        { "id": "ranged_damage_die", "label": "Ranged Dmg Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
+        { "id": "ranged_propulsive", "label": "Propulsive", "kind": "bool", "default": false },
+        { "id": "ranged_damage_bonus", "label": "Ranged Dmg Extra", "kind": "int", "min": -5, "max": 30, "default": 0 },
+        { "id": "ranged_damage_summary", "label": "Ranged Damage", "kind": "derived_text" },
+        {
+          "id": "map_stage",
+          "label": "Active MAP Stage",
+          "kind": "choice",
+          "default": "0",
+          "options": [
+            { "id": "0", "label": "1st Attack (0)" },
+            { "id": "1", "label": "2nd Attack (-5/-4)" },
+            { "id": "2", "label": "3rd+ Attack (-10/-8)" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "skills",
+      "label": "Skills",
+      "fields": [
+        { "id": "skill_item_bonus", "label": "Skill Item Bonus", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        {
+          "id": "prof_acrobatics",
+          "label": "Acrobatics (DEX)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "acrobatics_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_arcana",
+          "label": "Arcana (INT)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "arcana_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_athletics",
+          "label": "Athletics (STR)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "athletics_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_crafting",
+          "label": "Crafting (INT)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "crafting_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_deception",
+          "label": "Deception (CHA)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "deception_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_diplomacy",
+          "label": "Diplomacy (CHA)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "diplomacy_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_intimidation",
+          "label": "Intimidation (CHA)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "intimidation_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_medicine",
+          "label": "Medicine (WIS)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "medicine_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_nature",
+          "label": "Nature (WIS)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "nature_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_occultism",
+          "label": "Occultism (INT)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "occultism_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_performance",
+          "label": "Performance (CHA)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "performance_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_religion",
+          "label": "Religion (WIS)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "religion_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_society",
+          "label": "Society (INT)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "society_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_stealth",
+          "label": "Stealth (DEX)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "stealth_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_survival",
+          "label": "Survival (WIS)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "survival_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        {
+          "id": "prof_thievery",
+          "label": "Thievery (DEX)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "thievery_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        },
+        { "id": "lore_topic", "label": "Lore Topic", "kind": "text", "default": "Warfare" },
+        {
+          "id": "prof_lore",
+          "label": "Lore (INT)",
+          "kind": "choice",
+          "default": "untrained",
+          "derived_id": "lore_bonus",
+          "options": [
+            { "id": "untrained", "label": "Untrained" },
+            { "id": "trained", "label": "Trained" },
+            { "id": "expert", "label": "Expert" },
+            { "id": "master", "label": "Master" },
+            { "id": "legendary", "label": "Legendary" }
+          ]
+        }
+      ]
+    }
+  ],
+  "roll_actions": [
+    { "id": "initiative", "label": "Initiative (Perception)", "group": "Combat & Checks" },
+    { "id": "initiative_stealth", "label": "Initiative (Stealth)", "group": "Combat & Checks" },
+    { "id": "perception", "label": "Perception Check", "group": "Combat & Checks" },
+    { "id": "strike_melee", "label": "Melee Strike", "group": "Combat & Checks" },
+    { "id": "damage_melee", "label": "Melee Damage", "group": "Combat & Checks" },
+    { "id": "strike_ranged", "label": "Ranged Strike", "group": "Combat & Checks" },
+    { "id": "damage_ranged", "label": "Ranged Damage", "group": "Combat & Checks" },
+    { "id": "recovery_check", "label": "Recovery Flat Check", "group": "Combat & Checks" },
+    { "id": "flat_check", "label": "Flat Check (d20)", "group": "Combat & Checks" },
+    { "id": "save_fortitude", "label": "Fortitude Save", "group": "Saving Throws" },
+    { "id": "save_reflex", "label": "Reflex Save", "group": "Saving Throws" },
+    { "id": "save_will", "label": "Will Save", "group": "Saving Throws" },
+    { "id": "skill_acrobatics", "label": "Acrobatics", "group": "Skills" },
+    { "id": "skill_arcana", "label": "Arcana", "group": "Skills" },
+    { "id": "skill_athletics", "label": "Athletics", "group": "Skills" },
+    { "id": "skill_crafting", "label": "Crafting", "group": "Skills" },
+    { "id": "skill_deception", "label": "Deception", "group": "Skills" },
+    { "id": "skill_diplomacy", "label": "Diplomacy", "group": "Skills" },
+    { "id": "skill_intimidation", "label": "Intimidation", "group": "Skills" },
+    { "id": "skill_medicine", "label": "Medicine", "group": "Skills" },
+    { "id": "skill_nature", "label": "Nature", "group": "Skills" },
+    { "id": "skill_occultism", "label": "Occultism", "group": "Skills" },
+    { "id": "skill_performance", "label": "Performance", "group": "Skills" },
+    { "id": "skill_religion", "label": "Religion", "group": "Skills" },
+    { "id": "skill_society", "label": "Society", "group": "Skills" },
+    { "id": "skill_stealth", "label": "Stealth", "group": "Skills" },
+    { "id": "skill_survival", "label": "Survival", "group": "Skills" },
+    { "id": "skill_thievery", "label": "Thievery", "group": "Skills" },
+    { "id": "skill_lore", "label": "Lore", "group": "Skills" }
+  ],
+  "setup": {
+    "presets": [
+      {
+        "id": "standard",
+        "label": "Standard Rules",
+        "selection": {
+          "proficiency_variant": ["level_scaled"],
+          "bonus_progression": ["item_bonuses"],
+          "optional_subsystems": ["spellcasting", "conditions_tracker", "gm_dc_tools"]
+        }
+      },
+      {
+        "id": "gritty_no_level",
+        "label": "Gritty (No-Level + ABP)",
+        "selection": {
+          "proficiency_variant": ["proficiency_without_level"],
+          "bonus_progression": ["automatic_bonus_progression"],
+          "optional_subsystems": ["spellcasting", "conditions_tracker", "gm_dc_tools"]
+        }
+      },
+      {
+        "id": "free_archetype_standard",
+        "label": "Free Archetype + Standard",
+        "selection": {
+          "proficiency_variant": ["level_scaled"],
+          "bonus_progression": ["item_bonuses"],
+          "optional_subsystems": ["spellcasting", "conditions_tracker", "free_archetype", "gm_dc_tools"]
+        }
+      }
+    ],
+    "groups": [
+      {
+        "id": "proficiency_variant",
+        "label": "Proficiency Scaling",
+        "mode": "single",
+        "options": [
+          {
+            "id": "level_scaled",
+            "label": "Level-Scaled Proficiency (Default)",
+            "default": true,
+            "config": { "proficiency_without_level": false }
+          },
+          {
+            "id": "proficiency_without_level",
+            "label": "Proficiency Without Level (Gritty)",
+            "default": false,
+            "config": { "proficiency_without_level": true }
+          }
+        ]
+      },
+      {
+        "id": "bonus_progression",
+        "label": "Bonus Progression",
+        "mode": "single",
+        "options": [
+          {
+            "id": "item_bonuses",
+            "label": "Standard Magic Item Bonuses",
+            "default": true,
+            "config": { "abp": false }
+          },
+          {
+            "id": "automatic_bonus_progression",
+            "label": "Automatic Bonus Progression",
+            "default": false,
+            "config": { "abp": true }
+          }
+        ]
+      },
+      {
+        "id": "optional_subsystems",
+        "label": "Optional Sheet Modules",
+        "mode": "multi",
+        "min": 0,
+        "options": [
+          {
+            "id": "spellcasting",
+            "label": "Spellcasting & Focus Pool",
+            "default": true,
+            "sections": [
+              {
+                "id": "spells",
+                "label": "Spellcasting & Focus",
+                "fields": [
+                  {
+                    "id": "spell_key_attr",
+                    "label": "Spell Attribute",
+                    "kind": "choice",
+                    "default": "int",
+                    "options": [
+                      { "id": "int", "label": "INT" },
+                      { "id": "wis", "label": "WIS" },
+                      { "id": "cha", "label": "CHA" }
+                    ]
+                  },
+                  {
+                    "id": "prof_spell",
+                    "label": "Spell Rank",
+                    "kind": "choice",
+                    "default": "trained",
+                    "derived_id": "spell_attack_bonus",
+                    "options": [
+                      { "id": "untrained", "label": "Untrained" },
+                      { "id": "trained", "label": "Trained" },
+                      { "id": "expert", "label": "Expert" },
+                      { "id": "master", "label": "Master" },
+                      { "id": "legendary", "label": "Legendary" }
+                    ]
+                  },
+                  { "id": "spell_item_bonus", "label": "Spell Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
+                  { "id": "spell_dc", "label": "Spell DC", "kind": "derived_int" },
+                  { "id": "focus_points", "label": "Focus Points", "kind": "int", "min": 0, "max": 3, "default": 0 },
+                  { "id": "max_focus_points", "label": "Max Focus", "kind": "int", "min": 0, "max": 3, "default": 1 }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "spell_attack", "label": "Spell Attack Roll", "group": "Spells" }
+            ]
+          },
+          {
+            "id": "conditions_tracker",
+            "label": "Conditions & Buff Tracker",
+            "default": true,
+            "config": { "conditions_enabled": true },
+            "sections": [
+              {
+                "id": "conditions",
+                "label": "Conditions & Bonuses",
+                "fields": [
+                  { "id": "frightened", "label": "Frightened", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "sickened", "label": "Sickened", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "clumsy", "label": "Clumsy", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "enfeebled", "label": "Enfeebled", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "drained", "label": "Drained", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "stupefied", "label": "Stupefied", "kind": "int", "min": 0, "max": 4, "default": 0 },
+                  { "id": "off_guard", "label": "Off-Guard", "kind": "bool", "default": false },
+                  { "id": "status_bonus", "label": "Status Bonus", "kind": "int", "min": 0, "max": 5, "default": 0 },
+                  { "id": "status_penalty", "label": "Other Status Penalty", "kind": "int", "min": 0, "max": 5, "default": 0 },
+                  { "id": "circumstance_bonus", "label": "Circumstance Bonus", "kind": "int", "min": 0, "max": 5, "default": 0 },
+                  { "id": "circumstance_penalty", "label": "Other Circ Penalty", "kind": "int", "min": 0, "max": 5, "default": 0 },
+                  { "id": "conditions_summary", "label": "Active Conditions", "kind": "derived_text" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "free_archetype",
+            "label": "Free Archetype & Notes",
+            "default": false,
+            "sections": [
+              {
+                "id": "archetype_feats",
+                "label": "Heritage, Class & Archetype",
+                "fields": [
+                  { "id": "ancestry_background", "label": "Ancestry & Background", "kind": "text", "default": "" },
+                  { "id": "class_name", "label": "Class", "kind": "text", "default": "" },
+                  { "id": "free_archetype_dedication", "label": "Free Archetype", "kind": "text", "default": "" },
+                  { "id": "feat_notes", "label": "Feats & Gear Notes", "kind": "text", "default": "" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "gm_dc_tools",
+            "label": "GM Level-Based & Simple DCs",
+            "default": true,
+            "sections": [
+              {
+                "id": "gm_dc_builder",
+                "label": "GM Difficulty Builder",
+                "gm_only": true,
+                "fields": [
+                  { "id": "gm_dc_level", "label": "Subject Level (0-25)", "kind": "int", "min": 0, "max": 25, "default": 1 },
+                  { "id": "gm_dc_adjustment", "label": "Difficulty Adj (-10..+10)", "kind": "int", "min": -10, "max": 10, "default": 0 }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "gm_dc_by_level", "label": "DC by Level", "group": "GM DCs", "gm_only": true },
+              { "id": "gm_dc_simple_untrained", "label": "Simple: Untrained", "group": "GM DCs", "gm_only": true },
+              { "id": "gm_dc_simple_trained", "label": "Simple: Trained", "group": "GM DCs", "gm_only": true },
+              { "id": "gm_dc_simple_expert", "label": "Simple: Expert", "group": "GM DCs", "gm_only": true },
+              { "id": "gm_dc_simple_master", "label": "Simple: Master", "group": "GM DCs", "gm_only": true },
+              { "id": "gm_dc_simple_legendary", "label": "Simple: Legendary", "group": "GM DCs", "gm_only": true }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

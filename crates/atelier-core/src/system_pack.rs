@@ -6,12 +6,15 @@ use thiserror::Error;
 
 pub const DEFAULT_SYSTEM_ID: &str = "dnd5e";
 pub const CORTEX_SYSTEM_ID: &str = "cortex";
+pub const PATHFINDER_SYSTEM_ID: &str = "pathfinder";
 const MAX_SCRIPT_OPERATIONS: u64 = 50_000;
 
 const DND5E_MANIFEST_JSON: &str = include_str!("packs/dnd5e.json");
 const DND5E_SCRIPT_RHAI: &str = include_str!("packs/dnd5e.rhai");
 const CORTEX_MANIFEST_JSON: &str = include_str!("packs/cortex.json");
 const CORTEX_SCRIPT_RHAI: &str = include_str!("packs/cortex.rhai");
+const PATHFINDER_MANIFEST_JSON: &str = include_str!("packs/pathfinder.json");
+const PATHFINDER_SCRIPT_RHAI: &str = include_str!("packs/pathfinder.rhai");
 
 #[derive(Debug, Error)]
 pub enum PackError {
@@ -470,6 +473,7 @@ pub fn builtin_systems() -> &'static [(&'static str, &'static str)] {
     &[
         (DEFAULT_SYSTEM_ID, "D&D 5e Starter"),
         (CORTEX_SYSTEM_ID, "Cortex Prime"),
+        (PATHFINDER_SYSTEM_ID, "Pathfinder 2e"),
     ]
 }
 
@@ -477,6 +481,7 @@ pub fn builtin_pack_sources(system_id: &str) -> Result<(&'static str, &'static s
     match system_id.trim() {
         DEFAULT_SYSTEM_ID => Ok((DND5E_MANIFEST_JSON, DND5E_SCRIPT_RHAI)),
         CORTEX_SYSTEM_ID => Ok((CORTEX_MANIFEST_JSON, CORTEX_SCRIPT_RHAI)),
+        PATHFINDER_SYSTEM_ID => Ok((PATHFINDER_MANIFEST_JSON, PATHFINDER_SCRIPT_RHAI)),
         other => Err(PackError::UnknownSystem(other.to_string())),
     }
 }
@@ -1123,6 +1128,214 @@ mod tests {
             pack.build_roll_expression(&sheet, "roll_growth_pool", "keep2")
                 .unwrap(),
             "pool(d8+d10;keep=2;exclude=1;target=11)"
+        );
+    }
+
+    #[test]
+    fn pathfinder_pack_evaluates_proficiencies_defenses_strikes_map_and_degrees() {
+        let pack = builtin_pack("pathfinder").unwrap();
+        assert_eq!(pack.manifest.scene_defaults.grid_kind, "square");
+        assert_eq!(pack.manifest.scene_defaults.unit_label, "ft");
+        assert_eq!(pack.manifest.roll_modes.len(), 5);
+        assert_eq!(pack.manifest.setup, None);
+
+        let mut sheet = pack.default_sheet();
+        sheet.insert(String::from("level"), Value::from(5));
+        sheet.insert(String::from("str"), Value::from(4));
+        sheet.insert(String::from("dex"), Value::from(3));
+        sheet.insert(String::from("con"), Value::from(2));
+        sheet.insert(String::from("wis"), Value::from(1));
+        sheet.insert(String::from("int"), Value::from(1));
+        sheet.insert(String::from("prof_armor"), Value::from("expert")); // 5+4=9
+        sheet.insert(String::from("armor_item_bonus"), Value::from(4));
+        sheet.insert(String::from("armor_dex_cap"), Value::from(1));
+        sheet.insert(String::from("armor_check_penalty"), Value::from(-2));
+        sheet.insert(String::from("shield_raised"), Value::from(true));
+        sheet.insert(String::from("prof_melee"), Value::from("expert")); // 5+4=9
+        sheet.insert(String::from("melee_item_bonus"), Value::from(1));
+        sheet.insert(String::from("melee_damage_dice"), Value::from(2));
+        sheet.insert(String::from("melee_damage_die"), Value::from(8));
+        sheet.insert(String::from("prof_ranged"), Value::from("trained")); // 5+2=7
+        sheet.insert(String::from("ranged_propulsive"), Value::from(true));
+        sheet.insert(String::from("prof_athletics"), Value::from("master")); // 5+6=11
+        sheet.insert(String::from("dying"), Value::from(2));
+        sheet.insert(String::from("doomed"), Value::from(1));
+
+        let derived = pack.evaluate_derived_values(&sheet).unwrap();
+        // AC = 10 + min(3,1) + 9 + 4 + shield(2) = 26
+        assert_eq!(derived.get("ac"), Some(&DerivedValue::Int(26)));
+        assert_eq!(derived.get("ac_total"), Some(&DerivedValue::Int(26)));
+        // Melee attack = STR(4) + Expert@5(9) + item(1) = 14
+        assert_eq!(
+            derived.get("melee_attack_bonus"),
+            Some(&DerivedValue::Int(14))
+        );
+        assert_eq!(
+            derived.get("melee_damage_summary"),
+            Some(&DerivedValue::Text(String::from("2d8+4")))
+        );
+        // Ranged attack = DEX(3) + Trained@5(7) = 10; Propulsive dmg = half STR(2)
+        assert_eq!(
+            derived.get("ranged_attack_bonus"),
+            Some(&DerivedValue::Int(10))
+        );
+        assert_eq!(
+            derived.get("ranged_damage_summary"),
+            Some(&DerivedValue::Text(String::from("1d6+2")))
+        );
+        // Athletics = STR(4) + Master@5(11) + armor_check_penalty(-2) = 13
+        assert_eq!(derived.get("athletics_bonus"), Some(&DerivedValue::Int(13)));
+        assert_eq!(derived.get("recovery_dc"), Some(&DerivedValue::Int(12)));
+        assert_eq!(derived.get("dying_threshold"), Some(&DerivedValue::Int(3)));
+
+        // MAP + fortune/misfortune + degree_step when target_dc is set.
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "normal")
+                .unwrap(),
+            "1d20+14"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "map2")
+                .unwrap(),
+            "1d20+9"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "map3")
+                .unwrap(),
+            "1d20+4"
+        );
+        sheet.insert(String::from("melee_agile"), Value::from(true));
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "map2")
+                .unwrap(),
+            "1d20+10"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "map3")
+                .unwrap(),
+            "1d20+6"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "damage_melee", "normal")
+                .unwrap(),
+            "2d8+4"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "recovery_check", "normal")
+                .unwrap(),
+            "pool(1d20;target=12;tie_wins;degree_step=10;nat_shift)"
+        );
+
+        sheet.insert(String::from("_target"), Value::from(22));
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "strike_melee", "fortune")
+                .unwrap(),
+            "pool(2d20kh1+14;target=22;tie_wins;degree_step=10;nat_shift)"
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "save_fortitude", "misfortune")
+                .unwrap(),
+            "pool(2d20kl1+9;target=22;tie_wins;degree_step=10;nat_shift)"
+        );
+
+        for action in &pack.manifest.roll_actions {
+            let expr = pack
+                .build_roll_expression(&sheet, &action.id, "normal")
+                .unwrap();
+            assert!(!expr.is_empty());
+        }
+    }
+
+    #[test]
+    fn pathfinder_modular_presets_variants_and_gm_dcs_evaluate() {
+        let setup = builtin_pack_setup("pathfinder")
+            .unwrap()
+            .expect("pathfinder setup");
+        assert!(setup.presets.len() >= 3);
+        for preset in &setup.presets {
+            let (pack, _, _) = assemble_pack("pathfinder", &preset.selection).unwrap();
+            assert!(!pack.manifest.sections.is_empty());
+        }
+
+        // Gritty preset enables Proficiency Without Level + Automatic Bonus Progression.
+        let gritty = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "gritty_no_level")
+            .expect("gritty_no_level preset");
+        let (gritty_pack, _, _) = assemble_pack("pathfinder", &gritty.selection).unwrap();
+        let mut sheet = gritty_pack.default_sheet();
+        sheet.insert(String::from("level"), Value::from(7));
+        sheet.insert(String::from("dex"), Value::from(3));
+        sheet.insert(String::from("str"), Value::from(2));
+        sheet.insert(String::from("prof_athletics"), Value::from("untrained")); // PWL untrained = -2
+        sheet.insert(String::from("prof_stealth"), Value::from("expert")); // PWL expert = +4
+        sheet.insert(String::from("prof_melee"), Value::from("trained")); // PWL trained = +2 + ABP@7(+1)
+        let derived = gritty_pack.evaluate_derived_values(&sheet).unwrap();
+        // Untrained athletics = +2 STR - 2 PWL + ABP skill@7(+1) = +1
+        assert_eq!(derived.get("athletics_bonus"), Some(&DerivedValue::Int(1)));
+        // Expert stealth = +3 DEX + 4 PWL + ABP skill@7(+1) = +8
+        assert_eq!(derived.get("stealth_bonus"), Some(&DerivedValue::Int(8)));
+        // Melee damage dice @7 with ABP Devastating Attacks@4 -> 2 dice + 2 STR = 2d8+2
+        assert_eq!(
+            derived.get("melee_damage_summary"),
+            Some(&DerivedValue::Text(String::from("2d8+2")))
+        );
+
+        // Valued conditions stack conservatively: worst status penalty + worst circ penalty.
+        sheet.insert(String::from("frightened"), Value::from(2));
+        sheet.insert(String::from("clumsy"), Value::from(1));
+        sheet.insert(String::from("sickened"), Value::from(1));
+        sheet.insert(String::from("drained"), Value::from(1));
+        sheet.insert(String::from("off_guard"), Value::from(true));
+        sheet.insert(String::from("max_hp"), Value::from(50));
+        let cond_derived = gritty_pack.evaluate_derived_values(&sheet).unwrap();
+        // Drained 1 at level 7 reduces max HP by 7 -> 43.
+        assert_eq!(
+            cond_derived.get("effective_max_hp"),
+            Some(&DerivedValue::Int(43))
+        );
+        // Stealth (DEX +4 expert +1 abp) takes worst of frightened(2), clumsy(1), sickened(1) = -2 -> 8 - 2 = 6.
+        assert_eq!(
+            cond_derived.get("stealth_bonus"),
+            Some(&DerivedValue::Int(6))
+        );
+        // AC = 10 + DEX(3) + Trained(2) + ABP Def(1) - frightened(2) - off_guard(2) = 12
+        assert_eq!(cond_derived.get("ac"), Some(&DerivedValue::Int(12)));
+        assert!(matches!(
+            cond_derived.get("conditions_summary"),
+            Some(DerivedValue::Text(s)) if s.contains("Frightened 2") && s.contains("Off-Guard")
+        ));
+
+        // GM Level-Based and Simple DCs subtract level/use no-level table under PWL.
+        sheet.insert(String::from("gm_dc_level"), Value::from(5));
+        sheet.insert(String::from("gm_dc_adjustment"), Value::from(2));
+        assert_eq!(
+            gritty_pack
+                .build_roll_expression(&sheet, "gm_dc_by_level", "normal")
+                .unwrap(),
+            "17"
+        ); // standard L5 DC 20 - 5 (PWL) + 2 hard = 17
+        assert_eq!(
+            gritty_pack
+                .build_roll_expression(&sheet, "gm_dc_simple_legendary", "normal")
+                .unwrap(),
+            "32"
+        ); // PWL legendary 30 + 2 hard = 32
+
+        // Standard preset keeps level-scaled DC tables cleanly.
+        let (std_pack, _, _) = assemble_pack("pathfinder", &setup.presets[0].selection).unwrap();
+        assert_eq!(
+            std_pack
+                .build_roll_expression(&sheet, "gm_dc_by_level", "normal")
+                .unwrap(),
+            "22"
+        );
+        assert_eq!(
+            std_pack
+                .build_roll_expression(&sheet, "gm_dc_simple_legendary", "normal")
+                .unwrap(),
+            "42"
         );
     }
 
