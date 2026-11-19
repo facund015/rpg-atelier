@@ -386,6 +386,15 @@ impl AtelierApp {
         self.join_lobby();
     }
 
+    fn cancel_join(&mut self) {
+        if !self.is_joining_lobby() {
+            return;
+        }
+        self.net.leave_lobby();
+        self.pending_join_id = None;
+        self.status_message = String::from("Connection cancelled.");
+    }
+
     fn open_create_profile_modal(&mut self) {
         self.profile_modal_open = true;
         self.profile_editing_id = None;
@@ -1818,7 +1827,7 @@ impl AtelierApp {
                         egui::Button::new(theme::icon_text(icons::SIGN_OUT, "Change Role")),
                     );
                     let resp = if is_joining {
-                        resp.on_hover_text("Wait for the active connection attempt to finish.")
+                        resp.on_hover_text("Cancel or wait for the active connection attempt to finish.")
                     } else {
                         resp.on_hover_text("Return to role selection")
                     };
@@ -2059,20 +2068,30 @@ impl AtelierApp {
                 );
             });
             ui.add_space(12.0);
-            let join_label = if is_joining {
-                "Connecting..."
-            } else {
-                "Join Lobby"
-            };
-            if ui
-                .add_enabled(
-                    !is_joining,
-                    theme::secondary_accent_button(icons::SIGN_IN, join_label),
-                )
-                .clicked()
-            {
-                self.join_lobby();
-            }
+            ui.horizontal(|ui| {
+                let join_label = if is_joining {
+                    "Connecting..."
+                } else {
+                    "Join Lobby"
+                };
+                if ui
+                    .add_enabled(
+                        !is_joining,
+                        theme::secondary_accent_button(icons::SIGN_IN, join_label),
+                    )
+                    .clicked()
+                {
+                    self.join_lobby();
+                }
+                if is_joining
+                    && ui
+                        .add(theme::danger_button(icons::X, "Cancel"))
+                        .on_hover_text("Cancel the current connection attempt")
+                        .clicked()
+                {
+                    self.cancel_join();
+                }
+            });
         });
 
         if !self.saved_lobbies.list().is_empty() {
@@ -4636,6 +4655,50 @@ mod tests {
         });
         assert!(!app.is_joining_lobby());
         assert_eq!(app.status_message, "Timed out");
+    }
+
+    #[test]
+    fn cancel_join_aborts_in_flight_attempt_and_reenables_controls() {
+        let offline_id = String::from("7777777777777777777777777777777777777777777777777777777777777777");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            ticket_input: offline_id.clone(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.join_lobby();
+        assert!(app.is_joining_lobby());
+
+        // Render Player launcher while connecting so Cancel button layout runs cleanly.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+
+        // Role switch remains blocked until cancel.
+        app.clear_launcher_role();
+        assert_eq!(app.launcher_role, Some(LauncherRole::Player));
+
+        app.cancel_join();
+        assert!(!app.is_joining_lobby());
+        assert_eq!(app.pending_join_id, None);
+        assert_eq!(app.status_message, "Connection cancelled.");
+
+        // Role switching and re-joining are immediately re-enabled.
+        app.clear_launcher_role();
+        assert_eq!(app.launcher_role, None);
+
+        app.select_launcher_role(LauncherRole::Player);
+        app.ticket_input = offline_id;
+        app.join_lobby();
+        assert!(app.is_joining_lobby());
+        app.cancel_join();
+        assert!(!app.is_joining_lobby());
     }
 
     #[test]

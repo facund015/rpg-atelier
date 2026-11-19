@@ -92,13 +92,43 @@ pub enum NetEvent {
 
 pub type RepaintFn = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone)]
+enum EventSink {
+    Direct(std_mpsc::Sender<NetEvent>),
+    Tagged {
+        tx: std_mpsc::Sender<(Option<u64>, NetEvent)>,
+        client_gen: Option<u64>,
+    },
+}
+
+impl EventSink {
+    fn send(&self, ev: NetEvent) {
+        match self {
+            Self::Direct(tx) => {
+                let _ = tx.send(ev);
+            }
+            Self::Tagged { tx, client_gen } => {
+                let _ = tx.send((*client_gen, ev));
+            }
+        }
+    }
+}
+
+impl From<std_mpsc::Sender<NetEvent>> for EventSink {
+    fn from(tx: std_mpsc::Sender<NetEvent>) -> Self {
+        Self::Direct(tx)
+    }
+}
+
 pub struct NetBridge {
     runtime: tokio::runtime::Runtime,
-    events_rx: std_mpsc::Receiver<NetEvent>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_rx: std_mpsc::Receiver<(Option<u64>, NetEvent)>,
+    events_tx: std_mpsc::Sender<(Option<u64>, NetEvent)>,
     repaint: RepaintFn,
     host_tx: Option<tokio_mpsc::UnboundedSender<HostCommand>>,
     client_tx: Option<tokio_mpsc::UnboundedSender<ClientCommand>>,
+    client_task: Option<tokio::task::JoinHandle<()>>,
+    client_gen: u64,
 }
 
 impl NetBridge {
@@ -115,6 +145,8 @@ impl NetBridge {
             repaint,
             host_tx: None,
             client_tx: None,
+            client_task: None,
+            client_gen: 0,
         })
     }
 
@@ -127,9 +159,12 @@ impl NetBridge {
     }
 
     pub fn poll_events(&self) -> Vec<NetEvent> {
+        let active_gen = self.client_gen;
         let mut out = Vec::new();
-        while let Ok(ev) = self.events_rx.try_recv() {
-            out.push(ev);
+        while let Ok((client_gen, ev)) = self.events_rx.try_recv() {
+            if client_gen.is_none_or(|g| g == active_gen) {
+                out.push(ev);
+            }
         }
         out
     }
@@ -143,7 +178,10 @@ impl NetBridge {
         self.stop_all();
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         self.host_tx = Some(cmd_tx);
-        let events_tx = self.events_tx.clone();
+        let events_tx = EventSink::Tagged {
+            tx: self.events_tx.clone(),
+            client_gen: None,
+        };
         let repaint = self.repaint.clone();
 
         self.runtime.spawn(async move {
@@ -157,8 +195,8 @@ impl NetBridge {
             )
             .await
             {
-                let _ = events_tx.send(NetEvent::Error(format!("Host error: {err}")));
-                let _ = events_tx.send(NetEvent::HostStopped);
+                events_tx.send(NetEvent::Error(format!("Host error: {err}")));
+                events_tx.send(NetEvent::HostStopped);
                 repaint();
             }
         });
@@ -187,7 +225,7 @@ impl NetBridge {
         let valid_nick = match validate_nickname(&nickname) {
             Ok(n) => n,
             Err(e) => {
-                let _ = self.events_tx.send(NetEvent::Error(e.to_string()));
+                let _ = self.events_tx.send((None, NetEvent::Error(e.to_string())));
                 (self.repaint)();
                 return;
             }
@@ -195,19 +233,23 @@ impl NetBridge {
         let target = match parse_lobby_target(&raw_ticket) {
             Ok(t) => t,
             Err(e) => {
-                let _ = self.events_tx.send(NetEvent::Error(e.to_string()));
+                let _ = self.events_tx.send((None, NetEvent::Error(e.to_string())));
                 (self.repaint)();
                 return;
             }
         };
 
         self.stop_all();
+        self.client_gen = self.client_gen.wrapping_add(1);
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         self.client_tx = Some(cmd_tx);
-        let events_tx = self.events_tx.clone();
+        let events_tx = EventSink::Tagged {
+            tx: self.events_tx.clone(),
+            client_gen: Some(self.client_gen),
+        };
         let repaint = self.repaint.clone();
 
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             if let Err(err) = run_client(
                 valid_nick,
                 accent_color,
@@ -221,12 +263,11 @@ impl NetBridge {
             )
             .await
             {
-                let _ = events_tx.send(NetEvent::Disconnected {
-                    reason: err,
-                });
+                events_tx.send(NetEvent::Disconnected { reason: err });
                 repaint();
             }
         });
+        self.client_task = Some(handle);
     }
 
     pub fn send_client(&self, cmd: ClientCommand) {
@@ -236,8 +277,13 @@ impl NetBridge {
     }
 
     pub fn leave_lobby(&mut self) {
+        // Bump generation first so any queued events from the cancelled/left session are ignored.
+        self.client_gen = self.client_gen.wrapping_add(1);
         if let Some(tx) = self.client_tx.take() {
             let _ = tx.send(ClientCommand::Disconnect);
+        }
+        if let Some(handle) = self.client_task.take() {
+            handle.abort();
         }
     }
 
@@ -263,7 +309,7 @@ struct HostShared {
     active_asset: RwLock<Option<AssetRef>>,
     blobs: MemStore,
     peers: Mutex<HashMap<String, ConnectedPeer>>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: EventSink,
     repaint: RepaintFn,
 }
 
@@ -343,7 +389,7 @@ impl HostShared {
     }
 
     fn emit(&self, ev: NetEvent) {
-        let _ = self.events_tx.send(ev);
+        self.events_tx.send(ev);
         (self.repaint)();
     }
 
@@ -574,10 +620,11 @@ async fn bind_host_with_preset(
     host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
     initial_asset: Option<(String, Vec<u8>)>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: impl Into<EventSink>,
     repaint: RepaintFn,
     use_n0: bool,
 ) -> Result<(HostSessionHandle, EndpointAddr), String> {
+    let events_tx = events_tx.into();
     let secret = SecretKey::from_bytes(&host_secret_key);
     let endpoint = if use_n0 {
         Endpoint::builder(presets::N0)
@@ -639,7 +686,7 @@ async fn run_host(
     initial_snapshot: CampaignSnapshot,
     initial_asset: Option<(String, Vec<u8>)>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<HostCommand>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: EventSink,
     repaint: RepaintFn,
 ) -> Result<(), String> {
     let (handle, _) = bind_host_with_preset(
@@ -652,10 +699,10 @@ async fn run_host(
     )
     .await?;
 
-    let _ = events_tx.send(NetEvent::HostStarted {
+    events_tx.send(NetEvent::HostStarted {
         ticket: handle.ticket.clone(),
     });
-    let _ = events_tx.send(NetEvent::PeerListUpdated {
+    events_tx.send(NetEvent::PeerListUpdated {
         peers: handle.shared.peer_list().await,
     });
     repaint();
@@ -711,9 +758,17 @@ async fn run_host(
     }
 
     let _ = handle.router.shutdown().await;
-    let _ = events_tx.send(NetEvent::HostStopped);
+    events_tx.send(NetEvent::HostStopped);
     repaint();
     Ok(())
+}
+
+async fn wait_for_disconnect(cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ClientCommand>) {
+    while let Some(cmd) = cmd_rx.recv().await {
+        if matches!(cmd, ClientCommand::Disconnect) {
+            return;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,7 +780,7 @@ async fn run_client(
     cache_dir: PathBuf,
     cache_max_bytes: u64,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<ClientCommand>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: EventSink,
     repaint: RepaintFn,
 ) -> Result<(), String> {
     run_client_with_preset(
@@ -752,64 +807,74 @@ async fn run_client_with_preset(
     cache_dir: PathBuf,
     cache_max_bytes: u64,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ClientCommand>,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: impl Into<EventSink>,
     repaint: RepaintFn,
     use_n0: bool,
 ) -> Result<(), String> {
+    let events_tx = events_tx.into();
     let client_secret = SecretKey::from_bytes(&secret_key);
-    let endpoint = if use_n0 {
-        Endpoint::builder(presets::N0)
-            .secret_key(client_secret)
-            .bind()
+    let (mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset) = tokio::select! {
+        res = async {
+            let endpoint = if use_n0 {
+                Endpoint::builder(presets::N0)
+                    .secret_key(client_secret)
+                    .bind()
+                    .await
+                    .map_err(|e| format!("bind client endpoint: {e}"))?
+            } else {
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(client_secret)
+                    .bind()
+                    .await
+                    .map_err(|e| format!("bind minimal client endpoint: {e}"))?
+            };
+
+            let host_id = target.endpoint_id();
+            let connect_addr = match &target {
+                InviteTarget::Id(id) => EndpointAddr::new(*id),
+                InviteTarget::Addr(addr) => addr.clone(),
+            };
+
+            let conn = endpoint
+                .connect(connect_addr, ALPN_PROTOCOL)
+                .await
+                .map_err(|e| format!("connect host: {e}"))?;
+
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("open session stream: {e}"))?;
+
+            write_frame(
+                &mut send,
+                &WireMessage::Hello {
+                    nickname,
+                    accent_color,
+                },
+            )
             .await
-            .map_err(|e| format!("bind client endpoint: {e}"))?
-    } else {
-        Endpoint::builder(presets::Minimal)
-            .secret_key(client_secret)
-            .bind()
-            .await
-            .map_err(|e| format!("bind minimal client endpoint: {e}"))?
+            .map_err(|e| format!("send hello: {e}"))?;
+
+            let welcome = read_frame(&mut recv)
+                .await
+                .map_err(|e| format!("read welcome: {e}"))?;
+            let Some(WireMessage::Welcome {
+                snapshot,
+                peers,
+                active_asset,
+            }) = welcome
+            else {
+                return Err(String::from("unexpected handshake response from host"));
+            };
+
+            Ok::<_, String>((send, recv, endpoint, host_id, snapshot, peers, active_asset))
+        } => res?,
+        _ = wait_for_disconnect(cmd_rx) => {
+            return Ok(());
+        }
     };
 
-    let host_id = target.endpoint_id();
-    let connect_addr = match &target {
-        InviteTarget::Id(id) => EndpointAddr::new(*id),
-        InviteTarget::Addr(addr) => addr.clone(),
-    };
-
-    let conn = endpoint
-        .connect(connect_addr, ALPN_PROTOCOL)
-        .await
-        .map_err(|e| format!("connect host: {e}"))?;
-
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| format!("open session stream: {e}"))?;
-
-    write_frame(
-        &mut send,
-        &WireMessage::Hello {
-            nickname,
-            accent_color,
-        },
-    )
-    .await
-    .map_err(|e| format!("send hello: {e}"))?;
-
-    let welcome = read_frame(&mut recv)
-        .await
-        .map_err(|e| format!("read welcome: {e}"))?;
-    let Some(WireMessage::Welcome {
-        snapshot,
-        peers,
-        active_asset,
-    }) = welcome
-    else {
-        return Err(String::from("unexpected handshake response from host"));
-    };
-
-    let _ = events_tx.send(NetEvent::ClientConnected {
+    events_tx.send(NetEvent::ClientConnected {
         snapshot,
         peers,
         active_asset: active_asset.clone(),
@@ -867,7 +932,7 @@ async fn run_client_with_preset(
                 match frame {
                     Ok(Some(WireMessage::Broadcast(broadcast))) => {
                         if let ServerBroadcast::HostClosed = &broadcast {
-                            let _ = events_tx.send(NetEvent::ClientBroadcast(ServerBroadcast::HostClosed));
+                            events_tx.send(NetEvent::ClientBroadcast(ServerBroadcast::HostClosed));
                             disconnect_reason = String::from("Host closed the lobby");
                             break;
                         }
@@ -882,7 +947,7 @@ async fn run_client_with_preset(
                                 repaint.clone(),
                             );
                         }
-                        let _ = events_tx.send(NetEvent::ClientBroadcast(broadcast));
+                        events_tx.send(NetEvent::ClientBroadcast(broadcast));
                         repaint();
                     }
                     Ok(Some(_)) => {}
@@ -901,7 +966,7 @@ async fn run_client_with_preset(
 
     let _ = send.finish();
     let _ = endpoint.close().await;
-    let _ = events_tx.send(NetEvent::Disconnected {
+    events_tx.send(NetEvent::Disconnected {
         reason: disconnect_reason,
     });
     repaint();
@@ -914,7 +979,7 @@ fn spawn_asset_fetch(
     client_blobs: MemStore,
     cache: Arc<Mutex<LruDiskCache>>,
     asset_ref: AssetRef,
-    events_tx: std_mpsc::Sender<NetEvent>,
+    events_tx: EventSink,
     repaint: RepaintFn,
 ) {
     tokio::spawn(async move {
@@ -922,7 +987,7 @@ fn spawn_asset_fetch(
         {
             let mut guard = cache.lock().await;
             if let Ok(Some(bytes)) = guard.get(&asset_ref.asset_hash) {
-                let _ = events_tx.send(NetEvent::AssetReady {
+                events_tx.send(NetEvent::AssetReady {
                     hash: asset_ref.asset_hash,
                     bytes,
                 });
@@ -932,7 +997,7 @@ fn spawn_asset_fetch(
         }
 
         let Ok(blob_hash) = asset_ref.blob_hash.parse::<BlobHash>() else {
-            let _ = events_tx.send(NetEvent::Error(format!(
+            events_tx.send(NetEvent::Error(format!(
                 "invalid blob hash '{}'",
                 asset_ref.blob_hash
             )));
@@ -943,7 +1008,7 @@ fn spawn_asset_fetch(
         let downloader = client_blobs.downloader(&endpoint);
         let download_res = downloader.download(blob_hash, Some(host_id)).await;
         if let Err(err) = download_res {
-            let _ = events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
+            events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
             repaint();
             return;
         }
@@ -953,18 +1018,18 @@ fn spawn_asset_fetch(
                 let raw = bytes.to_vec();
                 let mut guard = cache.lock().await;
                 if let Err(err) = guard.put(&asset_ref.asset_hash, &raw) {
-                    let _ = events_tx.send(NetEvent::Error(format!("cache write error: {err}")));
+                    events_tx.send(NetEvent::Error(format!("cache write error: {err}")));
                     repaint();
                     return;
                 }
-                let _ = events_tx.send(NetEvent::AssetReady {
+                events_tx.send(NetEvent::AssetReady {
                     hash: asset_ref.asset_hash,
                     bytes: raw,
                 });
                 repaint();
             }
             Err(err) => {
-                let _ = events_tx.send(NetEvent::Error(format!("blob read error: {err}")));
+                events_tx.send(NetEvent::Error(format!("blob read error: {err}")));
                 repaint();
             }
         }
@@ -1678,5 +1743,52 @@ mod tests {
         let _ = t1.await;
         let _ = t2.await;
         let _ = host.router.shutdown().await;
+    }
+
+    #[test]
+    fn cancelling_in_flight_join_aborts_task_and_drops_stale_events() {
+        let repaint: RepaintFn = Arc::new(|| {});
+        let mut bridge = NetBridge::new(repaint).expect("bridge");
+        let offline_host = SecretKey::from_bytes(&[77u8; 32]).public().to_string();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_cancel_join_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        bridge.join_lobby(
+            String::from("Tester"),
+            String::from("#22c55e"),
+            [88u8; 32],
+            offline_host,
+            cache_dir.clone(),
+        );
+        assert!(bridge.is_client_connected());
+        assert!(bridge.client_task.is_some());
+
+        // Inject a stale queued client event from the active attempt generation before cancelling.
+        let stale_gen = bridge.client_gen;
+        bridge
+            .events_tx
+            .send((
+                Some(stale_gen),
+                NetEvent::Disconnected {
+                    reason: String::from("late failure from cancelled attempt"),
+                },
+            ))
+            .unwrap();
+
+        bridge.leave_lobby();
+        assert!(!bridge.is_client_connected());
+        assert!(bridge.client_task.is_none());
+
+        // Give tokio a brief moment to settle the aborted task.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            bridge.poll_events().is_empty(),
+            "late events from cancelled join attempt must be suppressed"
+        );
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
