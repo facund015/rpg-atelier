@@ -4,7 +4,7 @@ use crate::protocol::{
     InviteTarget, PeerInfo, ServerBroadcast, WireMessage,
 };
 use crate::ALPN_PROTOCOL;
-use atelier_core::campaign::CampaignSnapshot;
+use atelier_core::campaign::{ActorRecord, CampaignSnapshot, OppositionChallenge};
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
@@ -70,9 +70,10 @@ pub enum NetEvent {
         actor_id: i64,
         action_label: String,
         expression: String,
+        challenge_id: Option<i64>,
     },
     ClientConnected {
-        snapshot: CampaignSnapshot,
+        snapshot: Box<CampaignSnapshot>,
         peers: Vec<PeerInfo>,
         active_asset: Option<AssetRef>,
     },
@@ -319,6 +320,20 @@ impl HostShared {
                     let _ = peer.tx.send(WireMessage::Broadcast(msg));
                 }
             }
+            ServerBroadcast::ChallengeQueueUpdated { queue } => {
+                let snap = self.snapshot.read().await;
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    let visible: Vec<OppositionChallenge> = queue
+                        .iter()
+                        .filter(|c| challenge_visible_to(c, &snap.actors, peer_id))
+                        .cloned()
+                        .collect();
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::ChallengeQueueUpdated { queue: visible },
+                    ));
+                }
+            }
             other => {
                 self.broadcast_all(WireMessage::Broadcast(other)).await;
             }
@@ -338,11 +353,27 @@ impl HostShared {
     }
 }
 
+fn challenge_visible_to(
+    challenge: &OppositionChallenge,
+    actors: &[ActorRecord],
+    peer_id: &str,
+) -> bool {
+    match challenge.target_actor_id {
+        None => true,
+        Some(actor_id) => actors
+            .iter()
+            .any(|a| a.id == actor_id && atelier_core::campaign::actor_accessible_to(a, peer_id)),
+    }
+}
+
 fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot {
     let mut filtered = snap.clone();
     filtered
         .actors
         .retain(|a| atelier_core::campaign::actor_accessible_to(a, peer_id));
+    filtered
+        .opposition_queue
+        .retain(|c| challenge_visible_to(c, &filtered.actors, peer_id));
     filtered
 }
 
@@ -406,7 +437,7 @@ impl ProtocolHandler for AtelierProtocol {
         let peers_snapshot = self.shared.peer_list().await;
 
         let _ = peer_tx.send(WireMessage::Welcome {
-            snapshot,
+            snapshot: Box::new(snapshot),
             peers: peers_snapshot.clone(),
             active_asset,
         });
@@ -482,6 +513,7 @@ impl ProtocolHandler for AtelierProtocol {
                         actor_id,
                         action_label,
                         expression,
+                        challenge_id,
                     } => {
                         if self.shared.is_actor_owner(actor_id, &peer_id).await {
                             self.shared.emit(NetEvent::RemoteRollActorCheck {
@@ -489,6 +521,7 @@ impl ProtocolHandler for AtelierProtocol {
                                 actor_id,
                                 action_label,
                                 expression,
+                                challenge_id,
                             });
                         } else {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -987,6 +1020,8 @@ mod tests {
             }],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1125,6 +1160,8 @@ mod tests {
             }],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1192,6 +1229,8 @@ mod tests {
             tokens: vec![],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1230,6 +1269,8 @@ mod tests {
             tokens: vec![],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1334,6 +1375,8 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
             }],
+            system_config: None,
+            opposition_queue: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1401,6 +1444,7 @@ mod tests {
                 actor_id: 10,
                 action_label: String::from("Stealth"),
                 expression: String::from("2d20kh1+6"),
+                challenge_id: Some(1),
             }))
             .unwrap();
 
@@ -1538,6 +1582,45 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
         assert!(owner_saw_shared && other_saw_shared);
+
+        // Private opposition challenges go only to owning peer; open challenges go to everyone.
+        let ch_private = OppositionChallenge {
+            id: 1,
+            target_actor_id: Some(10),
+            label: String::from("Ambush"),
+            target: 11,
+            summary: String::from("pool(2d8) = 11"),
+        };
+        let ch_open = OppositionChallenge {
+            id: 2,
+            target_actor_id: None,
+            label: String::from("Hazard"),
+            target: 8,
+            summary: String::from("pool(2d6) = 8"),
+        };
+        host.shared
+            .broadcast_server_message(ServerBroadcast::ChallengeQueueUpdated {
+                queue: vec![ch_private, ch_open],
+            })
+            .await;
+        let mut owner_queue_len = None;
+        let mut other_queue_len = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (owner_queue_len.is_none() || other_queue_len.is_none()) {
+            while let Ok(ev) = owner_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::ChallengeQueueUpdated { queue }) = ev {
+                    owner_queue_len = Some(queue.len());
+                }
+            }
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::ChallengeQueueUpdated { queue }) = ev {
+                    other_queue_len = Some(queue.len());
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(owner_queue_len, Some(2));
+        assert_eq!(other_queue_len, Some(1));
 
         other_cmd_tx
             .send(ClientCommand::SendRequest(ClientRequest::UpdateActorSheet {
