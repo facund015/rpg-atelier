@@ -25,7 +25,7 @@ The system SHALL evaluate keep-highest (`khK`) and keep-lowest (`klK`) selectors
 - **THEN** the system rolls two d20 values, marks only the highest as kept, and returns a total equal to the kept die plus 5
 
 ### Requirement: Evaluate heterogeneous dice pools for pool-based systems
-The system SHALL evaluate pool expressions (`pool(<expr>; ...)`) supporting keep-highest or `keep=all` selection, exact (`exclude=V`) or threshold (`exclude_max=V`) face exclusion with all-excluded failure reporting, extra roll terms, multi-slot effect die reporting (`effect=N`), and target/step comparison while returning every roll and a headline-first, human-readable formatted summary without ASCII sigil wrappers.
+The system SHALL evaluate pool expressions (`pool(<expr>; ...)`) supporting keep-highest or `keep=all` selection, exact (`exclude=V`) or threshold (`exclude_max=V`) face exclusion, extra terms, multi-slot effect dice (`effect=N`), target/margin steps (`margin_step=N`), and four-tier threshold degree resolution (`degree_step=N`, `nat_shift`) while returning a headline-first summary without ASCII sigil wrappers.
 
 #### Scenario: Evaluating a Cortex-style dice pool
 - **WHEN** the user evaluates `d8+d10+d6` without pool directives
@@ -42,3 +42,7 @@ The system SHALL evaluate pool expressions (`pool(<expr>; ...)`) supporting keep
 #### Scenario: Excluding face ranges up to a threshold with exclude_max
 - **WHEN** a pool expression includes `exclude_max=2`
 - **THEN** any main or extra die rolling `1` or `2` is marked excluded, omitted from kept totals and effect dice, triggers `all_excluded` if every main die is `<= 2`, and formats `Excluded(<=2): <count>` with grouped excluded dice in the summary without `!..!` or `~..~` markers
+
+#### Scenario: Computing four-tier degrees of success with degree_step and natural die shifts
+- **WHEN** a pool expression includes `degree_step=10` (with optional `target=T`, `tie_wins`, or `nat_shift`)
+- **THEN** the engine classifies outcomes relative to target `T` into `Crit Pass`, `Pass`, `Fail`, or `Crit Fail`, shifts one step up on a kept max face or down on a kept `1` when `nat_shift` is active, sets `beat_target` when degree exceeds failure, and reflects `Crit Pass` and `Crit Fail` in log pass/fail flags
