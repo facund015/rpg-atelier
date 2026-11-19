@@ -104,12 +104,12 @@ The application SHALL initialize a cohesive dark obsidian slate theme with warm 
 - **THEN** panels, full-width cards, form inputs, color swatches, floating HUD pills, buttons, and monospace technical values (Lobby IDs, dice rolls, zoom/distance readouts) render with uniform margins, radii, and crisp vector glyphs
 
 ### Requirement: Inspect, edit, link, and roll character sheets from the session drawer
-When a campaign is open or a remote lobby is connected, users SHALL browse permitted characters (GM sees all; players see only their own plus `"Everyone"`), create new characters (self-assigned for players; GM-assigned for GM), delete/assign/link actors (GM), edit permitted sheets including die steps, choice selectors, editable trait-list rows, and inline pool toggles, and trigger checks using the active pack's manifest-declared roll modes.
+Users SHALL browse permitted actors, create/assign/delete actors per role permissions, edit permitted sheets (hiding `gm_only` sections and actions), respond against queued GM opposition from `Play`, and trigger checks with manifest roll modes.
 
 #### Scenario: Triggering a scripted D&D check roll from the Characters drawer tab
 - **WHEN** a user opens the `Characters` view in a `"dnd5e"` campaign, selects an actor they own (or any actor as GM), selects `Advantage`, and triggers an ability or skill check
 - **THEN** the client evaluates the scripted check formula using the actor's live sheet values, appends the evaluated roll outcome to the session log, and syncs it across connected peers
 
-#### Scenario: Assembling and rolling a Cortex pool from the Characters drawer tab
-- **WHEN** a user opens the `Characters` view in a modular `"cortex"` campaign, edits trait die steps, choice options, or trait-list entries, toggles traits into the active pool, picks a manifest roll mode, and triggers `Roll Selected Pool` or a GM opposition roll
-- **THEN** the client evaluates the scripted pool expression, appends the kept total, effect dice or all-excluded marker, and excluded roll count to the session log, and syncs the entry across connected peers
+#### Scenario: GM raises queued opposition and targeted player resolves with chosen traits
+- **WHEN** the GM configures opposition in the `Play` tab (`Opposition Queue`) and raises one or more challenges targeting `"All Characters"` or a specific character
+- **THEN** the host logs and pushes each challenge to the queue, the targeted character's `Characters` drawer displays the queued target without exposing GM opposition controls on player sheets, and rolling against `#1` evaluates chosen traits against the target and dequeues `#1` cleanly

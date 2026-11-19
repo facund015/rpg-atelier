@@ -436,7 +436,7 @@ fn build_player_pool_expr(sheet, st, mode, target_override) {
     let target = if target_override > 0 {
         target_override
     } else {
-        get_int(sheet, "target_difficulty", 0)
+        get_int(sheet, "_target", get_int(sheet, "target_difficulty", 0))
     };
     let target_part = if target > 0 {
         let base = ";target=" + target + ";margin_step=5";

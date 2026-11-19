@@ -153,12 +153,18 @@ pub struct PackField {
     pub kind: FieldKind,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackSection {
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_group: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gm_only: bool,
     pub fields: Vec<PackField>,
 }
 
@@ -167,6 +173,8 @@ pub struct RollAction {
     pub id: String,
     pub label: String,
     pub group: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gm_only: bool,
 }
 
 pub type PackSelection = HashMap<String, Vec<String>>;

@@ -6,7 +6,7 @@ Loads system-agnostic TTRPG packs combining declarative character sheet schemas 
 ## Requirements
 
 ### Requirement: Load declarative system packs and execute sandboxed Rhai scripts
-The system SHALL represent each RPG system as a declarative manifest (pack ID, scene defaults, roll modes, typed sheet sections supporting numeric, bool, text, die-step, choice, trait-list, and derived fields, optional `config`, optional modular `setup`, and roll actions) paired with a sandboxed `Rhai` script bounded by an operation limit receiving recursive sheet values plus `_config` and `_fields`.
+The system SHALL represent each RPG system as a declarative manifest (pack ID, scene defaults, roll modes, typed sheet sections supporting numeric, bool, text, die-step, choice, trait-list, derived fields, and `gm_only` isolation, optional `config`, optional modular `setup`, and roll actions) paired with a sandboxed `Rhai` script bounded by an operation limit receiving recursive sheet values plus `_config` and `_fields`.
 
 #### Scenario: Evaluating derived fields and scripted roll formulas safely
 - **WHEN** a character sheet payload is evaluated against a system pack's `Rhai` script
