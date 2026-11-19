@@ -10,6 +10,7 @@
   },
   "roll_modes": [
     { "id": "keep2", "label": "Keep 2" },
+    { "id": "keep1", "label": "Keep 1 (Last-Ditch)" },
     { "id": "keep3", "label": "Keep 3 (1 PP)" },
     { "id": "keep4", "label": "Keep 4 (2 PP)" },
     { "id": "keep2_eff2", "label": "Keep 2 + 2 Eff (1 PP)" }
@@ -25,6 +26,8 @@
         { "id": "step_shift", "label": "SFX Step Shift", "kind": "int", "min": -2, "max": 2, "default": 0 },
         { "id": "double_die", "label": "SFX Double / Extra Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
         { "id": "scale_die", "label": "Scale Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+        { "id": "opp_stress_die", "label": "Opponent Stress Die", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+        { "id": "exclude_twos", "label": "Exclude 1-2 (Dread)", "kind": "bool", "default": false },
         { "id": "temp_assets", "label": "Temporary Assets", "kind": "trait_list", "die_options": [6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_count": false, "has_note": false, "default_items": [] }
       ]
     }
@@ -33,6 +36,45 @@
     { "id": "roll_pool", "label": "Roll Selected Pool", "group": "Dice Pool" }
   ],
   "setup": {
+    "presets": [
+      {
+        "id": "standard",
+        "label": "Standard Cortex",
+        "selection": {
+          "prime_sets": ["attributes", "skills"],
+          "attribute_set": ["triad"],
+          "value_set": ["classic6"],
+          "distinctions_mode": ["fixed_d8"],
+          "character_extras": ["specialties", "signature_assets"],
+          "harm_mod": ["complications"],
+          "gm_resource_mod": ["gm_bank"],
+          "resolution_mods": [],
+          "growth_mod": ["none"]
+        }
+      },
+      {
+        "id": "values_stress_challenges",
+        "label": "Values & Stress (Heroic)",
+        "selection": {
+          "prime_sets": ["attributes", "values"],
+          "attribute_set": ["heroic6"],
+          "value_set": ["heroic6"],
+          "distinctions_mode": ["rated"],
+          "character_extras": [
+            "specialties",
+            "signature_assets",
+            "goals",
+            "relationship_assets",
+            "catalyst_die",
+            "sfx_catalog"
+          ],
+          "harm_mod": ["stress_six_corrupted"],
+          "gm_resource_mod": ["gm_bank_challenges"],
+          "resolution_mods": [],
+          "growth_mod": ["growth_pool"]
+        }
+      }
+    ],
     "groups": [
       {
         "id": "prime_sets",
@@ -140,14 +182,7 @@
                 "id": "values",
                 "label": "Values",
                 "pool_group": "values",
-                "fields": [
-                  { "id": "val_duty", "label": "Duty", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 10, "pool_toggle_id": "pool_val_duty", "pool_toggle_default": true },
-                  { "id": "val_glory", "label": "Glory", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_glory" },
-                  { "id": "val_justice", "label": "Justice", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_justice" },
-                  { "id": "val_love", "label": "Love", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_love" },
-                  { "id": "val_power", "label": "Power", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_power" },
-                  { "id": "val_truth", "label": "Truth", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_val_truth" }
-                ]
+                "fields": []
               }
             ]
           },
@@ -267,6 +302,87 @@
                   { "id": "strength", "label": "Strength", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_strength" },
                   { "id": "vitality", "label": "Vitality", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_vitality" },
                   { "id": "willpower", "label": "Willpower", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_willpower" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "heroic6",
+            "label": "Heroic Six (6)",
+            "sections": [
+              {
+                "id": "attributes",
+                "label": "Attributes",
+                "pool_group": "attributes",
+                "fields": [
+                  { "id": "agility", "label": "Agility", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_agility", "pool_toggle_default": true },
+                  { "id": "awareness", "label": "Awareness", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_awareness" },
+                  { "id": "influence", "label": "Influence", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_influence" },
+                  { "id": "intellect", "label": "Intellect", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_intellect" },
+                  { "id": "spirit", "label": "Spirit", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_spirit" },
+                  { "id": "strength", "label": "Strength", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_strength" }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "value_set",
+        "label": "Values Style",
+        "mode": "single",
+        "when_selected": { "group": "prime_sets", "option": "values" },
+        "options": [
+          {
+            "id": "classic6",
+            "label": "Standard Six",
+            "default": true,
+            "config": { "value_set": "classic6" },
+            "sections": [
+              {
+                "id": "values",
+                "label": "Values",
+                "pool_group": "values",
+                "fields": [
+                  { "id": "val_duty", "label": "Duty", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 10, "pool_toggle_id": "pool_val_duty", "pool_toggle_default": true },
+                  { "id": "val_glory", "label": "Glory", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_glory" },
+                  { "id": "val_justice", "label": "Justice", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8, "pool_toggle_id": "pool_val_justice" },
+                  { "id": "val_love", "label": "Love", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_love" },
+                  { "id": "val_power", "label": "Power", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6, "pool_toggle_id": "pool_val_power" },
+                  { "id": "val_truth", "label": "Truth", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 4, "pool_toggle_id": "pool_val_truth" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "heroic6",
+            "label": "Values + Statements (15 Steps)",
+            "config": { "value_set": "heroic6" },
+            "sections": [
+              {
+                "id": "values",
+                "label": "Values",
+                "pool_group": "values",
+                "fields": [
+                  { "id": "value_steps_summary", "label": "Value Steps (Target 15)", "kind": "derived_text" },
+                  { "id": "val_devotion", "label": "Devotion", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 10 },
+                  { "id": "val_devotion_stmt", "label": "Devotion Statement", "kind": "text", "default": "" },
+                  { "id": "val_devotion_pool", "label": "Devotion Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "use" },
+                  { "id": "val_glory", "label": "Glory", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
+                  { "id": "val_glory_stmt", "label": "Glory Statement", "kind": "text", "default": "" },
+                  { "id": "val_glory_pool", "label": "Glory Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_justice", "label": "Justice", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "val_justice_stmt", "label": "Justice Statement", "kind": "text", "default": "" },
+                  { "id": "val_justice_pool", "label": "Justice Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_liberty", "label": "Liberty", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "val_liberty_stmt", "label": "Liberty Statement", "kind": "text", "default": "" },
+                  { "id": "val_liberty_pool", "label": "Liberty Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_mastery", "label": "Mastery", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
+                  { "id": "val_mastery_stmt", "label": "Mastery Statement", "kind": "text", "default": "" },
+                  { "id": "val_mastery_pool", "label": "Mastery Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_truth", "label": "Truth", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4 },
+                  { "id": "val_truth_stmt", "label": "Truth Statement", "kind": "text", "default": "" },
+                  { "id": "val_truth_pool", "label": "Truth Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" }
                 ]
               }
             ]
@@ -393,6 +509,64 @@
             ]
           },
           {
+            "id": "goals",
+            "label": "Goals",
+            "sections": [
+              {
+                "id": "goals",
+                "label": "Goals (Toggle to Surrender)",
+                "pool_group": "goals",
+                "fields": [
+                  { "id": "goals_list", "label": "Goals", "kind": "trait_list", "die_options": [6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "relationship_assets",
+            "label": "Relationship Assets",
+            "sections": [
+              {
+                "id": "relationship_assets",
+                "label": "Relationship Assets",
+                "pool_group": "assets",
+                "fields": [
+                  { "id": "relationship_assets_list", "label": "Relationship Assets", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "catalyst_die",
+            "label": "Catalyst Die",
+            "config": { "use_catalyst_die": true },
+            "sections": [
+              {
+                "id": "catalyst",
+                "label": "Catalyst Rating",
+                "pool_group": "catalyst",
+                "fields": [
+                  { "id": "catalyst_die", "label": "Catalyst Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_catalyst_die" },
+                  { "id": "catalyst_status", "label": "Catalyst Status", "kind": "derived_text" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "sfx_catalog",
+            "label": "SFX List",
+            "sections": [
+              {
+                "id": "sfx_catalog",
+                "label": "SFX",
+                "pool_group": "talents",
+                "fields": [
+                  { "id": "sfx_list", "label": "SFX Entries", "kind": "trait_list", "die_options": [], "default_die": 0, "pool_toggle": false, "has_note": true, "default_items": [] }
+                ]
+              }
+            ]
+          },
+          {
             "id": "trait_statements",
             "label": "Challenged Statements",
             "sections": [
@@ -504,6 +678,32 @@
             ]
           },
           {
+            "id": "stress_six_corrupted",
+            "label": "Stress (6-Track + Corruption) & Trauma",
+            "config": { "harm_mod": "stress_six_corrupted" },
+            "sections": [
+              {
+                "id": "stress",
+                "label": "Stress & Trauma",
+                "pool_group": "stress",
+                "fields": [
+                  { "id": "stress_afraid", "label": "Afraid Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
+                  { "id": "stress_angry", "label": "Angry Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
+                  { "id": "stress_corrupted", "label": "Corrupted Stress (0 PP)", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_corrupted" },
+                  { "id": "stress_exhausted", "label": "Exhausted Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
+                  { "id": "stress_injured", "label": "Injured Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
+                  { "id": "stress_insecure", "label": "Insecure Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
+                  { "id": "trauma_afraid", "label": "Afraid Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_angry", "label": "Angry Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_corrupted", "label": "Corrupted Trauma (0 PP)", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_trauma_corrupted" },
+                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_injured", "label": "Injured Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "trauma_insecure", "label": "Insecure Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 }
+                ]
+              }
+            ]
+          },
+          {
             "id": "shaken_stricken",
             "label": "Shaken & Stricken",
             "config": { "harm_mod": "shaken_stricken" },
@@ -581,6 +781,53 @@
               }
             ],
             "roll_actions": [
+              { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_hard", "label": "Hard (2d10)", "group": "GM / Opposition", "gm_only": true },
+              { "id": "diff_very_hard", "label": "Very Hard (2d12)", "group": "GM / Opposition", "gm_only": true }
+            ]
+          },
+          {
+            "id": "gm_bank_challenges",
+            "label": "GM Bank & Challenge Pools",
+            "config": { "gm_resource_mod": "gm_bank_challenges" },
+            "sections": [
+              {
+                "id": "gm_opposition",
+                "label": "GM & Opposition",
+                "pool_group": "opposition",
+                "gm_only": true,
+                "fields": [
+                  { "id": "gm_bank_pp", "label": "GM Bank PP", "kind": "int", "min": 0, "max": 99, "default": 4 },
+                  { "id": "opp_extra_dice", "label": "Opposition Traits", "kind": "trait_list", "die_options": [4, 6, 8, 10, 12], "default_die": 6, "pool_toggle": true, "default_items": [] }
+                ]
+              },
+              {
+                "id": "gm_challenge_pool",
+                "label": "Challenge Pool",
+                "pool_group": "gm_pools",
+                "gm_only": true,
+                "fields": [
+                  {
+                    "id": "challenge_pool_dice",
+                    "label": "Challenge Dice",
+                    "kind": "trait_list",
+                    "die_options": [4, 6, 8, 10, 12],
+                    "default_die": 8,
+                    "pool_toggle": true,
+                    "has_count": false,
+                    "default_items": [
+                      { "name": "Challenge 1", "die": 8, "count": 1, "note": "", "active": true },
+                      { "name": "Challenge 2", "die": 8, "count": 1, "note": "", "active": true },
+                      { "name": "Challenge 3", "die": 8, "count": 1, "note": "", "active": true }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "roll_actions": [
+              { "id": "roll_challenge_pool", "label": "Roll Challenge Pool", "group": "GM / Opposition", "gm_only": true },
               { "id": "diff_very_easy", "label": "Very Easy (2d4)", "group": "GM / Opposition", "gm_only": true },
               { "id": "diff_easy", "label": "Easy (2d6)", "group": "GM / Opposition", "gm_only": true },
               { "id": "diff_challenging", "label": "Challenging (2d8)", "group": "GM / Opposition", "gm_only": true },

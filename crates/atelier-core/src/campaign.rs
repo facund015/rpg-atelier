@@ -125,6 +125,8 @@ pub struct SystemConfigRecord {
 pub struct OppositionChallenge {
     pub id: i64,
     pub target_actor_id: Option<i64>,
+    #[serde(default)]
+    pub source_actor_id: Option<i64>,
     pub label: String,
     pub target: i32,
     #[serde(default)]
@@ -1438,5 +1440,48 @@ mod tests {
         assert_eq!((level, dex), (4, 16));
         drop(store);
         let _ = fs::remove_file(&v4_path);
+
+        // Creating a Cortex campaign from the heroic values & challenges preset formats cortex_sheets accurately.
+        let heroic_path = temp_db_path("cortex_heroic_preset");
+        {
+            let setup = crate::system_pack::builtin_pack_setup("cortex")
+                .unwrap()
+                .expect("cortex setup");
+            let preset = setup
+                .presets
+                .iter()
+                .find(|p| p.id == "values_stress_challenges")
+                .expect("values_stress_challenges preset");
+            let store = CampaignStore::create_with_options(
+                &heroic_path,
+                "Heroic Cortex",
+                "cortex",
+                &preset.selection,
+            )
+            .unwrap();
+            let cols: Vec<String> = {
+                let mut stmt = store.conn.prepare("PRAGMA table_info(cortex_sheets)").unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            for expected in [
+                "agility",
+                "val_devotion_stmt",
+                "val_devotion_pool",
+                "stress_corrupted",
+                "trauma_corrupted",
+                "goals_list",
+                "relationship_assets_list",
+                "catalyst_die",
+                "sfx_list",
+            ] {
+                assert!(cols.contains(&String::from(expected)), "missing column {expected}");
+            }
+            assert!(!cols.contains(&String::from("challenge_pool_dice")));
+            assert!(!cols.contains(&String::from("gm_bank_pp")));
+        }
+        let _ = fs::remove_file(&heroic_path);
     }
 }
