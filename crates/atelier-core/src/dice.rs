@@ -38,6 +38,8 @@ pub struct PoolDirectives {
     pub target: Option<i32>,
     pub tie_wins: bool,
     pub margin_step: Option<i32>,
+    pub degree_step: Option<i32>,
+    pub nat_shift: bool,
     pub extra_terms: Vec<Vec<Term>>,
 }
 
@@ -71,9 +73,75 @@ pub struct RollOutcome {
     pub target: Option<i32>,
     pub beat_target: Option<bool>,
     pub margin_steps: u32,
+    pub degree_step: Option<i32>,
+    pub nat_shift: bool,
+    pub degree: Option<i8>,
     pub excluded_face: Option<i32>,
     pub excluded_max: Option<i32>,
     pub excluded_count: usize,
+}
+
+fn evaluate_degree(
+    total: i32,
+    target: i32,
+    tie_wins: bool,
+    step: i32,
+    nat_shift: bool,
+    rolls: &[DieRoll],
+) -> i8 {
+    let diff = total - target;
+    let mut tier: i8 = if tie_wins {
+        if diff >= step {
+            2
+        } else if diff >= 0 {
+            1
+        } else if diff <= -step {
+            -2
+        } else {
+            -1
+        }
+    } else if diff > step {
+        2
+    } else if diff > 0 {
+        1
+    } else if diff < -step {
+        -2
+    } else {
+        -1
+    };
+
+    if nat_shift {
+        let kept_pos: Vec<&DieRoll> = rolls
+            .iter()
+            .filter(|r| r.kept && !r.excluded && r.sign > 0)
+            .collect();
+        if kept_pos.len() == 1 {
+            let die = kept_pos[0];
+            if die.sides > 1 && die.value == die.sides as i32 {
+                tier = match tier {
+                    -2 => -1,
+                    -1 => 1,
+                    _ => 2,
+                };
+            } else if die.sides > 1 && die.value == 1 {
+                tier = match tier {
+                    2 => 1,
+                    1 => -1,
+                    _ => -2,
+                };
+            }
+        }
+    }
+    tier
+}
+
+fn degree_label(deg: i8) -> &'static str {
+    match deg {
+        2 => "Crit Pass",
+        1 => "Pass",
+        -2 => "Crit Fail",
+        _ => "Fail",
+    }
 }
 
 fn is_excluded_face(value: i32, exclude_face: Option<i32>, exclude_max: Option<i32>) -> bool {
@@ -115,7 +183,13 @@ impl RollOutcome {
             self.total.to_string()
         };
         if let Some(t) = self.target {
-            if self.all_excluded || self.beat_target == Some(false) {
+            if self.all_excluded {
+                headline.push_str(&format!(" (vs {t}: Fail)"));
+            } else if let Some(deg) = self.degree {
+                let diff = self.total - t;
+                let label = degree_label(deg);
+                headline.push_str(&format!(" (vs {t}: {label} ({diff:+}))"));
+            } else if self.beat_target == Some(false) {
                 headline.push_str(&format!(" (vs {t}: Fail)"));
             } else if self.margin_steps > 0 {
                 let margin = self.total - t;
@@ -125,7 +199,13 @@ impl RollOutcome {
             }
         } else if let Some(t) = fallback_target {
             let diff = self.total - t;
-            if self.all_excluded || self.total < t {
+            if self.all_excluded {
+                headline.push_str(&format!(" (vs {t}: Fail ({diff:+}))"));
+            } else if let Some(step) = self.degree_step {
+                let deg = evaluate_degree(self.total, t, true, step, self.nat_shift, &self.rolls);
+                let label = degree_label(deg);
+                headline.push_str(&format!(" (vs {t}: {label} ({diff:+}))"));
+            } else if self.total < t {
                 headline.push_str(&format!(" (vs {t}: Fail ({diff:+}))"));
             } else {
                 headline.push_str(&format!(" (vs {t}: Pass ({diff:+}))"));
@@ -416,12 +496,12 @@ fn finalize_verdict_flags(parsed: &mut ParsedRollSummary) {
         || parsed
             .target_result
             .as_deref()
-            .is_some_and(|t| t.contains(": Fail"));
+            .is_some_and(|t| t.contains(": Fail") || t.contains(": Crit Fail"));
     parsed.is_pass = !parsed.is_fail
         && parsed
             .target_result
             .as_deref()
-            .is_some_and(|t| t.contains(": Pass") || t.contains(": +"));
+            .is_some_and(|t| t.contains(": Pass") || t.contains(": Crit Pass") || t.contains(": +"));
 }
 
 pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
@@ -466,6 +546,8 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
         target: None,
         tie_wins: false,
         margin_step: None,
+        degree_step: None,
+        nat_shift: false,
         extra_terms: Vec::new(),
     };
 
@@ -530,6 +612,16 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
                 return Err(DiceError::InvalidBounds(dir.to_string()));
             }
             pool.margin_step = Some(step);
+        } else if let Some(val) = lower.strip_prefix("degree_step=") {
+            let step: i32 = val
+                .parse()
+                .map_err(|_| DiceError::InvalidSyntax(dir.to_string()))?;
+            if step <= 0 {
+                return Err(DiceError::InvalidBounds(dir.to_string()));
+            }
+            pool.degree_step = Some(step);
+        } else if lower == "nat_shift" {
+            pool.nat_shift = true;
         } else if let Some(val) = lower.strip_prefix("extra=") {
             if val.is_empty() {
                 return Err(DiceError::InvalidSyntax(dir.to_string()));
@@ -803,6 +895,9 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
         target: None,
         beat_target: None,
         margin_steps: 0,
+        degree_step: None,
+        nat_shift: false,
+        degree: None,
         excluded_face: None,
         excluded_max: None,
         excluded_count: 0,
@@ -825,6 +920,9 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.target = pool.target;
     outcome.beat_target = None;
     outcome.margin_steps = 0;
+    outcome.degree_step = pool.degree_step;
+    outcome.nat_shift = pool.nat_shift;
+    outcome.degree = None;
 
     if pool.exclude_face.is_some() || pool.exclude_max.is_some() {
         for roll in &mut outcome.rolls {
@@ -912,20 +1010,33 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     }
 
     if let Some(t) = pool.target {
-        let won = if pool.tie_wins {
-            outcome.total >= t
+        if let Some(step) = pool.degree_step {
+            let deg = evaluate_degree(
+                outcome.total,
+                t,
+                pool.tie_wins,
+                step,
+                pool.nat_shift,
+                &outcome.rolls,
+            );
+            outcome.degree = Some(deg);
+            outcome.beat_target = Some(deg > 0);
         } else {
-            outcome.total > t
-        };
-        outcome.beat_target = Some(won);
-        if won {
-            if let Some(step) = pool.margin_step {
-                let steps = ((outcome.total - t) / step).max(0) as u32;
-                outcome.margin_steps = steps;
-                if steps > 0 && !outcome.effect_dice.is_empty() {
-                    let (new_sides, overflow) = step_up_die(outcome.effect_dice[0], steps);
-                    outcome.effect_dice[0] = new_sides;
-                    outcome.effect_overflow = overflow;
+            let won = if pool.tie_wins {
+                outcome.total >= t
+            } else {
+                outcome.total > t
+            };
+            outcome.beat_target = Some(won);
+            if won {
+                if let Some(step) = pool.margin_step {
+                    let steps = ((outcome.total - t) / step).max(0) as u32;
+                    outcome.margin_steps = steps;
+                    if steps > 0 && !outcome.effect_dice.is_empty() {
+                        let (new_sides, overflow) = step_up_die(outcome.effect_dice[0], steps);
+                        outcome.effect_dice[0] = new_sides;
+                        outcome.effect_overflow = overflow;
+                    }
                 }
             }
         }
@@ -1041,6 +1152,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1089,6 +1203,8 @@ mod tests {
                 target: None,
                 tie_wins: false,
                 margin_step: None,
+                degree_step: None,
+                nat_shift: false,
                 extra_terms: Vec::new(),
             },
         );
@@ -1137,6 +1253,8 @@ mod tests {
                 target: None,
                 tie_wins: false,
                 margin_step: None,
+                degree_step: None,
+                nat_shift: false,
                 extra_terms: Vec::new(),
             },
         );
@@ -1174,6 +1292,8 @@ mod tests {
                 target: Some(7),
                 tie_wins: false,
                 margin_step: Some(5),
+                degree_step: None,
+                nat_shift: false,
                 extra_terms: Vec::new(),
             },
         );
@@ -1242,6 +1362,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1299,6 +1422,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1343,6 +1469,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1453,6 +1582,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1496,6 +1628,9 @@ mod tests {
             target: None,
             beat_target: None,
             margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
             excluded_face: None,
             excluded_max: None,
             excluded_count: 0,
@@ -1550,5 +1685,99 @@ mod tests {
 
         // Arbitrary plain text returns None.
         assert!(parse_roll_log_content("Session started.").is_none());
+    }
+
+    #[test]
+    fn evaluates_pool_four_degrees_of_success_and_natural_shifts() {
+        assert!(matches!(
+            parse_expression("pool(1d20;degree_step=0)"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+
+        let eval_d20 = |face: i32, modifier: i32, target: i32| {
+            let mut outcome = RollOutcome {
+                expression: format!("pool(1d20{modifier:+};target={target};tie_wins;degree_step=10;nat_shift)"),
+                rolls: vec![DieRoll {
+                    sides: 20,
+                    value: face,
+                    kept: true,
+                    excluded: false,
+                    sign: 1,
+                }],
+                extra_rolls: Vec::new(),
+                modifier,
+                total: face + modifier,
+                effect_sides: None,
+                effect_dice: Vec::new(),
+                effect_overflow: 0,
+                all_excluded: false,
+                target: None,
+                beat_target: None,
+                margin_steps: 0,
+                degree_step: None,
+                nat_shift: false,
+                degree: None,
+                excluded_face: None,
+                excluded_max: None,
+                excluded_count: 0,
+            };
+            let parsed = parse_expression(&outcome.expression).unwrap();
+            apply_pool_directives(&mut outcome, parsed.pool.as_ref().unwrap());
+            outcome
+        };
+
+        // Threshold boundaries (without natural 1/20).
+        let crit_pass = eval_d20(15, 15, 20); // 30 vs 20 (+10) -> Crit Pass
+        assert_eq!(crit_pass.degree, Some(2));
+        assert_eq!(crit_pass.beat_target, Some(true));
+        assert!(crit_pass.summary().contains("(vs 20: Crit Pass (+10))"));
+
+        let pass = eval_d20(10, 10, 20); // 20 vs 20 (+0) -> Pass
+        assert_eq!(pass.degree, Some(1));
+        assert_eq!(pass.beat_target, Some(true));
+        assert!(pass.summary().contains("(vs 20: Pass (+0))"));
+
+        let fail = eval_d20(10, 1, 20); // 11 vs 20 (-9) -> Fail
+        assert_eq!(fail.degree, Some(-1));
+        assert_eq!(fail.beat_target, Some(false));
+        assert!(fail.summary().contains("(vs 20: Fail (-9))"));
+
+        let crit_fail = eval_d20(2, 8, 20); // 10 vs 20 (-10) -> Crit Fail
+        assert_eq!(crit_fail.degree, Some(-2));
+        assert_eq!(crit_fail.beat_target, Some(false));
+        assert!(crit_fail.summary().contains("(vs 20: Crit Fail (-10))"));
+
+        // Natural 20 upgrades Fail -> Pass and Crit Fail -> Fail.
+        let nat20_pass = eval_d20(20, -5, 20); // 15 vs 20 (-5: Fail -> Pass)
+        assert_eq!(nat20_pass.degree, Some(1));
+        assert_eq!(nat20_pass.beat_target, Some(true));
+        assert!(nat20_pass.summary().contains("(vs 20: Pass (-5))"));
+
+        let nat20_fail = eval_d20(20, -15, 20); // 5 vs 20 (-15: Crit Fail -> Fail)
+        assert_eq!(nat20_fail.degree, Some(-1));
+        assert_eq!(nat20_fail.beat_target, Some(false));
+
+        // Natural 1 downgrades Crit Pass -> Pass and Pass -> Fail.
+        let nat1_pass = eval_d20(1, 30, 20); // 31 vs 20 (+11: Crit Pass -> Pass)
+        assert_eq!(nat1_pass.degree, Some(1));
+        assert_eq!(nat1_pass.beat_target, Some(true));
+
+        let nat1_fail = eval_d20(1, 20, 20); // 21 vs 20 (+1: Pass -> Fail)
+        assert_eq!(nat1_fail.degree, Some(-1));
+        assert_eq!(nat1_fail.beat_target, Some(false));
+
+        // Log parsing flags for Crit Pass / Crit Fail.
+        let parsed_cp = parse_roll_log_content(&format!("[Strike] {}", crit_pass.summary())).unwrap();
+        assert!(parsed_cp.is_pass);
+        assert!(!parsed_cp.is_fail);
+        let parsed_cf = parse_roll_log_content(&format!("[Strike] {}", crit_fail.summary())).unwrap();
+        assert!(parsed_cf.is_fail);
+        assert!(!parsed_cf.is_pass);
+
+        // Fallback target formatting when target is omitted from expression.
+        let mut fallback = eval_d20(15, 10, 20);
+        fallback.target = None;
+        fallback.degree = None;
+        assert!(fallback.summary_with_target(Some(15)).contains("(vs 15: Crit Pass (+10))"));
     }
 }
