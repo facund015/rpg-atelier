@@ -987,6 +987,7 @@ mod tests {
             }],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1125,6 +1126,7 @@ mod tests {
             }],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1192,6 +1194,7 @@ mod tests {
             tokens: vec![],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1230,6 +1233,7 @@ mod tests {
             tokens: vec![],
             log_entries: vec![],
             actors: vec![],
+            system_config: None,
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1334,6 +1338,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
             }],
+            system_config: None,
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();

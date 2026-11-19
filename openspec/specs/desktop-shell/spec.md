@@ -14,15 +14,15 @@ The application SHALL start a native GPU-accelerated window on macOS ARM, Window
 - **THEN** a native window opens showing the campaign start controls and ready status
 
 ### Requirement: Create or open a campaign from the desktop shell
-The application SHALL require the Game Master to select a system pack from registered built-in packs before confirming campaign creation (auto-assigning a local database file path unless a custom path is provided), and SHALL allow opening any existing campaign from its saved card or file path to display its loaded name, active system pack schema, and session log.
+The application SHALL require the Game Master to select a system pack from registered built-in packs and valid module options (when the chosen pack declares a `setup` specification) before confirming campaign creation, auto-assigning a local database file path unless a custom path is provided, and SHALL allow opening any existing campaign from its saved card or file path while compiling the active pack from its persisted `system_config` when present.
 
 #### Scenario: Creating a campaign in the UI
 - **WHEN** the user enters a campaign name, leaves the system pack unselected initially, then selects `D&D 5e Starter` and confirms creation
 - **THEN** `Create Campaign` remains disabled until a system pack is selected, and confirming creates the system-formatted database, records it in the saved campaigns list, and opens the active campaign workspace
 
-#### Scenario: Creating a campaign with a chosen system pack in the UI
-- **WHEN** the user enters a campaign name, selects `Cortex Prime` as the system pack, and confirms creation
-- **THEN** the application creates the campaign database formatted for `"cortex"`, records it in the saved campaigns list, and loads the `"cortex"` sheet schema in the active campaign workspace
+#### Scenario: Creating a campaign with a chosen modular system pack in the UI
+- **WHEN** the user enters a campaign name, selects `Cortex Prime`, adjusts `System Modules` checkboxes or selectors (keeping setup valid), and confirms creation
+- **THEN** `Create Campaign` stays disabled with an inline validation prompt while any module cardinality constraint is violated, and valid confirmation creates the modular SQLite database, records it in the saved campaigns list, and restores its assembled pack schema on create and reopen
 
 ### Requirement: Submit dice rolls and record them in the session log
 The application SHALL allow the user to enter a dice expression in an open campaign, view individual rolled dice and totals immediately, persist the roll to the campaign log with a UTC timestamp, and display log timestamps converted to the client's local OS timezone.
@@ -104,12 +104,12 @@ The application SHALL initialize a cohesive dark obsidian slate theme with warm 
 - **THEN** panels, full-width cards, form inputs, color swatches, floating HUD pills, buttons, and monospace technical values (Lobby IDs, dice rolls, zoom/distance readouts) render with uniform margins, radii, and crisp vector glyphs
 
 ### Requirement: Inspect, edit, link, and roll character sheets from the session drawer
-When a campaign is open or a remote lobby is connected, users SHALL browse permitted characters (GM sees all; players see only their own plus `"Everyone"`), create new characters (self-assigned for players; GM-assigned for GM), delete/assign/link actors (GM), edit permitted sheets including die steps and inline pool toggles, and trigger checks using the active pack's manifest-declared roll modes.
+When a campaign is open or a remote lobby is connected, users SHALL browse permitted characters (GM sees all; players see only their own plus `"Everyone"`), create new characters (self-assigned for players; GM-assigned for GM), delete/assign/link actors (GM), edit permitted sheets including die steps, choice selectors, editable trait-list rows, and inline pool toggles, and trigger checks using the active pack's manifest-declared roll modes.
 
 #### Scenario: Triggering a scripted D&D check roll from the Characters drawer tab
 - **WHEN** a user opens the `Characters` view in a `"dnd5e"` campaign, selects an actor they own (or any actor as GM), selects `Advantage`, and triggers an ability or skill check
 - **THEN** the client evaluates the scripted check formula using the actor's live sheet values, appends the evaluated roll outcome to the session log, and syncs it across connected peers
 
 #### Scenario: Assembling and rolling a Cortex pool from the Characters drawer tab
-- **WHEN** a user opens the `Characters` view in a `"cortex"` campaign, sets trait die steps, toggles traits into the active pool, picks a manifest roll mode, and triggers `Roll Selected Pool`
-- **THEN** the client evaluates the scripted pool expression, appends the kept total, unkept die size, and excluded roll count to the session log, and syncs the entry across connected peers
+- **WHEN** a user opens the `Characters` view in a modular `"cortex"` campaign, edits trait die steps, choice options, or trait-list entries, toggles traits into the active pool, picks a manifest roll mode, and triggers `Roll Selected Pool` or a GM opposition roll
+- **THEN** the client evaluates the scripted pool expression, appends the kept total, effect dice or all-excluded marker, and excluded roll count to the session log, and syncs the entry across connected peers

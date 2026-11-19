@@ -1,7 +1,7 @@
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 pub const DEFAULT_SYSTEM_ID: &str = "dnd5e";
@@ -23,6 +23,8 @@ pub enum PackError {
     ScriptRuntime(String),
     #[error("unknown system pack '{0}'")]
     UnknownSystem(String),
+    #[error("invalid system pack setup: {0}")]
+    InvalidSetup(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,29 @@ fn default_scene_defaults() -> SceneDefaults {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChoiceOption {
+    pub id: String,
+    pub label: String,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitListItem {
+    pub name: String,
+    #[serde(default)]
+    pub die: u32,
+    #[serde(default = "default_one")]
+    pub count: u32,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FieldKind {
     Int {
@@ -78,6 +103,25 @@ pub enum FieldKind {
         options: Vec<u32>,
         #[serde(default = "default_die_sides")]
         default: u32,
+    },
+    Choice {
+        options: Vec<ChoiceOption>,
+        #[serde(default)]
+        default: String,
+    },
+    TraitList {
+        #[serde(default = "default_die_options")]
+        die_options: Vec<u32>,
+        #[serde(default)]
+        default_die: u32,
+        #[serde(default)]
+        pool_toggle: bool,
+        #[serde(default)]
+        has_count: bool,
+        #[serde(default)]
+        has_note: bool,
+        #[serde(default)]
+        default_items: Vec<TraitListItem>,
     },
     DerivedInt,
     DerivedText,
@@ -113,6 +157,8 @@ pub struct PackField {
 pub struct PackSection {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_group: Option<String>,
     pub fields: Vec<PackField>,
 }
 
@@ -121,6 +167,62 @@ pub struct RollAction {
     pub id: String,
     pub label: String,
     pub group: String,
+}
+
+pub type PackSelection = HashMap<String, Vec<String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum OptionSelection {
+    Single,
+    Multi {
+        #[serde(default)]
+        min: usize,
+        #[serde(default)]
+        max: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupCondition {
+    pub group: String,
+    pub option: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackOptionDef {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub sections: Vec<PackSection>,
+    #[serde(default)]
+    pub roll_modes: Vec<RollModeDef>,
+    #[serde(default)]
+    pub replace_roll_modes: bool,
+    #[serde(default)]
+    pub exclude_roll_mode_ids: Vec<String>,
+    #[serde(default)]
+    pub roll_actions: Vec<RollAction>,
+    #[serde(default)]
+    pub config: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackOptionGroup {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub selection: OptionSelection,
+    #[serde(default)]
+    pub when_selected: Option<SetupCondition>,
+    pub options: Vec<PackOptionDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackSetupSpec {
+    pub groups: Vec<PackOptionGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +236,10 @@ pub struct PackManifest {
     pub roll_modes: Vec<RollModeDef>,
     pub sections: Vec<PackSection>,
     pub roll_actions: Vec<RollAction>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub config: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<PackSetupSpec>,
 }
 
 /// System-agnostic pack runtime combining a declarative manifest with sandboxed Rhai rules.
@@ -202,6 +308,14 @@ impl SystemPack {
                     FieldKind::Die { default, .. } => {
                         out.insert(field.id.clone(), Value::from(*default));
                     }
+                    FieldKind::Choice { default, .. } => {
+                        out.insert(field.id.clone(), Value::from(default.clone()));
+                    }
+                    FieldKind::TraitList { default_items, .. } => {
+                        let val = serde_json::to_value(default_items)
+                            .unwrap_or_else(|_| Value::Array(Vec::new()));
+                        out.insert(field.id.clone(), val);
+                    }
                     FieldKind::DerivedInt | FieldKind::DerivedText => {}
                 }
                 if let Some(toggle_id) = &field.pool_toggle_id {
@@ -225,11 +339,51 @@ impl SystemPack {
         map
     }
 
+    fn build_rhai_sheet(&self, sheet: &serde_json::Map<String, Value>) -> Map {
+        let mut out = json_value_to_rhai(&Value::Object(sheet.clone()))
+            .try_cast::<Map>()
+            .unwrap_or_default();
+
+        out.insert(
+            "_config".into(),
+            json_value_to_rhai(&Value::Object(self.manifest.config.clone())),
+        );
+
+        let mut fields_arr: Vec<Dynamic> = Vec::new();
+        for section in &self.manifest.sections {
+            let group = section.pool_group.as_deref().unwrap_or("");
+            for field in &section.fields {
+                let kind_str = match field.kind {
+                    FieldKind::Int { .. } => "int",
+                    FieldKind::Bool { .. } => "bool",
+                    FieldKind::Text { .. } => "text",
+                    FieldKind::Die { .. } => "die",
+                    FieldKind::Choice { .. } => "choice",
+                    FieldKind::TraitList { .. } => "trait_list",
+                    FieldKind::DerivedInt => "derived_int",
+                    FieldKind::DerivedText => "derived_text",
+                };
+                let mut fm = Map::new();
+                fm.insert("id".into(), Dynamic::from(field.id.clone()));
+                fm.insert("section".into(), Dynamic::from(section.id.clone()));
+                fm.insert("pool_group".into(), Dynamic::from(group.to_string()));
+                fm.insert("kind".into(), Dynamic::from(kind_str.to_string()));
+                fm.insert(
+                    "pool_toggle_id".into(),
+                    Dynamic::from(field.pool_toggle_id.as_deref().unwrap_or("").to_string()),
+                );
+                fields_arr.push(Dynamic::from_map(fm));
+            }
+        }
+        out.insert("_fields".into(), Dynamic::from_array(fields_arr));
+        out
+    }
+
     pub fn evaluate_derived_values(
         &self,
         sheet: &serde_json::Map<String, Value>,
     ) -> Result<HashMap<String, DerivedValue>, PackError> {
-        let rhai_sheet = json_map_to_rhai(sheet);
+        let rhai_sheet = self.build_rhai_sheet(sheet);
         let mut scope = Scope::new();
         let result: Map = self
             .engine
@@ -267,7 +421,7 @@ impl SystemPack {
         action_id: &str,
         mode_id: &str,
     ) -> Result<String, PackError> {
-        let rhai_sheet = json_map_to_rhai(sheet);
+        let rhai_sheet = self.build_rhai_sheet(sheet);
         let mut scope = Scope::new();
         let expr: String = self
             .engine
@@ -310,31 +464,195 @@ pub fn builtin_pack_sources(system_id: &str) -> Result<(&'static str, &'static s
     }
 }
 
-pub fn builtin_pack(system_id: &str) -> Result<SystemPack, PackError> {
-    let (manifest_json, script_src) = builtin_pack_sources(system_id)?;
-    SystemPack::compile(manifest_json, script_src)
+pub fn builtin_pack_setup(system_id: &str) -> Result<Option<PackSetupSpec>, PackError> {
+    let (manifest_json, _) = builtin_pack_sources(system_id)?;
+    let manifest: PackManifest = serde_json::from_str(manifest_json)?;
+    Ok(manifest.setup)
 }
 
-fn json_map_to_rhai(map: &serde_json::Map<String, Value>) -> Map {
-    let mut out = Map::new();
-    for (k, v) in map {
-        let dyn_val = match v {
-            Value::Bool(b) => Dynamic::from(*b),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Dynamic::from(i)
-                } else if let Some(f) = n.as_f64() {
-                    Dynamic::from(f)
-                } else {
-                    Dynamic::UNIT
+pub fn is_group_active(group: &PackOptionGroup, selection: &PackSelection) -> bool {
+    let Some(cond) = &group.when_selected else {
+        return true;
+    };
+    selection
+        .get(&cond.group)
+        .is_some_and(|picked| picked.iter().any(|id| id == &cond.option))
+}
+
+pub fn default_pack_selection(system_id: &str) -> Result<PackSelection, PackError> {
+    let Some(spec) = builtin_pack_setup(system_id)? else {
+        return Ok(HashMap::new());
+    };
+    let mut selection = HashMap::new();
+    for group in spec.groups {
+        let mut defaults: Vec<String> = group
+            .options
+            .iter()
+            .filter(|o| o.default)
+            .map(|o| o.id.clone())
+            .collect();
+        if matches!(group.selection, OptionSelection::Single) && defaults.is_empty() {
+            if let Some(first) = group.options.first() {
+                defaults.push(first.id.clone());
+            }
+        }
+        selection.insert(group.id, defaults);
+    }
+    Ok(selection)
+}
+
+pub fn validate_pack_selection(
+    spec: &PackSetupSpec,
+    selection: &PackSelection,
+) -> Result<(), PackError> {
+    for group in &spec.groups {
+        if !is_group_active(group, selection) {
+            continue;
+        }
+        let picked = selection.get(&group.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut seen = HashSet::new();
+        for id in picked {
+            if !group.options.iter().any(|o| &o.id == id) {
+                return Err(PackError::InvalidSetup(format!(
+                    "unknown option '{id}' in group '{}'",
+                    group.id
+                )));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(PackError::InvalidSetup(format!(
+                    "duplicate option '{id}' in group '{}'",
+                    group.id
+                )));
+            }
+        }
+        match group.selection {
+            OptionSelection::Single => {
+                if picked.len() != 1 {
+                    return Err(PackError::InvalidSetup(format!(
+                        "group '{}' requires exactly 1 selection",
+                        group.label
+                    )));
                 }
             }
-            Value::String(s) => Dynamic::from(s.clone()),
-            _ => Dynamic::UNIT,
-        };
-        out.insert(k.as_str().into(), dyn_val);
+            OptionSelection::Multi { min, max } => {
+                if picked.len() < min {
+                    return Err(PackError::InvalidSetup(format!(
+                        "group '{}' requires at least {min} selection(s)",
+                        group.label
+                    )));
+                }
+                if let Some(limit) = max {
+                    if picked.len() > limit {
+                        return Err(PackError::InvalidSetup(format!(
+                            "group '{}' allows at most {limit} selection(s)",
+                            group.label
+                        )));
+                    }
+                }
+            }
+        }
     }
-    out
+    Ok(())
+}
+
+fn merge_section(sections: &mut Vec<PackSection>, incoming: PackSection) {
+    if let Some(existing) = sections.iter_mut().find(|s| s.id == incoming.id) {
+        if existing.pool_group.is_none() {
+            existing.pool_group = incoming.pool_group;
+        }
+        for field in incoming.fields {
+            if !existing.fields.iter().any(|f| f.id == field.id) {
+                existing.fields.push(field);
+            }
+        }
+    } else {
+        sections.push(incoming);
+    }
+}
+
+pub fn assemble_pack(
+    system_id: &str,
+    selection: &PackSelection,
+) -> Result<(SystemPack, String, String), PackError> {
+    let (base_manifest_json, script_src) = builtin_pack_sources(system_id)?;
+    let mut manifest: PackManifest = serde_json::from_str(base_manifest_json)?;
+
+    if let Some(spec) = manifest.setup.take() {
+        validate_pack_selection(&spec, selection)?;
+        let mut exclude_modes: Vec<String> = Vec::new();
+        for group in &spec.groups {
+            if !is_group_active(group, selection) {
+                continue;
+            }
+            let picked = selection.get(&group.id).map(Vec::as_slice).unwrap_or(&[]);
+            for opt in &group.options {
+                if !picked.iter().any(|id| id == &opt.id) {
+                    continue;
+                }
+                for (k, v) in &opt.config {
+                    manifest.config.insert(k.clone(), v.clone());
+                }
+                for sec in &opt.sections {
+                    merge_section(&mut manifest.sections, sec.clone());
+                }
+                if opt.replace_roll_modes {
+                    manifest.roll_modes = opt.roll_modes.clone();
+                } else {
+                    for mode in &opt.roll_modes {
+                        if !manifest.roll_modes.iter().any(|m| m.id == mode.id) {
+                            manifest.roll_modes.push(mode.clone());
+                        }
+                    }
+                }
+                exclude_modes.extend(opt.exclude_roll_mode_ids.iter().cloned());
+                for action in &opt.roll_actions {
+                    if !manifest.roll_actions.iter().any(|a| a.id == action.id) {
+                        manifest.roll_actions.push(action.clone());
+                    }
+                }
+            }
+        }
+        if !exclude_modes.is_empty() {
+            manifest
+                .roll_modes
+                .retain(|m| !exclude_modes.iter().any(|ex| ex == &m.id));
+        }
+    }
+
+    let resolved_json = serde_json::to_string(&manifest)?;
+    let pack = SystemPack::compile(&resolved_json, script_src)?;
+    Ok((pack, resolved_json, script_src.to_string()))
+}
+
+pub fn builtin_pack(system_id: &str) -> Result<SystemPack, PackError> {
+    let selection = default_pack_selection(system_id)?;
+    let (pack, _, _) = assemble_pack(system_id, &selection)?;
+    Ok(pack)
+}
+
+fn json_value_to_rhai(value: &Value) -> Dynamic {
+    match value {
+        Value::Null => Dynamic::UNIT,
+        Value::Bool(b) => Dynamic::from(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Dynamic::from(i)
+            } else if let Some(f) = n.as_f64() {
+                Dynamic::from(f)
+            } else {
+                Dynamic::UNIT
+            }
+        }
+        Value::String(s) => Dynamic::from(s.clone()),
+        Value::Array(arr) => Dynamic::from_array(arr.iter().map(json_value_to_rhai).collect()),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(k.as_str().into(), json_value_to_rhai(v));
+            }
+            Dynamic::from_map(out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -411,43 +729,242 @@ mod tests {
         let pack = builtin_pack("cortex").unwrap();
         assert_eq!(pack.manifest.scene_defaults.grid_kind, "none");
         assert_eq!(pack.manifest.scene_defaults.unit_label, "zone");
-        assert_eq!(pack.manifest.roll_modes.len(), 2);
+        assert_eq!(pack.manifest.roll_modes.len(), 4);
+        assert_eq!(pack.manifest.setup, None);
 
         let mut sheet = pack.default_sheet();
         let derived = pack.evaluate_derived_values(&sheet).unwrap();
         assert_eq!(
             derived.get("pool_summary"),
-            Some(&DerivedValue::Text(String::from("3 dice: d8+d6+d8")))
+            Some(&DerivedValue::Text(String::from("3 dice: d8+d4+d8")))
         );
 
         let keep2_expr = pack
             .build_roll_expression(&sheet, "roll_pool", "keep2")
             .unwrap();
-        assert_eq!(keep2_expr, "pool(d8+d6+d8;keep=2;exclude=1;effect)");
+        assert_eq!(keep2_expr, "pool(d8+d4+d8;keep=2;exclude=1;effect)");
 
-        let keep3_expr = pack
-            .build_roll_expression(&sheet, "roll_pool", "keep3")
+        let keep2_eff2_expr = pack
+            .build_roll_expression(&sheet, "roll_pool", "keep2_eff2")
             .unwrap();
-        assert_eq!(keep3_expr, "pool(d8+d6+d8;keep=3;exclude=1;effect)");
+        assert_eq!(
+            keep2_eff2_expr,
+            "pool(d8+d4+d8;keep=2;exclude=1;effect=2)"
+        );
+
+        // Hinder distinction + second skill from same set + double_die + step_shift + target.
+        sheet.insert(String::from("dist_1_pool"), Value::from("hinder"));
+        sheet.insert(String::from("pool_fight"), Value::from(true));
+        sheet.insert(String::from("fight"), Value::from(8));
+        sheet.insert(String::from("double_die"), Value::from(6));
+        sheet.insert(String::from("step_shift"), Value::from(1));
+        sheet.insert(String::from("target_difficulty"), Value::from(11));
+        let mod_derived = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            mod_derived.get("pool_summary"),
+            Some(&DerivedValue::Text(String::from(
+                "5 dice: d10+d8+d4+d4+d6 | +1 PP | -1 PP"
+            )))
+        );
+        let targeted_expr = pack
+            .build_roll_expression(&sheet, "roll_pool", "keep4")
+            .unwrap();
+        assert_eq!(
+            targeted_expr,
+            "pool(d10+d8+d4+d4+d6;keep=4;exclude=1;effect;target=11;margin_step=5)"
+        );
+
+        // Opposition difficulty roll adds active >=d6 complications.
+        sheet.insert(
+            String::from("complications_list"),
+            serde_json::json!([{ "name": "Stunned", "die": 8, "count": 1, "note": "", "active": true }]),
+        );
+        assert_eq!(
+            pack.build_roll_expression(&sheet, "diff_challenging", "keep2")
+                .unwrap(),
+            "pool(d8+d8+d8;keep=2;exclude=1;effect)"
+        );
 
         let mut rng = StdRng::seed_from_u64(42);
-        let outcome = crate::dice::evaluate_with_rng(&keep2_expr, &mut rng).unwrap();
-        assert_eq!(outcome.rolls.len(), 3);
-        assert!(outcome.effect_sides.is_some());
+        let outcome = crate::dice::evaluate_with_rng(&targeted_expr, &mut rng).unwrap();
+        assert_eq!(outcome.rolls.len(), 5);
+        assert_eq!(outcome.target, Some(11));
 
         // Clear all pool toggles -> build_roll returns a clean runtime error.
-        sheet.insert(String::from("pool_agility"), Value::from(false));
+        sheet.insert(String::from("pool_physical"), Value::from(false));
         sheet.insert(String::from("pool_notice"), Value::from(false));
-        sheet.insert(String::from("pool_dist_1"), Value::from(false));
+        sheet.insert(String::from("pool_fight"), Value::from(false));
+        sheet.insert(String::from("dist_1_pool"), Value::from("off"));
+        sheet.insert(String::from("double_die"), Value::from(0));
         let empty_derived = pack.evaluate_derived_values(&sheet).unwrap();
-        assert_eq!(
-            empty_derived.get("pool_summary"),
-            Some(&DerivedValue::Text(String::from("No dice selected")))
-        );
+        assert!(empty_derived
+            .get("pool_summary")
+            .is_some_and(|v| matches!(v, DerivedValue::Text(s) if s.starts_with("No dice selected"))));
         assert!(matches!(
             pack.build_roll_expression(&sheet, "roll_pool", "keep2"),
             Err(PackError::ScriptRuntime(_))
         ));
+    }
+
+    #[test]
+    fn cortex_modular_setup_validates_and_evaluates_variants() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let setup = builtin_pack_setup("cortex").unwrap().expect("cortex setup");
+        assert!(setup.groups.len() >= 8);
+
+        // Fewer than 2 prime sets must fail validation.
+        let mut invalid = default_pack_selection("cortex").unwrap();
+        invalid.insert(String::from("prime_sets"), vec![String::from("values")]);
+        assert!(matches!(
+            assemble_pack("cortex", &invalid),
+            Err(PackError::InvalidSetup(_))
+        ));
+
+        // Variant A: values + relationships + doom_pool + stress_pms + growth_pool.
+        let mut sel_a = default_pack_selection("cortex").unwrap();
+        sel_a.insert(
+            String::from("prime_sets"),
+            vec![String::from("values"), String::from("relationships")],
+        );
+        sel_a.insert(
+            String::from("gm_resource_mod"),
+            vec![String::from("doom_pool")],
+        );
+        sel_a.insert(String::from("harm_mod"), vec![String::from("stress_pms")]);
+        sel_a.insert(
+            String::from("growth_mod"),
+            vec![String::from("growth_pool")],
+        );
+        let (pack_a, _, _) = assemble_pack("cortex", &sel_a).unwrap();
+        assert!(pack_a.manifest.sections.iter().any(|s| s.id == "values"));
+        assert!(pack_a.manifest.sections.iter().all(|s| s.id != "skills"));
+        let mut sheet_a = pack_a.default_sheet();
+        sheet_a.insert(String::from("stress_physical"), Value::from(4));
+        sheet_a.insert(String::from("pool_stress_physical"), Value::from(true));
+        sheet_a.insert(String::from("stress_mental"), Value::from(8));
+        sheet_a.insert(String::from("pool_stress_mental"), Value::from(true));
+        let deriv_a = pack_a.evaluate_derived_values(&sheet_a).unwrap();
+        assert_eq!(
+            deriv_a.get("pool_summary"),
+            Some(&DerivedValue::Text(String::from(
+                "5 dice: d10+d8+d8+d4+d8 | +1 PP | -1 PP"
+            )))
+        );
+        let doom_expr = pack_a
+            .build_roll_expression(&sheet_a, "roll_doom_pool", "keep2")
+            .unwrap();
+        assert_eq!(doom_expr, "pool(d6+d6;keep=2;exclude=1;effect)");
+        sheet_a.insert(
+            String::from("growth_pool_dice"),
+            serde_json::json!([{ "name": "Growth", "die": 6, "count": 2, "note": "", "active": true }]),
+        );
+        let growth_expr = pack_a
+            .build_roll_expression(&sheet_a, "roll_growth_pool", "keep2")
+            .unwrap();
+        assert_eq!(growth_expr, "pool(d6+d6;keep=2)");
+
+        // Variant B: classic6 + skills + rated distinctions + life_points_threshold + static_difficulty + action_based.
+        let mut sel_b = default_pack_selection("cortex").unwrap();
+        sel_b.insert(String::from("attribute_set"), vec![String::from("classic6")]);
+        sel_b.insert(String::from("distinctions_mode"), vec![String::from("rated")]);
+        sel_b.insert(
+            String::from("harm_mod"),
+            vec![String::from("life_points_threshold")],
+        );
+        sel_b.insert(
+            String::from("resolution_mods"),
+            vec![
+                String::from("action_based"),
+                String::from("static_difficulty"),
+            ],
+        );
+        let (pack_b, _, _) = assemble_pack("cortex", &sel_b).unwrap();
+        let mut sheet_b = pack_b.default_sheet();
+        sheet_b.insert(String::from("dist_1_die"), Value::from(10));
+        sheet_b.insert(String::from("lp_stun"), Value::from(9));
+        sheet_b.insert(String::from("lp_wounds"), Value::from(8));
+        let deriv_b = pack_b.evaluate_derived_values(&sheet_b).unwrap();
+        assert_eq!(deriv_b.get("life_points_max"), Some(&DerivedValue::Int(16)));
+        assert_eq!(
+            deriv_b.get("lp_status"),
+            Some(&DerivedValue::Text(String::from("Unconscious")))
+        );
+        let static_expr = pack_b
+            .build_roll_expression(&sheet_b, "diff_hard", "keep2")
+            .unwrap();
+        assert_eq!(
+            static_expr,
+            "pool(d8+d4+d10;keep=2;exclude=1;effect;target=15;margin_step=5;tie_wins)"
+        );
+
+        // Variant C: add_all_dice + no_effect_dice replaces roll modes cleanly.
+        let mut sel_c = default_pack_selection("cortex").unwrap();
+        sel_c.insert(
+            String::from("resolution_mods"),
+            vec![
+                String::from("add_all_dice"),
+                String::from("no_effect_dice"),
+            ],
+        );
+        let (pack_c, _, _) = assemble_pack("cortex", &sel_c).unwrap();
+        assert_eq!(pack_c.manifest.roll_modes.len(), 1);
+        assert_eq!(pack_c.manifest.roll_modes[0].id, "keep_all");
+        let add_all_expr = pack_c
+            .build_roll_expression(&pack_c.default_sheet(), "roll_pool", "keep_all")
+            .unwrap();
+        assert_eq!(add_all_expr, "pool(d8+d4+d8;keep=all;exclude=1)");
+
+        // Variant D: shaken_stricken + resources + hero_dice + trait_statements.
+        let mut sel_d = default_pack_selection("cortex").unwrap();
+        sel_d.insert(
+            String::from("prime_sets"),
+            vec![
+                String::from("attributes"),
+                String::from("skills"),
+                String::from("resources"),
+            ],
+        );
+        sel_d.insert(
+            String::from("character_extras"),
+            vec![String::from("trait_statements")],
+        );
+        sel_d.insert(
+            String::from("harm_mod"),
+            vec![String::from("shaken_stricken")],
+        );
+        sel_d.insert(
+            String::from("resolution_mods"),
+            vec![String::from("hero_dice")],
+        );
+        let (pack_d, _, _) = assemble_pack("cortex", &sel_d).unwrap();
+        let mut sheet_d = pack_d.default_sheet();
+        sheet_d.insert(String::from("is_shaken"), Value::from(true));
+        sheet_d.insert(
+            String::from("challenged_statements_list"),
+            serde_json::json!([{ "name": "Honor", "die": 6, "count": 1, "note": "", "active": true }]),
+        );
+        sheet_d.insert(
+            String::from("resources_list"),
+            serde_json::json!([{ "name": "Contact", "die": 6, "count": 2, "note": "", "active": true }]),
+        );
+        sheet_d.insert(
+            String::from("hero_dice_list"),
+            serde_json::json!([{ "name": "Heroic", "die": 8, "count": 1, "note": "", "active": true }]),
+        );
+        let d_expr = pack_d
+            .build_roll_expression(&sheet_d, "roll_pool", "keep2")
+            .unwrap();
+        assert_eq!(
+            d_expr,
+            "pool(d8+d4+d8+d6+d6+d6;keep=1;exclude=1;effect;extra=2d6kh1;extra=1d8)"
+        );
+        let mut rng = StdRng::seed_from_u64(9);
+        let d_out = crate::dice::evaluate_with_rng(&d_expr, &mut rng).unwrap();
+        assert_eq!(d_out.rolls.len(), 6);
+        assert_eq!(d_out.extra_rolls.len(), 3);
+        assert!(d_out.rolls.iter().filter(|r| r.kept).count() <= 1);
     }
 
     #[test]

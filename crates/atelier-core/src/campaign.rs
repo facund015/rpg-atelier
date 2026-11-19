@@ -1,8 +1,8 @@
 use crate::assets::PreparedImage;
 use crate::grid::GridKind;
 use crate::system_pack::{
-    builtin_pack, builtin_pack_sources, FieldKind, PackError, PackManifest, SystemPack,
-    DEFAULT_SYSTEM_ID,
+    assemble_pack, builtin_pack, default_pack_selection, FieldKind, PackError, PackManifest,
+    PackSelection, SystemPack, DEFAULT_SYSTEM_ID,
 };
 use rand::RngCore;
 use rusqlite::types::Value as SqlValue;
@@ -112,6 +112,15 @@ pub struct LogEntry {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemConfigRecord {
+    pub system_id: String,
+    pub pack_name: String,
+    pub pack_version: String,
+    pub manifest_json: String,
+    pub script_src: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
@@ -120,6 +129,8 @@ pub struct CampaignSnapshot {
     pub log_entries: Vec<LogEntry>,
     #[serde(default)]
     pub actors: Vec<ActorRecord>,
+    #[serde(default)]
+    pub system_config: Option<SystemConfigRecord>,
 }
 
 #[derive(Debug)]
@@ -128,15 +139,28 @@ pub struct CampaignStore {
 }
 
 impl CampaignStore {
-    /// Creates a new schema v5 campaign database at `path` formatted for the chosen `system_id`.
+    /// Creates a new schema v5 campaign database at `path` formatted for `system_id` using default modules.
     pub fn create(path: impl AsRef<Path>, name: &str, system_id: &str) -> Result<Self, StorageError> {
+        if name.trim().is_empty() {
+            return Err(StorageError::BlankCampaignName);
+        }
+        let selection = default_pack_selection(system_id.trim())?;
+        Self::create_with_options(path, name, system_id, &selection)
+    }
+
+    /// Creates a new schema v5 campaign database at `path` formatted for `system_id` and `selection`.
+    pub fn create_with_options(
+        path: impl AsRef<Path>,
+        name: &str,
+        system_id: &str,
+        selection: &PackSelection,
+    ) -> Result<Self, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankCampaignName);
         }
         let system_key = system_id.trim();
-        let pack = builtin_pack(system_key)?;
-        let (manifest_json, script_src) = builtin_pack_sources(system_key)?;
+        let (pack, manifest_json, script_src) = assemble_pack(system_key, selection)?;
         let sheet_table = sheet_table_name(&pack.manifest.id)?;
         let sheet_ddl = create_sheet_table_sql(&sheet_table, &pack.manifest)?;
 
@@ -414,12 +438,30 @@ impl CampaignStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let system_config = self
+            .conn
+            .query_row(
+                "SELECT system_id, pack_name, pack_version, manifest_json, script_src FROM system_config WHERE id = 1",
+                [],
+                |r| {
+                    Ok(SystemConfigRecord {
+                        system_id: r.get(0)?,
+                        pack_name: r.get(1)?,
+                        pack_version: r.get(2)?,
+                        manifest_json: r.get(3)?,
+                        script_src: r.get(4)?,
+                    })
+                },
+            )
+            .ok();
+
         Ok(CampaignSnapshot {
             metadata,
             scenes,
             tokens,
             log_entries,
             actors,
+            system_config,
         })
     }
 
@@ -628,6 +670,17 @@ impl CampaignStore {
     }
 
     fn active_pack(&self) -> Result<SystemPack, StorageError> {
+        let cfg: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT manifest_json, script_src FROM system_config WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((manifest_json, script_src)) = cfg {
+            return Ok(SystemPack::compile(&manifest_json, &script_src)?);
+        }
         let system_id: String = self.conn.query_row(
             "SELECT system_id FROM campaigns WHERE id = 1",
             [],
@@ -719,8 +772,8 @@ fn migrate_v3_to_v4(conn: &mut Connection) -> Result<(), StorageError> {
 fn migrate_v4_to_v5(conn: &mut Connection) -> Result<(), StorageError> {
     let system_id: String =
         conn.query_row("SELECT system_id FROM campaigns WHERE id = 1", [], |r| r.get(0))?;
-    let pack = builtin_pack(&system_id)?;
-    let (manifest_json, script_src) = builtin_pack_sources(&system_id)?;
+    let selection = default_pack_selection(&system_id)?;
+    let (pack, manifest_json, script_src) = assemble_pack(&system_id, &selection)?;
     let sheet_table = sheet_table_name(&pack.manifest.id)?;
     let sheet_ddl = create_sheet_table_sql(&sheet_table, &pack.manifest)?;
 
@@ -770,6 +823,7 @@ enum ColumnKind {
     Int,
     Bool,
     Text,
+    Json,
 }
 
 fn validate_sql_ident(raw: &str) -> Result<&str, StorageError> {
@@ -797,7 +851,8 @@ fn pack_sheet_columns(manifest: &PackManifest) -> Result<Vec<(String, ColumnKind
             let kind = match field.kind {
                 FieldKind::Int { .. } | FieldKind::Die { .. } => Some(ColumnKind::Int),
                 FieldKind::Bool { .. } => Some(ColumnKind::Bool),
-                FieldKind::Text { .. } => Some(ColumnKind::Text),
+                FieldKind::Text { .. } | FieldKind::Choice { .. } => Some(ColumnKind::Text),
+                FieldKind::TraitList { .. } => Some(ColumnKind::Json),
                 FieldKind::DerivedInt | FieldKind::DerivedText => None,
             };
             if let Some(col_kind) = kind {
@@ -823,7 +878,7 @@ fn create_sheet_table_sql(
     for (name, kind) in cols {
         let sql_ty = match kind {
             ColumnKind::Int | ColumnKind::Bool => "INTEGER NOT NULL",
-            ColumnKind::Text => "TEXT NOT NULL",
+            ColumnKind::Text | ColumnKind::Json => "TEXT NOT NULL",
         };
         col_defs.push(format!("\"{name}\" {sql_ty}"));
     }
@@ -861,6 +916,10 @@ fn sync_actor_to_system_table(
                 raw.and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string(),
+            ),
+            ColumnKind::Json => SqlValue::Text(
+                raw.map(|v| serde_json::to_string(v).unwrap_or_else(|_| String::from("[]")))
+                    .unwrap_or_else(|| String::from("[]")),
             ),
         };
         values.push(sql_val);
@@ -1230,19 +1289,19 @@ mod tests {
                 .create_actor(
                     "Kai",
                     None,
-                    r#"{"agility":10,"pool_agility":true,"dist_1_name":"Rebel Pilot"}"#,
+                    r#"{"physical":10,"pool_physical":true,"dist_1_name":"Rebel Pilot"}"#,
                 )
                 .unwrap();
-            let (agility, pool_agility, dist1): (i64, i64, String) = store
+            let (physical, pool_physical, dist1): (i64, i64, String) = store
                 .conn
                 .query_row(
-                    "SELECT agility, pool_agility, dist_1_name FROM cortex_sheets WHERE actor_id = ?1",
+                    "SELECT physical, pool_physical, dist_1_name FROM cortex_sheets WHERE actor_id = ?1",
                     params![actor.id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .unwrap();
-            assert_eq!(agility, 10);
-            assert_eq!(pool_agility, 1);
+            assert_eq!(physical, 10);
+            assert_eq!(pool_physical, 1);
             assert_eq!(dist1, "Rebel Pilot");
 
             store.delete_actor(actor.id).unwrap();
@@ -1253,6 +1312,72 @@ mod tests {
             assert_eq!(remaining, 0);
         }
         let _ = fs::remove_file(&cortex_path);
+
+        // Creating a custom modular Cortex campaign persists resolved system_config and formats cortex_sheets accordingly.
+        let modular_path = temp_db_path("cortex_modular");
+        {
+            let mut selection = default_pack_selection("cortex").unwrap();
+            selection.insert(
+                String::from("prime_sets"),
+                vec![String::from("values"), String::from("relationships")],
+            );
+            selection.insert(
+                String::from("gm_resource_mod"),
+                vec![String::from("doom_pool")],
+            );
+            let store =
+                CampaignStore::create_with_options(&modular_path, "Modular Cortex", "cortex", &selection)
+                    .unwrap();
+
+            let cols: Vec<String> = {
+                let mut col_stmt = store.conn.prepare("PRAGMA table_info(cortex_sheets)").unwrap();
+                col_stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert!(cols.contains(&String::from("val_duty")));
+            assert!(cols.contains(&String::from("relationships_list")));
+            assert!(cols.contains(&String::from("doom_pool_dice")));
+            assert!(!cols.contains(&String::from("physical")));
+            assert!(!cols.contains(&String::from("craft")));
+
+            let mut actor = store
+                .create_actor(
+                    "Soren",
+                    None,
+                    r#"{"val_duty":12,"relationships_list":[{"name":"Mentor","die":8,"count":1,"note":"","active":true}]}"#,
+                )
+                .unwrap();
+            let (duty, rel_json): (i64, String) = store
+                .conn
+                .query_row(
+                    "SELECT val_duty, relationships_list FROM cortex_sheets WHERE actor_id = ?1",
+                    params![actor.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(duty, 12);
+            assert!(rel_json.contains("Mentor"));
+
+            actor.name = String::from("Soren V2");
+            store.update_actor(&actor).unwrap();
+            drop(store);
+
+            let reopened = CampaignStore::open(&modular_path).unwrap();
+            let snap = reopened.load_snapshot().unwrap();
+            let sys_cfg = snap.system_config.expect("persisted system_config");
+            let active_pack = SystemPack::compile(&sys_cfg.manifest_json, &sys_cfg.script_src).unwrap();
+            assert!(active_pack.manifest.sections.iter().any(|s| s.id == "values"));
+            assert!(active_pack.manifest.sections.iter().all(|s| s.id != "skills"));
+            assert_eq!(snap.actors.len(), 1);
+            assert_eq!(snap.actors[0].name, "Soren V2");
+
+            reopened.delete_actor(actor.id).unwrap();
+            assert_eq!(reopened.load_snapshot().unwrap().actors.len(), 0);
+        }
+        let _ = fs::remove_file(&modular_path);
 
         // Opening an existing v4 campaign migrates cleanly to v5 and backfills dnd5e_sheets.
         let v4_path = temp_db_path("migrate_v4_to_v5");
