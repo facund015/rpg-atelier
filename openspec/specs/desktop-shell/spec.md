@@ -108,14 +108,14 @@ The application SHALL initialize a cohesive dark obsidian slate theme with warm 
 - **THEN** panels, full-width cards, form inputs, color swatches, floating HUD pills, buttons, and monospace technical values (Lobby IDs, dice rolls, zoom/distance readouts) render with uniform margins, radii, and crisp vector glyphs
 
 ### Requirement: Inspect, edit, link, and roll character sheets from the session drawer
-Users SHALL browse and edit permitted actor sheets (live in-session or cached offline from Saved Lobbies for strict owners), push/resolve Contests using compact drop-down menus for roll modes (when multiple exist) and grouped check actions paired with a single Roll button, and let the GM resolve incoming reconnect draft conflicts.
+Users SHALL browse and edit permitted actor sheets (live or cached offline), trigger and escalate Contests via compact roll drop-downs beneath the character name section, configure GM opposition via a context-filtered `Challenge` drop-down, and let the GM resolve reconnect draft conflicts.
 
 #### Scenario: Triggering a scripted D&D check roll from the Characters drawer tab
-- **WHEN** a user opens the `Characters` view in a `"dnd5e"` campaign, selects an actor they own (or any actor as GM), picks `Advantage` from the `Mode` drop-down and an ability or skill check from the grouped `Check` drop-down, and clicks `Roll`
+- **WHEN** a user opens the `Characters` view in a `"dnd5e"` campaign, selects an actor they own (or any actor as GM), picks `Advantage` from the `Mode` drop-down and an ability or skill check from the grouped `Check` drop-down directly beneath the character name section, and clicks `Roll`
 - **THEN** the client evaluates the scripted check formula using the actor's live sheet values, appends the evaluated roll outcome to the session log, and syncs it across connected peers
 
 #### Scenario: GM raises queued opposition and targeted player resolves with chosen traits
-- **WHEN** the GM configures opposition in the `Play` tab (`Opposition Queue`) and raises one or more challenges targeting `"All Characters"` or a specific character
+- **WHEN** the GM selects a challenge type from the `Challenge` drop-down in the `Play` tab (`Opposition Queue`)—displaying only fields relevant to that challenge type (such as Challenge Pool dice, Opposition Traits for difficulty rolls, Subject Level for level-based DCs, or custom `Dice` / `Target Value` inputs)—and clicks `Roll` targeting `"All Characters"` or a specific character
 - **THEN** the host logs and pushes each challenge to the queue, the targeted character's `Characters` drawer displays the queued target without exposing GM opposition controls on player sheets, and rolling against `#1` evaluates chosen traits against the target and dequeues `#1` cleanly
 
 #### Scenario: Player or GM pushes and escalates Contests via the opposition queue
