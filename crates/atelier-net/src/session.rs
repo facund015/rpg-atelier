@@ -767,10 +767,7 @@ async fn run_host(
                     Ok(asset_ref) => {
                         {
                             let mut snap = handle.shared.snapshot.write().await;
-                            if let Some(existing) = snap.scenes.iter_mut().find(|s| s.id == scene.id)
-                            {
-                                *existing = scene.clone();
-                            }
+                            upsert_active_scene(&mut snap, scene.clone());
                         }
                         handle
                             .shared
@@ -785,11 +782,20 @@ async fn run_host(
             }
             HostCommand::Broadcast(broadcast) => {
                 if let ServerBroadcast::SceneUpdated {
-                    active_asset: Some(asset_ref),
-                    ..
+                    scene,
+                    active_asset,
                 } = &broadcast
                 {
-                    *handle.shared.active_asset.write().await = Some(asset_ref.clone());
+                    {
+                        let mut active_guard = handle.shared.active_asset.write().await;
+                        if let Some(asset_ref) = active_asset {
+                            *active_guard = Some(asset_ref.clone());
+                        } else if scene.map_asset_hash.is_none() {
+                            *active_guard = None;
+                        }
+                    }
+                    let mut snap = handle.shared.snapshot.write().await;
+                    upsert_active_scene(&mut snap, scene.clone());
                 }
                 handle.shared.broadcast_server_message(broadcast).await;
             }
@@ -807,6 +813,15 @@ async fn run_host(
     events_tx.send(NetEvent::HostStopped);
     repaint();
     Ok(())
+}
+
+fn upsert_active_scene(snap: &mut CampaignSnapshot, scene: atelier_core::campaign::SceneRecord) {
+    snap.active_scene_id = Some(scene.id);
+    if let Some(existing) = snap.scenes.iter_mut().find(|s| s.id == scene.id) {
+        *existing = scene;
+    } else {
+        snap.scenes.push(scene);
+    }
 }
 
 async fn wait_for_disconnect(cmd_rx: &mut tokio_mpsc::UnboundedReceiver<ClientCommand>) {
@@ -1088,7 +1103,7 @@ mod tests {
     use atelier_core::campaign::{
         ActorRecord, CampaignMetadata, LogEntry, SceneRecord, TokenRecord,
     };
-    use atelier_core::grid::GridKind;
+    use atelier_core::grid::{GridKind, MapKind};
     use atelier_core::system_pack::DEFAULT_SYSTEM_ID;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1114,9 +1129,11 @@ mod tests {
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
             },
+            active_scene_id: Some(1),
             scenes: vec![SceneRecord {
                 id: 1,
                 name: String::from("Arena"),
+                map_kind: MapKind::Zone,
                 grid_kind: GridKind::Square,
                 grid_size: 64.0,
                 grid_offset_x: 0.0,
@@ -1264,6 +1281,7 @@ mod tests {
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
             },
+            active_scene_id: None,
             scenes: vec![],
             tokens: vec![TokenRecord {
                 id: 7,
@@ -1342,6 +1360,7 @@ mod tests {
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
             },
+            active_scene_id: None,
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -1382,6 +1401,7 @@ mod tests {
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
             },
+            active_scene_id: None,
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -1481,6 +1501,7 @@ mod tests {
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
             },
+            active_scene_id: None,
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
