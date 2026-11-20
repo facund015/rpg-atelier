@@ -1,14 +1,14 @@
 mod canvas;
 mod theme;
 
-use atelier_core::assets::prepare_map_image;
+use atelier_core::assets::{prepare_map_image, PreparedImage};
 use atelier_core::campaign::{
     actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
     OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::dice;
-use atelier_core::grid::{snap_to_cell_center, GridKind};
+use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
 };
@@ -28,7 +28,7 @@ use canvas::{
 };
 use eframe::egui;
 use egui_phosphor::regular as icons;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,6 +89,7 @@ struct LoadedCampaignBundle {
     store: CampaignStore,
     snapshot: CampaignSnapshot,
     decoded_map: Option<Result<canvas::DecodedMapImage, String>>,
+    decoded_thumbnails: Vec<canvas::DecodedMapImage>,
 }
 
 struct CampaignLoadMessage {
@@ -122,8 +123,15 @@ struct AtelierApp {
     pending_campaign_load: Option<PendingCampaignLoad>,
     map_decode_gen: u64,
     pending_map_decode: Option<PendingMapDecode>,
+    pending_map_file_pick: Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>,
     ready_decoded_map: Option<canvas::DecodedMapImage>,
+    ready_decoded_thumbnails: Vec<canvas::DecodedMapImage>,
     failed_map_hash: Option<String>,
+    failed_thumbnail_hashes: HashSet<String>,
+    maps_popup_open: bool,
+    new_map_name_input: String,
+    new_map_kind_input: MapKind,
+    map_rename_drafts: HashMap<i64, String>,
     launcher_role: Option<LauncherRole>,
     drawer_tab: DrawerTab,
     campaign_name_input: String,
@@ -237,8 +245,15 @@ impl AtelierApp {
             pending_campaign_load: None,
             map_decode_gen: 0,
             pending_map_decode: None,
+            pending_map_file_pick: None,
             ready_decoded_map: None,
+            ready_decoded_thumbnails: Vec::new(),
             failed_map_hash: None,
+            failed_thumbnail_hashes: HashSet::new(),
+            maps_popup_open: false,
+            new_map_name_input: String::new(),
+            new_map_kind_input: MapKind::Zone,
+            map_rename_drafts: HashMap::new(),
             launcher_role: None,
             drawer_tab: DrawerTab::default(),
             campaign_name_input: String::from("New Campaign"),
@@ -295,6 +310,18 @@ impl AtelierApp {
         }
     }
 
+    fn reset_session_map_state(&mut self) {
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.pending_map_file_pick = None;
+        self.ready_decoded_map = None;
+        self.ready_decoded_thumbnails.clear();
+        self.failed_map_hash = None;
+        self.failed_thumbnail_hashes.clear();
+        self.maps_popup_open = false;
+        self.map_rename_drafts.clear();
+    }
+
     fn create_campaign(&mut self) {
         let Some(system_id) = self
             .campaign_system_id
@@ -310,10 +337,7 @@ impl AtelierApp {
         self.net.stop_all();
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
-        self.map_decode_gen += 1;
-        self.pending_map_decode = None;
-        self.ready_decoded_map = None;
-        self.failed_map_hash = None;
+        self.reset_session_map_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -407,10 +431,7 @@ impl AtelierApp {
         self.campaign_load_gen += 1;
         let gen = self.campaign_load_gen;
         self.pending_campaign_load = None;
-        self.map_decode_gen += 1;
-        self.pending_map_decode = None;
-        self.ready_decoded_map = None;
-        self.failed_map_hash = None;
+        self.reset_session_map_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -457,7 +478,7 @@ impl AtelierApp {
                     &msg.path,
                     current_unix_seconds(),
                 );
-                let map_hash = snap.scenes.first().and_then(|s| s.map_asset_hash.clone());
+                let map_hash = snap.active_scene().and_then(|s| s.map_asset_hash.clone());
                 self.status_message = format!(
                     "Opened campaign '{}' ({} tokens, {} log entries)",
                     snap.metadata.name,
@@ -471,8 +492,8 @@ impl AtelierApp {
                 self.snapshot = Some(snap);
                 self.store = Some(bundle.store);
                 self.canvas = CanvasState::default();
-                self.failed_map_hash = None;
-                self.ready_decoded_map = None;
+                self.reset_session_map_state();
+                self.ready_decoded_thumbnails = bundle.decoded_thumbnails;
                 if let Some(res) = bundle.decoded_map {
                     match res {
                         Ok(decoded) => self.ready_decoded_map = Some(decoded),
@@ -503,6 +524,55 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = self.pending_map_file_pick.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.pending_map_file_pick = None;
+                    self.apply_picked_map_path(path);
+                }
+                Ok(Ok(None)) => {
+                    self.pending_map_file_pick = None;
+                    self.status_message = String::from("Map file selection cancelled.");
+                }
+                Ok(Err(err)) => {
+                    self.pending_map_file_pick = None;
+                    self.status_message = format!("File picker error: {err}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_map_file_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn open_map_file_picker(&mut self) {
+        if self.is_remote_player || self.pending_map_file_pick.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let outcome = pick_map_file_native();
+            let _ = tx.send(outcome);
+            (repaint)();
+        });
+        self.pending_map_file_pick = Some(rx);
+    }
+
+    fn apply_picked_map_path(&mut self, path: PathBuf) {
+        self.map_path_input = path.display().to_string();
+        if self.new_map_name_input.trim().is_empty() {
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.new_map_name_input = stem.to_string();
+            }
+        }
+        self.status_message = format!("Selected map file '{}'", path.display());
     }
 
     #[cfg(test)]
@@ -529,8 +599,7 @@ impl AtelierApp {
         };
 
         let initial_asset = snap
-            .scenes
-            .first()
+            .active_scene()
             .and_then(|s| s.map_asset_hash.as_deref())
             .and_then(|hash| store.load_asset(hash).ok().flatten())
             .map(|asset| (asset.hash, asset.data));
@@ -692,6 +761,7 @@ impl AtelierApp {
         self.peers.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
+        self.reset_session_map_state();
         self.status_message = String::from("Left P2P lobby.");
     }
 
@@ -699,10 +769,7 @@ impl AtelierApp {
         self.net.stop_all();
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
-        self.map_decode_gen += 1;
-        self.pending_map_decode = None;
-        self.ready_decoded_map = None;
-        self.failed_map_hash = None;
+        self.reset_session_map_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1234,6 +1301,82 @@ impl AtelierApp {
         }
     }
 
+    fn sync_active_scene_to_net(&self) {
+        if self.is_remote_player || !self.net.is_hosting() {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &self.snapshot) else {
+            return;
+        };
+        let Some(scene) = snap.active_scene().cloned() else {
+            return;
+        };
+        self.net
+            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+        if let Some(asset) = scene
+            .map_asset_hash
+            .as_deref()
+            .and_then(|hash| store.load_asset(hash).ok().flatten())
+        {
+            self.net.send_host(HostCommand::PublishMapAndSyncScene {
+                scene,
+                asset_hash: asset.hash,
+                data: asset.data,
+            });
+        } else {
+            self.net
+                .send_host(HostCommand::Broadcast(ServerBroadcast::SceneUpdated {
+                    scene,
+                    active_asset: None,
+                }));
+        }
+    }
+
+    fn prepare_and_store_map_asset(&mut self, bytes: &[u8]) -> Option<PreparedImage> {
+        if self.is_remote_player {
+            self.status_message = String::from("Only the GM can modify campaign maps.");
+            return None;
+        }
+        let Some(store) = &self.store else {
+            self.status_message =
+                String::from("Create or open a campaign before importing a map.");
+            return None;
+        };
+        if self.snapshot.is_none() {
+            self.status_message =
+                String::from("Create or open a campaign before importing a map.");
+            return None;
+        }
+        let prepared = match prepare_map_image(bytes) {
+            Ok(img) => img,
+            Err(err) => {
+                self.status_message = format!("Map import error: {err}");
+                return None;
+            }
+        };
+        if let Err(err) = store.store_asset(&prepared) {
+            self.status_message = format!("Asset storage error: {err}");
+            return None;
+        }
+        Some(prepared)
+    }
+
+    fn stage_prepared_map_textures(&mut self, prepared: &PreparedImage) {
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.failed_map_hash = None;
+        self.failed_thumbnail_hashes.remove(&prepared.hash);
+        self.ready_decoded_map = canvas::decode_map_image(&prepared.hash, &prepared.data).ok();
+        if let Ok(thumb) = canvas::decode_map_thumbnail(&prepared.hash, &prepared.data) {
+            self.ready_decoded_thumbnails
+                .retain(|t| t.hash != thumb.hash);
+            self.ready_decoded_thumbnails.push(thumb);
+        }
+        self.canvas
+            .camera
+            .reset(Some([prepared.width, prepared.height]));
+    }
+
     fn import_map_from_path(&mut self, path: &Path) {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -1246,55 +1389,250 @@ impl AtelierApp {
     }
 
     fn import_map_bytes(&mut self, bytes: &[u8], source_label: &str) {
-        if self.is_remote_player {
-            self.status_message = String::from("Only the GM can replace the battlemap.");
+        let Some(prepared) = self.prepare_and_store_map_asset(bytes) else {
             return;
-        }
+        };
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
-            self.status_message = String::from("Create or open a campaign before importing a map.");
             return;
         };
-
-        let prepared = match prepare_map_image(bytes) {
-            Ok(img) => img,
-            Err(err) => {
-                self.status_message = format!("Map import error: {err}");
-                return;
-            }
-        };
-
-        let hash = match store.store_asset(&prepared) {
-            Ok(h) => h,
-            Err(err) => {
-                self.status_message = format!("Asset storage error: {err}");
-                return;
-            }
-        };
-
-        if let Some(scene) = snap.scenes.first_mut() {
-            scene.map_asset_hash = Some(hash.clone());
+        if let Some(scene) = snap.active_scene_mut() {
+            scene.map_asset_hash = Some(prepared.hash.clone());
             if let Err(err) = store.update_scene(scene) {
                 self.status_message = format!("Scene update error: {err}");
                 return;
             }
-            let updated_scene = scene.clone();
-            self.map_decode_gen += 1;
-            self.pending_map_decode = None;
-            self.failed_map_hash = None;
-            self.ready_decoded_map = canvas::decode_map_image(&hash, &prepared.data).ok();
-            self.canvas
-                .camera
-                .reset(Some([prepared.width, prepared.height]));
+            self.stage_prepared_map_textures(&prepared);
             self.status_message = format!(
                 "Loaded map {} ({}x{})",
                 source_label, prepared.width, prepared.height
             );
-            if self.net.is_hosting() {
-                self.net.send_host(HostCommand::PublishMapAndSyncScene {
-                    scene: updated_scene,
-                    asset_hash: hash,
-                    data: prepared.data,
-                });
+            self.sync_active_scene_to_net();
+        }
+    }
+
+    fn add_map_from_path(&mut self, path: &Path, map_kind: MapKind) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status_message = format!("Map read error: {err}");
+                return;
+            }
+        };
+        let custom_name = self.new_map_name_input.clone();
+        self.add_map_bytes(&bytes, &path.display().to_string(), map_kind, Some(&custom_name));
+    }
+
+    fn add_map_bytes(
+        &mut self,
+        bytes: &[u8],
+        source_label: &str,
+        map_kind: MapKind,
+        custom_name: Option<&str>,
+    ) {
+        let Some(prepared) = self.prepare_and_store_map_asset(bytes) else {
+            return;
+        };
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let derived_stem = Path::new(source_label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let map_name = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| derived_stem.map(str::to_string))
+            .unwrap_or_else(|| format!("{} {}", map_kind.label(), snap.scenes.len() + 1));
+
+        match store.create_scene(&map_name, map_kind, Some(prepared.hash.clone())) {
+            Ok(scene) => {
+                let scene_id = scene.id;
+                let scene_name = scene.name.clone();
+                snap.scenes.push(scene);
+                snap.active_scene_id = Some(scene_id);
+                self.canvas.selected_token_id = None;
+                self.canvas.clear_ruler();
+                self.stage_prepared_map_textures(&prepared);
+                self.new_map_name_input.clear();
+                self.map_path_input.clear();
+                self.status_message = format!(
+                    "Added {} '{}' ({}x{})",
+                    map_kind.label(),
+                    scene_name,
+                    prepared.width,
+                    prepared.height
+                );
+                self.sync_active_scene_to_net();
+            }
+            Err(err) => self.status_message = format!("Add map error: {err}"),
+        }
+    }
+
+    fn select_active_scene(&mut self, scene_id: i64) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let Some((scene_name, scene_kind, map_hash)) = snap
+            .scenes
+            .iter()
+            .find(|s| s.id == scene_id)
+            .map(|s| (s.name.clone(), s.map_kind, s.map_asset_hash.clone()))
+        else {
+            return;
+        };
+        if let Err(err) = store.set_active_scene(scene_id) {
+            self.status_message = format!("Switch map error: {err}");
+            return;
+        }
+        snap.active_scene_id = Some(scene_id);
+        let keep_selected = self.canvas.selected_token_id.is_some_and(|tid| {
+            snap.tokens
+                .iter()
+                .any(|t| t.id == tid && t.scene_id == scene_id)
+        });
+        if !keep_selected {
+            self.canvas.selected_token_id = None;
+        }
+        self.canvas.clear_ruler();
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.failed_map_hash = None;
+        let reset_dims =
+            scene_image_dimensions(Some(store), &self.canvas, map_hash.as_deref());
+        self.canvas.camera.reset(reset_dims);
+        self.status_message = format!("Displayed {} '{}'", scene_kind.label(), scene_name);
+        self.sync_active_scene_to_net();
+    }
+
+    fn rename_scene(&mut self, scene_id: i64, new_name: &str) {
+        if self.is_remote_player {
+            return;
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.status_message = String::from("Map name must not be blank.");
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let Some(scene) = snap.scenes.iter_mut().find(|s| s.id == scene_id) else {
+            return;
+        };
+        if scene.name == trimmed {
+            self.map_rename_drafts.remove(&scene_id);
+            return;
+        }
+        let mut updated = scene.clone();
+        updated.name = trimmed.to_string();
+        if let Err(err) = store.update_scene(&updated) {
+            self.status_message = format!("Rename map error: {err}");
+            return;
+        }
+        *scene = updated;
+        self.map_rename_drafts.remove(&scene_id);
+        self.status_message = format!("Renamed map to '{trimmed}'.");
+        if snap.active_scene_id == Some(scene_id) {
+            self.sync_active_scene_to_net();
+        } else if self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+        }
+    }
+
+    fn delete_scene(&mut self, scene_id: i64) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let deleted_name = snap
+            .scenes
+            .iter()
+            .find(|s| s.id == scene_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| String::from("Map"));
+        let was_active = snap.active_scene_id == Some(scene_id);
+        let next_active_id = match store.delete_scene(scene_id) {
+            Ok(id) => id,
+            Err(err) => {
+                self.status_message = format!("Delete map error: {err}");
+                return;
+            }
+        };
+        let removed_token_ids: Vec<i64> = snap
+            .tokens
+            .iter()
+            .filter(|t| t.scene_id == scene_id)
+            .map(|t| t.id)
+            .collect();
+        snap.tokens.retain(|t| t.scene_id != scene_id);
+        snap.scenes.retain(|s| s.id != scene_id);
+        snap.active_scene_id = Some(next_active_id);
+        self.map_rename_drafts.remove(&scene_id);
+
+        if self
+            .canvas
+            .selected_token_id
+            .is_some_and(|tid| removed_token_ids.contains(&tid))
+        {
+            self.canvas.selected_token_id = None;
+        }
+        if was_active {
+            self.canvas.clear_ruler();
+            self.map_decode_gen += 1;
+            self.pending_map_decode = None;
+            self.failed_map_hash = None;
+            let next_hash = snap
+                .active_scene()
+                .and_then(|s| s.map_asset_hash.as_deref());
+            let reset_dims = scene_image_dimensions(Some(store), &self.canvas, next_hash);
+            self.canvas.camera.reset(reset_dims);
+        }
+        self.status_message = format!("Deleted map '{deleted_name}'.");
+        if self.net.is_hosting() {
+            for token_id in removed_token_ids {
+                self.net
+                    .send_host(HostCommand::Broadcast(ServerBroadcast::TokenDeleted {
+                        token_id,
+                    }));
+            }
+            if was_active {
+                self.sync_active_scene_to_net();
+            } else {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            }
+        }
+    }
+
+    fn ensure_map_thumbnail(&mut self, ctx: &egui::Context, hash: &str) {
+        if self.canvas.map_thumbnails.contains_key(hash)
+            || self.failed_thumbnail_hashes.contains(hash)
+        {
+            return;
+        }
+        let data = if self.is_remote_player {
+            self.remote_assets.get(hash).map(|a| a.data.clone())
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|s| s.load_asset(hash).ok().flatten().map(|a| a.data))
+        };
+        let Some(bytes) = data else {
+            return;
+        };
+        match canvas::decode_map_thumbnail(hash, &bytes) {
+            Ok(decoded) => self.canvas.upload_decoded_thumbnail(ctx, decoded),
+            Err(_) => {
+                self.failed_thumbnail_hashes.insert(hash.to_string());
             }
         }
     }
@@ -1306,13 +1644,13 @@ impl AtelierApp {
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
-        let Some(scene) = snap.scenes.first() else {
+        let Some(scene) = snap.active_scene() else {
             return;
         };
 
         let raw_x = self.canvas.camera.center.x;
         let raw_y = self.canvas.camera.center.y;
-        let (x, y) = if self.canvas.snap_to_grid {
+        let (x, y) = if self.canvas.snap_to_grid && scene.map_kind != MapKind::World {
             snap_to_cell_center(
                 raw_x,
                 raw_y,
@@ -1424,7 +1762,12 @@ impl AtelierApp {
                     return;
                 }
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) {
+                    let active_scene_id = snap.active_scene().map(|s| s.id);
+                    if let Some(token) = snap
+                        .tokens
+                        .iter_mut()
+                        .find(|t| t.id == token_id && Some(t.scene_id) == active_scene_id)
+                    {
                         if store.move_token(token_id, x, y).is_ok() {
                             token.x = x;
                             token.y = y;
@@ -1754,10 +2097,7 @@ impl AtelierApp {
                 self.snapshot = Some(*snapshot);
                 self.peers = peers;
                 self.canvas = CanvasState::default();
-                self.map_decode_gen += 1;
-                self.pending_map_decode = None;
-                self.ready_decoded_map = None;
-                self.failed_map_hash = None;
+                self.reset_session_map_state();
             }
             NetEvent::ClientBroadcast(msg) => {
                 if !self.is_remote_player {
@@ -1766,12 +2106,22 @@ impl AtelierApp {
                 match msg {
                     ServerBroadcast::SceneUpdated { scene, .. } => {
                         if let Some(snap) = &mut self.snapshot {
+                            let active_id = scene.id;
+                            snap.active_scene_id = Some(active_id);
                             if let Some(existing) =
                                 snap.scenes.iter_mut().find(|s| s.id == scene.id)
                             {
                                 *existing = scene;
                             } else {
                                 snap.scenes.push(scene);
+                            }
+                            let keep_selected = self.canvas.selected_token_id.is_some_and(|tid| {
+                                snap.tokens
+                                    .iter()
+                                    .any(|t| t.id == tid && t.scene_id == active_id)
+                            });
+                            if !keep_selected {
+                                self.canvas.selected_token_id = None;
                             }
                         }
                     }
@@ -1921,7 +2271,7 @@ impl AtelierApp {
                     let expected_hash = self
                         .snapshot
                         .as_ref()
-                        .and_then(|s| s.scenes.first())
+                        .and_then(|s| s.active_scene())
                         .and_then(|sc| sc.map_asset_hash.as_deref());
                     if msg.gen == self.map_decode_gen && expected_hash == Some(msg.hash.as_str()) {
                         match msg.outcome {
@@ -1954,12 +2304,16 @@ impl AtelierApp {
             self.canvas.map_texture = None;
             self.pending_map_decode = None;
             self.ready_decoded_map = None;
+            self.ready_decoded_thumbnails.clear();
             self.failed_map_hash = None;
+            self.failed_thumbnail_hashes.clear();
             return;
         };
+        for thumb in self.ready_decoded_thumbnails.drain(..) {
+            self.canvas.upload_decoded_thumbnail(ctx, thumb);
+        }
         let Some(hash) = snap
-            .scenes
-            .first()
+            .active_scene()
             .and_then(|s| s.map_asset_hash.as_deref())
         else {
             self.canvas.map_texture = None;
@@ -1996,6 +2350,14 @@ impl AtelierApp {
         }
 
         self.failed_map_hash = None;
+        if self
+            .canvas
+            .map_texture
+            .as_ref()
+            .is_some_and(|cached| cached.hash != hash)
+        {
+            self.canvas.map_texture = None;
+        }
         let hash_owned = hash.to_string();
 
         if self.is_remote_player {
@@ -2067,9 +2429,18 @@ impl AtelierApp {
             return;
         };
         if let Some(bytes) = file.bytes {
-            self.import_map_bytes(&bytes, &file.name);
+            if self.maps_popup_open {
+                let custom = self.new_map_name_input.clone();
+                self.add_map_bytes(&bytes, &file.name, self.new_map_kind_input, Some(&custom));
+            } else {
+                self.import_map_bytes(&bytes, &file.name);
+            }
         } else if let Some(path) = file.path {
-            self.import_map_from_path(&path);
+            if self.maps_popup_open {
+                self.add_map_from_path(&path, self.new_map_kind_input);
+            } else {
+                self.import_map_from_path(&path);
+            }
         }
     }
 }
@@ -2134,11 +2505,11 @@ impl AtelierApp {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
                 };
-                let Some(scene) = snap.scenes.first() else {
+                let Some(scene) = snap.active_scene().cloned() else {
                     return ui.max_rect();
                 };
                 let rect = ui.max_rect();
-                let actions = self.canvas.show(ui, scene, &mut snap.tokens);
+                let actions = self.canvas.show(ui, &scene, &mut snap.tokens);
                 for action in actions {
                     match action {
                         CanvasAction::TokenMoved { token_id, x, y } => {
@@ -2165,6 +2536,9 @@ impl AtelierApp {
             .inner;
 
         self.render_hud_overlays(ctx, canvas_rect);
+        if self.maps_popup_open && !self.is_remote_player {
+            self.render_maps_popup(ctx);
+        }
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
@@ -3550,8 +3924,17 @@ impl AtelierApp {
             return;
         }
         let mut scene_changed = false;
-        let mut load_map_clicked = false;
         let mut spawn_clicked = false;
+        let map_count = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.scenes.len())
+            .unwrap_or(0);
+        let active_info = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .map(|s| (s.name.clone(), s.map_kind));
 
         theme::show_full_width_subcard(ui, |ui| {
             ui.label(theme::section_icon_title(
@@ -3560,53 +3943,71 @@ impl AtelierApp {
             ));
             ui.add_space(4.0);
 
-            if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.scenes.first_mut()) {
-                ui.horizontal(|ui| {
-                    ui.label(theme::muted("Grid"));
-                    for (kind, label) in [
-                        (GridKind::Square, "Square"),
-                        (GridKind::Hex, "Hex"),
-                        (GridKind::None, "None"),
-                    ] {
-                        if ui.selectable_value(&mut scene.grid_kind, kind, label).changed() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::secondary_accent_button(
+                        icons::MAP_TRIFOLD,
+                        &format!("Maps ({map_count})"),
+                    ))
+                    .on_hover_text("Open World and Zone maps popup with compressed previews")
+                    .clicked()
+                {
+                    self.maps_popup_open = !self.maps_popup_open;
+                }
+                if let Some((name, kind)) = &active_info {
+                    let short_name = shorten_map_name(name, 16);
+                    ui.label(
+                        egui::RichText::new(&short_name)
+                            .size(12.0)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .on_hover_text(name);
+                    ui.label(
+                        egui::RichText::new(format!("· {}", kind.label()))
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+            ui.separator();
+
+            if let Some(scene) = self.snapshot.as_mut().and_then(|s| s.active_scene_mut()) {
+                if scene.map_kind == MapKind::World {
+                    ui.label(theme::muted("World Map (gridless)"));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Grid"));
+                        for (kind, label) in [(GridKind::Square, "Square"), (GridKind::Hex, "Hex")] {
+                            if ui.selectable_value(&mut scene.grid_kind, kind, label).changed() {
+                                scene_changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Cell"));
+                        if ui
+                            .add(egui::DragValue::new(&mut scene.grid_size).range(16.0..=256.0))
+                            .changed()
+                        {
                             scene_changed = true;
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(theme::muted("Cell"));
-                    if ui
-                        .add(egui::DragValue::new(&mut scene.grid_size).range(16.0..=256.0))
-                        .changed()
-                    {
-                        scene_changed = true;
-                    }
-                    ui.label(theme::muted("Offset"));
-                    if ui
-                        .add(egui::DragValue::new(&mut scene.grid_offset_x).speed(1.0))
-                        .changed()
-                    {
-                        scene_changed = true;
-                    }
-                    if ui
-                        .add(egui::DragValue::new(&mut scene.grid_offset_y).speed(1.0))
-                        .changed()
-                    {
-                        scene_changed = true;
-                    }
-                });
-            }
-
-            theme::action_row(ui, |ui| {
-                if ui.button(theme::icon_text(icons::IMAGE, "Map")).clicked() {
-                    load_map_clicked = true;
+                        ui.label(theme::muted("Offset"));
+                        if ui
+                            .add(egui::DragValue::new(&mut scene.grid_offset_x).speed(1.0))
+                            .changed()
+                        {
+                            scene_changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut scene.grid_offset_y).speed(1.0))
+                            .changed()
+                        {
+                            scene_changed = true;
+                        }
+                    });
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.map_path_input)
-                        .hint_text("Map path or drop image")
-                        .desired_width(ui.available_width()),
-                );
-            });
+                ui.separator();
+            }
 
             theme::action_row(ui, |ui| {
                 if ui
@@ -3624,7 +4025,7 @@ impl AtelierApp {
 
         if scene_changed {
             if let (Some(store), Some(snap)) = (&self.store, &self.snapshot) {
-                if let Some(scene) = snap.scenes.first() {
+                if let Some(scene) = snap.active_scene() {
                     if let Err(err) = store.update_scene(scene) {
                         self.status_message = format!("Scene save error: {err}");
                     } else if self.net.is_hosting() {
@@ -3640,12 +4041,407 @@ impl AtelierApp {
                 }
             }
         }
-        if load_map_clicked && !self.map_path_input.trim().is_empty() {
-            let path = self.map_path_input.trim().to_string();
-            self.import_map_from_path(Path::new(&path));
-        }
         if spawn_clicked {
             self.spawn_token();
+        }
+    }
+
+    fn render_maps_popup(&mut self, ctx: &egui::Context) {
+        if self.is_remote_player {
+            self.maps_popup_open = false;
+            return;
+        }
+        let Some(snap) = &self.snapshot else {
+            self.maps_popup_open = false;
+            return;
+        };
+
+        #[derive(Clone)]
+        struct MapPopupEntry {
+            id: i64,
+            name: String,
+            map_kind: MapKind,
+            grid_kind: GridKind,
+            grid_size: f32,
+            map_asset_hash: Option<String>,
+            token_count: usize,
+            is_active: bool,
+        }
+
+        let active_id = snap.active_scene().map(|s| s.id);
+        let can_delete = snap.scenes.len() > 1;
+        let entries: Vec<MapPopupEntry> = snap
+            .scenes
+            .iter()
+            .map(|scene| MapPopupEntry {
+                id: scene.id,
+                name: scene.name.clone(),
+                map_kind: scene.map_kind,
+                grid_kind: scene.grid_kind,
+                grid_size: scene.grid_size,
+                map_asset_hash: scene.map_asset_hash.clone(),
+                token_count: snap.tokens.iter().filter(|t| t.scene_id == scene.id).count(),
+                is_active: Some(scene.id) == active_id,
+            })
+            .collect();
+
+        let hashes: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.map_asset_hash.clone())
+            .collect();
+        for hash in &hashes {
+            self.ensure_map_thumbnail(ctx, hash);
+        }
+        for entry in &entries {
+            self.map_rename_drafts
+                .entry(entry.id)
+                .or_insert_with(|| entry.name.clone());
+        }
+
+        let mut open = self.maps_popup_open;
+        let mut browse_requested = false;
+        let mut add_requested = false;
+        let mut display_scene_id: Option<i64> = None;
+        let mut rename_request: Option<(i64, String)> = None;
+        let mut delete_scene_id: Option<i64> = None;
+
+        let screen_rect = ctx.screen_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let modal_w = (screen_rect.width() - 64.0).clamp(360.0, 760.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(320.0, 640.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
+        let inner_w = (modal_w - theme::MARGIN_CARD * 2.0).max(240.0);
+        let inner_h = (modal_h - theme::MARGIN_CARD * 2.0).max(200.0);
+
+        egui::Area::new(egui::Id::new("campaign_maps_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::MAP_TRIFOLD,
+                                "Campaign Maps",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close maps menu (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        theme::show_full_width_subcard(ui, |ui| {
+                            ui.label(theme::section_icon_title(icons::PLUS, "Add Map"));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Type"));
+                                ui.selectable_value(
+                                    &mut self.new_map_kind_input,
+                                    MapKind::World,
+                                    "World Map (Gridless)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_map_kind_input,
+                                    MapKind::Zone,
+                                    "Zone Map (Gridded)",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Name"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_map_name_input)
+                                        .hint_text("Optional map name (defaults from file)")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            theme::action_row(ui, |ui| {
+                                if ui
+                                    .add(theme::primary_button(icons::IMAGE, "Add Map"))
+                                    .clicked()
+                                {
+                                    add_requested = true;
+                                }
+                                let browsing = self.pending_map_file_pick.is_some();
+                                let browse_label = if browsing { "Browsing..." } else { "Browse..." };
+                                if ui
+                                    .add_enabled(
+                                        !browsing,
+                                        theme::secondary_accent_button(
+                                            icons::FOLDER_OPEN,
+                                            browse_label,
+                                        ),
+                                    )
+                                    .on_hover_text("Choose map image from OS file explorer")
+                                    .clicked()
+                                {
+                                    browse_requested = true;
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.map_path_input)
+                                        .hint_text("Map image path or drop image onto window")
+                                        .desired_width(ui.available_width()),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    add_requested = true;
+                                }
+                            });
+                            ui.label(theme::muted(
+                                "World Maps stay gridless (continents, states, towns). Zone Maps carry a combat grid.",
+                            ));
+                        });
+
+                        ui.add_space(8.0);
+                        let scroll_h = ui.available_height().max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("maps_popup_scroll")
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (kind, heading, empty_msg) in [
+                                    (
+                                        MapKind::World,
+                                        "World Maps (Gridless)",
+                                        "No World Maps added yet.",
+                                    ),
+                                    (
+                                        MapKind::Zone,
+                                        "Zone Maps (Gridded)",
+                                        "No Zone Maps added yet.",
+                                    ),
+                                ] {
+                                    let group: Vec<&MapPopupEntry> =
+                                        entries.iter().filter(|e| e.map_kind == kind).collect();
+                                    ui.label(theme::section_icon_title(
+                                        icons::MAP_TRIFOLD,
+                                        &format!("{heading} ({})", group.len()),
+                                    ));
+                                    ui.add_space(4.0);
+                                    if group.is_empty() {
+                                        ui.label(theme::muted(empty_msg));
+                                    } else {
+                                        for entry in group {
+                                            theme::show_full_width_subcard(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let thumb_size = egui::vec2(72.0, 48.0);
+                                                    let (thumb_rect, _) = ui.allocate_exact_size(
+                                                        thumb_size,
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let border_color = if entry.is_active {
+                                                        theme::ACCENT_BRASS
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    };
+                                                    ui.painter().rect_filled(
+                                                        thumb_rect,
+                                                        egui::Rounding::same(theme::RADIUS_CONTROL),
+                                                        theme::BG_INPUT,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        thumb_rect,
+                                                        egui::Rounding::same(theme::RADIUS_CONTROL),
+                                                        egui::Stroke::new(1.0_f32, border_color),
+                                                    );
+                                                    if let Some(cached) = entry
+                                                        .map_asset_hash
+                                                        .as_deref()
+                                                        .and_then(|h| {
+                                                            self.canvas.map_thumbnails.get(h)
+                                                        })
+                                                    {
+                                                        let fit = fit_thumbnail_size(
+                                                            cached.size,
+                                                            thumb_size.x - 4.0,
+                                                            thumb_size.y - 4.0,
+                                                        );
+                                                        let img_rect = egui::Rect::from_center_size(
+                                                            thumb_rect.center(),
+                                                            fit,
+                                                        );
+                                                        ui.painter().image(
+                                                            cached.texture.id(),
+                                                            img_rect,
+                                                            egui::Rect::from_min_max(
+                                                                egui::Pos2::ZERO,
+                                                                egui::Pos2::new(1.0, 1.0),
+                                                            ),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    } else {
+                                                        ui.painter().text(
+                                                            thumb_rect.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            "No Image",
+                                                            egui::FontId::proportional(10.5),
+                                                            theme::TEXT_MUTED,
+                                                        );
+                                                    }
+
+                                                    ui.vertical(|ui| {
+                                                        let draft = self
+                                                            .map_rename_drafts
+                                                            .entry(entry.id)
+                                                            .or_insert_with(|| entry.name.clone());
+                                                        let dirty = draft.trim() != entry.name;
+                                                        ui.horizontal(|ui| {
+                                                            let name_w =
+                                                                if dirty { 200.0 } else { 260.0 };
+                                                            let name_resp = ui.add(
+                                                                egui::TextEdit::singleline(draft)
+                                                                    .desired_width(name_w),
+                                                            );
+                                                            let submitted = name_resp.lost_focus()
+                                                                && ui.input(|i| {
+                                                                    i.key_pressed(egui::Key::Enter)
+                                                                });
+                                                            if dirty
+                                                                && (submitted
+                                                                    || ui
+                                                                        .small_button("Rename")
+                                                                        .clicked())
+                                                            {
+                                                                rename_request = Some((
+                                                                    entry.id,
+                                                                    draft.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                        let grid_summary = match entry.map_kind {
+                                                            MapKind::World => {
+                                                                String::from("Gridless")
+                                                            }
+                                                            MapKind::Zone => match entry.grid_kind {
+                                                                GridKind::Hex => format!(
+                                                                    "Hex {:.0}px",
+                                                                    entry.grid_size
+                                                                ),
+                                                                _ => format!(
+                                                                    "Square {:.0}px",
+                                                                    entry.grid_size
+                                                                ),
+                                                            },
+                                                        };
+                                                        let tok_word = if entry.token_count == 1 {
+                                                            "token"
+                                                        } else {
+                                                            "tokens"
+                                                        };
+                                                        ui.label(theme::muted(format!(
+                                                            "{} • {} • {} {tok_word}",
+                                                            entry.map_kind.label(),
+                                                            grid_summary,
+                                                            entry.token_count
+                                                        )));
+                                                    });
+
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let del_resp = ui
+                                                                .add_enabled(
+                                                                    can_delete,
+                                                                    theme::danger_button(
+                                                                        icons::TRASH,
+                                                                        "",
+                                                                    ),
+                                                                )
+                                                                .on_hover_text(if can_delete {
+                                                                    "Delete map and its tokens"
+                                                                } else {
+                                                                    "Cannot delete the last remaining map"
+                                                                });
+                                                            if del_resp.clicked() {
+                                                                delete_scene_id = Some(entry.id);
+                                                            }
+                                                            if entry.is_active {
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        "Displayed",
+                                                                    )
+                                                                    .size(12.0)
+                                                                    .color(theme::STATUS_OK)
+                                                                    .strong(),
+                                                                );
+                                                            } else if ui
+                                                                .add(theme::secondary_accent_button(
+                                                                    icons::PLAY,
+                                                                    "Display",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                display_scene_id = Some(entry.id);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+                });
+            });
+
+        self.maps_popup_open = open;
+        if browse_requested {
+            self.open_map_file_picker();
+        }
+        if add_requested {
+            let path = self.map_path_input.trim().to_string();
+            if path.is_empty() {
+                self.status_message =
+                    String::from("Enter a map image path or drop an image file onto the window.");
+            } else {
+                self.add_map_from_path(Path::new(&path), self.new_map_kind_input);
+            }
+        }
+        if let Some((scene_id, new_name)) = rename_request {
+            self.rename_scene(scene_id, &new_name);
+        }
+        if let Some(scene_id) = display_scene_id {
+            self.maps_popup_open = false;
+            self.select_active_scene(scene_id);
+        }
+        if let Some(scene_id) = delete_scene_id {
+            self.delete_scene(scene_id);
         }
     }
 
@@ -5981,25 +6777,74 @@ fn current_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+fn scene_image_dimensions(
+    store: Option<&CampaignStore>,
+    canvas: &CanvasState,
+    hash: Option<&str>,
+) -> Option<[u32; 2]> {
+    let h = hash?;
+    if let Some(cached) = canvas.map_texture.as_ref().filter(|t| t.hash == h) {
+        return Some(cached.size);
+    }
+    if let Some(asset) = store.and_then(|s| s.load_asset(h).ok().flatten()) {
+        if asset.width > 0 && asset.height > 0 {
+            return Some([asset.width, asset.height]);
+        }
+    }
+    canvas.map_thumbnails.get(h).map(|t| t.size)
+}
+
+fn fit_thumbnail_size(src: [u32; 2], max_w: f32, max_h: f32) -> egui::Vec2 {
+    let w = src[0].max(1) as f32;
+    let h = src[1].max(1) as f32;
+    let scale = (max_w / w).min(max_h / h);
+    egui::vec2((w * scale).max(1.0), (h * scale).max(1.0))
+}
+
 fn load_campaign_bundle_blocking(path: &Path) -> Result<LoadedCampaignBundle, String> {
     let store = CampaignStore::open(path).map_err(|err| format!("Open error: {err}"))?;
     let snapshot = store
         .load_snapshot()
         .map_err(|err| format!("Load error: {err}"))?;
     let decoded_map = snapshot
-        .scenes
-        .first()
+        .active_scene()
         .and_then(|s| s.map_asset_hash.as_deref())
         .and_then(|hash| match store.load_asset(hash) {
             Ok(Some(asset)) => Some(canvas::decode_map_image(&asset.hash, &asset.data)),
             Ok(None) => None,
             Err(err) => Some(Err(format!("Asset load error: {err}"))),
         });
+    let mut seen_hashes = HashSet::new();
+    let mut decoded_thumbnails = Vec::new();
+    for scene in &snapshot.scenes {
+        let Some(hash) = scene.map_asset_hash.as_deref() else {
+            continue;
+        };
+        if !seen_hashes.insert(hash.to_string()) {
+            continue;
+        }
+        if let Ok(Some(asset)) = store.load_asset(hash) {
+            if let Ok(thumb) = canvas::decode_map_thumbnail(&asset.hash, &asset.data) {
+                decoded_thumbnails.push(thumb);
+            }
+        }
+    }
     Ok(LoadedCampaignBundle {
         store,
         snapshot,
         decoded_map,
+        decoded_thumbnails,
     })
+}
+
+fn shorten_map_name(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{}…", prefix.trim_end())
 }
 
 fn shorten_lobby_id(id: &str) -> String {
@@ -6013,6 +6858,93 @@ fn shorten_lobby_id(id: &str) -> String {
         let suffix: String = id.chars().skip(char_count - tail).collect();
         format!("{prefix}...{suffix}")
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+    let script = r#"POSIX path of (choose file of type {"png", "jpg", "jpeg", "webp", "public.image"} with prompt "Select Map Image")"#;
+    let output = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("failed to launch Finder file picker: {e}"))?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+        Ok(None)
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+    let ps_script = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+        "$d.Title = 'Select Map Image'; ",
+        "$d.Filter = 'Map Images|*.png;*.jpg;*.jpeg;*.webp|All Files|*.*'; ",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+        "Write-Output $d.FileName ",
+        "}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", ps_script])
+        .output()
+        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(target_os = "linux")]
+fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+    if let Ok(output) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Select Map Image",
+            "--file-filter=Map Images | *.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            "*.png *.jpg *.jpeg *.webp | Map Images",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+    Err(String::from(
+        "no supported native file picker found (install zenity or kdialog)",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+    Err(String::from(
+        "native file picker is not supported on this OS; enter a path or drop an image file",
+    ))
 }
 
 #[cfg(test)]
@@ -6064,9 +6996,11 @@ mod tests {
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
             },
+            active_scene_id: Some(1),
             scenes: vec![SceneRecord {
                 id: 1,
                 name: String::from("Room"),
+                map_kind: MapKind::Zone,
                 grid_kind: GridKind::Square,
                 grid_size: 64.0,
                 grid_offset_x: 0.0,
@@ -6150,6 +7084,7 @@ mod tests {
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
             },
+            active_scene_id: None,
             scenes: vec![],
             tokens: vec![],
             actors: vec![],
@@ -6279,6 +7214,7 @@ mod tests {
             ..Default::default()
         };
         app.create_campaign();
+        let maps_dir = app.store.as_ref().unwrap().maps_dir();
 
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([80, 120, 160, 255]));
         let mut png_bytes = Vec::new();
@@ -6309,6 +7245,7 @@ mod tests {
         assert!(app.snapshot.is_none());
         assert!(out_freed.textures_delta.free.contains(&map_tex_id));
 
+        let _ = fs::remove_dir_all(&maps_dir);
         let _ = fs::remove_file(&path);
     }
 
@@ -8225,6 +9162,7 @@ mod tests {
                 store: stale_store,
                 snapshot: stale_snap,
                 decoded_map: None,
+                decoded_thumbnails: Vec::new(),
             }),
         });
         assert!(app.snapshot.is_none());
@@ -8262,6 +9200,242 @@ mod tests {
             app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
             Some(map_hash.as_str())
         );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn campaign_maps_popup_adds_previews_switches_and_deletes_world_and_zone_maps() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_world_zone_maps_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("maps.sqlite");
+
+        // Build oversized (320x200) and rectangular (240x120) sample PNGs so thumbnail compression <= 160px is verified.
+        let world_img = image::RgbaImage::from_pixel(320, 200, image::Rgba([34, 139, 94, 255]));
+        let mut world_bytes = Vec::new();
+        world_img
+            .write_to(&mut std::io::Cursor::new(&mut world_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let world_file = dir.join("northern_realm.png");
+        fs::write(&world_file, &world_bytes).unwrap();
+
+        let zone_img = image::RgbaImage::from_pixel(240, 120, image::Rgba([160, 70, 50, 255]));
+        let mut zone_bytes = Vec::new();
+        zone_img
+            .write_to(&mut std::io::Cursor::new(&mut zone_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let zone_file = dir.join("forest_ambush.png");
+        fs::write(&zone_file, &zone_bytes).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("World & Zone Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        assert_eq!(app.snapshot.as_ref().unwrap().scenes.len(), 1);
+
+        // Simulate native OS file explorer picking world_file cleanly populating path and name inputs.
+        app.new_map_name_input.clear();
+        app.apply_picked_map_path(world_file.clone());
+        assert_eq!(app.map_path_input, world_file.display().to_string());
+        assert_eq!(app.new_map_name_input, "northern_realm");
+
+        // Add a gridless World Map and a gridded Zone Map, then delete originals to prove local cloning persists.
+        app.new_map_kind_input = MapKind::World;
+        app.new_map_name_input = String::from("Overworld Atlas");
+        app.add_map_from_path(&world_file, MapKind::World);
+        let world_id = app.snapshot.as_ref().unwrap().active_scene().unwrap().id;
+        let world_hash = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .active_scene()
+            .unwrap()
+            .map_asset_hash
+            .clone()
+            .unwrap();
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().active_scene().unwrap().map_kind,
+            MapKind::World
+        );
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().active_scene().unwrap().grid_kind,
+            GridKind::None
+        );
+
+        app.new_map_kind_input = MapKind::Zone;
+        app.new_map_name_input = String::from("Ambush Clearing");
+        app.add_map_from_path(&zone_file, MapKind::Zone);
+        let zone_id = app.snapshot.as_ref().unwrap().active_scene().unwrap().id;
+        let zone_hash = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .active_scene()
+            .unwrap()
+            .map_asset_hash
+            .clone()
+            .unwrap();
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().active_scene().unwrap().map_kind,
+            MapKind::Zone
+        );
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().active_scene().unwrap().grid_kind,
+            GridKind::Square
+        );
+
+        let world_clone = app
+            .store
+            .as_ref()
+            .unwrap()
+            .cloned_map_path(&world_hash, "image/png");
+        let zone_clone = app
+            .store
+            .as_ref()
+            .unwrap()
+            .cloned_map_path(&zone_hash, "image/png");
+        assert!(world_clone.exists());
+        assert!(zone_clone.exists());
+
+        // Delete original source files from disk to verify cloned maps stay intact.
+        fs::remove_file(&world_file).unwrap();
+        fs::remove_file(&zone_file).unwrap();
+        assert!(!world_file.exists());
+        assert!(!zone_file.exists());
+        assert!(world_clone.exists());
+        assert!(zone_clone.exists());
+
+        // Spawn a token only on the Zone Map.
+        app.new_token_label = String::from("Goblin");
+        app.spawn_token();
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .filter(|t| t.scene_id == zone_id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .filter(|t| t.scene_id == world_id)
+                .count(),
+            0
+        );
+
+        // Very long active map name shortens cleanly while aligning with the map type ('Zone Map') inside the 310px drawer bounds.
+        let long_map_name =
+            "Very Long Ancient Highlands Fortress Courtyard Tactical Encounter Map Name";
+        let expected_short = shorten_map_name(long_map_name, 16);
+        app.rename_scene(zone_id, long_map_name);
+        app.select_active_scene(zone_id);
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Play;
+        app.maps_popup_open = false;
+        let long_out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let mut short_name_rect: Option<egui::Rect> = None;
+        let mut type_label_rect: Option<egui::Rect> = None;
+        for clipped in &long_out.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text();
+                let rect = text.visual_bounding_rect();
+                if s == expected_short {
+                    assert!(
+                        rect.left() >= 960.0 && rect.right() <= 1280.0,
+                        "Map name escaped panel bounds: {rect:?}"
+                    );
+                    short_name_rect = Some(rect);
+                } else if s == "· Zone Map" {
+                    assert!(
+                        rect.left() >= 960.0 && rect.right() <= 1280.0,
+                        "Map type label escaped panel bounds: {rect:?}"
+                    );
+                    type_label_rect = Some(rect);
+                }
+            }
+        }
+        let name_rect = short_name_rect.expect("expected shortened map name label");
+        let type_rect = type_label_rect.expect("expected '· Zone Map' type label");
+        assert!(
+            (name_rect.center().y - type_rect.center().y).abs() < 0.5,
+            "Map name ({name_rect:?}) and map type ({type_rect:?}) vertically misaligned"
+        );
+
+        // Render Play tab + Maps popup headlessly and verify full-screen backdrop overlay & compressed thumbnails <= 160x160.
+        app.maps_popup_open = true;
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let overlay_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("campaign_maps_modal_overlay")))
+            .expect("full-screen maps overlay rect");
+        assert_eq!(overlay_rect.size(), egui::vec2(1280.0, 800.0));
+        let world_thumb = app.canvas.map_thumbnails.get(&world_hash).unwrap();
+        assert!(world_thumb.size[0] <= canvas::MAP_THUMBNAIL_MAX_DIMENSION);
+        assert!(world_thumb.size[1] <= canvas::MAP_THUMBNAIL_MAX_DIMENSION);
+        let zone_thumb = app.canvas.map_thumbnails.get(&zone_hash).unwrap();
+        assert!(zone_thumb.size[0] <= canvas::MAP_THUMBNAIL_MAX_DIMENSION);
+        assert!(zone_thumb.size[1] <= canvas::MAP_THUMBNAIL_MAX_DIMENSION);
+
+        // Switch display to World Map, rename it, delete the initial Default Scene, and verify reopen restores state.
+        let default_id = app.snapshot.as_ref().unwrap().scenes[0].id;
+        app.select_active_scene(world_id);
+        assert_eq!(app.canvas.selected_token_id, None);
+        app.rename_scene(world_id, "Northern Continent");
+        app.delete_scene(default_id);
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        for _ in 0..50 {
+            if !app.is_decoding_map_texture() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        }
+        assert!(!app.is_decoding_map_texture());
+        assert_eq!(
+            app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
+            Some(world_hash.as_str())
+        );
+
+        app.close_campaign();
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        let reopened_snap = app.snapshot.as_ref().unwrap();
+        assert_eq!(reopened_snap.scenes.len(), 2);
+        assert_eq!(reopened_snap.active_scene_id, Some(world_id));
+        assert_eq!(
+            reopened_snap.active_scene().unwrap().name,
+            "Northern Continent"
+        );
+        assert_eq!(reopened_snap.tokens.len(), 1);
+        assert_eq!(reopened_snap.tokens[0].scene_id, zone_id);
+
+        // On reopen, compressed thumbnails are pre-decoded off the UI thread and upload on render_ui.
+        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        assert!(app.canvas.map_thumbnails.contains_key(&world_hash));
+        assert!(app.canvas.map_thumbnails.contains_key(&zone_hash));
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
