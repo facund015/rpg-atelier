@@ -156,6 +156,7 @@ pub struct CampaignSnapshot {
 #[derive(Debug)]
 pub struct CampaignStore {
     conn: Connection,
+    path: std::path::PathBuf,
 }
 
 impl CampaignStore {
@@ -299,7 +300,10 @@ impl CampaignStore {
             )?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.as_ref().to_path_buf(),
+        })
     }
 
     /// Opens an existing campaign database, migrating v1/v2 schemas safely to v3.
@@ -358,7 +362,15 @@ impl CampaignStore {
             migrate_v5_to_v6(&mut conn)?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.as_ref().to_path_buf(),
+        })
+    }
+
+    /// Returns the filesystem path of this campaign database.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Returns the persistent 32-byte host secret key for this campaign.
