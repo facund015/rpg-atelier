@@ -1,5 +1,9 @@
 use rand::Rng;
+use std::collections::VecDeque;
 use thiserror::Error;
+
+const MAX_REROLLS_PER_DIE: usize = 100;
+const MAX_EXPLOSIONS_PER_TERM: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DiceError {
@@ -12,21 +16,105 @@ pub enum DiceError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeepSelector {
-    All,
-    Highest(u32),
-    Lowest(u32),
+pub enum ValueSelector {
+    Eq(i32),
+    Lt(i32),
+    Gt(i32),
+    Le(i32),
+    Ge(i32),
+}
+
+impl ValueSelector {
+    fn matches(self, value: i32) -> bool {
+        match self {
+            Self::Eq(n) => value == n,
+            Self::Lt(n) => value < n,
+            Self::Gt(n) => value > n,
+            Self::Le(n) => value <= n,
+            Self::Ge(n) => value >= n,
+        }
+    }
+
+    fn matches_all_faces(self, sides: u32) -> bool {
+        (1..=sides as i32).all(|v| self.matches(v))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiceMod {
+    KeepHighest(u32),
+    KeepLowest(u32),
+    DropHighest(u32),
+    DropLowest(u32),
+    KeepSelector(ValueSelector),
+    DropSelector(ValueSelector),
+    RerollOnce(ValueSelector),
+    RerollRecursive(ValueSelector),
+    ExplodeRecursive(Option<ValueSelector>),
+    ExplodeOnce(Option<ValueSelector>),
+    MinValue(i32),
+    MaxValue(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Plus,
+    Minus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Term {
+pub enum ExprNode {
+    Number(i32),
     Dice {
-        sign: i32,
         count: u32,
         sides: u32,
-        keep: KeepSelector,
+        mods: Vec<DiceMod>,
     },
-    Constant(i32),
+    Unary {
+        op: UnaryOp,
+        expr: Box<ExprNode>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<ExprNode>,
+        right: Box<ExprNode>,
+    },
+}
+
+impl ExprNode {
+    fn contains_dice(&self) -> bool {
+        match self {
+            Self::Number(_) => false,
+            Self::Dice { .. } => true,
+            Self::Unary { expr, .. } => expr.contains_dice(),
+            Self::Binary { left, right, .. } => left.contains_dice() || right.contains_dice(),
+        }
+    }
+
+    fn is_additive_dice_compatible(&self) -> bool {
+        match self {
+            Self::Number(_) | Self::Dice { .. } => true,
+            Self::Unary { expr, .. } => expr.is_additive_dice_compatible(),
+            Self::Binary { op, left, right } => match op {
+                BinOp::Add | BinOp::Sub => {
+                    left.is_additive_dice_compatible() && right.is_additive_dice_compatible()
+                }
+                BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                    !left.contains_dice() && !right.contains_dice()
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,13 +128,13 @@ pub struct PoolDirectives {
     pub margin_step: Option<i32>,
     pub degree_step: Option<i32>,
     pub nat_shift: bool,
-    pub extra_terms: Vec<Vec<Term>>,
+    pub extra_terms: Vec<ExprNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiceExpression {
     pub raw: String,
-    pub terms: Vec<Term>,
+    pub root: ExprNode,
     pub pool: Option<PoolDirectives>,
 }
 
@@ -504,38 +592,110 @@ fn finalize_verdict_flags(parsed: &mut ParsedRollSummary) {
             .is_some_and(|t| t.contains(": Pass") || t.contains(": Crit Pass") || t.contains(": +"));
 }
 
-pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
-    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
-        return Err(DiceError::EmptyExpression);
+fn strip_trailing_comment(input: &str) -> &str {
+    let mut in_bracket = false;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '[' if !in_bracket => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            '#' if !in_bracket => return &input[..idx],
+            _ => {}
+        }
     }
-
-    if compact.len() >= 5 && compact[..5].eq_ignore_ascii_case("pool(") {
-        return parse_pool_expression(&compact);
-    }
-
-    let terms = parse_plain_terms(&compact)?;
-    Ok(DiceExpression {
-        raw: compact,
-        terms,
-        pool: None,
-    })
+    input
 }
 
-fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
-    if !compact.ends_with(')') {
-        return Err(DiceError::InvalidSyntax(compact.to_string()));
+fn format_raw_expression(stripped: &str) -> String {
+    let trimmed = stripped.trim();
+    if !trimmed.contains('[') {
+        trimmed.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        trimmed.to_string()
     }
-    let body = &compact[5..compact.len() - 1];
-    let mut parts = body.split(';');
+}
+
+fn split_pool_parts(body: &str) -> Result<Vec<&str>, DiceError> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_bracket = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '[' if !in_bracket => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            '(' if !in_bracket => depth += 1,
+            ')' if !in_bracket => {
+                if depth == 0 {
+                    return Err(DiceError::InvalidSyntax(body.to_string()));
+                }
+                depth -= 1;
+            }
+            ';' if !in_bracket && depth == 0 => {
+                parts.push(&body[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_bracket || depth != 0 {
+        return Err(DiceError::InvalidSyntax(body.to_string()));
+    }
+    parts.push(&body[start..]);
+    Ok(parts)
+}
+
+fn parse_pool_expression(raw: String, stripped: &str) -> Result<DiceExpression, DiceError> {
+    let trimmed = stripped.trim();
+    let bytes = trimmed.as_bytes();
+    let open_idx = 4usize; // right after "pool"
+    let mut depth = 0usize;
+    let mut in_bracket = false;
+    let mut close_idx = None;
+    let mut idx = open_idx;
+    while idx < bytes.len() {
+        let ch = trimmed[idx..].chars().next().unwrap();
+        match ch {
+            '[' if !in_bracket => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            '(' if !in_bracket => depth += 1,
+            ')' if !in_bracket => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        idx += ch.len_utf8();
+    }
+
+    let Some(close_pos) = close_idx else {
+        return Err(DiceError::InvalidSyntax(trimmed.to_string()));
+    };
+    let trailing = trimmed[close_pos + 1..].trim();
+    if !trailing.is_empty() {
+        let mut p = ExprParser::new(trailing);
+        p.consume_annotations()?;
+        p.skip_ws();
+        if !p.is_eof() {
+            return Err(DiceError::InvalidSyntax(trailing.to_string()));
+        }
+    }
+
+    let body = &trimmed[open_idx + 1..close_pos];
+    let parts_vec = split_pool_parts(body)?;
+    let mut parts = parts_vec.into_iter();
     let inner = parts
         .next()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| DiceError::InvalidSyntax(compact.to_string()))?;
+        .ok_or_else(|| DiceError::InvalidSyntax(trimmed.to_string()))?;
 
-    let terms = parse_plain_terms(inner)?;
-    if !terms.iter().any(|t| matches!(t, Term::Dice { .. })) {
-        return Err(DiceError::InvalidSyntax(compact.to_string()));
+    let root = parse_expr_node(inner)?;
+    if !root.contains_dice() || !root.is_additive_dice_compatible() {
+        return Err(DiceError::InvalidSyntax(trimmed.to_string()));
     }
 
     let mut pool = PoolDirectives {
@@ -551,9 +711,10 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
         extra_terms: Vec::new(),
     };
 
-    for dir in parts {
+    for dir_raw in parts {
+        let dir: String = dir_raw.chars().filter(|c| !c.is_whitespace()).collect();
         if dir.is_empty() {
-            return Err(DiceError::InvalidSyntax(compact.to_string()));
+            return Err(DiceError::InvalidSyntax(trimmed.to_string()));
         }
         let lower = dir.to_ascii_lowercase();
         if let Some(val) = lower.strip_prefix("keep=") {
@@ -622,13 +783,15 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
             pool.degree_step = Some(step);
         } else if lower == "nat_shift" {
             pool.nat_shift = true;
-        } else if let Some(val) = lower.strip_prefix("extra=") {
+        } else if dir_raw.trim().len() >= 6 && dir_raw.trim()[..6].eq_ignore_ascii_case("extra=") {
+            let eq_idx = dir_raw.find('=').unwrap();
+            let val = dir_raw[eq_idx + 1..].trim();
             if val.is_empty() {
-                return Err(DiceError::InvalidSyntax(dir.to_string()));
+                return Err(DiceError::InvalidSyntax(dir_raw.trim().to_string()));
             }
-            let extra = parse_plain_terms(val)?;
-            if extra.is_empty() {
-                return Err(DiceError::InvalidSyntax(dir.to_string()));
+            let extra = parse_expr_node(val)?;
+            if !extra.is_additive_dice_compatible() {
+                return Err(DiceError::InvalidSyntax(dir_raw.trim().to_string()));
             }
             pool.extra_terms.push(extra);
         } else {
@@ -637,111 +800,394 @@ fn parse_pool_expression(compact: &str) -> Result<DiceExpression, DiceError> {
     }
 
     Ok(DiceExpression {
-        raw: compact.to_string(),
-        terms,
+        raw,
+        root,
         pool: Some(pool),
     })
 }
 
-fn parse_plain_terms(compact: &str) -> Result<Vec<Term>, DiceError> {
-    let mut terms = Vec::new();
-    let bytes = compact.as_bytes();
-    let mut i = 0;
+pub fn parse_expression(input: &str) -> Result<DiceExpression, DiceError> {
+    let stripped = strip_trailing_comment(input);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Err(DiceError::EmptyExpression);
+    }
+    let raw = format_raw_expression(stripped);
 
-    while i < bytes.len() {
-        let mut sign = 1i32;
-        if bytes[i] == b'+' {
-            if i == 0 && bytes.len() == 1 {
-                return Err(DiceError::InvalidSyntax(compact.to_string()));
-            }
-            i += 1;
-        } else if bytes[i] == b'-' {
-            sign = -1;
-            i += 1;
-        } else if i > 0 {
-            return Err(DiceError::InvalidSyntax(compact[i..].to_string()));
-        }
-
-        if i >= bytes.len() {
-            return Err(DiceError::InvalidSyntax(compact.to_string()));
-        }
-
-        let start = i;
-        while i < bytes.len() && bytes[i] != b'+' && bytes[i] != b'-' {
-            i += 1;
-        }
-        let token = &compact[start..i];
-        if token.is_empty() {
-            return Err(DiceError::InvalidSyntax(compact.to_string()));
-        }
-
-        terms.push(parse_term(sign, token)?);
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("pool(") {
+        return parse_pool_expression(raw, stripped);
     }
 
-    Ok(terms)
+    let root = parse_expr_node(trimmed)?;
+    Ok(DiceExpression {
+        raw,
+        root,
+        pool: None,
+    })
 }
 
-fn parse_term(sign: i32, token: &str) -> Result<Term, DiceError> {
-    let lower = token.to_ascii_lowercase();
-    if let Some(d_idx) = lower.find('d') {
-        let count_str = &lower[..d_idx];
-        let rest = &lower[d_idx + 1..];
-        if rest.is_empty() {
-            return Err(DiceError::InvalidSyntax(token.to_string()));
-        }
+fn parse_expr_node(input: &str) -> Result<ExprNode, DiceError> {
+    let mut parser = ExprParser::new(input);
+    let node = parser.parse_add()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(DiceError::InvalidSyntax(parser.rest().to_string()));
+    }
+    Ok(node)
+}
 
-        let count: u32 = if count_str.is_empty() {
-            1
-        } else {
-            count_str
-                .parse()
-                .map_err(|_| DiceError::InvalidSyntax(token.to_string()))?
-        };
+struct ExprParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
 
-        let (sides_str, keep) = if let Some(kh_idx) = rest.find("kh") {
-            let k_str = &rest[kh_idx + 2..];
-            let k: u32 = k_str
-                .parse()
-                .map_err(|_| DiceError::InvalidSyntax(token.to_string()))?;
-            (&rest[..kh_idx], KeepSelector::Highest(k))
-        } else if let Some(kl_idx) = rest.find("kl") {
-            let k_str = &rest[kl_idx + 2..];
-            let k: u32 = k_str
-                .parse()
-                .map_err(|_| DiceError::InvalidSyntax(token.to_string()))?;
-            (&rest[..kl_idx], KeepSelector::Lowest(k))
-        } else {
-            (rest, KeepSelector::All)
-        };
+impl<'a> ExprParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
 
-        let sides: u32 = sides_str
-            .parse()
-            .map_err(|_| DiceError::InvalidSyntax(token.to_string()))?;
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
 
-        if count == 0 || count > 1_000 || sides == 0 || sides > 10_000 {
-            return Err(DiceError::InvalidBounds(token.to_string()));
-        }
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
 
-        match keep {
-            KeepSelector::All => {}
-            KeepSelector::Highest(k) | KeepSelector::Lowest(k) => {
-                if k == 0 || k > count {
-                    return Err(DiceError::InvalidBounds(token.to_string()));
-                }
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
             }
         }
+    }
 
-        Ok(Term::Dice {
-            sign,
-            count,
-            sides,
-            keep,
-        })
-    } else {
-        let value: i32 = lower
+    fn starts_with_ignore_ascii_case(&self, pat: &str) -> bool {
+        let r = self.rest();
+        r.len() >= pat.len() && r.is_char_boundary(pat.len()) && r[..pat.len()].eq_ignore_ascii_case(pat)
+    }
+
+    fn take_digits(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        for b in self.rest().bytes() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        (self.pos > start).then(|| &self.src[start..self.pos])
+    }
+
+    fn consume_annotations(&mut self) -> Result<(), DiceError> {
+        loop {
+            let saved = self.pos;
+            self.skip_ws();
+            if self.rest().starts_with('[') {
+                self.pos += 1;
+                if let Some(close_rel) = self.rest().find(']') {
+                    self.pos += close_rel + 1;
+                } else {
+                    return Err(DiceError::InvalidSyntax(self.src[saved..].to_string()));
+                }
+            } else {
+                self.pos = saved;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_add(&mut self) -> Result<ExprNode, DiceError> {
+        let mut left = self.parse_mul()?;
+        loop {
+            self.skip_ws();
+            let op = if self.rest().starts_with('+') {
+                self.pos += 1;
+                BinOp::Add
+            } else if self.rest().starts_with('-') {
+                self.pos += 1;
+                BinOp::Sub
+            } else {
+                break;
+            };
+            let right = self.parse_mul()?;
+            left = ExprNode::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<ExprNode, DiceError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            let op = if self.rest().starts_with('*') {
+                self.pos += 1;
+                BinOp::Mul
+            } else if self.rest().starts_with("//") {
+                self.pos += 2;
+                BinOp::FloorDiv
+            } else if self.rest().starts_with('/') {
+                self.pos += 1;
+                BinOp::Div
+            } else if self.rest().starts_with('%') {
+                self.pos += 1;
+                BinOp::Mod
+            } else {
+                break;
+            };
+            let right = self.parse_unary()?;
+            if matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod)
+                && !right.contains_dice()
+                && eval_const_node(&right)? == 0
+            {
+                return Err(DiceError::InvalidBounds(String::from("division by zero")));
+            }
+            left = ExprNode::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<ExprNode, DiceError> {
+        self.skip_ws();
+        if self.rest().starts_with('+') {
+            self.pos += 1;
+            let expr = self.parse_unary()?;
+            Ok(ExprNode::Unary {
+                op: UnaryOp::Plus,
+                expr: Box::new(expr),
+            })
+        } else if self.rest().starts_with('-') {
+            self.pos += 1;
+            let expr = self.parse_unary()?;
+            Ok(ExprNode::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(expr),
+            })
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<ExprNode, DiceError> {
+        self.skip_ws();
+        if self.is_eof() {
+            return Err(DiceError::InvalidSyntax(self.src.to_string()));
+        }
+
+        if self.rest().starts_with('(') {
+            let start = self.pos;
+            self.pos += 1;
+            let inner = self.parse_add()?;
+            self.skip_ws();
+            if !self.rest().starts_with(')') {
+                return Err(DiceError::InvalidSyntax(self.src[start..].to_string()));
+            }
+            self.pos += 1;
+            self.consume_annotations()?;
+            return Ok(inner);
+        }
+
+        let term_start = self.pos;
+        let digits = self.take_digits();
+
+        let node = if self.starts_with_ignore_ascii_case("d") {
+            let count: u32 = match digits {
+                None => 1,
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| DiceError::InvalidBounds(self.src[term_start..].to_string()))?,
+            };
+            self.pos += 1; // consume 'd'/'D'
+            let Some(sides_str) = self.take_digits() else {
+                return Err(DiceError::InvalidSyntax(self.src[term_start..].to_string()));
+            };
+            let sides: u32 = sides_str
+                .parse()
+                .map_err(|_| DiceError::InvalidBounds(self.src[term_start..].to_string()))?;
+
+            if count == 0 || count > 1_000 || sides == 0 || sides > 10_000 {
+                return Err(DiceError::InvalidBounds(self.src[term_start..].to_string()));
+            }
+
+            let mods = self.parse_dice_mods(count, sides, term_start)?;
+            ExprNode::Dice { count, sides, mods }
+        } else if let Some(num_str) = digits {
+            let val: i32 = num_str
+                .parse()
+                .map_err(|_| DiceError::InvalidBounds(num_str.to_string()))?;
+            ExprNode::Number(val)
+        } else {
+            return Err(DiceError::InvalidSyntax(self.rest().to_string()));
+        };
+
+        self.consume_annotations()?;
+        Ok(node)
+    }
+
+    fn parse_selector(&mut self, ctx_start: usize) -> Result<ValueSelector, DiceError> {
+        let ctor: fn(i32) -> ValueSelector = if self.rest().starts_with("<=") {
+            self.pos += 2;
+            ValueSelector::Le
+        } else if self.rest().starts_with(">=") {
+            self.pos += 2;
+            ValueSelector::Ge
+        } else if self.rest().starts_with('<') {
+            self.pos += 1;
+            ValueSelector::Lt
+        } else if self.rest().starts_with('>') {
+            self.pos += 1;
+            ValueSelector::Gt
+        } else if self.rest().starts_with('=') {
+            self.pos += 1;
+            ValueSelector::Eq
+        } else {
+            ValueSelector::Eq
+        };
+
+        let Some(num_str) = self.take_digits() else {
+            return Err(DiceError::InvalidSyntax(self.src[ctx_start..].to_string()));
+        };
+        let n: i32 = num_str
             .parse()
-            .map_err(|_| DiceError::InvalidSyntax(token.to_string()))?;
-        Ok(Term::Constant(sign * value))
+            .map_err(|_| DiceError::InvalidBounds(self.src[ctx_start..].to_string()))?;
+        Ok(ctor(n))
+    }
+
+    fn starts_with_selector(&self) -> bool {
+        self.rest()
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'<' | b'>' | b'='))
+    }
+
+    fn parse_u32_param(&mut self, ctx_start: usize) -> Result<u32, DiceError> {
+        let Some(num_str) = self.take_digits() else {
+            return Err(DiceError::InvalidSyntax(self.src[ctx_start..].to_string()));
+        };
+        num_str
+            .parse()
+            .map_err(|_| DiceError::InvalidBounds(self.src[ctx_start..].to_string()))
+    }
+
+    fn parse_dice_mods(
+        &mut self,
+        count: u32,
+        sides: u32,
+        term_start: usize,
+    ) -> Result<Vec<DiceMod>, DiceError> {
+        let mut mods = Vec::new();
+        let mut has_explode_before = false;
+
+        loop {
+            let m = if self.starts_with_ignore_ascii_case("kh") {
+                self.pos += 2;
+                let k = self.parse_u32_param(term_start)?;
+                if k == 0 || (!has_explode_before && k > count) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::KeepHighest(k)
+            } else if self.starts_with_ignore_ascii_case("kl") {
+                self.pos += 2;
+                let k = self.parse_u32_param(term_start)?;
+                if k == 0 || (!has_explode_before && k > count) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::KeepLowest(k)
+            } else if self.starts_with_ignore_ascii_case("dh") {
+                self.pos += 2;
+                let n = self.parse_u32_param(term_start)?;
+                if n == 0 || (!has_explode_before && n >= count) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::DropHighest(n)
+            } else if self.starts_with_ignore_ascii_case("dl") {
+                self.pos += 2;
+                let n = self.parse_u32_param(term_start)?;
+                if n == 0 || (!has_explode_before && n >= count) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::DropLowest(n)
+            } else if self.starts_with_ignore_ascii_case("ro") {
+                self.pos += 2;
+                let sel = self.parse_selector(term_start)?;
+                DiceMod::RerollOnce(sel)
+            } else if self.starts_with_ignore_ascii_case("rr") {
+                self.pos += 2;
+                let sel = self.parse_selector(term_start)?;
+                if sel.matches_all_faces(sides) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::RerollRecursive(sel)
+            } else if self.starts_with_ignore_ascii_case("ra") {
+                self.pos += 2;
+                let sel = if self.starts_with_selector() {
+                    Some(self.parse_selector(term_start)?)
+                } else {
+                    None
+                };
+                has_explode_before = true;
+                DiceMod::ExplodeOnce(sel)
+            } else if self.starts_with_ignore_ascii_case("mi") {
+                self.pos += 2;
+                let v = self.parse_u32_param(term_start)? as i32;
+                if v <= 0 || v > sides as i32 {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::MinValue(v)
+            } else if self.starts_with_ignore_ascii_case("ma") {
+                self.pos += 2;
+                let v = self.parse_u32_param(term_start)? as i32;
+                if v <= 0 || v > sides as i32 {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                DiceMod::MaxValue(v)
+            } else if self.starts_with_ignore_ascii_case("k") {
+                self.pos += 1;
+                if self.rest().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    let k = self.parse_u32_param(term_start)?;
+                    if k == 0 || (!has_explode_before && k > count) {
+                        return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                    }
+                    DiceMod::KeepHighest(k)
+                } else {
+                    let sel = self.parse_selector(term_start)?;
+                    DiceMod::KeepSelector(sel)
+                }
+            } else if self.starts_with_ignore_ascii_case("p") {
+                self.pos += 1;
+                let sel = self.parse_selector(term_start)?;
+                DiceMod::DropSelector(sel)
+            } else if self.starts_with_ignore_ascii_case("e") {
+                self.pos += 1;
+                let sel = if self.starts_with_selector() {
+                    Some(self.parse_selector(term_start)?)
+                } else {
+                    None
+                };
+                let effective = sel.unwrap_or(ValueSelector::Eq(sides as i32));
+                if effective.matches_all_faces(sides) {
+                    return Err(DiceError::InvalidBounds(self.src[term_start..self.pos].to_string()));
+                }
+                has_explode_before = true;
+                DiceMod::ExplodeRecursive(sel)
+            } else {
+                break;
+            };
+            mods.push(m);
+        }
+
+        Ok(mods)
     }
 }
 
@@ -752,56 +1198,337 @@ pub fn evaluate(input: &str) -> Result<RollOutcome, DiceError> {
 
 const DIE_LADDER: [u32; 5] = [4, 6, 8, 10, 12];
 
-fn roll_dice_term<R: Rng + ?Sized>(
+fn roll_dice_node<R: Rng + ?Sized>(
     sign: i32,
     count: u32,
     sides: u32,
-    keep: KeepSelector,
+    mods: &[DiceMod],
     exclude_face: Option<i32>,
     exclude_max: Option<i32>,
     rng: &mut R,
-) -> Vec<DieRoll> {
-    let mut rolls: Vec<DieRoll> = (0..count as usize)
-        .map(|_| {
-            let value = rng.gen_range(1..=sides as i32);
-            DieRoll {
-                sides,
-                value,
-                kept: false,
-                excluded: is_excluded_face(value, exclude_face, exclude_max),
-                sign,
-            }
-        })
-        .collect();
-
-    let mut eligible: Vec<usize> = rolls
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.excluded)
-        .map(|(idx, _)| idx)
-        .collect();
-
-    match keep {
-        KeepSelector::All => {
-            for idx in eligible {
-                rolls[idx].kept = true;
-            }
+) -> Result<(Vec<DieRoll>, i32), DiceError> {
+    let roll_one = |rng: &mut R| {
+        let value = rng.gen_range(1..=sides as i32);
+        let excluded = is_excluded_face(value, exclude_face, exclude_max);
+        DieRoll {
+            sides,
+            value,
+            kept: !excluded,
+            excluded,
+            sign,
         }
-        KeepSelector::Highest(k) => {
-            eligible.sort_by(|&a, &b| rolls[b].value.cmp(&rolls[a].value).then_with(|| a.cmp(&b)));
-            for idx in eligible.into_iter().take(k as usize) {
-                rolls[idx].kept = true;
+    };
+
+    let mut rolls: Vec<DieRoll> = (0..count as usize).map(|_| roll_one(rng)).collect();
+
+    for &m in mods {
+        let active_indices: Vec<usize> = rolls
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kept && !r.excluded)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        match m {
+            DiceMod::KeepHighest(k) => {
+                let mut sorted = active_indices;
+                sorted.sort_by(|&a, &b| rolls[b].value.cmp(&rolls[a].value).then_with(|| a.cmp(&b)));
+                for idx in sorted.into_iter().skip(k as usize) {
+                    rolls[idx].kept = false;
+                }
             }
-        }
-        KeepSelector::Lowest(k) => {
-            eligible.sort_by(|&a, &b| rolls[a].value.cmp(&rolls[b].value).then_with(|| a.cmp(&b)));
-            for idx in eligible.into_iter().take(k as usize) {
-                rolls[idx].kept = true;
+            DiceMod::KeepLowest(k) => {
+                let mut sorted = active_indices;
+                sorted.sort_by(|&a, &b| rolls[a].value.cmp(&rolls[b].value).then_with(|| a.cmp(&b)));
+                for idx in sorted.into_iter().skip(k as usize) {
+                    rolls[idx].kept = false;
+                }
+            }
+            DiceMod::DropHighest(n) => {
+                if n as usize >= active_indices.len() && !active_indices.is_empty() {
+                    return Err(DiceError::InvalidBounds(format!("dh{n}")));
+                }
+                let mut sorted = active_indices;
+                sorted.sort_by(|&a, &b| rolls[b].value.cmp(&rolls[a].value).then_with(|| a.cmp(&b)));
+                for idx in sorted.into_iter().take(n as usize) {
+                    rolls[idx].kept = false;
+                }
+            }
+            DiceMod::DropLowest(n) => {
+                if n as usize >= active_indices.len() && !active_indices.is_empty() {
+                    return Err(DiceError::InvalidBounds(format!("dl{n}")));
+                }
+                let mut sorted = active_indices;
+                sorted.sort_by(|&a, &b| rolls[a].value.cmp(&rolls[b].value).then_with(|| a.cmp(&b)));
+                for idx in sorted.into_iter().take(n as usize) {
+                    rolls[idx].kept = false;
+                }
+            }
+            DiceMod::KeepSelector(sel) => {
+                for idx in active_indices {
+                    if !sel.matches(rolls[idx].value) {
+                        rolls[idx].kept = false;
+                    }
+                }
+            }
+            DiceMod::DropSelector(sel) => {
+                for idx in active_indices {
+                    if sel.matches(rolls[idx].value) {
+                        rolls[idx].kept = false;
+                    }
+                }
+            }
+            DiceMod::RerollOnce(sel) => {
+                for idx in active_indices {
+                    if sel.matches(rolls[idx].value) {
+                        rolls[idx].kept = false;
+                        rolls.push(roll_one(rng));
+                    }
+                }
+            }
+            DiceMod::RerollRecursive(sel) => {
+                for idx in active_indices {
+                    let mut cur = idx;
+                    let mut rerolls = 0usize;
+                    while sel.matches(rolls[cur].value) {
+                        if rerolls >= MAX_REROLLS_PER_DIE {
+                            return Err(DiceError::InvalidBounds(format!(
+                                "reroll limit exceeded on d{sides}"
+                            )));
+                        }
+                        rerolls += 1;
+                        rolls[cur].kept = false;
+                        rolls.push(roll_one(rng));
+                        cur = rolls.len() - 1;
+                    }
+                }
+            }
+            DiceMod::ExplodeRecursive(opt_sel) => {
+                let sel = opt_sel.unwrap_or(ValueSelector::Eq(sides as i32));
+                let mut queue: VecDeque<usize> = active_indices.into();
+                let mut explosions = 0usize;
+                while let Some(idx) = queue.pop_front() {
+                    if sel.matches(rolls[idx].value) {
+                        if explosions >= MAX_EXPLOSIONS_PER_TERM {
+                            return Err(DiceError::InvalidBounds(format!(
+                                "explode limit exceeded on d{sides}"
+                            )));
+                        }
+                        explosions += 1;
+                        rolls.push(roll_one(rng));
+                        queue.push_back(rolls.len() - 1);
+                    }
+                }
+            }
+            DiceMod::ExplodeOnce(opt_sel) => {
+                let sel = opt_sel.unwrap_or(ValueSelector::Eq(sides as i32));
+                if active_indices.iter().any(|&idx| sel.matches(rolls[idx].value)) {
+                    rolls.push(roll_one(rng));
+                }
+            }
+            DiceMod::MinValue(min_v) => {
+                for idx in active_indices {
+                    if rolls[idx].value < min_v {
+                        rolls[idx].value = min_v;
+                        rolls[idx].excluded =
+                            is_excluded_face(rolls[idx].value, exclude_face, exclude_max);
+                        rolls[idx].kept = !rolls[idx].excluded;
+                    }
+                }
+            }
+            DiceMod::MaxValue(max_v) => {
+                for idx in active_indices {
+                    if rolls[idx].value > max_v {
+                        rolls[idx].value = max_v;
+                        rolls[idx].excluded =
+                            is_excluded_face(rolls[idx].value, exclude_face, exclude_max);
+                        rolls[idx].kept = !rolls[idx].excluded;
+                    }
+                }
             }
         }
     }
 
-    rolls
+    let term_sum: i32 = rolls
+        .iter()
+        .filter(|r| r.kept && !r.excluded)
+        .map(|r| r.sign * r.value)
+        .sum();
+    Ok((rolls, term_sum))
+}
+
+fn eval_ast_node<R: Rng + ?Sized>(
+    node: &ExprNode,
+    sign: i32,
+    all_rolls: &mut Vec<DieRoll>,
+    rng: &mut R,
+) -> Result<(i32, i32), DiceError> {
+    if !node.contains_dice() {
+        let val = eval_const_node(node)?;
+        return Ok((sign * val, sign * val));
+    }
+
+    match node {
+        ExprNode::Number(v) => Ok((sign * v, sign * v)),
+        ExprNode::Dice { count, sides, mods } => {
+            let (rolled, total) = roll_dice_node(sign, *count, *sides, mods, None, None, rng)?;
+            all_rolls.extend(rolled);
+            Ok((total, 0))
+        }
+        ExprNode::Unary { op, expr } => {
+            let next_sign = match op {
+                UnaryOp::Plus => sign,
+                UnaryOp::Minus => -sign,
+            };
+            eval_ast_node(expr, next_sign, all_rolls, rng)
+        }
+        ExprNode::Binary { op, left, right } => match op {
+            BinOp::Add => {
+                let (lv, lm) = eval_ast_node(left, sign, all_rolls, rng)?;
+                let (rv, rm) = eval_ast_node(right, sign, all_rolls, rng)?;
+                Ok((lv.wrapping_add(rv), lm.wrapping_add(rm)))
+            }
+            BinOp::Sub => {
+                let (lv, lm) = eval_ast_node(left, sign, all_rolls, rng)?;
+                let (rv, rm) = eval_ast_node(right, -sign, all_rolls, rng)?;
+                Ok((lv.wrapping_add(rv), lm.wrapping_add(rm)))
+            }
+            BinOp::Mul => {
+                let (lv, _) = eval_ast_node(left, 1, all_rolls, rng)?;
+                let (rv, _) = eval_ast_node(right, 1, all_rolls, rng)?;
+                Ok((sign * lv.wrapping_mul(rv), 0))
+            }
+            BinOp::Div => {
+                let (lv, _) = eval_ast_node(left, 1, all_rolls, rng)?;
+                let (rv, _) = eval_ast_node(right, 1, all_rolls, rng)?;
+                if rv == 0 {
+                    return Err(DiceError::InvalidBounds(String::from("division by zero")));
+                }
+                Ok((sign * lv.wrapping_div(rv), 0))
+            }
+            BinOp::FloorDiv => {
+                let (lv, _) = eval_ast_node(left, 1, all_rolls, rng)?;
+                let (rv, _) = eval_ast_node(right, 1, all_rolls, rng)?;
+                if rv == 0 {
+                    return Err(DiceError::InvalidBounds(String::from("division by zero")));
+                }
+                let q = (lv as f64 / rv as f64).floor() as i32;
+                Ok((sign * q, 0))
+            }
+            BinOp::Mod => {
+                let (lv, _) = eval_ast_node(left, 1, all_rolls, rng)?;
+                let (rv, _) = eval_ast_node(right, 1, all_rolls, rng)?;
+                if rv == 0 {
+                    return Err(DiceError::InvalidBounds(String::from("modulo by zero")));
+                }
+                Ok((sign * lv.wrapping_rem(rv), 0))
+            }
+        },
+    }
+}
+
+fn eval_const_node(node: &ExprNode) -> Result<i32, DiceError> {
+    match node {
+        ExprNode::Number(v) => Ok(*v),
+        ExprNode::Dice { .. } => Err(DiceError::InvalidSyntax(String::from("unexpected die"))),
+        ExprNode::Unary { op, expr } => {
+            let v = eval_const_node(expr)?;
+            Ok(match op {
+                UnaryOp::Plus => v,
+                UnaryOp::Minus => -v,
+            })
+        }
+        ExprNode::Binary { op, left, right } => {
+            let l = eval_const_node(left)?;
+            let r = eval_const_node(right)?;
+            match op {
+                BinOp::Add => Ok(l.wrapping_add(r)),
+                BinOp::Sub => Ok(l.wrapping_sub(r)),
+                BinOp::Mul => Ok(l.wrapping_mul(r)),
+                BinOp::Div => {
+                    if r == 0 {
+                        Err(DiceError::InvalidBounds(String::from("division by zero")))
+                    } else {
+                        Ok(l.wrapping_div(r))
+                    }
+                }
+                BinOp::FloorDiv => {
+                    if r == 0 {
+                        Err(DiceError::InvalidBounds(String::from("division by zero")))
+                    } else {
+                        Ok((l as f64 / r as f64).floor() as i32)
+                    }
+                }
+                BinOp::Mod => {
+                    if r == 0 {
+                        Err(DiceError::InvalidBounds(String::from("modulo by zero")))
+                    } else {
+                        Ok(l.wrapping_rem(r))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PoolRollAcc<'a> {
+    exclude_face: Option<i32>,
+    exclude_max: Option<i32>,
+    rolls: &'a mut Vec<DieRoll>,
+    eligible: Option<&'a mut Vec<bool>>,
+    modifier: &'a mut i32,
+}
+
+fn collect_pool_branch<R: Rng + ?Sized>(
+    node: &ExprNode,
+    sign: i32,
+    acc: &mut PoolRollAcc<'_>,
+    rng: &mut R,
+) -> Result<(), DiceError> {
+    if !node.contains_dice() {
+        *acc.modifier += sign * eval_const_node(node)?;
+        return Ok(());
+    }
+    match node {
+        ExprNode::Number(v) => *acc.modifier += sign * *v,
+        ExprNode::Dice { count, sides, mods } => {
+            let (rolled, _) = roll_dice_node(
+                sign,
+                *count,
+                *sides,
+                mods,
+                acc.exclude_face,
+                acc.exclude_max,
+                rng,
+            )?;
+            if let Some(elig) = acc.eligible.as_deref_mut() {
+                for r in &rolled {
+                    elig.push(r.kept);
+                }
+            }
+            acc.rolls.extend(rolled);
+        }
+        ExprNode::Unary { op, expr } => {
+            let next_sign = match op {
+                UnaryOp::Plus => sign,
+                UnaryOp::Minus => -sign,
+            };
+            collect_pool_branch(expr, next_sign, acc, rng)?;
+        }
+        ExprNode::Binary { op, left, right } => match op {
+            BinOp::Add | BinOp::Sub => {
+                collect_pool_branch(left, sign, acc, rng)?;
+                let right_sign = if *op == BinOp::Sub { -sign } else { sign };
+                collect_pool_branch(right, right_sign, acc, rng)?;
+            }
+            BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                return Err(DiceError::InvalidSyntax(String::from(
+                    "invalid arithmetic inside pool",
+                )));
+            }
+        },
+    }
+    Ok(())
 }
 
 fn step_up_die(sides: u32, steps: u32) -> (u32, u32) {
@@ -829,57 +1556,31 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
     let mut extra_rolls = Vec::new();
     let mut modifier = 0i32;
     let mut total = 0i32;
-
-    for term in &expr.terms {
-        match *term {
-            Term::Constant(c) => {
-                modifier += c;
-                total += c;
-            }
-            Term::Dice {
-                sign,
-                count,
-                sides,
-                keep,
-            } => {
-                let rolled = roll_dice_term(sign, count, sides, keep, None, None, rng);
-                if expr.pool.is_none() {
-                    total += rolled
-                        .iter()
-                        .filter(|r| r.kept)
-                        .map(|r| r.sign * r.value)
-                        .sum::<i32>();
-                }
-                all_rolls.extend(rolled);
-            }
-        }
-    }
+    let mut main_eligible = Vec::new();
 
     if let Some(pool) = &expr.pool {
-        for extra_term_group in &pool.extra_terms {
-            for term in extra_term_group {
-                match *term {
-                    Term::Constant(c) => modifier += c,
-                    Term::Dice {
-                        sign,
-                        count,
-                        sides,
-                        keep,
-                    } => {
-                        let rolled = roll_dice_term(
-                            sign,
-                            count,
-                            sides,
-                            keep,
-                            pool.exclude_face,
-                            pool.exclude_max,
-                            rng,
-                        );
-                        extra_rolls.extend(rolled);
-                    }
-                }
-            }
+        let mut main_acc = PoolRollAcc {
+            exclude_face: None,
+            exclude_max: None,
+            rolls: &mut all_rolls,
+            eligible: Some(&mut main_eligible),
+            modifier: &mut modifier,
+        };
+        collect_pool_branch(&expr.root, 1, &mut main_acc, rng)?;
+        for extra_node in &pool.extra_terms {
+            let mut extra_acc = PoolRollAcc {
+                exclude_face: pool.exclude_face,
+                exclude_max: pool.exclude_max,
+                rolls: &mut extra_rolls,
+                eligible: None,
+                modifier: &mut modifier,
+            };
+            collect_pool_branch(extra_node, 1, &mut extra_acc, rng)?;
         }
+    } else {
+        let (eval_total, eval_mod) = eval_ast_node(&expr.root, 1, &mut all_rolls, rng)?;
+        total = eval_total;
+        modifier = eval_mod;
     }
 
     let mut outcome = RollOutcome {
@@ -904,13 +1605,26 @@ pub fn evaluate_with_rng<R: Rng + ?Sized>(
     };
 
     if let Some(pool) = &expr.pool {
-        apply_pool_directives(&mut outcome, pool);
+        apply_pool_directives_filtered(&mut outcome, pool, Some(&main_eligible));
     }
 
     Ok(outcome)
 }
 
+#[allow(dead_code)]
 fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
+    apply_pool_directives_filtered(outcome, pool, None);
+}
+
+fn apply_pool_directives_filtered(
+    outcome: &mut RollOutcome,
+    pool: &PoolDirectives,
+    term_eligible: Option<&[bool]>,
+) {
+    let is_eligible = |idx: usize| -> bool {
+        term_eligible.is_none_or(|mask| mask.get(idx).copied().unwrap_or(false))
+    };
+
     outcome.excluded_face = pool.exclude_face;
     outcome.excluded_max = pool.exclude_max;
     outcome.all_excluded = false;
@@ -925,8 +1639,8 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.degree = None;
 
     if pool.exclude_face.is_some() || pool.exclude_max.is_some() {
-        for roll in &mut outcome.rolls {
-            if is_excluded_face(roll.value, pool.exclude_face, pool.exclude_max) {
+        for (idx, roll) in outcome.rolls.iter_mut().enumerate() {
+            if is_eligible(idx) && is_excluded_face(roll.value, pool.exclude_face, pool.exclude_max) {
                 roll.excluded = true;
                 roll.kept = false;
             }
@@ -935,10 +1649,16 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
     outcome.excluded_count = outcome.rolls.iter().filter(|r| r.excluded).count()
         + outcome.extra_rolls.iter().filter(|r| r.excluded).count();
 
-    if (pool.exclude_face.is_some() || pool.exclude_max.is_some())
-        && !outcome.rolls.is_empty()
-        && outcome.rolls.iter().all(|r| r.excluded)
-    {
+    let any_eligible = outcome.rolls.iter().enumerate().any(|(i, _)| is_eligible(i));
+    let all_eligible_excluded = any_eligible
+        && outcome
+            .rolls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| is_eligible(*i))
+            .all(|(_, r)| r.excluded);
+
+    if (pool.exclude_face.is_some() || pool.exclude_max.is_some()) && all_eligible_excluded {
         outcome.all_excluded = true;
         outcome.total = 0;
         if pool.target.is_some() {
@@ -952,7 +1672,7 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
             .rolls
             .iter()
             .enumerate()
-            .filter(|(_, r)| !r.excluded)
+            .filter(|(idx, r)| is_eligible(*idx) && !r.excluded)
             .map(|(idx, _)| idx)
             .collect();
         for &idx in &candidates {
@@ -995,8 +1715,9 @@ fn apply_pool_directives(outcome: &mut RollOutcome, pool: &PoolDirectives) {
         let mut unkept_sides: Vec<u32> = outcome
             .rolls
             .iter()
-            .filter(|r| !r.excluded && !r.kept)
-            .map(|r| r.sides)
+            .enumerate()
+            .filter(|(idx, r)| is_eligible(*idx) && !r.excluded && !r.kept)
+            .map(|(_, r)| r.sides)
             .collect();
         unkept_sides.sort_by(|a, b| b.cmp(a));
         let mut effects: Vec<u32> = unkept_sides
@@ -1779,5 +2500,117 @@ mod tests {
         fallback.target = None;
         fallback.degree = None;
         assert!(fallback.summary_with_target(Some(15)).contains("(vs 15: Crit Pass (+10))"));
+    }
+
+    #[test]
+    fn evaluates_avrae_keep_drop_reroll_explode_bounds_math_and_annotations() {
+        // Keep highest shorthand `kN` and drop highest/lowest `dhN` / `dlN`.
+        let mut rng = StdRng::seed_from_u64(11);
+        let kh_short = evaluate_with_rng("4d6k3", &mut rng).unwrap();
+        assert_eq!(kh_short.rolls.len(), 4);
+        assert_eq!(kh_short.rolls.iter().filter(|r| r.kept).count(), 3);
+        let kept_sum: i32 = kh_short.rolls.iter().filter(|r| r.kept).map(|r| r.value).sum();
+        assert_eq!(kh_short.total, kept_sum);
+
+        let dl = evaluate_with_rng("4d6dl1", &mut rng).unwrap();
+        assert_eq!(dl.rolls.len(), 4);
+        assert_eq!(dl.rolls.iter().filter(|r| r.kept).count(), 3);
+        let min_val = dl.rolls.iter().map(|r| r.value).min().unwrap();
+        assert!(dl.rolls.iter().any(|r| !r.kept && r.value == min_val));
+
+        let dh = evaluate_with_rng("4d6dh2", &mut rng).unwrap();
+        assert_eq!(dh.rolls.iter().filter(|r| r.kept).count(), 2);
+
+        // Selector keep (`k>2`) and drop (`p1`).
+        let mut rng_sel = StdRng::seed_from_u64(101);
+        let k_sel = evaluate_with_rng("6d6k>2p6", &mut rng_sel).unwrap();
+        for r in &k_sel.rolls {
+            if r.value <= 2 || r.value == 6 {
+                assert!(!r.kept);
+            } else {
+                assert!(r.kept);
+            }
+        }
+
+        // Reroll once (`ro`) and recursive reroll (`rr`).
+        let mut rng_reroll = StdRng::seed_from_u64(5);
+        let rr = evaluate_with_rng("6d6rr<=2", &mut rng_reroll).unwrap();
+        assert!(rr.rolls.len() >= 6);
+        assert!(rr.rolls.iter().filter(|r| r.kept).all(|r| r.value > 2));
+        assert_eq!(rr.rolls.iter().filter(|r| r.kept).count(), 6);
+
+        let mut rng_ro = StdRng::seed_from_u64(21);
+        let ro = evaluate_with_rng("4d6ro<3", &mut rng_ro).unwrap();
+        assert_eq!(ro.rolls.iter().filter(|r| r.kept).count(), 4);
+
+        // Recursive explode (`e`) and explode-once (`ra`).
+        let mut rng_exp = StdRng::seed_from_u64(33);
+        let exp = evaluate_with_rng("4d4e", &mut rng_exp).unwrap();
+        assert!(exp.rolls.iter().all(|r| r.kept));
+        assert!(exp.rolls.len() >= 4);
+
+        let mut rng_ra = StdRng::seed_from_u64(19);
+        let ra = evaluate_with_rng("3d2ra2", &mut rng_ra).unwrap();
+        assert!(ra.rolls.len() <= 4);
+
+        // Min (`mi`) and Max (`ma`) clamping.
+        let mut rng_clamp = StdRng::seed_from_u64(77);
+        let clamped = evaluate_with_rng("8d6mi3ma4", &mut rng_clamp).unwrap();
+        assert!(clamped.rolls.iter().all(|r| (3..=4).contains(&r.value)));
+
+        // Parentheses, arithmetic operators, precedence, annotations `[tag]`, and `# comment`.
+        let mut rng_math = StdRng::seed_from_u64(99);
+        let math = evaluate_with_rng(
+            "(2d4 [fire] + 3) * 2 - 11 // 4 + 7 % 4 # fire spell",
+            &mut rng_math,
+        )
+        .unwrap();
+        assert_eq!(math.rolls.len(), 2);
+        let dice_sum: i32 = math.rolls.iter().map(|r| r.value).sum();
+        assert_eq!(math.total, (dice_sum + 3) * 2 - (11 / 4) + (7 % 4));
+        assert_eq!(math.expression, "(2d4 [fire] + 3) * 2 - 11 // 4 + 7 % 4");
+
+        // Division with floor on negative LHS: -7 // 2 == -4 whereas -7 / 2 == -3.
+        let floor_neg = evaluate_with_rng("-7 // 2 + (1d1 - 1)", &mut rng_math).unwrap();
+        assert_eq!(floor_neg.total, -4);
+        let trunc_neg = evaluate_with_rng("-7 / 2 + (1d1 - 1)", &mut rng_math).unwrap();
+        assert_eq!(trunc_neg.total, -3);
+
+        // Chained Avrae operators inside `pool(...)`.
+        let mut rng_pool = StdRng::seed_from_u64(55);
+        let pool_avrae =
+            evaluate_with_rng("pool(2d8rr1 + d10; keep=2; effect) # Cortex pool", &mut rng_pool)
+                .unwrap();
+        assert!(pool_avrae
+            .rolls
+            .iter()
+            .filter(|r| r.kept)
+            .all(|r| r.value > 1));
+
+        // Parse & bounds validation for infinite reroll/explode, bad drop/bounds, division by zero, unclosed `[tag]`.
+        assert!(matches!(
+            parse_expression("1d6rr<=6"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+        assert!(matches!(
+            parse_expression("1d1e"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+        assert!(matches!(
+            parse_expression("2d6dl2"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+        assert!(matches!(
+            parse_expression("2d6mi7"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+        assert!(matches!(
+            parse_expression("1d20/0"),
+            Err(DiceError::InvalidBounds(_))
+        ));
+        assert!(matches!(
+            parse_expression("1d20 [unclosed"),
+            Err(DiceError::InvalidSyntax(_))
+        ));
     }
 }
