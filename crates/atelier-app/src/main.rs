@@ -3923,6 +3923,9 @@ impl AtelierApp {
                             }
                         });
                     });
+                    if !ch.summary.is_empty() {
+                        render_roll_summary_str(ui, &ch.summary, true);
+                    }
                 }
             }
         });
@@ -4063,7 +4066,7 @@ impl AtelierApp {
                             .color(theme::ACCENT_BRASS),
                         );
                         if !front.summary.is_empty() {
-                            ui.label(theme::mono(&front.summary));
+                            render_roll_summary_str(ui, &front.summary, false);
                         }
                         ui.checkbox(&mut self.apply_queued_challenge, "Apply next roll to #1");
                         for (idx, ch) in actor_challenges.iter().enumerate().skip(1) {
@@ -4073,6 +4076,9 @@ impl AtelierApp {
                                 ch.label,
                                 ch.target
                             )));
+                            if !ch.summary.is_empty() {
+                                render_roll_summary_str(ui, &ch.summary, true);
+                            }
                         }
                     });
                     ui.add_space(6.0);
@@ -5102,39 +5108,23 @@ fn format_die_chip_label(raw: &str) -> String {
     }
 }
 
-fn render_log_entry_contents(
+fn render_roll_summary_str(ui: &mut egui::Ui, summary: &str, compact: bool) {
+    if let Some(parsed) = dice::parse_roll_log_content(summary) {
+        render_parsed_roll_summary(ui, &parsed, compact, true);
+    } else {
+        ui.add(egui::Label::new(theme::mono(summary)).wrap());
+    }
+}
+
+fn render_parsed_roll_summary(
     ui: &mut egui::Ui,
-    entry: &atelier_core::campaign::LogEntry,
+    parsed: &dice::ParsedRollSummary,
     compact: bool,
+    show_header: bool,
 ) {
     const STATUS_OK_BG: egui::Color32 = egui::Color32::from_rgb(24, 56, 43);
 
-    let local_time = format_local_log_timestamp(entry.created_at);
-    let full_time = format_local_log_datetime(entry.created_at);
-    let parsed = dice::parse_roll_log_content(&entry.content);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(&entry.actor);
-        ui.label(theme::muted(local_time))
-            .on_hover_text(format!("[{}] · {full_time}", entry.kind));
-        if compact {
-            if let Some(header) = parsed.as_ref().and_then(|p| p.header.as_deref()) {
-                ui.label(
-                    egui::RichText::new(header)
-                        .size(11.5)
-                        .strong()
-                        .color(theme::ACCENT_SAPPHIRE),
-                );
-            }
-        }
-    });
-
-    let Some(parsed) = parsed else {
-        ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
-        return;
-    };
-
-    if !compact {
+    if show_header {
         if let Some(header) = &parsed.header {
             ui.add(
                 egui::Label::new(
@@ -5292,6 +5282,39 @@ fn render_log_entry_contents(
             );
         }
     }
+}
+
+fn render_log_entry_contents(
+    ui: &mut egui::Ui,
+    entry: &atelier_core::campaign::LogEntry,
+    compact: bool,
+) {
+    let local_time = format_local_log_timestamp(entry.created_at);
+    let full_time = format_local_log_datetime(entry.created_at);
+    let parsed = dice::parse_roll_log_content(&entry.content);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(&entry.actor);
+        ui.label(theme::muted(local_time))
+            .on_hover_text(format!("[{}] · {full_time}", entry.kind));
+        if compact {
+            if let Some(header) = parsed.as_ref().and_then(|p| p.header.as_deref()) {
+                ui.label(
+                    egui::RichText::new(header)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::ACCENT_SAPPHIRE),
+                );
+            }
+        }
+    });
+
+    let Some(parsed) = parsed else {
+        ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
+        return;
+    };
+
+    render_parsed_roll_summary(ui, &parsed, compact, !compact);
 }
 
 fn format_local_log_timestamp(utc_secs: i64) -> String {
@@ -6678,6 +6701,74 @@ mod tests {
             .unwrap();
         assert!(expanded_rect.width() <= 340.0);
         assert!(expanded_rect.height() > 120.0);
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn opposition_queue_renders_structured_roll_summaries_in_character_and_gm_views() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_structured_opp_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Structured Queue"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Vera"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        let actor_id = app.snapshot.as_ref().unwrap().actors[0].id;
+
+        let snap = app.snapshot.as_mut().unwrap();
+        snap.opposition_queue.push(OppositionChallenge {
+            id: 1,
+            target_actor_id: Some(actor_id),
+            source_actor_id: None,
+            label: String::from("Climb Cliff"),
+            target: 14,
+            summary: String::from(
+                "14 | Effect d10 | Kept: d10:8, d8:6 | Unkept: d10:3 | Excluded(1): 1 [d6:1] | Expr: pool(d10+d10+d8+d6;keep=2;exclude=1;effect)",
+            ),
+        });
+        snap.opposition_queue.push(OppositionChallenge {
+            id: 2,
+            target_actor_id: None,
+            source_actor_id: None,
+            label: String::from("Trap"),
+            target: 11,
+            summary: String::from("Static Target 11"),
+        });
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::SidePanel::right("opp_queue_chars")
+                .exact_width(320.0)
+                .show(ctx, |ui| {
+                    app.render_characters_tab(ui);
+                });
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::SidePanel::right("opp_queue_gm")
+                .exact_width(320.0)
+                .show(ctx, |ui| {
+                    app.render_play_tab(ui);
+                });
+        });
 
         drop(app);
         let _ = fs::remove_file(&path);
