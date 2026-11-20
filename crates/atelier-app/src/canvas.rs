@@ -1,10 +1,12 @@
 use crate::theme;
 use atelier_core::campaign::{SceneRecord, TokenRecord};
-use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
+use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind, MapKind};
 use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, Vec2};
+use std::collections::HashMap;
 
 const MIN_TOKEN_HIT_RADIUS_PX: f32 = 14.0;
 const INPUT_GESTURE_LATCH_SECS: f64 = 0.25;
+pub const MAP_THUMBNAIL_MAX_DIMENSION: u32 = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
@@ -106,6 +108,7 @@ pub struct CanvasState {
     pub ruler_start: Option<Pos2>,
     pub ruler_end: Option<Pos2>,
     pub map_texture: Option<CachedMapTexture>,
+    pub map_thumbnails: HashMap<String, CachedMapTexture>,
 }
 
 impl Default for CanvasState {
@@ -126,6 +129,7 @@ impl Default for CanvasState {
             ruler_start: None,
             ruler_end: None,
             map_texture: None,
+            map_thumbnails: HashMap::new(),
         }
     }
 }
@@ -141,18 +145,29 @@ pub struct DecodedMapImage {
     pub color_image: ColorImage,
 }
 
-pub fn decode_map_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+fn dynamic_image_to_decoded(hash: &str, decoded: image::DynamicImage) -> DecodedMapImage {
     let rgba = decoded.to_rgba8();
     let px_w = rgba.width();
     let px_h = rgba.height();
     let size = [px_w as usize, px_h as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Ok(DecodedMapImage {
+    DecodedMapImage {
         hash: hash.to_string(),
         size: [px_w, px_h],
         color_image,
-    })
+    }
+}
+
+pub fn decode_map_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    Ok(dynamic_image_to_decoded(hash, decoded))
+}
+
+/// Decodes image bytes into a downscaled thumbnail (`<= MAP_THUMBNAIL_MAX_DIMENSION`) for map previews.
+pub fn decode_map_thumbnail(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let thumb = decoded.thumbnail(MAP_THUMBNAIL_MAX_DIMENSION, MAP_THUMBNAIL_MAX_DIMENSION);
+    Ok(dynamic_image_to_decoded(hash, thumb))
 }
 
 impl CanvasState {
@@ -167,6 +182,23 @@ impl CanvasState {
             texture,
             size: decoded.size,
         });
+    }
+
+    pub fn upload_decoded_thumbnail(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
+        let hash = decoded.hash.clone();
+        let texture = ctx.load_texture(
+            format!("map_thumb_{hash}"),
+            decoded.color_image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.map_thumbnails.insert(
+            hash.clone(),
+            CachedMapTexture {
+                hash,
+                texture,
+                size: decoded.size,
+            },
+        );
     }
 
     pub fn show(
@@ -367,7 +399,7 @@ impl CanvasState {
         free_measure: bool,
         flip_target: bool,
     ) -> Pos2 {
-        if free_measure || !self.snap_to_grid || scene.grid_kind == GridKind::None {
+        if free_measure || !self.snap_to_grid || scene_is_gridless(scene) {
             return world;
         }
         let target = match (self.ruler_snap_mode, flip_target) {
@@ -438,7 +470,7 @@ impl CanvasState {
     ) {
         self.hovered_token_id = response.hover_pos().and_then(|pos| {
             let world = self.camera.screen_to_world(pos, rect);
-            hit_test_token(tokens, scene.grid_size, self.camera.zoom, world)
+            hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
         });
 
         // Acquire grab on initial press using press_origin so quick drags near token edges still hit.
@@ -448,7 +480,7 @@ impl CanvasState {
         {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
-                self.begin_token_grab(world, scene.grid_size, tokens);
+                self.begin_scene_token_grab(world, scene.id, scene.grid_size, tokens);
             }
         }
 
@@ -469,11 +501,12 @@ impl CanvasState {
             if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(pos, rect);
                 self.selected_token_id =
-                    hit_test_token(tokens, scene.grid_size, self.camera.zoom, world);
+                    hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world);
             }
         }
     }
 
+    #[cfg(test)]
     fn begin_token_grab(
         &mut self,
         world: Pos2,
@@ -481,6 +514,26 @@ impl CanvasState {
         tokens: &[TokenRecord],
     ) -> Option<i64> {
         let hit_id = hit_test_token(tokens, grid_size, self.camera.zoom, world)?;
+        self.latch_token_grab(hit_id, world, tokens)
+    }
+
+    fn begin_scene_token_grab(
+        &mut self,
+        world: Pos2,
+        scene_id: i64,
+        grid_size: f32,
+        tokens: &[TokenRecord],
+    ) -> Option<i64> {
+        let hit_id = hit_test_scene_token(tokens, scene_id, grid_size, self.camera.zoom, world)?;
+        self.latch_token_grab(hit_id, world, tokens)
+    }
+
+    fn latch_token_grab(
+        &mut self,
+        hit_id: i64,
+        world: Pos2,
+        tokens: &[TokenRecord],
+    ) -> Option<i64> {
         let token = tokens.iter().find(|t| t.id == hit_id)?;
         self.selected_token_id = Some(hit_id);
         self.dragging_token_id = Some(hit_id);
@@ -522,7 +575,7 @@ impl CanvasState {
             return;
         }
         if let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) {
-            if self.snap_to_grid && scene.grid_kind != GridKind::None {
+            if self.snap_to_grid && !scene_is_gridless(scene) {
                 let (sx, sy) = snap_to_cell_center(
                     token.x,
                     token.y,
@@ -543,19 +596,50 @@ impl CanvasState {
     }
 }
 
+fn hit_test_scene_token(
+    tokens: &[TokenRecord],
+    scene_id: i64,
+    grid_size: f32,
+    zoom: f32,
+    world: Pos2,
+) -> Option<i64> {
+    hit_test_filtered_tokens(
+        tokens.iter().filter(|t| t.scene_id == scene_id),
+        grid_size,
+        zoom,
+        world,
+    )
+}
+
+#[cfg(test)]
 fn hit_test_token(tokens: &[TokenRecord], grid_size: f32, zoom: f32, world: Pos2) -> Option<i64> {
+    hit_test_filtered_tokens(tokens.iter(), grid_size, zoom, world)
+}
+
+fn hit_test_filtered_tokens<'a>(
+    mut tokens: impl DoubleEndedIterator<Item = &'a TokenRecord>,
+    grid_size: f32,
+    zoom: f32,
+    world: Pos2,
+) -> Option<i64> {
     let min_world_radius = MIN_TOKEN_HIT_RADIUS_PX / zoom.max(0.05);
-    tokens.iter().rev().find_map(|token| {
-        let world_radius = (token.size.max(0.25) * grid_size.max(8.0)) * 0.45;
-        let radius = world_radius.max(min_world_radius);
-        let dx = world.x - token.x;
-        let dy = world.y - token.y;
-        (dx * dx + dy * dy <= radius * radius).then_some(token.id)
-    })
+    tokens
+        .rfind(|token| {
+            let world_radius = (token.size.max(0.25) * grid_size.max(8.0)) * 0.45;
+            let radius = world_radius.max(min_world_radius);
+            let dx = world.x - token.x;
+            let dy = world.y - token.y;
+            dx * dx + dy * dy <= radius * radius
+        })
+        .map(|token| token.id)
+}
+
+fn scene_is_gridless(scene: &SceneRecord) -> bool {
+    scene.map_kind == MapKind::World || scene.grid_kind == GridKind::None
 }
 
 fn draw_grid(painter: &egui::Painter, rect: Rect, camera: &Camera2D, scene: &SceneRecord) {
-    if scene.grid_kind == GridKind::None {
+    if scene_is_gridless(scene) {
         return;
     }
 
@@ -632,7 +716,7 @@ fn draw_tokens(
     hovered_id: Option<i64>,
 ) {
     let cell = scene.grid_size.max(8.0);
-    for token in tokens {
+    for token in tokens.iter().filter(|t| t.scene_id == scene.id) {
         let center = camera.world_to_screen(Pos2::new(token.x, token.y), rect);
         let radius = token.size.max(0.25) * cell * 0.45 * camera.zoom;
         let fill = parse_hex_color(&token.color);
@@ -843,6 +927,7 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Arena"),
+            map_kind: MapKind::Zone,
             grid_kind: GridKind::Square,
             grid_size: 64.0,
             grid_offset_x: 0.0,
@@ -886,6 +971,14 @@ mod tests {
         assert!((tokens[0].x - 140.0).abs() < 1e-4);
         assert!((tokens[0].y - 150.0).abs() < 1e-4);
         assert_eq!(actions.len(), 1);
+        assert_eq!(
+            hit_test_scene_token(&tokens, 1, scene.grid_size, 1.0, Pos2::new(140.0, 150.0)),
+            Some(42)
+        );
+        assert_eq!(
+            hit_test_scene_token(&tokens, 2, scene.grid_size, 1.0, Pos2::new(140.0, 150.0)),
+            None
+        );
     }
 
     #[test]
@@ -893,6 +986,7 @@ mod tests {
         let mut scene = SceneRecord {
             id: 1,
             name: String::from("Square"),
+            map_kind: MapKind::Zone,
             grid_kind: GridKind::Square,
             grid_size: 64.0,
             grid_offset_x: 10.0,
@@ -940,6 +1034,12 @@ mod tests {
         );
         state.snap_to_grid = true;
         scene.grid_kind = GridKind::None;
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            Pos2::new(19.5, 42.25)
+        );
+        scene.grid_kind = GridKind::Square;
+        scene.map_kind = MapKind::World;
         assert_eq!(
             state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
             Pos2::new(19.5, 42.25)
