@@ -32,6 +32,42 @@ impl FromStr for GridKind {
     }
 }
 
+/// Classification of a campaign map: gridless overland/regional `World` maps vs. gridded tactical `Zone` maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MapKind {
+    World,
+    #[default]
+    Zone,
+}
+
+impl MapKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Zone => "zone",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::World => "World Map",
+            Self::Zone => "Zone Map",
+        }
+    }
+}
+
+impl FromStr for MapKind {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "world" => Ok(Self::World),
+            "zone" => Ok(Self::Zone),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Snaps a world coordinate to the nearest grid cell center.
 /// For `GridKind::Hex`, uses pointy-top hexes where `cell_size` is the horizontal hex width (`sqrt(3) * radius`).
 pub fn snap_to_cell_center(
