@@ -4178,6 +4178,7 @@ impl AtelierApp {
                 });
 
                 if let Some(pack) = &self.active_pack {
+                    let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
                     ui.add_space(6.0);
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
@@ -4211,6 +4212,81 @@ impl AtelierApp {
                                     });
                                 });
                             });
+                        }
+                        if pack_supports_pool_preview(pack) {
+                            let entries = collect_selected_pool_entries(pack, &sheet);
+                            let mut pool_changed = false;
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("Selected Pool ({})", entries.len()));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                can_edit && !entries.is_empty(),
+                                                egui::Button::new("Clear Pool").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            pool_changed |=
+                                                clear_selected_pool_entries(&mut sheet, &entries, pack);
+                                        }
+                                    },
+                                );
+                            });
+                            let active_mode_id = if self.actor_roll_mode_id.is_empty() {
+                                pack.default_roll_mode_id()
+                            } else {
+                                self.actor_roll_mode_id.clone()
+                            };
+                            let mode_text = pack.roll_mode_label(&active_mode_id);
+                            let target_note = if self.apply_queued_challenge {
+                                actor_challenges
+                                    .first()
+                                    .map(|ch| format!(" · vs {} (Beat {})", ch.label, ch.target))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if !mode_text.is_empty() || !target_note.is_empty() {
+                                ui.label(theme::muted(format!("{mode_text}{target_note}")));
+                            }
+                            if entries.is_empty() {
+                                ui.label(theme::muted(
+                                    "Toggle traits in the sheet below to build a dice pool.",
+                                ));
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    for entry in &entries {
+                                        let chip_text = if can_edit {
+                                            format!("{} ({}) ×", entry.label, entry.die_summary)
+                                        } else {
+                                            format!("{} ({})", entry.label, entry.die_summary)
+                                        };
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(chip_text)
+                                                .size(11.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .fill(theme::BG_ELEVATED)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_STRONG));
+                                        let resp = ui
+                                            .add_enabled(can_edit, btn)
+                                            .on_hover_text("Click to remove from selected pool");
+                                        if resp.clicked() {
+                                            pool_changed |=
+                                                deselect_pool_entry(&mut sheet, &entry.key, pack);
+                                        }
+                                    }
+                                });
+                            }
+                            if pool_changed {
+                                actor_changed = true;
+                                if let Ok(json) = serde_json::to_string(&sheet) {
+                                    updated_actor.sheet_json = json;
+                                }
+                            }
                         }
                         ui.add_space(4.0);
                         ui.add_enabled(
@@ -4341,7 +4417,6 @@ impl AtelierApp {
                         }
                     });
 
-                    let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
                     render_pack_sections(
                         ui,
                         "live",
@@ -4963,6 +5038,258 @@ fn render_pack_sections(
                 });
         });
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoolSelectionKey {
+    BoolToggle { toggle_id: String },
+    ChoiceOff { field_id: String },
+    TraitListItem { field_id: String, index: usize },
+    ZeroDie { field_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedPoolEntry {
+    label: String,
+    die_summary: String,
+    key: PoolSelectionKey,
+}
+
+fn pack_supports_pool_preview(pack: &SystemPack) -> bool {
+    pack.manifest
+        .sections
+        .iter()
+        .filter(|s| !s.gm_only)
+        .any(|s| {
+            s.pool_group.is_some()
+                || s.fields.iter().any(|f| {
+                    f.pool_toggle_id.is_some()
+                        || matches!(f.kind, FieldKind::TraitList { pool_toggle: true, .. })
+                })
+        })
+}
+
+fn collect_selected_pool_entries(
+    pack: &SystemPack,
+    sheet: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<SelectedPoolEntry> {
+    let mut entries = Vec::new();
+    for section in pack.manifest.sections.iter().filter(|s| !s.gm_only) {
+        let group = section.pool_group.as_deref().unwrap_or("");
+        for field in &section.fields {
+            match &field.kind {
+                FieldKind::Die { default, .. } => {
+                    let sides = sheet
+                        .get(&field.id)
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or(*default);
+                    if sides < 4 {
+                        continue;
+                    }
+                    if let Some(toggle_id) = &field.pool_toggle_id {
+                        let active = sheet
+                            .get(toggle_id)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(field.pool_toggle_default.unwrap_or(false));
+                        if active {
+                            entries.push(SelectedPoolEntry {
+                                label: field.label.clone(),
+                                die_summary: format!("d{sides}"),
+                                key: PoolSelectionKey::BoolToggle {
+                                    toggle_id: toggle_id.clone(),
+                                },
+                            });
+                        }
+                    } else if matches!(
+                        field.id.as_str(),
+                        "double_die" | "scale_die" | "opp_stress_die"
+                    ) {
+                        entries.push(SelectedPoolEntry {
+                            label: field.label.clone(),
+                            die_summary: format!("d{sides}"),
+                            key: PoolSelectionKey::ZeroDie {
+                                field_id: field.id.clone(),
+                            },
+                        });
+                    }
+                }
+                FieldKind::Choice { default, .. } => {
+                    let mode = sheet
+                        .get(&field.id)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default.as_str());
+                    if mode == "off" {
+                        continue;
+                    }
+                    if group == "distinctions" {
+                        let name_key = field.id.replace("_pool", "_name");
+                        let custom_name = sheet
+                            .get(&name_key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let label = custom_name
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                field.label.trim_end_matches(" Pool").to_string()
+                            });
+                        let die_summary = match mode {
+                            "d8" => String::from("d8"),
+                            "hinder" => String::from("d4 (Hinder)"),
+                            "use" => {
+                                let die_key = field.id.replace("_pool", "_die");
+                                let sides = sheet
+                                    .get(&die_key)
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as u32)
+                                    .unwrap_or(8);
+                                if sides < 4 {
+                                    continue;
+                                }
+                                format!("d{sides}")
+                            }
+                            _ => continue,
+                        };
+                        entries.push(SelectedPoolEntry {
+                            label,
+                            die_summary,
+                            key: PoolSelectionKey::ChoiceOff {
+                                field_id: field.id.clone(),
+                            },
+                        });
+                    } else if group == "values" {
+                        let die_key = field.id.trim_end_matches("_pool");
+                        let sides = sheet
+                            .get(die_key)
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32)
+                            .unwrap_or(0);
+                        if sides < 4 {
+                            continue;
+                        }
+                        let label = section
+                            .fields
+                            .iter()
+                            .find(|f| f.id == die_key)
+                            .map(|f| f.label.clone())
+                            .unwrap_or_else(|| {
+                                field.label.trim_end_matches(" Pool").to_string()
+                            });
+                        let die_summary = match mode {
+                            "use" => format!("d{sides}"),
+                            "question" => format!("3xd{sides} (Question)"),
+                            _ => continue,
+                        };
+                        entries.push(SelectedPoolEntry {
+                            label,
+                            die_summary,
+                            key: PoolSelectionKey::ChoiceOff {
+                                field_id: field.id.clone(),
+                            },
+                        });
+                    }
+                }
+                FieldKind::TraitList {
+                    pool_toggle: true,
+                    has_count,
+                    default_items,
+                    ..
+                } => {
+                    if matches!(
+                        group,
+                        "growth_pool" | "session_records" | "talents" | "milestones"
+                    ) {
+                        continue;
+                    }
+                    let items: Vec<TraitListItem> = sheet
+                        .get(&field.id)
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_else(|| default_items.to_vec());
+                    for (idx, item) in items.iter().enumerate() {
+                        if !item.active || item.die < 4 {
+                            continue;
+                        }
+                        let die_summary = if group == "trait_statements" {
+                            format!("3xd{}", item.die)
+                        } else if *has_count && item.count > 1 {
+                            format!("{}xd{}", item.count, item.die)
+                        } else {
+                            format!("d{}", item.die)
+                        };
+                        entries.push(SelectedPoolEntry {
+                            label: item.name.clone(),
+                            die_summary,
+                            key: PoolSelectionKey::TraitListItem {
+                                field_id: field.id.clone(),
+                                index: idx,
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    entries
+}
+
+fn deselect_pool_entry(
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    key: &PoolSelectionKey,
+    pack: &SystemPack,
+) -> bool {
+    match key {
+        PoolSelectionKey::BoolToggle { toggle_id } => {
+            sheet.insert(toggle_id.clone(), serde_json::Value::from(false));
+            true
+        }
+        PoolSelectionKey::ChoiceOff { field_id } => {
+            sheet.insert(field_id.clone(), serde_json::Value::from("off"));
+            true
+        }
+        PoolSelectionKey::ZeroDie { field_id } => {
+            sheet.insert(field_id.clone(), serde_json::Value::from(0));
+            true
+        }
+        PoolSelectionKey::TraitListItem { field_id, index } => {
+            let default_items = pack
+                .manifest
+                .sections
+                .iter()
+                .flat_map(|s| &s.fields)
+                .find(|f| &f.id == field_id)
+                .and_then(|f| match &f.kind {
+                    FieldKind::TraitList { default_items, .. } => Some(default_items.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]);
+            let mut items: Vec<TraitListItem> = sheet
+                .get(field_id)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_else(|| default_items.to_vec());
+            if let Some(item) = items.get_mut(*index) {
+                item.active = false;
+                if let Ok(val) = serde_json::to_value(&items) {
+                    sheet.insert(field_id.clone(), val);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn clear_selected_pool_entries(
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    entries: &[SelectedPoolEntry],
+    pack: &SystemPack,
+) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        changed |= deselect_pool_entry(sheet, &entry.key, pack);
+    }
+    changed
 }
 
 fn resolve_actor_roll_action<'a>(
@@ -6701,6 +7028,102 @@ mod tests {
             .unwrap();
         assert!(expanded_rect.width() <= 340.0);
         assert!(expanded_rect.height() > 120.0);
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cortex_selected_pool_preview_lists_active_traits_and_supports_deselect_and_clear() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_cortex_pool_preview_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let setup = atelier_core::system_pack::builtin_pack_setup("cortex")
+            .unwrap()
+            .expect("cortex setup");
+        let heroic_preset = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "values_stress_challenges")
+            .expect("heroic preset");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Preview Table"),
+            campaign_system_id: Some(String::from("cortex")),
+            campaign_pack_selection: heroic_preset.selection.clone(),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Marin"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let pack = app.active_pack.as_ref().unwrap();
+        assert!(pack_supports_pool_preview(pack));
+
+        let mut sheet = pack.parse_sheet(&actor.sheet_json);
+        sheet.insert(String::from("double_die"), serde_json::Value::from(6));
+        sheet.insert(
+            String::from("temp_assets"),
+            serde_json::json!([
+                { "name": "Crowbar", "die": 8, "count": 1, "note": "", "active": true }
+            ]),
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        app.apply_actor_update(actor);
+
+        let entries = collect_selected_pool_entries(app.active_pack.as_ref().unwrap(), &sheet);
+        assert!(entries.iter().any(|e| e.label == "Agility" && e.die_summary == "d8"));
+        assert!(entries.iter().any(|e| e.label == "Devotion" && e.die_summary == "d10"));
+        assert!(entries.iter().any(|e| e.label == "Crowbar" && e.die_summary == "d8"));
+        assert!(entries
+            .iter()
+            .any(|e| e.label == "SFX Double / Extra Die" && e.die_summary == "d6"));
+
+        // Deselect a single trait entry (Crowbar) while keeping the rest active.
+        let crowbar = entries.iter().find(|e| e.label == "Crowbar").unwrap().clone();
+        assert!(deselect_pool_entry(
+            &mut sheet,
+            &crowbar.key,
+            app.active_pack.as_ref().unwrap()
+        ));
+        let after_single =
+            collect_selected_pool_entries(app.active_pack.as_ref().unwrap(), &sheet);
+        assert!(after_single.iter().all(|e| e.label != "Crowbar"));
+        assert!(!after_single.is_empty());
+
+        // Headless Characters tab renders the Selected Pool Preview cleanly beneath character name.
+        app.drawer_tab = DrawerTab::Characters;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::SidePanel::right("cortex_pool_preview_test")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    app.render_side_panel(ui);
+                });
+        });
+
+        // Clear Pool deactivates all remaining selections cleanly.
+        assert!(clear_selected_pool_entries(
+            &mut sheet,
+            &after_single,
+            app.active_pack.as_ref().unwrap()
+        ));
+        assert!(
+            collect_selected_pool_entries(app.active_pack.as_ref().unwrap(), &sheet).is_empty()
+        );
 
         drop(app);
         let _ = fs::remove_file(&path);
