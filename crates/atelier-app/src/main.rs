@@ -85,7 +85,45 @@ enum DraftResolution {
     RejectDraft,
 }
 
+struct LoadedCampaignBundle {
+    store: CampaignStore,
+    snapshot: CampaignSnapshot,
+    decoded_map: Option<Result<canvas::DecodedMapImage, String>>,
+}
+
+struct CampaignLoadMessage {
+    gen: u64,
+    path: PathBuf,
+    outcome: Result<LoadedCampaignBundle, String>,
+}
+
+struct PendingCampaignLoad {
+    gen: u64,
+    #[allow(dead_code)]
+    path: PathBuf,
+    rx: std::sync::mpsc::Receiver<CampaignLoadMessage>,
+}
+
+struct MapDecodeMessage {
+    gen: u64,
+    hash: String,
+    outcome: Result<Option<canvas::DecodedMapImage>, String>,
+}
+
+struct PendingMapDecode {
+    gen: u64,
+    hash: String,
+    rx: std::sync::mpsc::Receiver<MapDecodeMessage>,
+}
+
 struct AtelierApp {
+    repaint: RepaintFn,
+    campaign_load_gen: u64,
+    pending_campaign_load: Option<PendingCampaignLoad>,
+    map_decode_gen: u64,
+    pending_map_decode: Option<PendingMapDecode>,
+    ready_decoded_map: Option<canvas::DecodedMapImage>,
+    failed_map_hash: Option<String>,
     launcher_role: Option<LauncherRole>,
     drawer_tab: DrawerTab,
     campaign_name_input: String,
@@ -155,7 +193,7 @@ impl AtelierApp {
 
     fn with_repaint(repaint: RepaintFn) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
-        let net = NetBridge::new(repaint).expect("failed to create networking runtime");
+        let net = NetBridge::new(Arc::clone(&repaint)).expect("failed to create networking runtime");
         let saved_lobbies = SavedLobbiesStore::open(SavedLobbiesStore::default_path())
             .unwrap_or_else(|_| {
                 SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
@@ -194,6 +232,13 @@ impl AtelierApp {
                 .expect("fallback user profiles path")
         });
         Self {
+            repaint,
+            campaign_load_gen: 0,
+            pending_campaign_load: None,
+            map_decode_gen: 0,
+            pending_map_decode: None,
+            ready_decoded_map: None,
+            failed_map_hash: None,
             launcher_role: None,
             drawer_tab: DrawerTab::default(),
             campaign_name_input: String::from("New Campaign"),
@@ -263,6 +308,12 @@ impl AtelierApp {
         };
 
         self.net.stop_all();
+        self.campaign_load_gen += 1;
+        self.pending_campaign_load = None;
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.ready_decoded_map = None;
+        self.failed_map_hash = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -326,8 +377,40 @@ impl AtelierApp {
         self.open_campaign_at(Path::new(&raw));
     }
 
+    fn is_loading_campaign(&self) -> bool {
+        self.pending_campaign_load.is_some()
+    }
+
+    fn is_decoding_map_texture(&self) -> bool {
+        self.pending_map_decode.is_some()
+    }
+
+    fn cancel_campaign_load(&mut self) {
+        if !self.is_loading_campaign() {
+            return;
+        }
+        self.campaign_load_gen += 1;
+        self.pending_campaign_load = None;
+        self.status_message = String::from("Campaign load cancelled.");
+    }
+
+    fn cancel_map_decode(&mut self) {
+        if let Some(pending) = self.pending_map_decode.take() {
+            self.map_decode_gen += 1;
+            self.failed_map_hash = Some(pending.hash);
+            self.status_message = String::from("Map texture load cancelled.");
+        }
+    }
+
     fn open_campaign_at(&mut self, path: &Path) {
         self.net.stop_all();
+        self.campaign_load_gen += 1;
+        let gen = self.campaign_load_gen;
+        self.pending_campaign_load = None;
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.ready_decoded_map = None;
+        self.failed_map_hash = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -338,31 +421,96 @@ impl AtelierApp {
         self.peers.clear();
         self.remote_assets.clear();
 
-        match CampaignStore::open(path) {
-            Ok(store) => match store.load_snapshot() {
-                Ok(snap) => {
-                    let _ = self.saved_campaigns.upsert(
-                        snap.metadata.name.clone(),
-                        path,
-                        current_unix_seconds(),
-                    );
-                    self.status_message = format!(
-                        "Opened campaign '{}' ({} tokens, {} log entries)",
-                        snap.metadata.name,
-                        snap.tokens.len(),
-                        snap.log_entries.len()
-                    );
-                    self.campaign_name_input = snap.metadata.name.clone();
-                    self.launcher_role = Some(LauncherRole::Gm);
-                    self.load_pack_for_snapshot(&snap);
-                    self.selected_actor_id = snap.actors.first().map(|a| a.id);
-                    self.snapshot = Some(snap);
-                    self.store = Some(store);
-                    self.canvas = CanvasState::default();
+        let path_buf = path.to_path_buf();
+        self.status_message = format!("Loading campaign '{}'...", path.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        let worker_path = path_buf.clone();
+
+        std::thread::spawn(move || {
+            let outcome = load_campaign_bundle_blocking(&worker_path);
+            let _ = tx.send(CampaignLoadMessage {
+                gen,
+                path: worker_path,
+                outcome,
+            });
+            (repaint)();
+        });
+
+        self.pending_campaign_load = Some(PendingCampaignLoad {
+            gen,
+            path: path_buf,
+            rx,
+        });
+    }
+
+    fn apply_campaign_load_message(&mut self, msg: CampaignLoadMessage) {
+        if msg.gen != self.campaign_load_gen {
+            return;
+        }
+        self.pending_campaign_load = None;
+        match msg.outcome {
+            Ok(bundle) => {
+                let snap = bundle.snapshot;
+                let _ = self.saved_campaigns.upsert(
+                    snap.metadata.name.clone(),
+                    &msg.path,
+                    current_unix_seconds(),
+                );
+                let map_hash = snap.scenes.first().and_then(|s| s.map_asset_hash.clone());
+                self.status_message = format!(
+                    "Opened campaign '{}' ({} tokens, {} log entries)",
+                    snap.metadata.name,
+                    snap.tokens.len(),
+                    snap.log_entries.len()
+                );
+                self.campaign_name_input = snap.metadata.name.clone();
+                self.launcher_role = Some(LauncherRole::Gm);
+                self.load_pack_for_snapshot(&snap);
+                self.selected_actor_id = snap.actors.first().map(|a| a.id);
+                self.snapshot = Some(snap);
+                self.store = Some(bundle.store);
+                self.canvas = CanvasState::default();
+                self.failed_map_hash = None;
+                self.ready_decoded_map = None;
+                if let Some(res) = bundle.decoded_map {
+                    match res {
+                        Ok(decoded) => self.ready_decoded_map = Some(decoded),
+                        Err(err) => {
+                            self.failed_map_hash = map_hash;
+                            self.status_message = format!("Texture decode error: {err}");
+                        }
+                    }
                 }
-                Err(err) => self.status_message = format!("Load error: {err}"),
-            },
-            Err(err) => self.status_message = format!("Open error: {err}"),
+            }
+            Err(err) => self.status_message = err,
+        }
+    }
+
+    fn poll_async_loads(&mut self) {
+        if let Some(pending) = self.pending_campaign_load.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    self.pending_campaign_load = None;
+                    self.apply_campaign_load_message(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.campaign_load_gen {
+                        self.pending_campaign_load = None;
+                        self.status_message = String::from("Campaign load aborted unexpectedly.");
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_campaign_load(&mut self) {
+        if let Some(pending) = self.pending_campaign_load.take() {
+            if let Ok(msg) = pending.rx.recv() {
+                self.apply_campaign_load_message(msg);
+            }
         }
     }
 
@@ -549,6 +697,12 @@ impl AtelierApp {
 
     fn close_campaign(&mut self) {
         self.net.stop_all();
+        self.campaign_load_gen += 1;
+        self.pending_campaign_load = None;
+        self.map_decode_gen += 1;
+        self.pending_map_decode = None;
+        self.ready_decoded_map = None;
+        self.failed_map_hash = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1124,6 +1278,10 @@ impl AtelierApp {
                 return;
             }
             let updated_scene = scene.clone();
+            self.map_decode_gen += 1;
+            self.pending_map_decode = None;
+            self.failed_map_hash = None;
+            self.ready_decoded_map = canvas::decode_map_image(&hash, &prepared.data).ok();
             self.canvas
                 .camera
                 .reset(Some([prepared.width, prepared.height]));
@@ -1596,6 +1754,10 @@ impl AtelierApp {
                 self.snapshot = Some(*snapshot);
                 self.peers = peers;
                 self.canvas = CanvasState::default();
+                self.map_decode_gen += 1;
+                self.pending_map_decode = None;
+                self.ready_decoded_map = None;
+                self.failed_map_hash = None;
             }
             NetEvent::ClientBroadcast(msg) => {
                 if !self.is_remote_player {
@@ -1752,8 +1914,47 @@ impl AtelierApp {
     }
 
     fn sync_active_map_texture(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.pending_map_decode.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    self.pending_map_decode = None;
+                    let expected_hash = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.scenes.first())
+                        .and_then(|sc| sc.map_asset_hash.as_deref());
+                    if msg.gen == self.map_decode_gen && expected_hash == Some(msg.hash.as_str()) {
+                        match msg.outcome {
+                            Ok(Some(decoded)) => {
+                                self.failed_map_hash = None;
+                                self.canvas.upload_decoded_map(ctx, decoded);
+                            }
+                            Ok(None) => {
+                                self.failed_map_hash = Some(msg.hash);
+                            }
+                            Err(err) => {
+                                self.failed_map_hash = Some(msg.hash);
+                                self.status_message = format!("Texture decode error: {err}");
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.map_decode_gen {
+                        let hash = pending.hash.clone();
+                        self.pending_map_decode = None;
+                        self.failed_map_hash = Some(hash);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         let Some(snap) = &self.snapshot else {
             self.canvas.map_texture = None;
+            self.pending_map_decode = None;
+            self.ready_decoded_map = None;
+            self.failed_map_hash = None;
             return;
         };
         let Some(hash) = snap
@@ -1762,36 +1963,98 @@ impl AtelierApp {
             .and_then(|s| s.map_asset_hash.as_deref())
         else {
             self.canvas.map_texture = None;
+            self.pending_map_decode = None;
+            self.ready_decoded_map = None;
+            self.failed_map_hash = None;
             return;
         };
+
+        if self
+            .ready_decoded_map
+            .as_ref()
+            .is_some_and(|decoded| decoded.hash == hash)
+        {
+            if let Some(decoded) = self.ready_decoded_map.take() {
+                self.failed_map_hash = None;
+                self.canvas.upload_decoded_map(ctx, decoded);
+            }
+            return;
+        }
 
         if self
             .canvas
             .map_texture
             .as_ref()
             .is_some_and(|cached| cached.hash == hash)
+            || self.failed_map_hash.as_deref() == Some(hash)
+            || self
+                .pending_map_decode
+                .as_ref()
+                .is_some_and(|p| p.hash == hash)
         {
             return;
         }
 
+        self.failed_map_hash = None;
+        let hash_owned = hash.to_string();
+
         if self.is_remote_player {
-            if let Some(asset) = self.remote_assets.get(hash) {
-                if let Err(err) = self.canvas.ensure_map_texture(ctx, Some(asset)) {
-                    self.status_message = format!("Texture decode error: {err}");
-                }
-            }
+            let Some(asset) = self.remote_assets.get(hash) else {
+                return;
+            };
+            let bytes = asset.data.clone();
+            self.map_decode_gen += 1;
+            let gen = self.map_decode_gen;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = Arc::clone(&self.repaint);
+            let worker_hash = hash_owned.clone();
+            std::thread::spawn(move || {
+                let outcome = canvas::decode_map_image(&worker_hash, &bytes).map(Some);
+                let _ = tx.send(MapDecodeMessage {
+                    gen,
+                    hash: worker_hash,
+                    outcome,
+                });
+                (repaint)();
+            });
+            self.pending_map_decode = Some(PendingMapDecode {
+                gen,
+                hash: hash_owned,
+                rx,
+            });
             return;
         }
 
         if let Some(store) = &self.store {
-            match store.load_asset(hash) {
-                Ok(asset) => {
-                    if let Err(err) = self.canvas.ensure_map_texture(ctx, asset.as_ref()) {
-                        self.status_message = format!("Texture decode error: {err}");
-                    }
-                }
-                Err(err) => self.status_message = format!("Asset load error: {err}"),
-            }
+            let store_path = store.path().to_path_buf();
+            self.map_decode_gen += 1;
+            let gen = self.map_decode_gen;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = Arc::clone(&self.repaint);
+            let worker_hash = hash_owned.clone();
+            std::thread::spawn(move || {
+                let outcome = match CampaignStore::open(&store_path) {
+                    Ok(bg_store) => match bg_store.load_asset(&worker_hash) {
+                        Ok(Some(asset)) => {
+                            canvas::decode_map_image(&worker_hash, &asset.data).map(Some)
+                        }
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(format!("Asset load error: {err}")),
+                    },
+                    Err(err) => Err(format!("Asset load error: {err}")),
+                };
+                let _ = tx.send(MapDecodeMessage {
+                    gen,
+                    hash: worker_hash,
+                    outcome,
+                });
+                (repaint)();
+            });
+            self.pending_map_decode = Some(PendingMapDecode {
+                gen,
+                hash: hash_owned,
+                rx,
+            });
         }
     }
 
@@ -1820,6 +2083,7 @@ impl eframe::App for AtelierApp {
 impl AtelierApp {
     fn render_ui(&mut self, ctx: &egui::Context) {
         self.process_net_events();
+        self.poll_async_loads();
 
         if self.snapshot.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1914,7 +2178,7 @@ impl AtelierApp {
     }
 
     fn clear_launcher_role(&mut self) {
-        if self.is_joining_lobby() {
+        if self.is_joining_lobby() || self.is_loading_campaign() {
             return;
         }
         self.launcher_role = None;
@@ -2027,6 +2291,8 @@ impl AtelierApp {
 
     fn render_role_header(&mut self, ui: &mut egui::Ui, role_title: &str, subtitle: Option<&str>) {
         let is_joining = self.is_joining_lobby();
+        let is_loading = self.is_loading_campaign();
+        let role_switch_blocked = is_joining || is_loading;
         let mut go_back = false;
 
         theme::show_full_width_subcard(ui, |ui| {
@@ -2038,10 +2304,12 @@ impl AtelierApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let resp = ui.add_enabled(
-                        !is_joining,
+                        !role_switch_blocked,
                         egui::Button::new(theme::icon_text(icons::SIGN_OUT, "Change Role")),
                     );
-                    let resp = if is_joining {
+                    let resp = if is_loading {
+                        resp.on_hover_text("Cancel or wait for campaign loading to finish.")
+                    } else if is_joining {
                         resp.on_hover_text("Cancel or wait for the active connection attempt to finish.")
                     } else {
                         resp.on_hover_text("Return to role selection")
@@ -2059,6 +2327,26 @@ impl AtelierApp {
     }
 
     fn render_gm_launcher(&mut self, ui: &mut egui::Ui) {
+        let is_loading = self.is_loading_campaign();
+        if is_loading {
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.strong("Opening campaign...");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::danger_button(icons::X, "Cancel"))
+                            .on_hover_text("Cancel opening the selected campaign")
+                            .clicked()
+                        {
+                            self.cancel_campaign_load();
+                        }
+                    });
+                });
+            });
+            ui.add_space(12.0);
+        }
+
         theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::MAP_TRIFOLD,
@@ -2140,7 +2428,7 @@ impl AtelierApp {
             }
             ui.add_space(10.0);
             let has_system = self.campaign_system_id.is_some();
-            let can_create = has_system && setup_error.is_none();
+            let can_create = has_system && setup_error.is_none() && !is_loading;
             let create_resp = ui.add_enabled(
                 can_create,
                 theme::primary_button(icons::PLUS, "Create Campaign"),
@@ -2159,7 +2447,10 @@ impl AtelierApp {
                 .show(ui, |ui| {
                     theme::action_row(ui, |ui| {
                         if ui
-                            .button(theme::icon_text(icons::FOLDER_OPEN, "Open"))
+                            .add_enabled(
+                                !is_loading,
+                                egui::Button::new(theme::icon_text(icons::FOLDER_OPEN, "Open")),
+                            )
                             .clicked()
                         {
                             self.open_campaign();
@@ -2220,7 +2511,10 @@ impl AtelierApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add(theme::danger_button(icons::TRASH, "Remove"))
+                                        .add_enabled(
+                                            !is_loading,
+                                            theme::danger_button(icons::TRASH, "Remove"),
+                                        )
                                         .on_hover_text(
                                             "Remove from list (keeps .sqlite file on disk)",
                                         )
@@ -2230,7 +2524,7 @@ impl AtelierApp {
                                     }
                                     if ui
                                         .add_enabled(
-                                            exists,
+                                            exists && !is_loading,
                                             theme::primary_button(icons::FOLDER_OPEN, "Open"),
                                         )
                                         .clicked()
@@ -3010,6 +3304,18 @@ impl AtelierApp {
                         {
                             self.pending_return_to_launcher = true;
                             ctx.request_repaint();
+                        }
+                        if self.is_decoding_map_texture() {
+                            ui.separator();
+                            ui.add(egui::Spinner::new());
+                            ui.label(theme::muted("Loading map..."));
+                            if ui
+                                .small_button("Cancel")
+                                .on_hover_text("Cancel background battlemap decoding")
+                                .clicked()
+                            {
+                                self.cancel_map_decode();
+                            }
                         }
                         if show_status {
                             ui.separator();
@@ -5675,6 +5981,27 @@ fn current_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+fn load_campaign_bundle_blocking(path: &Path) -> Result<LoadedCampaignBundle, String> {
+    let store = CampaignStore::open(path).map_err(|err| format!("Open error: {err}"))?;
+    let snapshot = store
+        .load_snapshot()
+        .map_err(|err| format!("Load error: {err}"))?;
+    let decoded_map = snapshot
+        .scenes
+        .first()
+        .and_then(|s| s.map_asset_hash.as_deref())
+        .and_then(|hash| match store.load_asset(hash) {
+            Ok(Some(asset)) => Some(canvas::decode_map_image(&asset.hash, &asset.data)),
+            Ok(None) => None,
+            Err(err) => Some(Err(format!("Asset load error: {err}"))),
+        });
+    Ok(LoadedCampaignBundle {
+        store,
+        snapshot,
+        decoded_map,
+    })
+}
+
 fn shorten_lobby_id(id: &str) -> String {
     let head = 12;
     let tail = 8;
@@ -5720,6 +6047,7 @@ mod tests {
             ..Default::default()
         };
         reopened.open_campaign();
+        reopened.wait_for_campaign_load();
         assert_eq!(reopened.snapshot.as_ref().unwrap().metadata.name, "Test Table");
         assert_eq!(reopened.snapshot.as_ref().unwrap().log_entries.len(), 1);
         drop(reopened);
@@ -6097,6 +6425,7 @@ mod tests {
         // Reopen the older card via open_campaign_at without typing any filename.
         app.close_campaign();
         app.open_campaign_at(&first_path);
+        app.wait_for_campaign_load();
         assert_eq!(app.snapshot.as_ref().unwrap().metadata.name, "Harbor Watch");
 
         // Removing the card unbookmarks it while keeping the .sqlite file on disk.
@@ -6756,6 +7085,7 @@ mod tests {
             ..Default::default()
         };
         reopened.open_campaign();
+        reopened.wait_for_campaign_load();
         let re_pack = reopened.active_pack.as_ref().expect("reopened pack");
         assert!(re_pack.manifest.sections.iter().any(|s| s.id == "values"));
         assert!(re_pack.manifest.sections.iter().all(|s| s.id != "skills"));
@@ -7824,6 +8154,116 @@ mod tests {
 
         drop(player_app);
         drop(gm_app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_campaign_and_map_loading_cancels_and_ignores_stale_generations() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_async_load_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("campaign_a.sqlite");
+        let path_b = dir.join("campaign_b.sqlite");
+
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 110, 190, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let store_a = CampaignStore::create(&path_a, "Alpha Keep", "dnd5e").unwrap();
+        let prepared = prepare_map_image(&png_bytes).unwrap();
+        let map_hash = store_a.store_asset(&prepared).unwrap();
+        let mut snap_a = store_a.load_snapshot().unwrap();
+        snap_a.scenes[0].map_asset_hash = Some(map_hash.clone());
+        store_a.update_scene(&snap_a.scenes[0]).unwrap();
+        drop(store_a);
+
+        let store_b = CampaignStore::create(&path_b, "Beta Bastion", "cortex").unwrap();
+        drop(store_b);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Opening a campaign starts asynchronously and can be cancelled cleanly.
+        let mut app = AtelierApp::default();
+        app.select_launcher_role(LauncherRole::Gm);
+        app.open_campaign_at(&path_a);
+        assert!(app.is_loading_campaign());
+        assert!(app.snapshot.is_none());
+
+        // Role switch stays locked while loading and Launcher renders cleanly.
+        app.clear_launcher_role();
+        assert_eq!(app.launcher_role, Some(LauncherRole::Gm));
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.render_launcher(ui));
+        });
+
+        app.cancel_campaign_load();
+        assert!(!app.is_loading_campaign());
+        assert!(app.snapshot.is_none());
+        assert_eq!(app.status_message, "Campaign load cancelled.");
+
+        // 2. Stale load results from an older generation are ignored after a newer request starts.
+        app.open_campaign_at(&path_a);
+        app.open_campaign_at(&path_b);
+        let stale_store = CampaignStore::open(&path_a).unwrap();
+        let stale_snap = stale_store.load_snapshot().unwrap();
+        app.apply_campaign_load_message(CampaignLoadMessage {
+            gen: app.campaign_load_gen - 1,
+            path: path_a.clone(),
+            outcome: Ok(LoadedCampaignBundle {
+                store: stale_store,
+                snapshot: stale_snap,
+                decoded_map: None,
+            }),
+        });
+        assert!(app.snapshot.is_none());
+
+        app.wait_for_campaign_load();
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().metadata.name,
+            "Beta Bastion"
+        );
+
+        // 3. Reopening Campaign A loads both snapshot and decoded battlemap asynchronously onto the GPU texture cache.
+        app.close_campaign();
+        app.open_campaign_at(&path_a);
+        app.wait_for_campaign_load();
+        assert_eq!(app.snapshot.as_ref().unwrap().metadata.name, "Alpha Keep");
+        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        assert_eq!(
+            app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
+            Some(map_hash.as_str())
+        );
+
+        // 4. Direct background map decode path handles cached texture invalidation cleanly (without blocking UI).
+        app.canvas.map_texture = None;
+        app.failed_map_hash = None;
+        let _ = ctx.run(input.clone(), |ctx| app.sync_active_map_texture(ctx));
+        for _ in 0..50 {
+            if !app.is_decoding_map_texture() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = ctx.run(input.clone(), |ctx| app.sync_active_map_texture(ctx));
+        }
+        assert!(!app.is_decoding_map_texture());
+        assert_eq!(
+            app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
+            Some(map_hash.as_str())
+        );
+
+        drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
 }
