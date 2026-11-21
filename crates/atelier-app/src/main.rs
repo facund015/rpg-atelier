@@ -2446,13 +2446,14 @@ impl AtelierApp {
 }
 
 impl eframe::App for AtelierApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.render_ui(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
     }
 }
 
 impl AtelierApp {
-    fn render_ui(&mut self, ctx: &egui::Context) {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.process_net_events();
         self.poll_async_loads();
 
@@ -2470,38 +2471,38 @@ impl AtelierApp {
             }
         }
 
-        self.handle_dropped_files(ctx);
-        self.sync_active_map_texture(ctx);
+        self.handle_dropped_files(&ctx);
+        self.sync_active_map_texture(&ctx);
 
         if self.snapshot.is_none() {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
-                .show(ctx, |ui| {
+                .show_inside(ui, |ui| {
                     self.render_launcher(ui);
                 });
             if self.profile_modal_open && self.launcher_role == Some(LauncherRole::Player) {
-                self.render_profile_modal(ctx);
+                self.render_profile_modal(&ctx);
             }
             return;
         }
 
         if self.drawer_open {
-            egui::SidePanel::right("session_panel")
-                .default_width(310.0)
-                .min_width(260.0)
+            egui::Panel::right("session_panel")
+                .default_size(310.0)
+                .min_size(260.0)
                 .frame(
-                    egui::Frame::side_top_panel(&ctx.style())
+                    egui::Frame::side_top_panel(&ctx.global_style())
                         .fill(theme::BG_PANEL)
                         .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                 )
-                .show(ctx, |ui| {
+                .show_inside(ui, |ui| {
                     self.render_side_panel(ui);
                 });
         }
 
         let canvas_rect = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
                 };
@@ -2535,9 +2536,9 @@ impl AtelierApp {
             })
             .inner;
 
-        self.render_hud_overlays(ctx, canvas_rect);
+        self.render_hud_overlays(&ctx, canvas_rect);
         if self.maps_popup_open && !self.is_remote_player {
-            self.render_maps_popup(ctx);
+            self.render_maps_popup(&ctx);
         }
     }
 
@@ -3487,7 +3488,7 @@ impl AtelierApp {
                 let keep_open = render_copy_id_popup(
                     ctx,
                     "profile_id_hover_popup",
-                    ctx.screen_rect(),
+                    ctx.content_rect(),
                     btn_rect,
                     hovered,
                     "Peer ID (select & copy manually)",
@@ -4105,7 +4106,7 @@ impl AtelierApp {
         let mut rename_request: Option<(i64, String)> = None;
         let mut delete_scene_id: Option<i64> = None;
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
@@ -7176,9 +7177,9 @@ mod tests {
             ..Default::default()
         };
 
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         app.create_campaign();
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
 
         // Requesting window close while a campaign is open cancels exit and returns to Launcher.
         let mut close_input = input.clone();
@@ -7188,13 +7189,13 @@ mod tests {
             .or_default()
             .events
             .push(egui::ViewportEvent::Close);
-        let out = ctx.run(close_input, |ctx| app.render_ui(ctx));
+        let out = ctx.run_ui(close_input, |ui| app.render_ui(ui));
         assert!(app.snapshot.is_none());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
 
         input.events.clear();
-        let out_idle = ctx.run(input, |ctx| app.render_ui(ctx));
+        let out_idle = ctx.run_ui(input, |ui| app.render_ui(ui));
         assert!(out_idle.viewport_output[&egui::ViewportId::ROOT].commands.is_empty());
 
         let _ = fs::remove_file(&path);
@@ -7231,18 +7232,18 @@ mod tests {
             ..Default::default()
         };
 
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let map_tex_id = app.canvas.map_texture.as_ref().unwrap().texture.id();
 
         // Simulate clicking Main Menu inside HUD overlay; texture stays alive during this paint pass.
-        let out_defer = ctx.run(input.clone(), |ctx| {
-            app.render_ui(ctx);
+        let out_defer = ctx.run_ui(input.clone(), |ui| {
+            app.render_ui(ui);
             app.pending_return_to_launcher = true;
         });
         assert!(!out_defer.textures_delta.free.contains(&map_tex_id));
 
         // Next frame executes close before painting and frees the texture safely.
-        let out_freed = ctx.run(input, |ctx| app.render_ui(ctx));
+        let out_freed = ctx.run_ui(input, |ui| app.render_ui(ui));
         assert!(app.snapshot.is_none());
         assert!(out_freed.textures_delta.free.contains(&map_tex_id));
 
@@ -7304,7 +7305,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
 
         // Role switch remains blocked until cancel.
         app.clear_launcher_role();
@@ -7428,7 +7429,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
 
         // Removing Kael falls back to the initial default profile.
         app.remove_profile(&kael_id);
@@ -7454,21 +7455,21 @@ mod tests {
         };
 
         // Startup renders the role selector cleanly.
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
 
         // Selecting Player allows profile modal, switching to GM or Change Role closes it.
         app.select_launcher_role(LauncherRole::Player);
         app.profile_modal_open = true;
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         assert!(app.profile_modal_open);
 
         app.select_launcher_role(LauncherRole::Gm);
         assert!(!app.profile_modal_open);
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
 
         app.clear_launcher_role();
         assert_eq!(app.launcher_role, None);
-        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
 
         // In-flight join prevents switching roles prematurely.
         app.select_launcher_role(LauncherRole::Player);
@@ -7511,20 +7512,20 @@ mod tests {
             let mut dice_w = 0.0_f32;
             let mut real_panel_scroll_rect = egui::Rect::NOTHING;
 
-            let _ = ctx.run(input, |ctx| {
+            let _ = ctx.run_ui(input, |ui| {
                 let canvas_rect = egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(w - 310.0, h),
                 );
-                app.render_hud_overlays(ctx, canvas_rect);
-                egui::SidePanel::right("test_side_panel")
-                    .exact_width(310.0)
+                app.render_hud_overlays(ui.ctx(), canvas_rect);
+                egui::Panel::right("test_side_panel")
+                    .exact_size(310.0)
                     .frame(
-                        egui::Frame::side_top_panel(&ctx.style())
+                        egui::Frame::side_top_panel(&ui.ctx().global_style())
                             .fill(theme::BG_PANEL)
                             .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                     )
-                    .show(ctx, |ui| {
+                    .show_inside(ui, |ui| {
                         let scene_r = theme::show_full_width_subcard(ui, |ui| {
                             ui.label("Scene & Tokens");
                             theme::action_row(ui, |ui| {
@@ -7598,7 +7599,7 @@ mod tests {
         // Verify collapsed vs expanded dice log bar height across multiple frames and player side panel renders Characters directly.
         app.dice_log_expanded = false;
         for _ in 0..2 {
-            let _ = ctx.run(
+            let _ = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -7606,10 +7607,10 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
+                |ui| {
                     let canvas_rect =
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
-                    app.render_hud_overlays(ctx, canvas_rect);
+                    app.render_hud_overlays(ui.ctx(), canvas_rect);
                 },
             );
         }
@@ -7627,7 +7628,7 @@ mod tests {
         app.dice_log_expanded = true;
         app.is_remote_player = true;
         for _ in 0..2 {
-            let _ = ctx.run(
+            let _ = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -7635,13 +7636,13 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
+                |ui| {
                     let canvas_rect =
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
-                    app.render_hud_overlays(ctx, canvas_rect);
-                    egui::SidePanel::right("player_side_panel")
-                        .exact_width(310.0)
-                        .show(ctx, |ui| app.render_side_panel(ui));
+                    app.render_hud_overlays(ui.ctx(), canvas_rect);
+                    egui::Panel::right("player_side_panel")
+                        .exact_size(310.0)
+                        .show_inside(ui, |ui| app.render_side_panel(ui));
                 },
             );
         }
@@ -7742,10 +7743,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("chars_tab_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("chars_tab_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -7880,8 +7881,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(launcher_input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run_ui(launcher_input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 app.render_gm_launcher(ui);
             });
         });
@@ -7951,10 +7952,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(play_input, |ctx| {
-            egui::SidePanel::right("cortex_play_tab_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(play_input, |ui| {
+            egui::Panel::right("cortex_play_tab_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -7967,10 +7968,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(char_input, |ctx| {
-            egui::SidePanel::right("cortex_chars_tab_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(char_input, |ui| {
+            egui::Panel::right("cortex_chars_tab_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -8038,10 +8039,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(mod_char_input, |ctx| {
-            egui::SidePanel::right("cortex_modular_chars_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(mod_char_input, |ui| {
+            egui::Panel::right("cortex_modular_chars_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     reopened.render_side_panel(ui);
                 });
         });
@@ -8083,8 +8084,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(launcher_input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run_ui(launcher_input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 app.render_gm_launcher(ui);
             });
         });
@@ -8214,10 +8215,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(char_input, |ctx| {
-            egui::SidePanel::right("heroic_chars_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(char_input, |ui| {
+            egui::Panel::right("heroic_chars_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -8230,10 +8231,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(play_input, |ctx| {
-            egui::SidePanel::right("heroic_play_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(play_input, |ui| {
+            egui::Panel::right("heroic_play_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -8288,10 +8289,10 @@ mod tests {
         };
         app.dice_log_expanded = true;
         for _ in 0..2 {
-            let _ = ctx.run(input.clone(), |ctx| {
+            let _ = ctx.run_ui(input.clone(), |ui| {
                 let canvas_rect =
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
-                app.render_hud_overlays(ctx, canvas_rect);
+                app.render_hud_overlays(ui.ctx(), canvas_rect);
             });
         }
         let expanded_rect = ctx
@@ -8378,10 +8379,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("cortex_pool_preview_test")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("cortex_pool_preview_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_side_panel(ui);
                 });
         });
@@ -8449,17 +8450,17 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::SidePanel::right("opp_queue_chars")
-                .exact_width(320.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::Panel::right("opp_queue_chars")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
                     app.render_characters_tab(ui);
                 });
         });
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("opp_queue_gm")
-                .exact_width(320.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("opp_queue_gm")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
                     app.render_play_tab(ui);
                 });
         });
@@ -8506,10 +8507,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("dropdown_rolls_chars")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("dropdown_rolls_chars")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     app.render_characters_tab(ui);
                 });
         });
@@ -8566,10 +8567,10 @@ mod tests {
             resolve_opposition_action(dnd_app.active_pack.as_ref(), OPP_ACTION_CUSTOM_TARGET).1,
             "Custom Target"
         );
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::SidePanel::right("gm_opp_dnd")
-                .exact_width(310.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::Panel::right("gm_opp_dnd")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
                     dnd_app.render_gm_opposition_card(ui);
                 });
         });
@@ -8650,10 +8651,10 @@ mod tests {
             OPP_ACTION_CUSTOM_TARGET,
         ] {
             cortex_app.opposition_action_id = String::from(action_id);
-            let _ = ctx.run(input.clone(), |ctx| {
-                egui::SidePanel::right("gm_opp_cortex")
-                    .exact_width(310.0)
-                    .show(ctx, |ui| {
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::right("gm_opp_cortex")
+                    .exact_size(310.0)
+                    .show_inside(ui, |ui| {
                         cortex_app.render_gm_opposition_card(ui);
                     });
             });
@@ -8703,10 +8704,10 @@ mod tests {
             OPP_ACTION_CUSTOM_TARGET,
         ] {
             pf_app.opposition_action_id = String::from(action_id);
-            let _ = ctx.run(input.clone(), |ctx| {
-                egui::SidePanel::right("gm_opp_pf")
-                    .exact_width(310.0)
-                    .show(ctx, |ui| {
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::right("gm_opp_pf")
+                    .exact_size(310.0)
+                    .show_inside(ui, |ui| {
                         pf_app.render_gm_opposition_card(ui);
                     });
             });
@@ -8750,8 +8751,8 @@ mod tests {
             ..Default::default()
         };
 
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 app.render_launcher(ui);
             });
         });
@@ -8789,17 +8790,17 @@ mod tests {
         assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue[0].target, 15);
 
         // Render both Play and Characters drawer tabs headlessly.
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::SidePanel::right("pf_play_tab_test")
-                .exact_width(320.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::Panel::right("pf_play_tab_test")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
                     app.render_play_tab(ui);
                 });
         });
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("pf_chars_tab_test")
-                .exact_width(320.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("pf_chars_tab_test")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
                     app.render_characters_tab(ui);
                 });
         });
@@ -8915,14 +8916,14 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 player_app.render_player_launcher(ui);
             });
         });
         player_app.offline_selected_actor_id = Some(aria.id);
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 player_app.render_player_launcher(ui);
             });
         });
@@ -9023,10 +9024,10 @@ mod tests {
 
         // GM renders conflict card headlessly, then chooses Merge (3-Way) preserving both HP=4 and DEX=20.
         gm_app.drawer_tab = DrawerTab::Characters;
-        let _ = ctx.run(input, |ctx| {
-            egui::SidePanel::right("gm_conflict_tab")
-                .exact_width(320.0)
-                .show(ctx, |ui| {
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Panel::right("gm_conflict_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
                     gm_app.render_characters_tab(ui);
                 });
         });
@@ -9145,8 +9146,8 @@ mod tests {
         // Role switch stays locked while loading and Launcher renders cleanly.
         app.clear_launcher_role();
         assert_eq!(app.launcher_role, Some(LauncherRole::Gm));
-        let _ = ctx.run(input.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.render_launcher(ui));
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
         });
 
         app.cancel_campaign_load();
@@ -9182,7 +9183,7 @@ mod tests {
         app.open_campaign_at(&path_a);
         app.wait_for_campaign_load();
         assert_eq!(app.snapshot.as_ref().unwrap().metadata.name, "Alpha Keep");
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         assert_eq!(
             app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
             Some(map_hash.as_str())
@@ -9191,13 +9192,13 @@ mod tests {
         // 4. Direct background map decode path handles cached texture invalidation cleanly (without blocking UI).
         app.canvas.map_texture = None;
         app.failed_map_hash = None;
-        let _ = ctx.run(input.clone(), |ctx| app.sync_active_map_texture(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.sync_active_map_texture(ui.ctx()));
         for _ in 0..50 {
             if !app.is_decoding_map_texture() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
-            let _ = ctx.run(input.clone(), |ctx| app.sync_active_map_texture(ctx));
+            let _ = ctx.run_ui(input.clone(), |ui| app.sync_active_map_texture(ui.ctx()));
         }
         assert!(!app.is_decoding_map_texture());
         assert_eq!(
@@ -9360,7 +9361,7 @@ mod tests {
         app.drawer_open = true;
         app.drawer_tab = DrawerTab::Play;
         app.maps_popup_open = false;
-        let long_out = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let long_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let mut short_name_rect: Option<egui::Rect> = None;
         let mut type_label_rect: Option<egui::Rect> = None;
         for clipped in &long_out.shapes {
@@ -9391,7 +9392,7 @@ mod tests {
 
         // Render Play tab + Maps popup headlessly and verify full-screen backdrop overlay & compressed thumbnails <= 160x160.
         app.maps_popup_open = true;
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let overlay_rect = ctx
             .memory(|m| m.area_rect(egui::Id::new("campaign_maps_modal_overlay")))
             .expect("full-screen maps overlay rect");
@@ -9409,13 +9410,13 @@ mod tests {
         assert_eq!(app.canvas.selected_token_id, None);
         app.rename_scene(world_id, "Northern Continent");
         app.delete_scene(default_id);
-        let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         for _ in 0..50 {
             if !app.is_decoding_map_texture() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
-            let _ = ctx.run(input.clone(), |ctx| app.render_ui(ctx));
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         }
         assert!(!app.is_decoding_map_texture());
         assert_eq!(
@@ -9437,7 +9438,7 @@ mod tests {
         assert_eq!(reopened_snap.tokens[0].scene_id, zone_id);
 
         // On reopen, compressed thumbnails are pre-decoded off the UI thread and upload on render_ui.
-        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
         assert!(app.canvas.map_thumbnails.contains_key(&world_hash));
         assert!(app.canvas.map_thumbnails.contains_key(&zone_hash));
 

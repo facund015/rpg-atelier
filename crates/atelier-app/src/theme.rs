@@ -148,7 +148,7 @@ fn install_style(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = r;
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 pub fn card_frame() -> Frame {
@@ -338,11 +338,11 @@ mod tests {
 
         let ctx = egui::Context::default();
         install(&ctx);
-        assert_eq!(ctx.style().visuals.panel_fill, BG_PANEL);
-        assert_eq!(ctx.style().visuals.window_fill, BG_CARD);
+        assert_eq!(ctx.global_style().visuals.panel_fill, BG_PANEL);
+        assert_eq!(ctx.global_style().visuals.window_fill, BG_CARD);
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.fonts(|f| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|f| {
                 for icon in [
                     egui_phosphor::regular::MAP_TRIFOLD,
                     egui_phosphor::regular::BROADCAST,
