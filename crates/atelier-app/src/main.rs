@@ -2475,7 +2475,7 @@ impl AtelierApp {
 
         if self.snapshot.is_none() {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(theme::BG_CANVAS))
+                .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
                 .show(ctx, |ui| {
                     self.render_launcher(ui);
                 });
@@ -2500,7 +2500,7 @@ impl AtelierApp {
         }
 
         let canvas_rect = egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::BG_CANVAS))
+            .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
             .show(ctx, |ui| {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
@@ -4113,8 +4113,8 @@ impl AtelierApp {
         let modal_h = (screen_rect.height() - 64.0).clamp(320.0, 640.0);
         let modal_rect =
             egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
-        let inner_w = (modal_w - theme::MARGIN_CARD * 2.0).max(240.0);
-        let inner_h = (modal_h - theme::MARGIN_CARD * 2.0).max(200.0);
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
 
         egui::Area::new(egui::Id::new("campaign_maps_modal_overlay"))
             .order(egui::Order::Tooltip)
@@ -4136,7 +4136,7 @@ impl AtelierApp {
                     open = false;
                 }
 
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
                     theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
@@ -4267,13 +4267,14 @@ impl AtelierApp {
                                                     };
                                                     ui.painter().rect_filled(
                                                         thumb_rect,
-                                                        egui::Rounding::same(theme::RADIUS_CONTROL),
+                                                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
                                                         theme::BG_INPUT,
                                                     );
                                                     ui.painter().rect_stroke(
                                                         thumb_rect,
-                                                        egui::Rounding::same(theme::RADIUS_CONTROL),
+                                                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
                                                         egui::Stroke::new(1.0_f32, border_color),
+                                                        egui::StrokeKind::Middle,
                                                     );
                                                     if let Some(cached) = entry
                                                         .map_asset_hash
@@ -6520,11 +6521,11 @@ fn render_log_pill(
     if monospace {
         rich = rich.family(egui::FontFamily::Monospace);
     }
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(bg)
         .stroke(egui::Stroke::new(1.0_f32, border))
-        .rounding(egui::Rounding::same(5.0))
-        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| ui.label(rich))
         .response
 }
@@ -7583,7 +7584,10 @@ mod tests {
                 real_panel_scroll_rect.height() > 100.0,
                 "ScrollArea starved vertically: {real_panel_scroll_rect:?}"
             );
-            assert!((scene_rect.width() - dice_w).abs() < 1.5);
+            assert!(
+                (scene_rect.width() - dice_w).abs() < 1.5,
+                "Scene and dice cards differed in width: scene_rect={scene_rect:?}, dice_w={dice_w}"
+            );
             assert_eq!(log_card_widths.len(), 2);
             assert!(
                 (log_card_widths[0] - log_card_widths[1]).abs() < 1.5,
