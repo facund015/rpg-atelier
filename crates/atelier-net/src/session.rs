@@ -1141,6 +1141,9 @@ mod tests {
                 unit_per_cell: 5.0,
                 unit_label: String::from("ft"),
                 map_asset_hash: Some(asset_hash.clone()),
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
             }],
             tokens: vec![TokenRecord {
                 id: 1,

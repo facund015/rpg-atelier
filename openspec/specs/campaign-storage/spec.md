@@ -65,11 +65,11 @@ The system SHALL update and persist a scene's grid mode (`square`, `hex`, or `no
 - **THEN** the reopened scene restores the attached map asset reference and all grid configuration values
 
 ### Requirement: Persist token creation, updates, movement, and deletion
-The system SHALL create, update, move, and delete token records in local storage so all token changes survive application restarts.
+The system SHALL create, update, move, and delete token records in local storage, clamping token `size` at `MIN_TOKEN_SIZE` (`0.05`) so small world-map markers and combat tokens alike survive application restarts.
 
 #### Scenario: Persisting token lifecycle across reopen
-- **WHEN** a token is created, moved to new coordinates, renamed or resized, and a second token is deleted before closing and reopening the campaign
-- **THEN** the reopened campaign contains the first token at its updated position and attributes, and does not contain the deleted token
+- **WHEN** a token is created or updated with size `0.05`, moved to new coordinates, renamed, and another token is deleted before closing and reopening the campaign
+- **THEN** the reopened campaign preserves the token at its `0.05` size and updated coordinates without the deleted token
 
 ### Requirement: Persist a campaign host key and migrate v2 databases to v3
 The system SHALL generate and persist a 32-byte host secret key for each campaign and automatically upgrade schema version 1 and 2 databases to schema version 3 without losing existing campaign data.
@@ -120,3 +120,10 @@ The system SHALL store multiple `SceneRecord` maps per campaign with `map_kind` 
 #### Scenario: Creating, switching, and deleting World and Zone maps across reopen and v6 migration
 - **WHEN** a GM opens a schema v6 campaign, creates a gridless `World` map and a gridded `Zone` map with tokens (deleting the original source files afterward), switches the active map, renames one, deletes another, and reopens the database
 - **THEN** the database upgrades cleanly to schema v7, cloned image files persist inside `<campaign>_maps`, and reopening restores all remaining maps, `map_kind` grid constraints, per-map tokens, and `active_scene_id`
+
+### Requirement: Persist and restore per-map camera viewport across schema v8
+The system SHALL store optional `camera_center_x`, `camera_center_y`, and `camera_zoom` values on each `SceneRecord` in SQLite (`scenes`), provide `update_scene_camera`, preserve `NULL` camera columns for unpositioned scenes, and migrate schema v1–v7 databases cleanly to schema v8.
+
+#### Scenario: Persisting and migrating map viewport state to schema v8
+- **WHEN** a schema v7 campaign database is opened, a map scene's camera center and zoom are updated via `update_scene_camera`, and the campaign is reopened
+- **THEN** the database upgrades cleanly to schema v8, unedited migrated scenes retain `None` camera fields, and the edited scene restores its exact saved center and zoom
