@@ -1057,6 +1057,7 @@ mod tests {
         let trackpad_events = [egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(30.0, -20.0),
+            phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         }];
         state.apply_wheel_and_pinch_with_device(
@@ -1076,6 +1077,7 @@ mod tests {
         let line_events = [egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: Vec2::new(0.0, 2.0),
+            phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         }];
         state.apply_wheel_and_pinch_with_device(
