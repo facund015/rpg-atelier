@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, text::LayoutJob, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
-    RichText, Rounding, Shadow, Stroke, Style, TextFormat, Visuals, WidgetText,
+    self, text::LayoutJob, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Margin, RichText, Shadow, Stroke, Style, TextFormat, Visuals, WidgetText,
 };
 use std::sync::Arc;
 
@@ -32,12 +32,12 @@ pub const RULER_GOLD: Color32 = Color32::from_rgb(245, 194, 73);
 pub const RULER_LABEL_BG: Color32 = Color32::from_rgba_premultiplied(14, 16, 21, 224);
 
 // Shared layout & geometry tokens
-pub const RADIUS_CARD: f32 = 10.0;
-pub const RADIUS_SUBCARD: f32 = 8.0;
-pub const RADIUS_CONTROL: f32 = 6.0;
-pub const MARGIN_CARD: f32 = 16.0;
-pub const MARGIN_SUBCARD: f32 = 10.0;
-pub const MARGIN_PANEL: f32 = 12.0;
+pub const RADIUS_CARD: u8 = 10;
+pub const RADIUS_SUBCARD: u8 = 8;
+pub const RADIUS_CONTROL: u8 = 6;
+pub const MARGIN_CARD: i8 = 16;
+pub const MARGIN_SUBCARD: i8 = 10;
+pub const MARGIN_PANEL: i8 = 12;
 pub const ROLE_CARD_MIN_HEIGHT: f32 = 185.0;
 pub const SWATCH_SIZE: f32 = 20.0;
 
@@ -64,20 +64,20 @@ pub fn build_font_definitions() -> FontDefinitions {
 
     fonts.font_data.insert(
         String::from("inter-regular"),
-        FontData::from_static(INTER_REGULAR_TTF),
+        Arc::new(FontData::from_static(INTER_REGULAR_TTF)),
     );
     fonts.font_data.insert(
         String::from("inter-semibold"),
-        FontData::from_static(INTER_SEMIBOLD_TTF),
+        Arc::new(FontData::from_static(INTER_SEMIBOLD_TTF)),
     );
     fonts.font_data.insert(
         String::from("jetbrains-mono"),
-        FontData::from_static(JETBRAINS_MONO_TTF),
+        Arc::new(FontData::from_static(JETBRAINS_MONO_TTF)),
     );
     // Keep Phosphor in its own font family so Inter's PUA glyphs never shadow icon codepoints.
     fonts.font_data.insert(
         String::from("phosphor"),
-        egui_phosphor::Variant::Regular.font_data(),
+        Arc::new(egui_phosphor::Variant::Regular.font_data()),
     );
 
     if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
@@ -101,7 +101,7 @@ fn install_style(ctx: &egui::Context) {
     let mut style = Style::default();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.menu_margin = Margin::same(8.0);
+    style.spacing.menu_margin = Margin::same(8);
     style.spacing.interact_size.y = 26.0;
     style.spacing.scroll = egui::style::ScrollStyle::solid();
 
@@ -111,9 +111,9 @@ fn install_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = BG_INPUT;
     visuals.faint_bg_color = BG_ELEVATED;
     visuals.code_bg_color = BG_INPUT;
-    visuals.window_rounding = Rounding::same(RADIUS_SUBCARD);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_SUBCARD);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.menu_rounding = Rounding::same(RADIUS_SUBCARD);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_SUBCARD);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.hyperlink_color = ACCENT_SAPPHIRE;
     visuals.warn_fg_color = ACCENT_BRASS;
@@ -122,62 +122,62 @@ fn install_style(ctx: &egui::Context) {
     visuals.selection.bg_fill = ACCENT_BRASS_BG;
     visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_BRASS);
 
-    let r = Rounding::same(RADIUS_CONTROL);
+    let r = CornerRadius::same(RADIUS_CONTROL);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_MUTED);
-    visuals.widgets.noninteractive.rounding = r;
+    visuals.widgets.noninteractive.corner_radius = r;
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = r;
+    visuals.widgets.inactive.corner_radius = r;
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 63, 82);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 63, 82);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.rounding = r;
+    visuals.widgets.hovered.corner_radius = r;
 
     visuals.widgets.active.bg_fill = ACCENT_BRASS_BG;
     visuals.widgets.active.weak_bg_fill = ACCENT_BRASS_BG;
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
-    visuals.widgets.active.rounding = r;
+    visuals.widgets.active.corner_radius = r;
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 pub fn card_frame() -> Frame {
-    Frame::none()
+    Frame::NONE
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(RADIUS_CARD))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(MARGIN_CARD))
 }
 
 pub fn hud_pill_frame() -> Frame {
-    Frame::none()
+    Frame::NONE
         .fill(BG_PANEL_TRANSLUCENT)
         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-        .rounding(Rounding::same(RADIUS_CARD))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .shadow(Shadow {
-            offset: egui::vec2(0.0, 4.0),
-            blur: 14.0,
-            spread: 0.0,
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
             color: Color32::from_rgba_premultiplied(0, 0, 0, 110),
         })
-        .inner_margin(Margin::symmetric(10.0, 6.0))
+        .inner_margin(Margin::symmetric(10, 6))
 }
 
 pub fn subcard_frame() -> Frame {
-    Frame::none()
+    Frame::NONE
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(RADIUS_SUBCARD))
+        .corner_radius(CornerRadius::same(RADIUS_SUBCARD))
         .inner_margin(Margin::same(MARGIN_SUBCARD))
 }
 
@@ -200,7 +200,7 @@ fn show_full_width_frame<R>(
     frame: Frame,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let inner_width = (ui.available_width() - frame.inner_margin.sum().x).max(40.0);
+    let inner_width = (ui.available_width() - frame.total_margin().sum().x).max(40.0);
     frame.show(ui, |ui| {
         ui.set_width(inner_width);
         add_contents(ui)
@@ -265,7 +265,7 @@ fn build_icon_job(
             },
         );
     }
-    WidgetText::LayoutJob(job)
+    WidgetText::LayoutJob(Arc::new(job))
 }
 
 pub fn hero_title(icon: &str, text: &str) -> WidgetText {
@@ -338,11 +338,11 @@ mod tests {
 
         let ctx = egui::Context::default();
         install(&ctx);
-        assert_eq!(ctx.style().visuals.panel_fill, BG_PANEL);
-        assert_eq!(ctx.style().visuals.window_fill, BG_CARD);
+        assert_eq!(ctx.global_style().visuals.panel_fill, BG_PANEL);
+        assert_eq!(ctx.global_style().visuals.window_fill, BG_CARD);
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.fonts(|f| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|f| {
                 for icon in [
                     egui_phosphor::regular::MAP_TRIFOLD,
                     egui_phosphor::regular::BROADCAST,
@@ -350,7 +350,7 @@ mod tests {
                     egui_phosphor::regular::DICE_FIVE,
                 ] {
                     let job = match icon_text(icon, "") {
-                        WidgetText::LayoutJob(j) => j,
+                        WidgetText::LayoutJob(j) => (*j).clone(),
                         _ => unreachable!(),
                     };
                     let galley = f.layout_job(job);
