@@ -114,7 +114,8 @@ fn install_style(ctx: &egui::Context) {
     visuals.window_corner_radius = CornerRadius::same(RADIUS_SUBCARD);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_SUBCARD);
-    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.override_text_color = None;
+    visuals.weak_text_alpha = 0.4;
     visuals.hyperlink_color = ACCENT_SAPPHIRE;
     visuals.warn_fg_color = ACCENT_BRASS;
     visuals.error_fg_color = STATUS_DANGER;
@@ -126,7 +127,7 @@ fn install_style(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_MUTED);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = r;
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
@@ -338,10 +339,25 @@ mod tests {
 
         let ctx = egui::Context::default();
         install(&ctx);
-        assert_eq!(ctx.global_style().visuals.panel_fill, BG_PANEL);
-        assert_eq!(ctx.global_style().visuals.window_fill, BG_CARD);
+        let visuals = &ctx.global_style().visuals;
+        assert_eq!(visuals.panel_fill, BG_PANEL);
+        assert_eq!(visuals.window_fill, BG_CARD);
+        assert_eq!(visuals.text_color(), TEXT_PRIMARY);
+        assert!(
+            visuals.weak_text_color().a() < 140,
+            "placeholder/weak text alpha should be dimmed, got {:?}",
+            visuals.weak_text_color()
+        );
 
+        let mut empty = String::new();
+        let mut filled = String::from("Entered");
+        let mut hint_alpha = None;
+        let mut text_alpha = None;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut empty).hint_text("Placeholder"));
+                ui.add(egui::TextEdit::singleline(&mut filled).hint_text("Placeholder"));
+            });
             ui.ctx().fonts_mut(|f| {
                 for icon in [
                     egui_phosphor::regular::MAP_TRIFOLD,
@@ -361,5 +377,34 @@ mod tests {
                 }
             });
         });
+        let full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut empty).hint_text("Placeholder"));
+                ui.add(egui::TextEdit::singleline(&mut filled).hint_text("Placeholder"));
+            });
+        });
+        for clipped in &full_out.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == "Placeholder" {
+                    hint_alpha = t.galley.rows.first().and_then(|r| {
+                        r.glyphs
+                            .first()
+                            .and(Some(t.galley.job.sections.first()?.format.color.a()))
+                    });
+                } else if t.galley.text() == "Entered" {
+                    text_alpha = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color.a());
+                }
+            }
+        }
+        assert_eq!(text_alpha, Some(255));
+        assert!(
+            hint_alpha.is_some_and(|a| a < 140),
+            "expected dimmed hint_text alpha, got {hint_alpha:?}"
+        );
     }
 }

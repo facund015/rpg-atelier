@@ -183,6 +183,8 @@ struct AtelierApp {
     dice_log_expanded: bool,
     lobby_id_popup_open: bool,
     pending_return_to_launcher: bool,
+    camera_dirty_since: Option<f64>,
+    last_synced_camera: Option<(i64, egui::Vec2, f32)>,
     canvas: CanvasState,
     net: NetBridge,
 }
@@ -256,15 +258,15 @@ impl AtelierApp {
             map_rename_drafts: HashMap::new(),
             launcher_role: None,
             drawer_tab: DrawerTab::default(),
-            campaign_name_input: String::from("New Campaign"),
+            campaign_name_input: String::new(),
             campaign_system_id: None,
             campaign_pack_selection: HashMap::new(),
             campaign_path_input: String::new(),
             map_path_input: String::new(),
-            new_token_label: String::from("Hero"),
+            new_token_label: String::new(),
             new_actor_name: String::new(),
-            actor_input: String::from("GM"),
-            dice_input: String::from("2d20kh1+5"),
+            actor_input: String::new(),
+            dice_input: String::new(),
             actor_roll_mode_id: String::new(),
             actor_roll_action_id: String::new(),
             ticket_input: String::new(),
@@ -284,9 +286,9 @@ impl AtelierApp {
             pending_draft_conflicts: Vec::new(),
             opposition_target_actor_id: None,
             opposition_action_id: String::new(),
-            opposition_label_input: String::from("Opposition"),
+            opposition_label_input: String::new(),
             opposition_static_target: 0,
-            opposition_dice_input: String::from("2d6"),
+            opposition_dice_input: String::new(),
             apply_queued_challenge: true,
             push_roll_as_contest: false,
             contest_target_actor_id: None,
@@ -305,6 +307,8 @@ impl AtelierApp {
             dice_log_expanded: false,
             lobby_id_popup_open: false,
             pending_return_to_launcher: false,
+            camera_dirty_since: None,
+            last_synced_camera: None,
             canvas: CanvasState::default(),
             net,
         }
@@ -320,6 +324,8 @@ impl AtelierApp {
         self.failed_thumbnail_hashes.clear();
         self.maps_popup_open = false;
         self.map_rename_drafts.clear();
+        self.camera_dirty_since = None;
+        self.last_synced_camera = None;
     }
 
     fn create_campaign(&mut self) {
@@ -385,6 +391,7 @@ impl AtelierApp {
                     self.snapshot = Some(snap);
                     self.store = Some(store);
                     self.canvas = CanvasState::default();
+                    self.restore_active_scene_camera();
                 }
                 Err(err) => self.status_message = format!("Load error: {err}"),
             },
@@ -427,6 +434,7 @@ impl AtelierApp {
     }
 
     fn open_campaign_at(&mut self, path: &Path) {
+        self.flush_active_scene_camera();
         self.net.stop_all();
         self.campaign_load_gen += 1;
         let gen = self.campaign_load_gen;
@@ -503,6 +511,7 @@ impl AtelierApp {
                         }
                     }
                 }
+                self.restore_active_scene_camera();
             }
             Err(err) => self.status_message = err,
         }
@@ -766,6 +775,7 @@ impl AtelierApp {
     }
 
     fn close_campaign(&mut self) {
+        self.flush_active_scene_camera();
         self.net.stop_all();
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
@@ -1375,6 +1385,119 @@ impl AtelierApp {
         self.canvas
             .camera
             .reset(Some([prepared.width, prepared.height]));
+        if let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) {
+            self.last_synced_camera = Some((
+                scene_id,
+                self.canvas.camera.center,
+                self.canvas.camera.zoom,
+            ));
+        }
+        self.camera_dirty_since = None;
+    }
+
+    fn restore_active_scene_camera(&mut self) {
+        let scene_cam = self.snapshot.as_ref().and_then(|snap| {
+            snap.active_scene().map(|scene| {
+                let saved = match (scene.camera_center_x, scene.camera_center_y, scene.camera_zoom) {
+                    (Some(x), Some(y), Some(z))
+                        if x.is_finite() && y.is_finite() && z.is_finite() =>
+                    {
+                        Some((x, y, z.clamp(0.15, 6.0)))
+                    }
+                    _ => None,
+                };
+                (scene.id, scene.map_asset_hash.clone(), saved)
+            })
+        });
+        if let Some((scene_id, map_hash, saved)) = scene_cam {
+            if let Some((cx, cy, zoom)) = saved {
+                self.canvas.camera.center = egui::vec2(cx, cy);
+                self.canvas.camera.zoom = zoom;
+            } else {
+                let dims = self.ready_decoded_map.as_ref().map(|d| d.size).or_else(|| {
+                    scene_image_dimensions(self.store.as_ref(), &self.canvas, map_hash.as_deref())
+                });
+                self.canvas.camera.reset(dims);
+            }
+            self.last_synced_camera = Some((
+                scene_id,
+                self.canvas.camera.center,
+                self.canvas.camera.zoom,
+            ));
+        } else {
+            self.last_synced_camera = None;
+        }
+        self.camera_dirty_since = None;
+    }
+
+    fn sync_active_camera_persistence(&mut self, ctx: &egui::Context) {
+        if self.is_remote_player {
+            self.camera_dirty_since = None;
+            return;
+        }
+        let cam = self.canvas.camera;
+        if !cam.center.x.is_finite() || !cam.center.y.is_finite() || !cam.zoom.is_finite() {
+            return;
+        }
+        let zoom = cam.zoom.clamp(0.15, 6.0);
+        let Some(snap) = self.snapshot.as_mut() else {
+            return;
+        };
+        let Some(scene) = snap.active_scene_mut() else {
+            return;
+        };
+        let changed = self.last_synced_camera.is_none_or(|(sid, c, z)| {
+            sid != scene.id
+                || (c.x - cam.center.x).abs() > 1e-3
+                || (c.y - cam.center.y).abs() > 1e-3
+                || (z - zoom).abs() > 1e-4
+        });
+        let (now, pointer_down) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        if changed {
+            scene.camera_center_x = Some(cam.center.x);
+            scene.camera_center_y = Some(cam.center.y);
+            scene.camera_zoom = Some(zoom);
+            self.last_synced_camera = Some((scene.id, cam.center, zoom));
+            self.camera_dirty_since.get_or_insert(now);
+        }
+        if self
+            .camera_dirty_since
+            .is_some_and(|since| !pointer_down && (now - since) >= 0.35)
+        {
+            self.flush_active_scene_camera();
+        }
+    }
+
+    fn flush_active_scene_camera(&mut self) {
+        let was_dirty = self.camera_dirty_since.take().is_some();
+        if self.is_remote_player {
+            return;
+        }
+        let cam = self.canvas.camera;
+        if !cam.center.x.is_finite() || !cam.center.y.is_finite() || !cam.zoom.is_finite() {
+            return;
+        }
+        let zoom = cam.zoom.clamp(0.15, 6.0);
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let Some(scene) = snap.active_scene_mut() else {
+            return;
+        };
+        let changed = self.last_synced_camera.is_none_or(|(sid, c, z)| {
+            sid != scene.id
+                || (c.x - cam.center.x).abs() > 1e-3
+                || (c.y - cam.center.y).abs() > 1e-3
+                || (z - zoom).abs() > 1e-4
+        });
+        if !changed && !was_dirty {
+            return;
+        }
+        scene.camera_center_x = Some(cam.center.x);
+        scene.camera_center_y = Some(cam.center.y);
+        scene.camera_zoom = Some(zoom);
+        self.last_synced_camera = Some((scene.id, cam.center, zoom));
+        let _ = store.update_scene_camera(scene.id, cam.center.x, cam.center.y, zoom);
     }
 
     fn import_map_from_path(&mut self, path: &Path) {
@@ -1397,6 +1520,9 @@ impl AtelierApp {
         };
         if let Some(scene) = snap.active_scene_mut() {
             scene.map_asset_hash = Some(prepared.hash.clone());
+            scene.camera_center_x = None;
+            scene.camera_center_y = None;
+            scene.camera_zoom = None;
             if let Err(err) = store.update_scene(scene) {
                 self.status_message = format!("Scene update error: {err}");
                 return;
@@ -1429,6 +1555,7 @@ impl AtelierApp {
         map_kind: MapKind,
         custom_name: Option<&str>,
     ) {
+        self.flush_active_scene_camera();
         let Some(prepared) = self.prepare_and_store_map_asset(bytes) else {
             return;
         };
@@ -1475,14 +1602,21 @@ impl AtelierApp {
         if self.is_remote_player {
             return;
         }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.active_scene_id != Some(scene_id))
+        {
+            self.flush_active_scene_camera();
+        }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
-        let Some((scene_name, scene_kind, map_hash)) = snap
+        let Some((scene_name, scene_kind)) = snap
             .scenes
             .iter()
             .find(|s| s.id == scene_id)
-            .map(|s| (s.name.clone(), s.map_kind, s.map_asset_hash.clone()))
+            .map(|s| (s.name.clone(), s.map_kind))
         else {
             return;
         };
@@ -1503,9 +1637,7 @@ impl AtelierApp {
         self.map_decode_gen += 1;
         self.pending_map_decode = None;
         self.failed_map_hash = None;
-        let reset_dims =
-            scene_image_dimensions(Some(store), &self.canvas, map_hash.as_deref());
-        self.canvas.camera.reset(reset_dims);
+        self.restore_active_scene_camera();
         self.status_message = format!("Displayed {} '{}'", scene_kind.label(), scene_name);
         self.sync_active_scene_to_net();
     }
@@ -1590,11 +1722,6 @@ impl AtelierApp {
             self.map_decode_gen += 1;
             self.pending_map_decode = None;
             self.failed_map_hash = None;
-            let next_hash = snap
-                .active_scene()
-                .and_then(|s| s.map_asset_hash.as_deref());
-            let reset_dims = scene_image_dimensions(Some(store), &self.canvas, next_hash);
-            self.canvas.camera.reset(reset_dims);
         }
         self.status_message = format!("Deleted map '{deleted_name}'.");
         if self.net.is_hosting() {
@@ -1610,6 +1737,9 @@ impl AtelierApp {
                 self.net
                     .send_host(HostCommand::UpdateSnapshot(snap.clone()));
             }
+        }
+        if was_active {
+            self.restore_active_scene_camera();
         }
     }
 
@@ -1705,11 +1835,15 @@ impl AtelierApp {
         };
 
         let actor = if self.actor_input.trim().is_empty() {
-            "Player"
+            "GM"
         } else {
             self.actor_input.trim()
         };
 
+        if self.dice_input.trim().is_empty() {
+            self.status_message = String::from("Dice expression must not be empty.");
+            return;
+        }
         match dice::evaluate(&self.dice_input) {
             Ok(outcome) => {
                 let summary = outcome.summary();
@@ -2449,6 +2583,10 @@ impl eframe::App for AtelierApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
     }
+
+    fn on_exit(&mut self) {
+        self.flush_active_scene_camera();
+    }
 }
 
 impl AtelierApp {
@@ -2537,6 +2675,7 @@ impl AtelierApp {
             .inner;
 
         self.render_hud_overlays(&ctx, canvas_rect);
+        self.sync_active_camera_persistence(&ctx);
         if self.maps_popup_open && !self.is_remote_player {
             self.render_maps_popup(&ctx);
         }
@@ -3806,6 +3945,8 @@ impl AtelierApp {
                         {
                             let map_size = self.canvas.map_texture.as_ref().map(|m| m.size);
                             self.canvas.camera.reset(map_size);
+                            self.camera_dirty_since = Some(0.0);
+                            self.flush_active_scene_camera();
                         }
                     });
                 });
@@ -3863,6 +4004,7 @@ impl AtelierApp {
                         }
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.dice_input)
+                                .hint_text("e.g. 2d20kh1+5")
                                 .font(egui::FontId::monospace(12.5))
                                 .desired_width(ui.available_width()),
                         );
@@ -3887,6 +4029,7 @@ impl AtelierApp {
                                 ui.label(theme::muted("Actor"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.actor_input)
+                                        .hint_text("GM")
                                         .desired_width(ui.available_width()),
                                 );
                             });
@@ -4019,6 +4162,7 @@ impl AtelierApp {
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_token_label)
+                        .hint_text("Token")
                         .desired_width(ui.available_width()),
                 );
             });
@@ -4534,6 +4678,11 @@ impl AtelierApp {
                     .map(|s| s.actors.clone())
                     .unwrap_or_default();
 
+                let is_world_map = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.active_scene())
+                    .is_some_and(|scene| scene.map_kind == MapKind::World);
                 theme::show_full_width_subcard(ui, |ui| {
                     if let Some(token) = self
                         .snapshot
@@ -4560,11 +4709,16 @@ impl AtelierApp {
                         });
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Size"));
+                            let (min_size, drag_speed) = if is_world_map {
+                                (atelier_core::campaign::MIN_TOKEN_SIZE, 0.02)
+                            } else {
+                                (0.5, 0.1)
+                            };
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut token.size)
-                                        .speed(0.1)
-                                        .range(0.5..=4.0),
+                                        .speed(drag_speed)
+                                        .range(min_size..=4.0),
                                 )
                                 .changed()
                             {
@@ -5667,7 +5821,7 @@ fn render_trait_list_field(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if can_edit && ui.small_button("+ Add").clicked() {
                 items.push(TraitListItem {
-                    name: format!("Item {}", items.len() + 1),
+                    name: String::new(),
                     die: default_die,
                     count: 1,
                     note: String::new(),
@@ -5679,6 +5833,11 @@ fn render_trait_list_field(
     });
 
     for (idx, item) in items.iter_mut().enumerate() {
+        let name_hint = if field_id == "challenge_pool_dice" {
+            format!("Challenge {}", idx + 1)
+        } else {
+            format!("Item {}", idx + 1)
+        };
         ui.horizontal(|ui| {
             if pool_toggle
                 && ui
@@ -5690,13 +5849,22 @@ fn render_trait_list_field(
             }
             if can_edit {
                 if ui
-                    .add(egui::TextEdit::singleline(&mut item.name).desired_width(104.0))
+                    .add(
+                        egui::TextEdit::singleline(&mut item.name)
+                            .hint_text(&name_hint)
+                            .desired_width(104.0),
+                    )
                     .changed()
                 {
                     list_changed = true;
                 }
             } else {
-                ui.label(&item.name);
+                let shown = if item.name.trim().is_empty() {
+                    name_hint.as_str()
+                } else {
+                    item.name.as_str()
+                };
+                ui.label(shown);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if can_edit && ui.small_button("x").on_hover_text("Remove").clicked() {
@@ -6321,8 +6489,13 @@ fn collect_selected_pool_entries(
                         } else {
                             format!("d{}", item.die)
                         };
+                        let chip_label = if item.name.trim().is_empty() {
+                            format!("{} {}", field.label, idx + 1)
+                        } else {
+                            item.name.clone()
+                        };
                         entries.push(SelectedPoolEntry {
-                            label: item.name.clone(),
+                            label: chip_label,
                             die_summary,
                             key: PoolSelectionKey::TraitListItem {
                                 field_id: field.id.clone(),
@@ -7010,6 +7183,9 @@ mod tests {
                 unit_per_cell: 5.0,
                 unit_label: String::from("ft"),
                 map_asset_hash: None,
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
             }],
             tokens: vec![TokenRecord {
                 id: 10,
@@ -9441,6 +9617,104 @@ mod tests {
         let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
         assert!(app.canvas.map_thumbnails.contains_key(&world_hash));
         assert!(app.canvas.map_thumbnails.contains_key(&zone_hash));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restores_map_camera_positions_on_reopen_and_scales_world_tokens_smaller() {
+        let dir = std::env::temp_dir().join(format!("atelier_cam_scale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_name_input: String::from("Atlas"),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        let img = image::RgbaImage::from_pixel(128, 128, image::Rgba([40, 120, 90, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        app.add_map_bytes(&png, "world.png", MapKind::World, Some("World Atlas"));
+        let world_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+        app.add_map_bytes(&png, "arena.png", MapKind::Zone, Some("Stone Keep"));
+        let zone_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let make_input = |time: f64| egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Pan and zoom the Zone map, then switch back to the World map (which should stay centered).
+        app.canvas.camera.center = egui::vec2(95.0, 260.0);
+        app.canvas.camera.zoom = 0.55;
+        let _ = ctx.run_ui(make_input(1.0), |ui| app.render_ui(ui));
+        app.select_active_scene(world_id);
+        assert!((app.canvas.camera.zoom - 1.0).abs() < 1e-4);
+
+        // Pan and zoom the World map and place a 0.05-scale marker token on it.
+        app.canvas.camera.center = egui::vec2(420.0, 180.0);
+        app.canvas.camera.zoom = 2.1;
+        let _ = ctx.run_ui(make_input(2.0), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(make_input(2.5), |ui| app.render_ui(ui));
+        app.new_token_label = String::from("Port");
+        app.spawn_token();
+        let token_id = app.snapshot.as_ref().unwrap().tokens[0].id;
+        app.snapshot.as_mut().unwrap().tokens[0].size = 0.05;
+        let updated_token = app.snapshot.as_ref().unwrap().tokens[0].clone();
+        app.store.as_ref().unwrap().update_token(&updated_token).unwrap();
+
+        // Reopen campaign: active World map restores saved pan/zoom AND 0.05 token scale.
+        app.close_campaign();
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        assert_eq!(app.snapshot.as_ref().unwrap().active_scene_id, Some(world_id));
+        assert!((app.canvas.camera.center.x - 420.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 180.0).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 2.1).abs() < 1e-3);
+        let reopened_token = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .find(|t| t.id == token_id)
+            .unwrap();
+        assert!((reopened_token.size - 0.05).abs() < 1e-6);
+
+        // Switching to the Zone map restores its saved pan/zoom too.
+        app.select_active_scene(zone_id);
+        assert!((app.canvas.camera.center.x - 95.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 260.0).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 0.55).abs() < 1e-3);
+
+        // Switching back and resetting View persists the reset camera across reopen.
+        app.select_active_scene(world_id);
+        let _ = ctx.run_ui(make_input(3.0), |ui| app.render_ui(ui));
+        let map_size = app.canvas.map_texture.as_ref().map(|m| m.size);
+        app.canvas.camera.reset(map_size);
+        app.camera_dirty_since = Some(0.0);
+        app.flush_active_scene_camera();
+        let expected_center = app.canvas.camera.center;
+
+        app.close_campaign();
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        assert!((app.canvas.camera.center.x - expected_center.x).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - expected_center.y).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 1.0).abs() < 1e-3);
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);

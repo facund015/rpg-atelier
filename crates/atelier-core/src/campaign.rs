@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
+pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -65,6 +66,12 @@ pub struct SceneRecord {
     pub unit_per_cell: f32,
     pub unit_label: String,
     pub map_asset_hash: Option<String>,
+    #[serde(default)]
+    pub camera_center_x: Option<f32>,
+    #[serde(default)]
+    pub camera_center_y: Option<f32>,
+    #[serde(default)]
+    pub camera_zoom: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,7 +264,10 @@ impl CampaignStore {
                 grid_offset_y REAL NOT NULL DEFAULT 0.0,
                 unit_per_cell REAL NOT NULL DEFAULT 1.0,
                 unit_label TEXT NOT NULL DEFAULT 'cell',
-                map_asset_hash TEXT
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
             );
             CREATE TABLE IF NOT EXISTS tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -402,6 +412,9 @@ impl CampaignStore {
         if version < 7 {
             migrate_v6_to_v7(&mut conn)?;
         }
+        if version < 8 {
+            migrate_v7_to_v8(&mut conn)?;
+        }
 
         Ok(Self {
             conn,
@@ -450,7 +463,7 @@ impl CampaignStore {
         )?;
 
         let mut scene_stmt = self.conn.prepare(
-            "SELECT id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash FROM scenes ORDER BY id ASC",
+            "SELECT id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash, camera_center_x, camera_center_y, camera_zoom FROM scenes ORDER BY id ASC",
         )?;
         let scenes = scene_stmt
             .query_map([], |r| {
@@ -476,6 +489,9 @@ impl CampaignStore {
                     unit_per_cell: r.get(7)?,
                     unit_label: r.get(8)?,
                     map_asset_hash: r.get(9)?,
+                    camera_center_x: r.get(10)?,
+                    camera_center_y: r.get(11)?,
+                    camera_zoom: r.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -633,7 +649,7 @@ impl CampaignStore {
             MapKind::Zone => scene.grid_kind,
         };
         self.conn.execute(
-            "UPDATE scenes SET name = ?1, map_kind = ?2, grid_kind = ?3, grid_size = ?4, grid_offset_x = ?5, grid_offset_y = ?6, unit_per_cell = ?7, unit_label = ?8, map_asset_hash = ?9 WHERE id = ?10",
+            "UPDATE scenes SET name = ?1, map_kind = ?2, grid_kind = ?3, grid_size = ?4, grid_offset_x = ?5, grid_offset_y = ?6, unit_per_cell = ?7, unit_label = ?8, map_asset_hash = ?9, camera_center_x = ?10, camera_center_y = ?11, camera_zoom = ?12 WHERE id = ?13",
             params![
                 trimmed,
                 scene.map_kind.as_str(),
@@ -644,8 +660,28 @@ impl CampaignStore {
                 scene.unit_per_cell.max(0.1),
                 scene.unit_label,
                 scene.map_asset_hash,
+                scene.camera_center_x,
+                scene.camera_center_y,
+                scene.camera_zoom,
                 scene.id
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_scene_camera(
+        &self,
+        scene_id: i64,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+    ) -> Result<(), StorageError> {
+        if !center_x.is_finite() || !center_y.is_finite() || !zoom.is_finite() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE scenes SET camera_center_x = ?1, camera_center_y = ?2, camera_zoom = ?3 WHERE id = ?4",
+            params![center_x, center_y, zoom.clamp(0.15, 6.0), scene_id],
         )?;
         Ok(())
     }
@@ -703,6 +739,9 @@ impl CampaignStore {
             unit_per_cell,
             unit_label: defaults.unit_label.clone(),
             map_asset_hash,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
         })
     }
 
@@ -788,7 +827,7 @@ impl CampaignStore {
         if trimmed.is_empty() {
             return Err(StorageError::BlankTokenLabel);
         }
-        let clamped_size = size.max(0.25);
+        let clamped_size = size.max(MIN_TOKEN_SIZE);
         self.conn.execute(
             "INSERT INTO tokens (scene_id, label, x, y, size, color, actor_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
             params![scene_id, trimmed, x, y, clamped_size, color],
@@ -825,7 +864,7 @@ impl CampaignStore {
                 trimmed,
                 token.x,
                 token.y,
-                token.size.max(0.25),
+                token.size.max(MIN_TOKEN_SIZE),
                 token.color,
                 token.actor_id,
                 token.id
@@ -1140,6 +1179,26 @@ fn migrate_v6_to_v7(conn: &mut Connection) -> Result<(), StorageError> {
     )?;
     tx.execute("DELETE FROM schema_meta", [])?;
     tx.execute("INSERT INTO schema_meta (version) VALUES (7)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    let scene_cols: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(scenes)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols
+    };
+    for col in ["camera_center_x", "camera_center_y", "camera_zoom"] {
+        if !scene_cols.iter().any(|c| c == col) {
+            tx.execute(&format!("ALTER TABLE scenes ADD COLUMN {col} REAL"), [])?;
+        }
+    }
+    tx.execute("DELETE FROM schema_meta", [])?;
+    tx.execute("INSERT INTO schema_meta (version) VALUES (8)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -2046,5 +2105,109 @@ mod tests {
         drop(reopened);
         let _ = fs::remove_dir_all(&maps_dir);
         let _ = fs::remove_file(&v6_path);
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_and_persists_scene_camera_and_world_token_scale() {
+        let v7_path = temp_db_path("migrate_v7_v8");
+        let conn = Connection::open(&v7_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (7);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e',
+                active_scene_id INTEGER
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+            VALUES (1, 'Legacy v7', 1700000000, zeroblob(32), 'dnd5e', 1);
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                system_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                pack_version TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                script_src TEXT NOT NULL
+            );
+            CREATE TABLE assets (
+                hash TEXT PRIMARY KEY,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 5.0,
+                unit_label TEXT NOT NULL DEFAULT 'ft',
+                map_asset_hash TEXT
+            );
+            INSERT INTO scenes (id, name, map_kind, grid_kind) VALUES (1, 'Continent', 'world', 'none');
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = CampaignStore::open(&v7_path).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.scenes.len(), 1);
+        assert_eq!(snap.scenes[0].camera_center_x, None);
+        assert_eq!(snap.scenes[0].camera_center_y, None);
+        assert_eq!(snap.scenes[0].camera_zoom, None);
+
+        store.update_scene_camera(1, 312.5, -184.0, 2.25).unwrap();
+        let mut pin = store
+            .create_token(1, "Port Town", 150.0, 220.0, 0.05, "#22c55e")
+            .unwrap();
+        assert!((pin.size - 0.05).abs() < 1e-6);
+        pin.size = 0.01; // below floor should clamp cleanly to MIN_TOKEN_SIZE (0.05)
+        store.update_token(&pin).unwrap();
+
+        drop(store);
+        let reopened = CampaignStore::open(&v7_path).unwrap();
+        let snap2 = reopened.load_snapshot().unwrap();
+        assert_eq!(snap2.scenes[0].camera_center_x, Some(312.5));
+        assert_eq!(snap2.scenes[0].camera_center_y, Some(-184.0));
+        assert_eq!(snap2.scenes[0].camera_zoom, Some(2.25));
+        assert!((snap2.tokens[0].size - MIN_TOKEN_SIZE).abs() < 1e-6);
+
+        drop(reopened);
+        let _ = fs::remove_file(&v7_path);
     }
 }
