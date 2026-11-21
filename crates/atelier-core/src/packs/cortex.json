@@ -818,9 +818,9 @@
                     "pool_toggle": true,
                     "has_count": false,
                     "default_items": [
-                      { "name": "Challenge 1", "die": 8, "count": 1, "note": "", "active": true },
-                      { "name": "Challenge 2", "die": 8, "count": 1, "note": "", "active": true },
-                      { "name": "Challenge 3", "die": 8, "count": 1, "note": "", "active": true }
+                      { "name": "", "die": 8, "count": 1, "note": "", "active": true },
+                      { "name": "", "die": 8, "count": 1, "note": "", "active": true },
+                      { "name": "", "die": 8, "count": 1, "note": "", "active": true }
                     ]
                   }
                 ]

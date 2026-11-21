@@ -1,5 +1,5 @@
 use crate::theme;
-use atelier_core::campaign::{SceneRecord, TokenRecord};
+use atelier_core::campaign::{SceneRecord, TokenRecord, MIN_TOKEN_SIZE};
 use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind, MapKind};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::collections::HashMap;
@@ -625,7 +625,7 @@ fn hit_test_filtered_tokens<'a>(
     let min_world_radius = MIN_TOKEN_HIT_RADIUS_PX / zoom.max(0.05);
     tokens
         .rfind(|token| {
-            let world_radius = (token.size.max(0.25) * grid_size.max(8.0)) * 0.45;
+            let world_radius = (token.size.max(MIN_TOKEN_SIZE) * grid_size.max(8.0)) * 0.45;
             let radius = world_radius.max(min_world_radius);
             let dx = world.x - token.x;
             let dy = world.y - token.y;
@@ -718,7 +718,7 @@ fn draw_tokens(
     let cell = scene.grid_size.max(8.0);
     for token in tokens.iter().filter(|t| t.scene_id == scene.id) {
         let center = camera.world_to_screen(Pos2::new(token.x, token.y), rect);
-        let radius = token.size.max(0.25) * cell * 0.45 * camera.zoom;
+        let radius = token.size.max(MIN_TOKEN_SIZE) * cell * 0.45 * camera.zoom;
         let fill = parse_hex_color(&token.color);
         let is_selected = selected_id == Some(token.id);
         let is_hovered = hovered_id == Some(token.id);
@@ -935,6 +935,9 @@ mod tests {
             unit_per_cell: 5.0,
             unit_label: String::from("ft"),
             map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
         };
         let mut tokens = vec![TokenRecord {
             id: 42,
@@ -979,6 +982,13 @@ mod tests {
             hit_test_scene_token(&tokens, 2, scene.grid_size, 1.0, Pos2::new(140.0, 150.0)),
             None
         );
+
+        // Small world-map tokens (`MIN_TOKEN_SIZE`) remain selectable via minimum hit radius.
+        tokens[0].size = MIN_TOKEN_SIZE;
+        assert_eq!(
+            hit_test_scene_token(&tokens, 1, scene.grid_size, 1.0, Pos2::new(148.0, 150.0)),
+            Some(42)
+        );
     }
 
     #[test]
@@ -994,6 +1004,9 @@ mod tests {
             unit_per_cell: 5.0,
             unit_label: String::from("ft"),
             map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
         };
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
