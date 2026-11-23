@@ -415,6 +415,7 @@ impl CampaignStore {
         if version < 8 {
             migrate_v7_to_v8(&mut conn)?;
         }
+        refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
             conn,
@@ -1199,6 +1200,95 @@ fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
     }
     tx.execute("DELETE FROM schema_meta", [])?;
     tx.execute("INSERT INTO schema_meta (version) VALUES (8)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn refresh_builtin_dnd5e_pack(conn: &mut Connection) -> Result<(), StorageError> {
+    let stored: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT system_id, manifest_json, script_src FROM system_config WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((system_id, manifest_json, script_src)) = stored else {
+        return Ok(());
+    };
+    if system_id != DEFAULT_SYSTEM_ID {
+        return Ok(());
+    }
+
+    let mut selection = default_pack_selection(DEFAULT_SYSTEM_ID)?;
+    if let Ok(prev_manifest) = serde_json::from_str::<PackManifest>(&manifest_json) {
+        if let Some(edition) = prev_manifest
+            .config
+            .get("edition")
+            .and_then(|v| v.as_str())
+        {
+            selection.insert(String::from("edition"), vec![edition.to_string()]);
+        }
+    }
+
+    let (pack, latest_manifest_json, latest_script_src) =
+        match assemble_pack(DEFAULT_SYSTEM_ID, &selection) {
+            Ok(assembled) => assembled,
+            Err(_) => {
+                let fallback = default_pack_selection(DEFAULT_SYSTEM_ID)?;
+                assemble_pack(DEFAULT_SYSTEM_ID, &fallback)?
+            }
+        };
+
+    if manifest_json == latest_manifest_json && script_src == latest_script_src {
+        return Ok(());
+    }
+
+    let table = sheet_table_name(&pack.manifest.id)?;
+    let sheet_ddl = create_sheet_table_sql(&table, &pack.manifest)?;
+    let cols = pack_sheet_columns(&pack.manifest)?;
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(&sheet_ddl)?;
+    let existing_cols: Vec<String> = {
+        let mut stmt = tx.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (col_name, kind) in cols {
+        if !existing_cols.iter().any(|c| c == &col_name) {
+            let col_def = match kind {
+                ColumnKind::Int | ColumnKind::Bool => "INTEGER NOT NULL DEFAULT 0",
+                ColumnKind::Text | ColumnKind::Json => "TEXT NOT NULL DEFAULT ''",
+            };
+            tx.execute(
+                &format!("ALTER TABLE \"{table}\" ADD COLUMN \"{col_name}\" {col_def}"),
+                [],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE system_config SET pack_name = ?1, pack_version = ?2, manifest_json = ?3, script_src = ?4 WHERE id = 1",
+        params![
+            pack.manifest.name,
+            pack.manifest.version,
+            latest_manifest_json,
+            latest_script_src
+        ],
+    )?;
+
+    let existing_actors: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, sheet_json FROM actors")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (actor_id, sheet_json) in existing_actors {
+        sync_actor_to_system_table(&tx, &pack, actor_id, &sheet_json)?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -2209,5 +2299,138 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&v7_path);
+    }
+
+    #[test]
+    fn dnd5e_edition_presets_persist_config_and_edition_columns() {
+        let setup = crate::system_pack::builtin_pack_setup("dnd5e")
+            .unwrap()
+            .expect("dnd5e setup");
+
+        for (preset_id, expected_edition, expected_col, absent_col) in [
+            ("5e_2014", "2014", "race", "species"),
+            ("55e_2024", "2024", "species", "race"),
+        ] {
+            let db_path = temp_db_path(&format!("dnd5e_{preset_id}"));
+            let preset = setup
+                .presets
+                .iter()
+                .find(|p| p.id == preset_id)
+                .expect("edition preset");
+            {
+                let store = CampaignStore::create_with_options(
+                    &db_path,
+                    "Sword Coast",
+                    "dnd5e",
+                    &preset.selection,
+                )
+                .unwrap();
+                let cols: Vec<String> = {
+                    let mut stmt = store.conn.prepare("PRAGMA table_info(dnd5e_sheets)").unwrap();
+                    stmt.query_map([], |r| r.get::<_, String>(1))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                };
+                assert!(cols.contains(&String::from(expected_col)));
+                assert!(!cols.contains(&String::from(absent_col)));
+            }
+
+            let reopened = CampaignStore::open(&db_path).unwrap();
+            let snap = reopened.load_snapshot().unwrap();
+            let cfg = snap.system_config.expect("system_config");
+            assert_eq!(cfg.pack_name, "D&D 5e");
+            let pack = SystemPack::compile(&cfg.manifest_json, &cfg.script_src).unwrap();
+            assert_eq!(
+                pack.manifest.config.get("edition"),
+                Some(&serde_json::Value::String(String::from(expected_edition)))
+            );
+            drop(reopened);
+            let _ = fs::remove_file(&db_path);
+        }
+    }
+
+    #[test]
+    fn reopening_older_dnd5e_campaign_refreshes_compact_manifest_preserving_edition_and_actors() {
+        let db_path = temp_db_path("refresh_dnd5e_compact");
+        {
+            let store = CampaignStore::create(&db_path, "Legacy 5e", "dnd5e").unwrap();
+            let _ = store
+                .create_actor("Bryn", None, r#"{"level":5,"hp":22}"#)
+                .unwrap();
+
+            // Simulate a campaign saved before compact row/pips grouping and expanded fields existed.
+            let legacy_manifest_json = serde_json::json!({
+                "id": "dnd5e",
+                "name": "D&D 5e",
+                "version": "0.3.0",
+                "sections": [
+                    {
+                        "id": "vitals",
+                        "label": "Vitals",
+                        "fields": [
+                            { "id": "level", "label": "Level", "kind": "int", "min": 1, "max": 20, "default": 1 }
+                        ]
+                    }
+                ],
+                "roll_actions": [
+                    { "id": "initiative", "label": "Initiative (DEX)", "group": "Combat" }
+                ],
+                "config": { "edition": "2014" }
+            })
+            .to_string();
+            let legacy_manifest: PackManifest = serde_json::from_str(&legacy_manifest_json).unwrap();
+            let legacy_ddl = create_sheet_table_sql("dnd5e_sheets", &legacy_manifest).unwrap();
+            store.conn.execute_batch("DROP TABLE dnd5e_sheets;").unwrap();
+            store.conn.execute_batch(&legacy_ddl).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE system_config SET manifest_json = ?1, script_src = 'fn compute_derived(s) { #{} } fn build_roll(s, a, m) { \"1d20\" }' WHERE id = 1",
+                    params![legacy_manifest_json],
+                )
+                .unwrap();
+        }
+
+        let reopened = CampaignStore::open(&db_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        let cfg = snap.system_config.expect("system_config");
+        assert!(cfg.manifest_json.contains("\"row\""));
+        assert!(cfg.manifest_json.contains("\"pips\""));
+
+        let pack = SystemPack::compile(&cfg.manifest_json, &cfg.script_src).unwrap();
+        assert_eq!(
+            pack.manifest.config.get("edition"),
+            Some(&serde_json::Value::String(String::from("2014")))
+        );
+
+        let vitals = pack
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.id == "vitals")
+            .expect("vitals");
+        assert!(vitals
+            .fields
+            .iter()
+            .any(|f| f.id == "death_save_successes" && f.pips));
+
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.actors[0].name, "Bryn");
+        let sheet_cols: Vec<String> = {
+            let mut stmt = reopened
+                .conn
+                .prepare("PRAGMA table_info(dnd5e_sheets)")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(sheet_cols.contains(&String::from("death_save_successes")));
+        assert!(sheet_cols.contains(&String::from("shield_equipped")));
+
+        drop(reopened);
+        let _ = fs::remove_file(&db_path);
     }
 }
