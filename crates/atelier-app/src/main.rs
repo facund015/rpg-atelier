@@ -2905,7 +2905,9 @@ impl AtelierApp {
                         }
                     });
             });
-            if self.campaign_system_id != prev_system {
+            if self.campaign_system_id != prev_system
+                || (self.campaign_system_id.is_some() && self.campaign_pack_selection.is_empty())
+            {
                 self.campaign_pack_selection = self
                     .campaign_system_id
                     .as_deref()
@@ -6054,6 +6056,47 @@ fn summarize_conflict_fields(base_json: &str, server_json: &str, draft_json: &st
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldSlotSig {
+    kind_tag: u8,
+    pips: bool,
+    is_prof: bool,
+    has_label: bool,
+    has_derived: bool,
+    has_pool_toggle: bool,
+}
+
+fn field_slot_sig(field: &atelier_core::system_pack::PackField) -> FieldSlotSig {
+    let kind_tag = match &field.kind {
+        FieldKind::Int { .. } => 0,
+        FieldKind::Bool { .. } => 1,
+        FieldKind::Text { .. } => 2,
+        FieldKind::Die { .. } => 3,
+        FieldKind::Choice { .. } => 4,
+        FieldKind::DerivedInt => 5,
+        FieldKind::DerivedText => 6,
+        FieldKind::TraitList { .. } => 7,
+    };
+    FieldSlotSig {
+        kind_tag,
+        pips: field.pips,
+        is_prof: is_proficiency_checkbox(field),
+        has_label: !field.label.is_empty(),
+        has_derived: field.derived_id.is_some(),
+        has_pool_toggle: field.pool_toggle_id.is_some(),
+    }
+}
+
+fn measure_field_label_width(ui: &egui::Ui, label: &str) -> f32 {
+    if label.is_empty() {
+        0.0
+    } else if label == "🛡" {
+        14.0
+    } else {
+        measure_text_width(ui, label, 12.0, false) + 2.0
+    }
+}
+
 fn render_pack_sections(
     ui: &mut egui::Ui,
     id_scope: &str,
@@ -6078,237 +6121,691 @@ fn render_pack_sections(
                 .id_salt((id_scope, "section", actor_id, &section.id))
                 .default_open(sec_idx < 2)
                 .show(ui, |ui| {
-                    for field in &section.fields {
-                        if let FieldKind::TraitList {
-                            die_options,
-                            default_die,
-                            pool_toggle,
-                            has_count,
-                            has_note,
-                            default_items,
-                        } = &field.kind
-                        {
-                            render_trait_list_field(
-                                ui,
-                                actor_id,
-                                &field.id,
-                                &field.label,
-                                die_options,
-                                *default_die,
-                                *pool_toggle,
-                                *has_count,
-                                *has_note,
-                                default_items,
-                                sheet,
-                                can_edit,
-                                actor_changed,
-                            );
-                            continue;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted(&field.label));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if let Some(derived_id) = &field.derived_id {
-                                    let text = match derived.get(derived_id) {
-                                        Some(DerivedValue::Text(s)) => s.clone(),
-                                        Some(DerivedValue::Int(d_val)) => match &field.kind {
-                                            FieldKind::Int { .. } => format!("({d_val:+})"),
-                                            _ => format!("{d_val:+}"),
-                                        },
-                                        None => match &field.kind {
-                                            FieldKind::Int { .. } => String::from("(+0)"),
-                                            _ => String::from("+0"),
-                                        },
-                                    };
-                                    ui.add_sized(
-                                        [36.0, ui.spacing().interact_size.y],
-                                        egui::Label::new(theme::mono(text)),
-                                    );
-                                }
-                                match &field.kind {
-                                    FieldKind::Int { min, max, default } => {
-                                        let mut val = sheet
-                                            .get(&field.id)
-                                            .and_then(|v| v.as_i64())
-                                            .unwrap_or(*default);
-                                        if can_edit {
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(&mut val)
-                                                        .range(*min..=*max),
-                                                )
-                                                .changed()
-                                            {
-                                                sheet.insert(
-                                                    field.id.clone(),
-                                                    serde_json::Value::from(val),
-                                                );
-                                                *actor_changed = true;
-                                            }
-                                        } else {
-                                            ui.label(theme::mono(val.to_string()));
-                                        }
-                                    }
-                                    FieldKind::Bool { default } => {
-                                        let mut val = sheet
-                                            .get(&field.id)
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(*default);
-                                        if ui
-                                            .add_enabled(can_edit, egui::Checkbox::new(&mut val, ""))
-                                            .changed()
-                                        {
-                                            sheet.insert(
-                                                field.id.clone(),
-                                                serde_json::Value::from(val),
-                                            );
-                                            *actor_changed = true;
-                                        }
-                                    }
-                                    FieldKind::Text { default } => {
-                                        let mut val = sheet
-                                            .get(&field.id)
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or(default)
-                                            .to_string();
-                                        if can_edit
-                                            && ui
-                                                .add(
-                                                    egui::TextEdit::singleline(&mut val)
-                                                        .desired_width(120.0),
-                                                )
-                                                .changed()
-                                        {
-                                            sheet.insert(
-                                                field.id.clone(),
-                                                serde_json::Value::from(val),
-                                            );
-                                            *actor_changed = true;
-                                        } else if !can_edit {
-                                            ui.label(val);
-                                        }
-                                    }
-                                    FieldKind::Die { options, default } => {
-                                        let val = sheet
-                                            .get(&field.id)
-                                            .and_then(|v| v.as_u64())
-                                            .map(|n| n as u32)
-                                            .unwrap_or(*default);
-                                        if can_edit {
-                                            let mut picked = val;
-                                            egui::ComboBox::from_id_salt((
-                                                id_scope,
-                                                "sheet_die",
-                                                actor_id,
-                                                &field.id,
-                                            ))
-                                            .selected_text(die_step_label(picked))
-                                            .width(64.0)
-                                            .show_ui(ui, |ui| {
-                                                for &opt in options {
-                                                    ui.selectable_value(
-                                                        &mut picked,
-                                                        opt,
-                                                        die_step_label(opt),
-                                                    );
-                                                }
-                                            });
-                                            if picked != val {
-                                                sheet.insert(
-                                                    field.id.clone(),
-                                                    serde_json::Value::from(picked),
-                                                );
-                                                *actor_changed = true;
-                                            }
-                                        } else {
-                                            ui.label(theme::mono(die_step_label(val)));
-                                        }
-                                    }
-                                    FieldKind::Choice { options, default } => {
-                                        let current = sheet
-                                            .get(&field.id)
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or(default.as_str())
-                                            .to_string();
-                                        if can_edit {
-                                            let mut picked = current.clone();
-                                            let picked_label = options
-                                                .iter()
-                                                .find(|o| o.id == picked)
-                                                .map(|o| o.label.as_str())
-                                                .unwrap_or(picked.as_str());
-                                            egui::ComboBox::from_id_salt((
-                                                id_scope,
-                                                "sheet_choice",
-                                                actor_id,
-                                                &field.id,
-                                            ))
-                                            .selected_text(picked_label)
-                                            .width(120.0)
-                                            .show_ui(ui, |ui| {
-                                                for opt in options {
-                                                    ui.selectable_value(
-                                                        &mut picked,
-                                                        opt.id.clone(),
-                                                        &opt.label,
-                                                    );
-                                                }
-                                            });
-                                            if picked != current {
-                                                sheet.insert(
-                                                    field.id.clone(),
-                                                    serde_json::Value::from(picked),
-                                                );
-                                                *actor_changed = true;
-                                            }
-                                        } else {
-                                            let label = options
-                                                .iter()
-                                                .find(|o| o.id == current)
-                                                .map(|o| o.label.as_str())
-                                                .unwrap_or(current.as_str());
-                                            ui.label(label);
-                                        }
-                                    }
-                                    FieldKind::DerivedInt => {
-                                        let val = match derived.get(&field.id) {
-                                            Some(DerivedValue::Int(v)) => *v,
-                                            _ => 0,
-                                        };
-                                        ui.label(theme::mono(format!("{val:+}")));
-                                    }
-                                    FieldKind::DerivedText => {
-                                        let text = match derived.get(&field.id) {
-                                            Some(DerivedValue::Text(s)) => s.as_str(),
-                                            Some(DerivedValue::Int(v)) => &v.to_string(),
-                                            None => "",
-                                        };
-                                        ui.label(theme::mono(text));
-                                    }
-                                    FieldKind::TraitList { .. } => {}
-                                }
-                                if let Some(toggle_id) = &field.pool_toggle_id {
-                                    let mut active = sheet
-                                        .get(toggle_id)
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(field.pool_toggle_default.unwrap_or(false));
-                                    if ui
-                                        .add_enabled(can_edit, egui::Checkbox::new(&mut active, ""))
-                                        .on_hover_text("Include in active pool")
-                                        .changed()
-                                    {
-                                        sheet.insert(
-                                            toggle_id.clone(),
-                                            serde_json::Value::from(active),
-                                        );
-                                        *actor_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
+                    render_section_fields(
+                        ui,
+                        id_scope,
+                        actor_id,
+                        &section.fields,
+                        &derived,
+                        sheet,
+                        can_edit,
+                        actor_changed,
+                    );
                 });
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_section_fields(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    fields: &[atelier_core::system_pack::PackField],
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    let mut pending_rows: Vec<&[atelier_core::system_pack::PackField]> = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if let FieldKind::TraitList {
+            die_options,
+            default_die,
+            pool_toggle,
+            has_count,
+            has_note,
+            default_items,
+        } = &field.kind
+        {
+            if !pending_rows.is_empty() {
+                render_aligned_row_run(
+                    ui,
+                    id_scope,
+                    actor_id,
+                    &pending_rows,
+                    derived,
+                    sheet,
+                    can_edit,
+                    actor_changed,
+                );
+                pending_rows.clear();
+            }
+            render_trait_list_field(
+                ui,
+                actor_id,
+                &field.id,
+                &field.label,
+                die_options,
+                *default_die,
+                *pool_toggle,
+                *has_count,
+                *has_note,
+                default_items,
+                sheet,
+                can_edit,
+                actor_changed,
+            );
+            i += 1;
+            continue;
+        }
+        let end = match &field.row {
+            Some(row_id) => {
+                let mut j = i + 1;
+                while j < fields.len()
+                    && fields[j].row.as_deref() == Some(row_id.as_str())
+                    && !matches!(fields[j].kind, FieldKind::TraitList { .. })
+                {
+                    j += 1;
+                }
+                j
+            }
+            None => i + 1,
+        };
+        pending_rows.push(&fields[i..end]);
+        i = end;
+    }
+    if !pending_rows.is_empty() {
+        render_aligned_row_run(
+            ui,
+            id_scope,
+            actor_id,
+            &pending_rows,
+            derived,
+            sheet,
+            can_edit,
+            actor_changed,
+        );
+    }
+}
+
+fn pack_row_width_key(
+    id_scope: &str,
+    actor_id: i64,
+    row_fields: &[atelier_core::system_pack::PackField],
+    derived: &HashMap<String, DerivedValue>,
+    avail_w: f32,
+    has_aligned_cols: bool,
+) -> egui::Id {
+    let derived_text_len: usize = row_fields
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FieldKind::DerivedText => derived.get(&f.id).map(|v| match v {
+                DerivedValue::Text(s) => s.len(),
+                DerivedValue::Int(_) => 4,
+            }),
+            _ => None,
+        })
+        .sum();
+    egui::Id::new((
+        id_scope,
+        "pack_row_w",
+        actor_id,
+        &row_fields[0].id,
+        derived_text_len,
+        avail_w.round() as i32,
+        has_aligned_cols,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_aligned_row_run(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    rows: &[&[atelier_core::system_pack::PackField]],
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let avail_w = ui.available_width();
+    let section_col0_w = rows
+        .iter()
+        .map(|r| measure_field_label_width(ui, &r[0].label))
+        .fold(0.0_f32, f32::max);
+
+    let mut per_row_cols: Vec<Option<Vec<f32>>> = Vec::with_capacity(rows.len());
+    let mut start = 0;
+    while start < rows.len() {
+        let sig: Vec<FieldSlotSig> = rows[start].iter().map(field_slot_sig).collect();
+        let mut end = start + 1;
+        while end < rows.len()
+            && rows[end].len() == sig.len()
+            && rows[end].iter().map(field_slot_sig).eq(sig.iter().copied())
+        {
+            end += 1;
+        }
+        let is_multi_row_run = end - start >= 2;
+        let base_cols: Option<Vec<f32>> = if is_multi_row_run {
+            Some(
+                (0..sig.len())
+                    .map(|col| {
+                        rows[start..end]
+                            .iter()
+                            .map(|r| measure_field_label_width(ui, &r[col].label))
+                            .fold(0.0_f32, f32::max)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let upgraded_cols: Option<Vec<f32>> = match &base_cols {
+            Some(widths) => {
+                let mut next = widths.clone();
+                if section_col0_w > 0.0 && next[0] * 2.0 >= section_col0_w {
+                    next[0] = section_col0_w;
+                }
+                Some(next)
+            }
+            None if section_col0_w > 0.0 => Some(vec![section_col0_w]),
+            None => None,
+        };
+        for row in &rows[start..end] {
+            let chosen = match &upgraded_cols {
+                Some(cols) => {
+                    let est = estimate_pack_field_row_width(
+                        ui,
+                        row,
+                        Some(cols.as_slice()),
+                        derived,
+                        row.len() > 1,
+                    );
+                    if est <= avail_w {
+                        Some(cols.clone())
+                    } else {
+                        base_cols.clone()
+                    }
+                }
+                None => None,
+            };
+            per_row_cols.push(chosen);
+        }
+        start = end;
+    }
+
+    let mut row_keys: Vec<egui::Id> = Vec::with_capacity(rows.len());
+    let mut max_row_w = 0.0_f32;
+    for (row, col_widths) in rows.iter().zip(&per_row_cols) {
+        let key = pack_row_width_key(
+            id_scope,
+            actor_id,
+            row,
+            derived,
+            avail_w,
+            col_widths.is_some(),
+        );
+        let est_w = estimate_pack_field_row_width(
+            ui,
+            row,
+            col_widths.as_deref(),
+            derived,
+            row.len() > 1,
+        );
+        let row_w = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<f32>(key))
+            .unwrap_or(est_w);
+        max_row_w = max_row_w.max(row_w);
+        row_keys.push(key);
+    }
+    let block_w = max_row_w.min(avail_w);
+    let left_pad = ((avail_w - block_w) * 0.5).max(0.0);
+
+    for ((row, col_widths), row_key) in rows.iter().zip(&per_row_cols).zip(row_keys) {
+        render_pack_field_row(
+            ui,
+            id_scope,
+            actor_id,
+            row,
+            col_widths.as_deref(),
+            left_pad,
+            row_key,
+            derived,
+            sheet,
+            can_edit,
+            actor_changed,
+        );
+    }
+}
+
+fn aligned_derived_slot_width(field: &atelier_core::system_pack::PackField) -> f32 {
+    match &field.kind {
+        FieldKind::Int { .. } => 34.0,
+        _ => 24.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pack_field_row(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    row_fields: &[atelier_core::system_pack::PackField],
+    col_label_widths: Option<&[f32]>,
+    left_pad: f32,
+    row_key: egui::Id,
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    let is_grouped = row_fields.len() > 1;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if is_grouped {
+            ui.spacing_mut().interact_size.x = 24.0;
+        }
+        if left_pad > 0.5 {
+            ui.add_space(left_pad);
+        }
+        let start_x = ui.cursor().min.x;
+        let row_h = ui.spacing().interact_size.y;
+        for (idx, field) in row_fields.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(4.0);
+            }
+            if !field.label.is_empty() {
+                if let Some(col_w) = col_label_widths.and_then(|w| w.get(idx).copied()) {
+                    if col_w > 0.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(col_w);
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                render_field_label(ui, &field.label);
+                            },
+                        );
+                    }
+                } else {
+                    render_field_label(ui, &field.label);
+                }
+            }
+            render_pack_field_control(
+                ui,
+                id_scope,
+                actor_id,
+                field,
+                derived,
+                sheet,
+                can_edit,
+                is_grouped,
+                actor_changed,
+            );
+            if let Some(derived_id) = &field.derived_id {
+                let text = match derived.get(derived_id) {
+                    Some(DerivedValue::Text(s)) => s.clone(),
+                    Some(DerivedValue::Int(d_val)) => match &field.kind {
+                        FieldKind::Int { .. } => format!("({d_val:+})"),
+                        _ => format!("{d_val:+}"),
+                    },
+                    None => match &field.kind {
+                        FieldKind::Int { .. } => String::from("(+0)"),
+                        _ => String::from("+0"),
+                    },
+                };
+                if col_label_widths.is_some() {
+                    let slot_w = aligned_derived_slot_width(field);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(slot_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(slot_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            ui.label(theme::mono(text));
+                        },
+                    );
+                } else {
+                    ui.label(theme::mono(text));
+                }
+            }
+            if let Some(toggle_id) = &field.pool_toggle_id {
+                let mut active = sheet
+                    .get(toggle_id)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(field.pool_toggle_default.unwrap_or(false));
+                if ui
+                    .add_enabled(can_edit, egui::Checkbox::new(&mut active, ""))
+                    .on_hover_text("Include in active pool")
+                    .changed()
+                {
+                    sheet.insert(toggle_id.clone(), serde_json::Value::from(active));
+                    *actor_changed = true;
+                }
+            }
+        }
+        let used_w = (ui.min_rect().max.x - start_x).max(0.0);
+        if used_w > 0.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(row_key, used_w));
+        }
+    });
+}
+
+fn render_field_label(ui: &mut egui::Ui, label: &str) {
+    if label == "🛡" {
+        ui.label(theme::muted_icon(icons::SHIELD, ""))
+            .on_hover_text("Shield");
+    } else {
+        ui.label(theme::muted(label));
+    }
+}
+
+fn is_proficiency_checkbox(field: &atelier_core::system_pack::PackField) -> bool {
+    matches!(field.kind, FieldKind::Bool { .. })
+        && (field.id.starts_with("prof_") || field.id.ends_with("_proficient"))
+}
+
+fn measure_text_width(ui: &egui::Ui, text: &str, size: f32, monospace: bool) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let family = if monospace {
+        egui::FontFamily::Monospace
+    } else {
+        egui::FontFamily::Proportional
+    };
+    ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(
+            text.to_string(),
+            egui::FontId::new(size, family),
+            theme::TEXT_PRIMARY,
+        )
+        .size()
+        .x
+    })
+}
+
+fn estimate_pack_field_row_width(
+    ui: &egui::Ui,
+    row_fields: &[atelier_core::system_pack::PackField],
+    col_label_widths: Option<&[f32]>,
+    derived: &HashMap<String, DerivedValue>,
+    is_grouped: bool,
+) -> f32 {
+    let drag_w = if is_grouped {
+        24.0
+    } else {
+        ui.spacing().interact_size.x
+    };
+    let checkbox_w = ui.spacing().icon_width + 6.0;
+    let spacing = 4.0_f32;
+    let mut total = 0.0_f32;
+
+    for (idx, field) in row_fields.iter().enumerate() {
+        if idx > 0 {
+            total += 4.0;
+        }
+        let mut items = 0usize;
+        if !field.label.is_empty() {
+            if let Some(col_w) = col_label_widths.and_then(|w| w.get(idx).copied()) {
+                total += col_w;
+            } else {
+                total += if field.label == "🛡" {
+                    14.0
+                } else {
+                    measure_text_width(ui, &field.label, 12.0, false)
+                };
+            }
+            items += 1;
+        }
+        if is_proficiency_checkbox(field) {
+            total += measure_text_width(ui, "Prof", 12.0, false);
+            items += 1;
+        }
+        let control_w = match &field.kind {
+            FieldKind::Int { max, .. } => {
+                if field.pips {
+                    let count = (*max).max(1) as f32;
+                    count * 10.0 + (count - 1.0) * spacing
+                } else {
+                    drag_w
+                }
+            }
+            FieldKind::Bool { .. } => checkbox_w,
+            FieldKind::Text { .. } => {
+                if is_grouped {
+                    64.0
+                } else {
+                    120.0
+                }
+            }
+            FieldKind::Die { .. } => {
+                if is_grouped {
+                    52.0
+                } else {
+                    64.0
+                }
+            }
+            FieldKind::Choice { .. } => {
+                if is_grouped {
+                    60.0
+                } else {
+                    120.0
+                }
+            }
+            FieldKind::DerivedInt => 26.0,
+            FieldKind::DerivedText => {
+                let text = match derived.get(&field.id) {
+                    Some(DerivedValue::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                measure_text_width(ui, text, 12.0, true)
+            }
+            FieldKind::TraitList { .. } => 0.0,
+        };
+        total += control_w;
+        items += 1;
+
+        if field.derived_id.is_some() {
+            total += if col_label_widths.is_some() {
+                aligned_derived_slot_width(field)
+            } else {
+                28.0
+            };
+            items += 1;
+        }
+        if field.pool_toggle_id.is_some() {
+            total += checkbox_w;
+            items += 1;
+        }
+        if items > 1 {
+            total += (items - 1) as f32 * spacing;
+        }
+        if idx + 1 < row_fields.len() {
+            total += spacing;
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pack_field_control(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    field: &atelier_core::system_pack::PackField,
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    is_grouped: bool,
+    actor_changed: &mut bool,
+) {
+    match &field.kind {
+        FieldKind::Int { min, max, default } => {
+            let mut val = sheet
+                .get(&field.id)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(*default);
+            if field.pips {
+                let fill_color = if field.id.contains("fail") {
+                    theme::STATUS_DANGER
+                } else if field.id.contains("success") {
+                    theme::STATUS_OK
+                } else {
+                    theme::ACCENT_BRASS
+                };
+                // Passes fill from center toward the left; failures fill from center toward the right.
+                let reverse_pips = field.id.contains("success");
+                for idx in 1..=*max {
+                    let pip = if reverse_pips { *max - idx + 1 } else { idx };
+                    let filled = val >= pip;
+                    let glyph = if filled { "●" } else { "○" };
+                    let color = if filled {
+                        fill_color
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    if ui
+                        .add_enabled(
+                            can_edit,
+                            egui::Button::new(egui::RichText::new(glyph).size(13.0).color(color))
+                                .frame(false)
+                                .min_size(egui::vec2(10.0, 16.0)),
+                        )
+                        .clicked()
+                    {
+                        let next = if val == pip { pip - 1 } else { pip };
+                        sheet.insert(field.id.clone(), serde_json::Value::from(next));
+                        *actor_changed = true;
+                    }
+                }
+            } else if can_edit {
+                if ui
+                    .add(egui::DragValue::new(&mut val).range(*min..=*max))
+                    .changed()
+                {
+                    sheet.insert(field.id.clone(), serde_json::Value::from(val));
+                    *actor_changed = true;
+                }
+            } else {
+                ui.label(theme::mono(val.to_string()));
+            }
+        }
+        FieldKind::Bool { default } => {
+            if is_proficiency_checkbox(field) {
+                ui.label(theme::muted("Prof"));
+            }
+            let mut val = sheet
+                .get(&field.id)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(*default);
+            if ui
+                .add_enabled(can_edit, egui::Checkbox::new(&mut val, ""))
+                .changed()
+            {
+                sheet.insert(field.id.clone(), serde_json::Value::from(val));
+                *actor_changed = true;
+            }
+        }
+        FieldKind::Text { default } => {
+            let mut val = sheet
+                .get(&field.id)
+                .and_then(|v| v.as_str())
+                .unwrap_or(default)
+                .to_string();
+            let width = if is_grouped { 64.0 } else { 120.0 };
+            if can_edit
+                && ui
+                    .add(egui::TextEdit::singleline(&mut val).desired_width(width))
+                    .changed()
+            {
+                sheet.insert(field.id.clone(), serde_json::Value::from(val));
+                *actor_changed = true;
+            } else if !can_edit {
+                ui.label(val);
+            }
+        }
+        FieldKind::Die { options, default } => {
+            let val = sheet
+                .get(&field.id)
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(*default);
+            let width = if is_grouped { 52.0 } else { 64.0 };
+            if can_edit {
+                let mut picked = val;
+                egui::ComboBox::from_id_salt((id_scope, "sheet_die", actor_id, &field.id))
+                    .selected_text(die_step_label(picked))
+                    .width(width)
+                    .show_ui(ui, |ui| {
+                        for &opt in options {
+                            ui.selectable_value(&mut picked, opt, die_step_label(opt));
+                        }
+                    });
+                if picked != val {
+                    sheet.insert(field.id.clone(), serde_json::Value::from(picked));
+                    *actor_changed = true;
+                }
+            } else {
+                ui.label(theme::mono(die_step_label(val)));
+            }
+        }
+        FieldKind::Choice { options, default } => {
+            let current = sheet
+                .get(&field.id)
+                .and_then(|v| v.as_str())
+                .unwrap_or(default.as_str())
+                .to_string();
+            let width = if is_grouped { 60.0 } else { 120.0 };
+            if can_edit {
+                let mut picked = current.clone();
+                let picked_label = options
+                    .iter()
+                    .find(|o| o.id == picked)
+                    .map(|o| o.label.as_str())
+                    .unwrap_or(picked.as_str());
+                egui::ComboBox::from_id_salt((id_scope, "sheet_choice", actor_id, &field.id))
+                    .selected_text(picked_label)
+                    .width(width)
+                    .show_ui(ui, |ui| {
+                        for opt in options {
+                            ui.selectable_value(&mut picked, opt.id.clone(), &opt.label);
+                        }
+                    });
+                if picked != current {
+                    sheet.insert(field.id.clone(), serde_json::Value::from(picked));
+                    *actor_changed = true;
+                }
+            } else {
+                let label = options
+                    .iter()
+                    .find(|o| o.id == current)
+                    .map(|o| o.label.as_str())
+                    .unwrap_or(current.as_str());
+                ui.label(label);
+            }
+        }
+        FieldKind::DerivedInt => {
+            let val = match derived.get(&field.id) {
+                Some(DerivedValue::Int(v)) => *v,
+                _ => 0,
+            };
+            ui.label(theme::mono(format!("{val:+}")));
+        }
+        FieldKind::DerivedText => {
+            let text = match derived.get(&field.id) {
+                Some(DerivedValue::Text(s)) => s.as_str(),
+                Some(DerivedValue::Int(v)) => &v.to_string(),
+                None => "",
+            };
+            let max_w = ui.available_width().max(48.0);
+            ui.scope(|ui| {
+                ui.set_max_width(max_w);
+                let resp = ui.add(egui::Label::new(theme::mono(text)).truncate());
+                if !text.is_empty() {
+                    resp.on_hover_text(text);
+                }
+            });
+        }
+        FieldKind::TraitList { .. } => {}
     }
 }
 
@@ -7527,7 +8024,13 @@ mod tests {
         app.create_campaign();
         assert_eq!(app.saved_campaigns.list().len(), 1);
         let first_path = app.saved_campaigns.list()[0].path.clone();
-        assert!(first_path.starts_with(&campaigns_dir));
+        assert!(
+            first_path.starts_with(&campaigns_dir)
+                || fs::canonicalize(&first_path)
+                    .ok()
+                    .zip(fs::canonicalize(&campaigns_dir).ok())
+                    .is_some_and(|(a, b)| a.starts_with(b))
+        );
         assert!(first_path.is_file());
 
         app.close_campaign();
@@ -9718,5 +10221,482 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gm_launcher_renders_dnd5e_edition_presets_validates_and_creates_2024_campaign() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_dnd5e_editions_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            launcher_role: Some(LauncherRole::Gm),
+            campaign_name_input: String::from("Phandalin 2024"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Kaelen"),
+            ..Default::default()
+        };
+
+        // Invalid empty edition selection refuses creation and surfaces validation error cleanly.
+        app.campaign_pack_selection.insert(String::from("edition"), Vec::new());
+        app.create_campaign();
+        assert!(app.snapshot.is_none());
+        assert!(!path.exists());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        // Reset to empty selection so render_gm_launcher auto-initializes default preset ("D&D 5e (2014)").
+        app.campaign_pack_selection.clear();
+        let launcher_out = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                app.render_gm_launcher(ui);
+            });
+        });
+        let launcher_texts: Vec<String> = launcher_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(launcher_texts.iter().any(|t| t == "D&D 5e"));
+        assert!(launcher_texts.iter().any(|t| t == "System Modules"));
+        assert_eq!(
+            app.campaign_pack_selection.get("edition"),
+            Some(&vec![String::from("2014")])
+        );
+
+        let setup = builtin_pack_setup("dnd5e").unwrap().expect("dnd5e setup");
+        let setup_out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_pack_setup_ui(ui, &setup, &mut app.campaign_pack_selection);
+            });
+        });
+        let setup_texts: Vec<String> = setup_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(setup_texts.iter().any(|t| t == "D&D 5e (2014)"));
+        assert!(setup_texts.iter().any(|t| t == "D&D 5.5e (2024)"));
+
+        // Selecting D&D 5.5e (2024) preset persists edition = "2024" and compiles 2024 fields.
+        let preset_2024 = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "55e_2024")
+            .expect("55e_2024 preset");
+        app.campaign_pack_selection = preset_2024.selection.clone();
+        app.create_campaign();
+        assert_eq!(
+            app.active_pack
+                .as_ref()
+                .and_then(|p| p.manifest.config.get("edition"))
+                .and_then(|v| v.as_str()),
+            Some("2024")
+        );
+
+        app.create_actor();
+        let actor = &app.snapshot.as_ref().unwrap().actors[0];
+        let pack = app.active_pack.as_ref().unwrap();
+        let sheet = pack.parse_sheet(&actor.sheet_json);
+        assert!(sheet.contains_key("species"));
+        assert!(sheet.contains_key("heroic_inspiration"));
+        let derived = pack.evaluate_derived_values(&sheet).unwrap();
+        assert_eq!(
+            derived.get("edition_label"),
+            Some(&DerivedValue::Text(String::from("D&D 5.5e (2024)")))
+        );
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dnd5e_sheet_groups_rows_and_toggles_six_death_save_pips_within_drawer_bounds() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_dnd5e_compact_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Compact Sheet Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Seren"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+
+        {
+            let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+            let mut sheet = app
+                .active_pack
+                .as_ref()
+                .unwrap()
+                .parse_sheet(&actor.sheet_json);
+            sheet.insert(String::from("death_save_successes"), serde_json::Value::from(2));
+            sheet.insert(String::from("death_save_failures"), serde_json::Value::from(1));
+            sheet.insert(String::from("hp"), serde_json::Value::from(5));
+            sheet.insert(String::from("max_hp"), serde_json::Value::from(10));
+            actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+            app.apply_actor_update(actor);
+        }
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let pack = app.active_pack.as_ref().unwrap();
+        let mut sheet = pack.parse_sheet(&actor.sheet_json);
+        let mut changed = false;
+
+        let make_input = |events: Vec<egui::Event>, height: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(310.0, height),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        // 1. Render open default sections (Vitals & Abilities) via render_pack_sections and verify 6 death save pips on one line.
+        let out = ctx.run_ui(make_input(Vec::new(), 900.0), |ui| {
+            egui::Panel::right("compact_sheet_test")
+                .exact_size(310.0)
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_pack_sections(
+                            ui,
+                            "chars",
+                            actor.id,
+                            pack,
+                            &mut sheet,
+                            true,
+                            &mut changed,
+                        );
+                    });
+                });
+        });
+
+        let mut filled_rects = Vec::new();
+        let mut empty_rects = Vec::new();
+        let mut all_pips: Vec<(egui::Rect, bool)> = Vec::new();
+        let mut vitals_labels = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text();
+                if s.is_empty() {
+                    continue;
+                }
+                let rect = text.visual_bounding_rect();
+                assert!(
+                    rect.left() >= -1.0 && rect.right() <= 311.0,
+                    "Compact sheet label '{s}' overflowed 310px drawer: {rect:?}"
+                );
+                vitals_labels.push(s.to_string());
+                if s == "●" {
+                    filled_rects.push(rect);
+                    all_pips.push((rect, true));
+                } else if s == "○" {
+                    empty_rects.push(rect);
+                    all_pips.push((rect, false));
+                }
+            }
+        }
+        assert!(vitals_labels.iter().any(|s| s == "Death Saves"));
+        assert!(!vitals_labels.iter().any(|s| s == "Death Saves +"));
+        assert!(vitals_labels.iter().any(|s| s == icons::SHIELD));
+        assert!(!vitals_labels.iter().any(|s| s == "Shld"));
+        assert!(!vitals_labels.iter().any(|s| s == "Eff"));
+        assert!(vitals_labels.iter().any(|s| s == "Surprised"));
+        assert!(vitals_labels.iter().any(|s| s == "Status"));
+        assert_eq!(filled_rects.len() + empty_rects.len(), 6);
+        assert_eq!(filled_rects.len(), 3); // 2 successes + 1 failure
+        assert_eq!(empty_rects.len(), 3);
+        let first_y = filled_rects[0].center().y;
+        assert!(
+            filled_rects
+                .iter()
+                .chain(empty_rects.iter())
+                .all(|r| (r.center().y - first_y).abs() < 2.0),
+            "all 6 death save pips should sit on one single line"
+        );
+
+        // Passes fill center-outward to the left, failures center-outward to the right: [○, ●, ●, ●, ○, ○].
+        all_pips.sort_by(|a, b| a.0.center().x.total_cmp(&b.0.center().x));
+        let pip_pattern: Vec<bool> = all_pips.iter().map(|p| p.1).collect();
+        assert_eq!(pip_pattern, vec![false, true, true, true, false, false]);
+
+        // Leftmost empty pip is the 3rd success pip (outer left).
+        let click_pos = all_pips[0].0.center();
+        let _ = ctx.run_ui(
+            make_input(
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                900.0,
+            ),
+            |ui| {
+                egui::Panel::right("compact_sheet_test")
+                    .exact_size(310.0)
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_pack_sections(
+                                ui,
+                                "chars",
+                                actor.id,
+                                pack,
+                                &mut sheet,
+                                true,
+                                &mut changed,
+                            );
+                        });
+                    });
+            },
+        );
+        assert!(changed);
+        assert_eq!(
+            sheet.get("death_save_successes").and_then(|v| v.as_i64()),
+            Some(3)
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+
+        // 2. Render every grouped row across all sections (including Skills, Combat, Spellcasting, 2014 & 2024 Identity) within 310px bounds.
+        let setup = builtin_pack_setup("dnd5e").unwrap().unwrap();
+        let preset_2024 = setup.presets.iter().find(|p| p.id == "55e_2024").unwrap();
+        let (pack_2024, _, _) =
+            atelier_core::system_pack::assemble_pack("dnd5e", &preset_2024.selection).unwrap();
+        for check_pack in [pack, &pack_2024] {
+            let mut s = check_pack.default_sheet();
+            s.insert(String::from("exhaustion"), serde_json::Value::from(2));
+            s.insert(String::from("hp"), serde_json::Value::from(4));
+            s.insert(
+                String::from("weapon_mastery_primary"),
+                serde_json::Value::from("topple"),
+            );
+            let derived = check_pack.evaluate_derived_values(&s).unwrap();
+            let mut c = false;
+            let all_out = ctx.run_ui(make_input(Vec::new(), 2400.0), |ui| {
+                egui::Panel::right("compact_all_rows_test")
+                    .exact_size(310.0)
+                    .show_inside(ui, |ui| {
+                        for section in &check_pack.manifest.sections {
+                            theme::show_full_width_subcard(ui, |ui| {
+                                render_section_fields(
+                                    ui,
+                                    "all_rows",
+                                    actor.id,
+                                    &section.fields,
+                                    &derived,
+                                    &mut s,
+                                    true,
+                                    &mut c,
+                                );
+                            });
+                        }
+                    });
+            });
+            let texts: Vec<String> = all_out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if !t.galley.text().is_empty() => {
+                        let rect = t.visual_bounding_rect();
+                        assert!(
+                            rect.left() >= -1.0 && rect.right() <= 311.0,
+                            "Row text '{}' overflowed 310px drawer: {rect:?}",
+                            t.galley.text()
+                        );
+                        Some(t.galley.text().to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|t| t == "Prof"));
+            assert!(texts.iter().any(|t| t == "Exp"));
+            assert!(texts.iter().any(|t| t == "Melee"));
+            assert!(texts.iter().any(|t| t == "Spell"));
+        }
+
+        // 3. Expanded 500px panel centers rows horizontally AND aligns matching columns and section blocks across all sections.
+        let derived_wide = pack.evaluate_derived_values(&sheet).unwrap();
+        let wide_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(500.0, 2400.0),
+            )),
+            ..Default::default()
+        };
+        let wide_out = ctx.run_ui(wide_input, |ui| {
+            egui::Panel::right("wide_sheet_test")
+                .exact_size(500.0)
+                .show_inside(ui, |ui| {
+                    for sec in &pack.manifest.sections {
+                        theme::show_full_width_subcard(ui, |ui| {
+                            egui::CollapsingHeader::new(theme::section_title(&sec.label))
+                                .id_salt(("wide_align", &sec.id))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    render_section_fields(
+                                        ui,
+                                        "wide_align",
+                                        actor.id,
+                                        &sec.fields,
+                                        &derived_wide,
+                                        &mut sheet,
+                                        true,
+                                        &mut changed,
+                                    );
+                                });
+                        });
+                    }
+                });
+        });
+        let text_rects: Vec<(String, egui::Rect)> = wide_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) if !t.galley.text().is_empty() => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let find_first = |label: &str| {
+            text_rects
+                .iter()
+                .find(|(t, _)| t == label)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing label '{label}'"))
+        };
+        let assert_same_col = |section_name: &str, labels: &[&str]| {
+            let rects: Vec<(&str, egui::Rect)> =
+                labels.iter().map(|&l| (l, find_first(l))).collect();
+            let base_x = rects[0].1.left();
+            assert!(
+                base_x > 80.0,
+                "Expected {section_name} labels centered in 500px panel: {rects:?}"
+            );
+            for (l, r) in &rects[1..] {
+                assert!(
+                    (r.left() - base_x).abs() <= 1.5,
+                    "Expected {section_name} label '{l}' to align with '{}': {rects:?}",
+                    rects[0].0
+                );
+            }
+        };
+
+        assert_same_col(
+            "Vitals",
+            &[
+                "Level",
+                "AC",
+                "HP",
+                "Speed",
+                "Init",
+                "Surprised",
+                "Hit Dice",
+                "Death Saves",
+                "Exhaustion",
+                "Status",
+            ],
+        );
+        assert_same_col("Abilities + Jack of All Trades", &["STR", "CON", "WIS", "Jack of All Trades"]);
+        assert_same_col("Saving Throws", &["Saves Misc Bonus"]);
+        assert_same_col("Combat", &["Melee", "Melee Dmg", "Ranged", "Ranged Dmg"]);
+        assert_same_col("Spellcasting", &["Spell", "Concentrating"]);
+        assert_same_col(
+            "Identity",
+            &["Class", "Bg", "Inspiration", "Feats & Features"],
+        );
+
+        let str_rect = find_first("STR");
+        let dex_rect = find_first("DEX");
+        let int_rect = find_first("INT");
+        let cha_rect = find_first("CHA");
+        assert!(
+            (dex_rect.left() - int_rect.left()).abs() <= 1.5
+                && (dex_rect.left() - cha_rect.left()).abs() <= 1.5,
+            "Right ability labels must align vertically: {dex_rect:?}, {int_rect:?}, {cha_rect:?}"
+        );
+        let str_mod_rect = text_rects
+            .iter()
+            .find_map(|(t, r)| {
+                if t == "(+0)"
+                    && (r.center().y - str_rect.center().y).abs() < 4.0
+                    && r.left() > str_rect.right()
+                {
+                    Some(*r)
+                } else {
+                    None
+                }
+            })
+            .expect("STR (+0) modifier");
+        assert!(
+            str_mod_rect.left() - str_rect.right() < 80.0,
+            "Expected STR and (+0) adjacent: {str_rect:?} vs {str_mod_rect:?}"
+        );
+
+        let exp_xs: Vec<f32> = text_rects
+            .iter()
+            .filter(|(t, _)| t == "Exp")
+            .map(|(_, r)| r.left())
+            .collect();
+        assert_eq!(exp_xs.len(), 18);
+        assert!(
+            exp_xs.iter().all(|x| (*x - exp_xs[0]).abs() < 1.0),
+            "All 18 Exp labels in Skills must align vertically: {exp_xs:?}"
+        );
+        let acro_rect = find_first("Acrobatics (DEX)");
+        let animal_rect = find_first("Animal Handling (WIS)");
+        let survival_rect = find_first("Survival (WIS)");
+        assert!(
+            (acro_rect.left() - animal_rect.left()).abs() < 1.0 && acro_rect.left() > 80.0,
+            "Skill labels must share centered left edge: {acro_rect:?} vs {animal_rect:?}"
+        );
+        let prof_xs_skills: Vec<f32> = text_rects
+            .iter()
+            .filter(|(t, r)| {
+                t == "Prof"
+                    && r.center().y >= acro_rect.top() - 4.0
+                    && r.center().y <= survival_rect.bottom() + 4.0
+            })
+            .map(|(_, r)| r.left())
+            .collect();
+        assert_eq!(prof_xs_skills.len(), 18);
+        assert!(
+            prof_xs_skills.iter().all(|x| (*x - prof_xs_skills[0]).abs() < 1.0),
+            "All 18 Prof labels in Skills must align vertically: {prof_xs_skills:?}"
+        );
+
+        app.apply_actor_update(actor);
+
+        drop(app);
+        let _ = fs::remove_file(&path);
     }
 }

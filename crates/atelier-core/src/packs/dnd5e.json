@@ -1,7 +1,7 @@
 {
   "id": "dnd5e",
-  "name": "D&D 5e Starter",
-  "version": "0.2.0",
+  "name": "D&D 5e",
+  "version": "0.3.0",
   "scene_defaults": {
     "grid_kind": "square",
     "grid_size": 64.0,
@@ -16,66 +16,147 @@
   "sections": [
     {
       "id": "vitals",
-      "label": "Vitals",
+      "label": "Vitals & Resources",
       "fields": [
-        { "id": "level", "label": "Level", "kind": "int", "min": 1, "max": 20, "default": 1 },
-        { "id": "proficiency_bonus", "label": "Proficiency", "kind": "derived_int" },
-        { "id": "ac", "label": "Armor Class", "kind": "int", "min": 1, "max": 30, "default": 10 },
-        { "id": "hp", "label": "Current HP", "kind": "int", "min": 0, "max": 999, "default": 10 },
-        { "id": "max_hp", "label": "Max HP", "kind": "int", "min": 1, "max": 999, "default": 10 }
+        { "id": "level", "label": "Level", "row": "level_prof", "kind": "int", "min": 1, "max": 20, "default": 1 },
+        { "id": "proficiency_bonus", "label": "Prof", "row": "level_prof", "kind": "derived_int" },
+        { "id": "ac", "label": "AC", "row": "ac_shield", "kind": "int", "min": 1, "max": 30, "default": 10 },
+        { "id": "shield_equipped", "label": "🛡", "row": "ac_shield", "kind": "bool", "default": false },
+        { "id": "shield_bonus", "label": "+", "row": "ac_shield", "kind": "int", "min": 0, "max": 5, "default": 2 },
+        { "id": "effective_ac", "label": "=", "row": "ac_shield", "kind": "derived_int" },
+        { "id": "hp", "label": "HP", "row": "hp_line", "kind": "int", "min": 0, "max": 999, "default": 10 },
+        { "id": "max_hp", "label": "/", "row": "hp_line", "kind": "int", "min": 1, "max": 999, "default": 10 },
+        { "id": "temp_hp", "label": "Tmp", "row": "hp_line", "kind": "int", "min": 0, "max": 999, "default": 0 },
+        { "id": "speed", "label": "Speed", "row": "speed_pp", "kind": "int", "min": 0, "max": 200, "default": 30 },
+        { "id": "passive_perception", "label": "PP", "row": "speed_pp", "kind": "derived_int" },
+        { "id": "init_misc_bonus", "label": "Init", "row": "init_line", "kind": "int", "min": -10, "max": 20, "default": 0 },
+        { "id": "initiative_bonus", "label": "=", "row": "init_line", "kind": "derived_int" },
+        { "id": "surprised", "label": "Surprised", "kind": "bool", "default": false },
+        { "id": "hit_dice_remaining", "label": "Hit Dice", "row": "hit_dice", "kind": "int", "min": 0, "max": 20, "default": 1 },
+        { "id": "hit_die_size", "label": "x", "row": "hit_dice", "kind": "die", "options": [6, 8, 10, 12], "default": 8 },
+        { "id": "death_save_successes", "label": "Death Saves", "row": "death_saves", "pips": true, "kind": "int", "min": 0, "max": 3, "default": 0 },
+        { "id": "death_save_failures", "label": "", "row": "death_saves", "pips": true, "kind": "int", "min": 0, "max": 3, "default": 0 },
+        { "id": "exhaustion", "label": "Exhaustion", "kind": "int", "min": 0, "max": 6, "default": 0 },
+        { "id": "status_summary", "label": "Status", "kind": "derived_text" }
       ]
     },
     {
       "id": "abilities",
       "label": "Abilities",
       "fields": [
-        { "id": "str", "label": "STR", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "str_mod" },
-        { "id": "dex", "label": "DEX", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "dex_mod" },
-        { "id": "con", "label": "CON", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "con_mod" },
-        { "id": "int", "label": "INT", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "int_mod" },
-        { "id": "wis", "label": "WIS", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "wis_mod" },
-        { "id": "cha", "label": "CHA", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "cha_mod" }
+        { "id": "str", "label": "STR", "row": "abil_str_dex", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "str_mod" },
+        { "id": "dex", "label": "DEX", "row": "abil_str_dex", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "dex_mod" },
+        { "id": "con", "label": "CON", "row": "abil_con_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "con_mod" },
+        { "id": "int", "label": "INT", "row": "abil_con_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "int_mod" },
+        { "id": "wis", "label": "WIS", "row": "abil_wis_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "wis_mod" },
+        { "id": "cha", "label": "CHA", "row": "abil_wis_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "cha_mod" },
+        { "id": "jack_of_all_trades", "label": "Jack of All Trades", "kind": "bool", "default": false }
       ]
     },
     {
       "id": "saving_throws",
       "label": "Saving Throws",
       "fields": [
-        { "id": "prof_save_str", "label": "Strength", "kind": "bool", "default": false, "derived_id": "save_str_bonus" },
-        { "id": "prof_save_dex", "label": "Dexterity", "kind": "bool", "default": false, "derived_id": "save_dex_bonus" },
-        { "id": "prof_save_con", "label": "Constitution", "kind": "bool", "default": false, "derived_id": "save_con_bonus" },
-        { "id": "prof_save_int", "label": "Intelligence", "kind": "bool", "default": false, "derived_id": "save_int_bonus" },
-        { "id": "prof_save_wis", "label": "Wisdom", "kind": "bool", "default": false, "derived_id": "save_wis_bonus" },
-        { "id": "prof_save_cha", "label": "Charisma", "kind": "bool", "default": false, "derived_id": "save_cha_bonus" }
+        { "id": "prof_save_str", "label": "STR", "row": "save_str_dex", "kind": "bool", "default": false, "derived_id": "save_str_bonus" },
+        { "id": "prof_save_dex", "label": "DEX", "row": "save_str_dex", "kind": "bool", "default": false, "derived_id": "save_dex_bonus" },
+        { "id": "prof_save_con", "label": "CON", "row": "save_con_int", "kind": "bool", "default": false, "derived_id": "save_con_bonus" },
+        { "id": "prof_save_int", "label": "INT", "row": "save_con_int", "kind": "bool", "default": false, "derived_id": "save_int_bonus" },
+        { "id": "prof_save_wis", "label": "WIS", "row": "save_wis_cha", "kind": "bool", "default": false, "derived_id": "save_wis_bonus" },
+        { "id": "prof_save_cha", "label": "CHA", "row": "save_wis_cha", "kind": "bool", "default": false, "derived_id": "save_cha_bonus" },
+        { "id": "save_misc_bonus", "label": "Saves Misc Bonus", "kind": "int", "min": -10, "max": 20, "default": 0 }
       ]
     },
     {
       "id": "skills",
       "label": "Skills",
       "fields": [
-        { "id": "prof_acrobatics", "label": "Acrobatics (DEX)", "kind": "bool", "default": false, "derived_id": "acrobatics_bonus" },
-        { "id": "prof_animal_handling", "label": "Animal Handling (WIS)", "kind": "bool", "default": false, "derived_id": "animal_handling_bonus" },
-        { "id": "prof_arcana", "label": "Arcana (INT)", "kind": "bool", "default": false, "derived_id": "arcana_bonus" },
-        { "id": "prof_athletics", "label": "Athletics (STR)", "kind": "bool", "default": false, "derived_id": "athletics_bonus" },
-        { "id": "prof_deception", "label": "Deception (CHA)", "kind": "bool", "default": false, "derived_id": "deception_bonus" },
-        { "id": "prof_history", "label": "History (INT)", "kind": "bool", "default": false, "derived_id": "history_bonus" },
-        { "id": "prof_insight", "label": "Insight (WIS)", "kind": "bool", "default": false, "derived_id": "insight_bonus" },
-        { "id": "prof_intimidation", "label": "Intimidation (CHA)", "kind": "bool", "default": false, "derived_id": "intimidation_bonus" },
-        { "id": "prof_investigation", "label": "Investigation (INT)", "kind": "bool", "default": false, "derived_id": "investigation_bonus" },
-        { "id": "prof_medicine", "label": "Medicine (WIS)", "kind": "bool", "default": false, "derived_id": "medicine_bonus" },
-        { "id": "prof_nature", "label": "Nature (INT)", "kind": "bool", "default": false, "derived_id": "nature_bonus" },
-        { "id": "prof_perception", "label": "Perception (WIS)", "kind": "bool", "default": false, "derived_id": "perception_bonus" },
-        { "id": "prof_performance", "label": "Performance (CHA)", "kind": "bool", "default": false, "derived_id": "performance_bonus" },
-        { "id": "prof_persuasion", "label": "Persuasion (CHA)", "kind": "bool", "default": false, "derived_id": "persuasion_bonus" },
-        { "id": "prof_religion", "label": "Religion (INT)", "kind": "bool", "default": false, "derived_id": "religion_bonus" },
-        { "id": "prof_sleight_of_hand", "label": "Sleight of Hand (DEX)", "kind": "bool", "default": false, "derived_id": "sleight_of_hand_bonus" },
-        { "id": "prof_stealth", "label": "Stealth (DEX)", "kind": "bool", "default": false, "derived_id": "stealth_bonus" },
-        { "id": "prof_survival", "label": "Survival (WIS)", "kind": "bool", "default": false, "derived_id": "survival_bonus" }
+        { "id": "prof_acrobatics", "label": "Acrobatics (DEX)", "row": "skill_acrobatics", "kind": "bool", "default": false },
+        { "id": "exp_acrobatics", "label": "Exp", "row": "skill_acrobatics", "kind": "bool", "default": false, "derived_id": "acrobatics_bonus" },
+        { "id": "prof_animal_handling", "label": "Animal Handling (WIS)", "row": "skill_animal_handling", "kind": "bool", "default": false },
+        { "id": "exp_animal_handling", "label": "Exp", "row": "skill_animal_handling", "kind": "bool", "default": false, "derived_id": "animal_handling_bonus" },
+        { "id": "prof_arcana", "label": "Arcana (INT)", "row": "skill_arcana", "kind": "bool", "default": false },
+        { "id": "exp_arcana", "label": "Exp", "row": "skill_arcana", "kind": "bool", "default": false, "derived_id": "arcana_bonus" },
+        { "id": "prof_athletics", "label": "Athletics (STR)", "row": "skill_athletics", "kind": "bool", "default": false },
+        { "id": "exp_athletics", "label": "Exp", "row": "skill_athletics", "kind": "bool", "default": false, "derived_id": "athletics_bonus" },
+        { "id": "prof_deception", "label": "Deception (CHA)", "row": "skill_deception", "kind": "bool", "default": false },
+        { "id": "exp_deception", "label": "Exp", "row": "skill_deception", "kind": "bool", "default": false, "derived_id": "deception_bonus" },
+        { "id": "prof_history", "label": "History (INT)", "row": "skill_history", "kind": "bool", "default": false },
+        { "id": "exp_history", "label": "Exp", "row": "skill_history", "kind": "bool", "default": false, "derived_id": "history_bonus" },
+        { "id": "prof_insight", "label": "Insight (WIS)", "row": "skill_insight", "kind": "bool", "default": false },
+        { "id": "exp_insight", "label": "Exp", "row": "skill_insight", "kind": "bool", "default": false, "derived_id": "insight_bonus" },
+        { "id": "prof_intimidation", "label": "Intimidation (CHA)", "row": "skill_intimidation", "kind": "bool", "default": false },
+        { "id": "exp_intimidation", "label": "Exp", "row": "skill_intimidation", "kind": "bool", "default": false, "derived_id": "intimidation_bonus" },
+        { "id": "prof_investigation", "label": "Investigation (INT)", "row": "skill_investigation", "kind": "bool", "default": false },
+        { "id": "exp_investigation", "label": "Exp", "row": "skill_investigation", "kind": "bool", "default": false, "derived_id": "investigation_bonus" },
+        { "id": "prof_medicine", "label": "Medicine (WIS)", "row": "skill_medicine", "kind": "bool", "default": false },
+        { "id": "exp_medicine", "label": "Exp", "row": "skill_medicine", "kind": "bool", "default": false, "derived_id": "medicine_bonus" },
+        { "id": "prof_nature", "label": "Nature (INT)", "row": "skill_nature", "kind": "bool", "default": false },
+        { "id": "exp_nature", "label": "Exp", "row": "skill_nature", "kind": "bool", "default": false, "derived_id": "nature_bonus" },
+        { "id": "prof_perception", "label": "Perception (WIS)", "row": "skill_perception", "kind": "bool", "default": false },
+        { "id": "exp_perception", "label": "Exp", "row": "skill_perception", "kind": "bool", "default": false, "derived_id": "perception_bonus" },
+        { "id": "prof_performance", "label": "Performance (CHA)", "row": "skill_performance", "kind": "bool", "default": false },
+        { "id": "exp_performance", "label": "Exp", "row": "skill_performance", "kind": "bool", "default": false, "derived_id": "performance_bonus" },
+        { "id": "prof_persuasion", "label": "Persuasion (CHA)", "row": "skill_persuasion", "kind": "bool", "default": false },
+        { "id": "exp_persuasion", "label": "Exp", "row": "skill_persuasion", "kind": "bool", "default": false, "derived_id": "persuasion_bonus" },
+        { "id": "prof_religion", "label": "Religion (INT)", "row": "skill_religion", "kind": "bool", "default": false },
+        { "id": "exp_religion", "label": "Exp", "row": "skill_religion", "kind": "bool", "default": false, "derived_id": "religion_bonus" },
+        { "id": "prof_sleight_of_hand", "label": "Sleight of Hand (DEX)", "row": "skill_sleight_of_hand", "kind": "bool", "default": false },
+        { "id": "exp_sleight_of_hand", "label": "Exp", "row": "skill_sleight_of_hand", "kind": "bool", "default": false, "derived_id": "sleight_of_hand_bonus" },
+        { "id": "prof_stealth", "label": "Stealth (DEX)", "row": "skill_stealth", "kind": "bool", "default": false },
+        { "id": "exp_stealth", "label": "Exp", "row": "skill_stealth", "kind": "bool", "default": false, "derived_id": "stealth_bonus" },
+        { "id": "prof_survival", "label": "Survival (WIS)", "row": "skill_survival", "kind": "bool", "default": false },
+        { "id": "exp_survival", "label": "Exp", "row": "skill_survival", "kind": "bool", "default": false, "derived_id": "survival_bonus" }
+      ]
+    },
+    {
+      "id": "combat",
+      "label": "Combat & Attacks",
+      "fields": [
+        { "id": "melee_proficient", "label": "Melee", "row": "melee_atk", "kind": "bool", "default": true },
+        { "id": "melee_finesse", "label": "Fin", "row": "melee_atk", "kind": "bool", "default": false },
+        { "id": "melee_magic_bonus", "label": "+", "row": "melee_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
+        { "id": "melee_attack_bonus", "label": "Atk", "row": "melee_atk", "kind": "derived_int" },
+        { "id": "melee_damage_dice", "label": "Melee Dmg", "row": "melee_dmg", "kind": "int", "min": 1, "max": 6, "default": 1 },
+        { "id": "melee_damage_die", "label": "x", "row": "melee_dmg", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+        { "id": "melee_damage_summary", "label": "", "row": "melee_dmg", "kind": "derived_text" },
+        { "id": "ranged_proficient", "label": "Ranged", "row": "ranged_atk", "kind": "bool", "default": true },
+        { "id": "ranged_magic_bonus", "label": "+", "row": "ranged_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
+        { "id": "ranged_attack_bonus", "label": "Atk", "row": "ranged_atk", "kind": "derived_int" },
+        { "id": "ranged_damage_dice", "label": "Ranged Dmg", "row": "ranged_dmg", "kind": "int", "min": 1, "max": 6, "default": 1 },
+        { "id": "ranged_damage_die", "label": "x", "row": "ranged_dmg", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
+        { "id": "ranged_damage_summary", "label": "", "row": "ranged_dmg", "kind": "derived_text" }
+      ]
+    },
+    {
+      "id": "spellcasting",
+      "label": "Spellcasting",
+      "fields": [
+        {
+          "id": "spellcasting_ability",
+          "label": "Spell",
+          "row": "spell_atk",
+          "kind": "choice",
+          "default": "int",
+          "options": [
+            { "id": "int", "label": "INT" },
+            { "id": "wis", "label": "WIS" },
+            { "id": "cha", "label": "CHA" }
+          ]
+        },
+        { "id": "spell_misc_bonus", "label": "+", "row": "spell_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
+        { "id": "spell_attack_bonus", "label": "Atk", "row": "spell_atk", "kind": "derived_int" },
+        { "id": "spell_save_dc", "label": "DC", "row": "spell_atk", "kind": "derived_int" },
+        { "id": "concentrating", "label": "Concentrating", "kind": "bool", "default": false }
       ]
     }
   ],
   "roll_actions": [
     { "id": "initiative", "label": "Initiative (DEX)", "group": "Combat" },
+    { "id": "melee_attack", "label": "Melee Attack", "group": "Combat" },
+    { "id": "ranged_attack", "label": "Ranged Attack", "group": "Combat" },
+    { "id": "spell_attack", "label": "Spell Attack", "group": "Combat" },
+    { "id": "death_save", "label": "Death Saving Throw", "group": "Combat" },
+    { "id": "hit_die_recovery", "label": "Hit Die Recovery", "group": "Combat" },
     { "id": "check_str", "label": "Strength", "group": "Abilities" },
     { "id": "check_dex", "label": "Dexterity", "group": "Abilities" },
     { "id": "check_con", "label": "Constitution", "group": "Abilities" },
@@ -106,5 +187,93 @@
     { "id": "skill_sleight_of_hand", "label": "Sleight of Hand", "group": "Skills" },
     { "id": "skill_stealth", "label": "Stealth", "group": "Skills" },
     { "id": "skill_survival", "label": "Survival", "group": "Skills" }
-  ]
+  ],
+  "setup": {
+    "presets": [
+      {
+        "id": "5e_2014",
+        "label": "D&D 5e (2014)",
+        "selection": {
+          "edition": ["2014"]
+        }
+      },
+      {
+        "id": "55e_2024",
+        "label": "D&D 5.5e (2024)",
+        "selection": {
+          "edition": ["2024"]
+        }
+      }
+    ],
+    "groups": [
+      {
+        "id": "edition",
+        "label": "Rules Edition",
+        "mode": "single",
+        "options": [
+          {
+            "id": "2014",
+            "label": "D&D 5e (2014)",
+            "default": true,
+            "config": { "edition": "2014" },
+            "sections": [
+              {
+                "id": "identity",
+                "label": "Character Identity",
+                "fields": [
+                  { "id": "class_name", "label": "Class", "row": "id_class_race", "kind": "text", "default": "" },
+                  { "id": "race", "label": "Race", "row": "id_class_race", "kind": "text", "default": "" },
+                  { "id": "background", "label": "Bg", "row": "id_bg_align", "kind": "text", "default": "" },
+                  { "id": "alignment", "label": "Align", "row": "id_bg_align", "kind": "text", "default": "" },
+                  { "id": "inspiration", "label": "Inspiration", "kind": "bool", "default": false },
+                  { "id": "feats_notes", "label": "Feats & Features", "kind": "text", "default": "" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "2024",
+            "label": "D&D 5.5e (2024)",
+            "default": false,
+            "config": { "edition": "2024" },
+            "sections": [
+              {
+                "id": "identity",
+                "label": "Character Identity",
+                "fields": [
+                  { "id": "class_name", "label": "Class", "row": "id_class_species", "kind": "text", "default": "" },
+                  { "id": "species", "label": "Species", "row": "id_class_species", "kind": "text", "default": "" },
+                  { "id": "background", "label": "Bg", "row": "id_bg_origin", "kind": "text", "default": "" },
+                  { "id": "origin_feat", "label": "Origin", "row": "id_bg_origin", "kind": "text", "default": "" },
+                  {
+                    "id": "weapon_mastery_primary",
+                    "label": "Mastery",
+                    "row": "id_mastery",
+                    "kind": "choice",
+                    "default": "none",
+                    "options": [
+                      { "id": "none", "label": "None" },
+                      { "id": "cleave", "label": "Cleave" },
+                      { "id": "graze", "label": "Graze" },
+                      { "id": "nick", "label": "Nick" },
+                      { "id": "push", "label": "Push" },
+                      { "id": "sap", "label": "Sap" },
+                      { "id": "slow", "label": "Slow" },
+                      { "id": "topple", "label": "Topple" },
+                      { "id": "vex", "label": "Vex" }
+                    ]
+                  },
+                  { "id": "weapon_mastery_dc", "label": "DC", "row": "id_mastery", "kind": "derived_int" },
+                  { "id": "weapon_masteries", "label": "Masteries", "row": "id_masteries", "kind": "text", "default": "" },
+                  { "id": "weapon_mastery_summary", "label": "", "row": "id_masteries", "kind": "derived_text" },
+                  { "id": "general_feats", "label": "General & Boon Feats", "kind": "text", "default": "" },
+                  { "id": "heroic_inspiration", "label": "Heroic Insp", "kind": "bool", "default": false }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }

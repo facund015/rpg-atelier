@@ -152,6 +152,10 @@ pub struct PackField {
     pub pool_toggle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_toggle_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pips: bool,
     #[serde(flatten)]
     pub kind: FieldKind,
 }
@@ -471,7 +475,7 @@ impl SystemPack {
 
 pub fn builtin_systems() -> &'static [(&'static str, &'static str)] {
     &[
-        (DEFAULT_SYSTEM_ID, "D&D 5e Starter"),
+        (DEFAULT_SYSTEM_ID, "D&D 5e"),
         (CORTEX_SYSTEM_ID, "Cortex Prime"),
         (PATHFINDER_SYSTEM_ID, "Pathfinder 2e"),
     ]
@@ -735,6 +739,310 @@ mod tests {
             pack.build_roll_expression(&sheet, &action.id, "normal")
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn dnd5e_edition_presets_assemble_validate_and_evaluate() {
+        let setup = builtin_pack_setup("dnd5e").unwrap().expect("dnd5e setup");
+        assert_eq!(setup.presets.len(), 2);
+
+        let default_sel = default_pack_selection("dnd5e").unwrap();
+        assert_eq!(default_sel.get("edition"), Some(&vec![String::from("2014")]));
+
+        let (pack_2014, json_2014, _) = assemble_pack("dnd5e", &default_sel).unwrap();
+        assert_eq!(pack_2014.manifest.name, "D&D 5e");
+        assert_eq!(pack_2014.manifest.setup, None);
+        assert_eq!(
+            pack_2014.manifest.config.get("edition"),
+            Some(&Value::String(String::from("2014")))
+        );
+        let vitals = pack_2014
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.id == "vitals")
+            .expect("vitals section");
+        let ds_ok = vitals
+            .fields
+            .iter()
+            .find(|f| f.id == "death_save_successes")
+            .expect("death_save_successes");
+        let ds_fail = vitals
+            .fields
+            .iter()
+            .find(|f| f.id == "death_save_failures")
+            .expect("death_save_failures");
+        assert!(ds_ok.pips);
+        assert!(ds_fail.pips);
+        assert_eq!(ds_ok.label, "Death Saves");
+        assert_eq!(ds_fail.label, "");
+        assert_eq!(ds_ok.row.as_deref(), Some("death_saves"));
+        assert_eq!(ds_fail.row.as_deref(), Some("death_saves"));
+        assert!(!vitals
+            .fields
+            .iter()
+            .any(|f| f.id == "effective_max_hp" || f.id == "effective_speed"));
+        for standalone_id in ["surprised", "exhaustion", "status_summary"] {
+            assert_eq!(
+                vitals
+                    .fields
+                    .iter()
+                    .find(|f| f.id == standalone_id)
+                    .and_then(|f| f.row.as_deref()),
+                None,
+                "{standalone_id} should sit on its own row"
+            );
+        }
+        let shield_field = vitals
+            .fields
+            .iter()
+            .find(|f| f.id == "shield_equipped")
+            .expect("shield_equipped");
+        assert_eq!(shield_field.label, "🛡");
+        assert_eq!(shield_field.row.as_deref(), Some("ac_shield"));
+
+        let id_2014 = pack_2014
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.id == "identity")
+            .expect("2014 identity section");
+        assert_eq!(id_2014.label, "Character Identity");
+        assert!(!id_2014.fields.iter().any(|f| f.id == "edition_label"));
+        assert!(id_2014.fields.iter().any(|f| f.id == "race"));
+        assert!(id_2014.fields.iter().any(|f| f.id == "inspiration"));
+        let mut sheet_2014 = pack_2014.default_sheet();
+        let derived_2014 = pack_2014.evaluate_derived_values(&sheet_2014).unwrap();
+        assert_eq!(
+            derived_2014.get("edition_label"),
+            Some(&DerivedValue::Text(String::from("D&D 5e (2014)")))
+        );
+
+        // 2014 mechanics: shared expertise, Jack of All Trades, shield AC, spell DC, exhaustion tiers, inspiration, surprise.
+        sheet_2014.insert(String::from("level"), Value::from(5));
+        sheet_2014.insert(String::from("ac"), Value::from(14));
+        sheet_2014.insert(String::from("shield_equipped"), Value::from(true));
+        sheet_2014.insert(String::from("shield_bonus"), Value::from(2));
+        sheet_2014.insert(String::from("max_hp"), Value::from(40));
+        sheet_2014.insert(String::from("hp"), Value::from(40));
+        sheet_2014.insert(String::from("speed"), Value::from(30));
+        sheet_2014.insert(String::from("str"), Value::from(10));
+        sheet_2014.insert(String::from("dex"), Value::from(16));
+        sheet_2014.insert(String::from("con"), Value::from(14));
+        sheet_2014.insert(String::from("wis"), Value::from(12));
+        sheet_2014.insert(String::from("prof_stealth"), Value::from(true));
+        sheet_2014.insert(String::from("exp_stealth"), Value::from(true));
+        sheet_2014.insert(String::from("jack_of_all_trades"), Value::from(true));
+        sheet_2014.insert(String::from("melee_finesse"), Value::from(true));
+        sheet_2014.insert(String::from("spellcasting_ability"), Value::from("wis"));
+        sheet_2014.insert(String::from("hit_die_size"), Value::from(10));
+        sheet_2014.insert(String::from("surprised"), Value::from(true));
+
+        let base_2014 = pack_2014.evaluate_derived_values(&sheet_2014).unwrap();
+        assert_eq!(base_2014.get("effective_ac"), Some(&DerivedValue::Int(16)));
+        assert_eq!(base_2014.get("stealth_bonus"), Some(&DerivedValue::Int(9))); // +3 DEX + 2*3 PB
+        assert_eq!(base_2014.get("athletics_bonus"), Some(&DerivedValue::Int(1))); // +0 STR + floor(3/2) JOAT
+        assert_eq!(base_2014.get("initiative_bonus"), Some(&DerivedValue::Int(4))); // +3 DEX + 1 JOAT
+        assert_eq!(base_2014.get("melee_attack_bonus"), Some(&DerivedValue::Int(6))); // finesse +3 + 3 PB
+        assert_eq!(base_2014.get("spell_attack_bonus"), Some(&DerivedValue::Int(4))); // +1 WIS + 3 PB
+        assert_eq!(base_2014.get("spell_save_dc"), Some(&DerivedValue::Int(12))); // 8 + 3 PB + 1 WIS
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "hit_die_recovery", "normal")
+                .unwrap(),
+            "1d10+2"
+        );
+        // 2014 surprised does not impose initiative disadvantage.
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "initiative", "normal")
+                .unwrap(),
+            "1d20+4"
+        );
+
+        // 2014 Exhaustion Lv1 -> checks/skills/initiative Disadv & -5 Passive Perception (numeric bonus unchanged).
+        sheet_2014.insert(String::from("exhaustion"), Value::from(1));
+        let ex1_2014 = pack_2014.evaluate_derived(&sheet_2014).unwrap();
+        assert_eq!(ex1_2014.get("perception_bonus"), Some(&2)); // +1 WIS + 1 JOAT
+        assert_eq!(ex1_2014.get("passive_perception"), Some(&7)); // 10 + 2 - 5
+        assert_eq!(ex1_2014.get("effective_speed"), Some(&30));
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "skill_stealth", "normal")
+                .unwrap(),
+            "2d20kl1+9"
+        );
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "melee_attack", "normal")
+                .unwrap(),
+            "1d20+6"
+        );
+        // 2014 Inspiration cancels Disadv back to normal on checks and grants Adv when not exhausted.
+        sheet_2014.insert(String::from("inspiration"), Value::from(true));
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "skill_stealth", "normal")
+                .unwrap(),
+            "1d20+9"
+        );
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "save_dex", "normal")
+                .unwrap(),
+            "2d20kh1+3"
+        );
+        sheet_2014.insert(String::from("inspiration"), Value::from(false));
+
+        // 2014 Exhaustion Lv2 halves speed; Lv3 adds Disadv to saves/attacks; Lv4 halves max HP.
+        sheet_2014.insert(String::from("exhaustion"), Value::from(2));
+        assert_eq!(
+            pack_2014.evaluate_derived(&sheet_2014).unwrap().get("effective_speed"),
+            Some(&15)
+        );
+        sheet_2014.insert(String::from("exhaustion"), Value::from(3));
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "melee_attack", "normal")
+                .unwrap(),
+            "2d20kl1+6"
+        );
+        assert_eq!(
+            pack_2014
+                .build_roll_expression(&sheet_2014, "death_save", "normal")
+                .unwrap(),
+            "2d20kl1"
+        );
+        sheet_2014.insert(String::from("exhaustion"), Value::from(4));
+        assert_eq!(
+            pack_2014
+                .evaluate_derived(&sheet_2014)
+                .unwrap()
+                .get("effective_max_hp"),
+            Some(&20)
+        );
+
+        let preset_2024 = setup
+            .presets
+            .iter()
+            .find(|p| p.id == "55e_2024")
+            .expect("55e_2024 preset");
+        let (pack_2024, _, _) = assemble_pack("dnd5e", &preset_2024.selection).unwrap();
+        assert_eq!(pack_2024.manifest.setup, None);
+        assert_eq!(
+            pack_2024.manifest.config.get("edition"),
+            Some(&Value::String(String::from("2024")))
+        );
+        let id_2024 = pack_2024
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.id == "identity")
+            .expect("2024 identity section");
+        assert_eq!(id_2024.label, "Character Identity");
+        assert!(!id_2024.fields.iter().any(|f| f.id == "edition_label"));
+        assert!(id_2024.fields.iter().any(|f| f.id == "species"));
+        assert!(id_2024.fields.iter().any(|f| f.id == "heroic_inspiration"));
+        assert!(id_2024.fields.iter().any(|f| f.id == "weapon_masteries"));
+        let mut sheet_2024 = pack_2024.default_sheet();
+        let derived_2024 = pack_2024.evaluate_derived_values(&sheet_2024).unwrap();
+        assert_eq!(
+            derived_2024.get("edition_label"),
+            Some(&DerivedValue::Text(String::from("D&D 5.5e (2024)")))
+        );
+
+        // 2024 mechanics: linear Exhaustion (-2*Lv on all D20 Tests, -5*Lv speed, no Lv4 HP half), surprised Init Disadv, Weapon Mastery, Bloodied.
+        sheet_2024.insert(String::from("level"), Value::from(5)); // PB +3
+        sheet_2024.insert(String::from("str"), Value::from(18)); // +4
+        sheet_2024.insert(String::from("dex"), Value::from(14)); // +2
+        sheet_2024.insert(String::from("wis"), Value::from(12)); // +1
+        sheet_2024.insert(String::from("prof_perception"), Value::from(true));
+        sheet_2024.insert(String::from("max_hp"), Value::from(40));
+        sheet_2024.insert(String::from("hp"), Value::from(20)); // <= 40/2 => Bloodied
+        sheet_2024.insert(String::from("speed"), Value::from(30));
+        sheet_2024.insert(String::from("exhaustion"), Value::from(2)); // -4 D20 Tests, -10 ft
+        sheet_2024.insert(String::from("surprised"), Value::from(true));
+        sheet_2024.insert(String::from("weapon_mastery_primary"), Value::from("topple"));
+
+        let d24_vals = pack_2024.evaluate_derived_values(&sheet_2024).unwrap();
+        assert_eq!(d24_vals.get("initiative_bonus"), Some(&DerivedValue::Int(-2))); // +2 DEX - 4 exh
+        assert_eq!(d24_vals.get("perception_bonus"), Some(&DerivedValue::Int(0))); // +1 WIS + 3 PB - 4 exh
+        assert_eq!(d24_vals.get("passive_perception"), Some(&DerivedValue::Int(10))); // 10 + 0
+        assert_eq!(d24_vals.get("effective_speed"), Some(&DerivedValue::Int(20))); // 30 - 10
+        assert_eq!(d24_vals.get("effective_max_hp"), Some(&DerivedValue::Int(40)));
+        assert_eq!(d24_vals.get("melee_attack_bonus"), Some(&DerivedValue::Int(3))); // +4 STR + 3 PB - 4 exh
+        assert_eq!(d24_vals.get("weapon_mastery_dc"), Some(&DerivedValue::Int(15))); // 8 + 3 PB + 4 STR
+        assert_eq!(
+            d24_vals.get("weapon_mastery_summary"),
+            Some(&DerivedValue::Text(String::from("Topple (CON DC 15)")))
+        );
+        assert!(matches!(
+            d24_vals.get("status_summary"),
+            Some(DerivedValue::Text(s))
+                if s.contains("Exh Lv2 (-4 D20, -10ft)")
+                    && s.contains("Bloodied")
+                    && s.contains("Surprised (Init Disadv)")
+        ));
+        // 2024 surprised gives Initiative Disadvantage; attacks keep normal d20 with numeric -4 penalty.
+        assert_eq!(
+            pack_2024
+                .build_roll_expression(&sheet_2024, "initiative", "normal")
+                .unwrap(),
+            "2d20kl1-2"
+        );
+        assert_eq!(
+            pack_2024
+                .build_roll_expression(&sheet_2024, "melee_attack", "normal")
+                .unwrap(),
+            "1d20+3"
+        );
+        assert_eq!(
+            pack_2024
+                .build_roll_expression(&sheet_2024, "death_save", "normal")
+                .unwrap(),
+            "1d20-4"
+        );
+        sheet_2024.insert(String::from("exhaustion"), Value::from(4));
+        assert_eq!(
+            pack_2024
+                .evaluate_derived(&sheet_2024)
+                .unwrap()
+                .get("effective_max_hp"),
+            Some(&40)
+        );
+
+        // Invalid selections (empty, multiple, unknown) must fail setup validation.
+        for bad in [
+            vec![],
+            vec![String::from("2014"), String::from("2024")],
+            vec![String::from("2099")],
+        ] {
+            let mut invalid = HashMap::new();
+            invalid.insert(String::from("edition"), bad);
+            assert!(matches!(
+                assemble_pack("dnd5e", &invalid),
+                Err(PackError::InvalidSetup(_))
+            ));
+        }
+
+        // Legacy manifest without config.edition evaluates cleanly, defaulting to 2014.
+        let mut legacy_manifest: PackManifest = serde_json::from_str(&json_2014).unwrap();
+        legacy_manifest.config.clear();
+        let legacy_json = serde_json::to_string(&legacy_manifest).unwrap();
+        let legacy_pack = SystemPack::compile(&legacy_json, DND5E_SCRIPT_RHAI).unwrap();
+        let legacy_derived = legacy_pack
+            .evaluate_derived_values(&legacy_pack.default_sheet())
+            .unwrap();
+        assert_eq!(
+            legacy_derived.get("edition_label"),
+            Some(&DerivedValue::Text(String::from("D&D 5e (2014)")))
+        );
+        assert_eq!(
+            legacy_pack
+                .build_roll_expression(&legacy_pack.default_sheet(), "initiative", "normal")
+                .unwrap(),
+            "1d20"
+        );
     }
 
     #[test]
