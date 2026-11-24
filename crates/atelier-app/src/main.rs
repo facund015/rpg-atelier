@@ -4,9 +4,14 @@ mod theme;
 use atelier_core::assets::{prepare_map_image, PreparedImage};
 use atelier_core::campaign::{
     actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
-    OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
+    CompendiumSnapshot, OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
+use atelier_core::compendium::{
+    apply_entry_to_sheet, default_compendiums_dir, import_compendium_sources,
+    remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
+    CompendiumQuery, CompendiumRegistry, IndexedCompendiumEntry,
+};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::profiles::{
@@ -117,6 +122,23 @@ struct PendingMapDecode {
     rx: std::sync::mpsc::Receiver<MapDecodeMessage>,
 }
 
+struct CompendiumLoadMessage {
+    gen: u64,
+    registry: CompendiumRegistry,
+    import_report: Option<CompendiumImportReport>,
+}
+
+struct PendingCompendiumLoad {
+    gen: u64,
+    rx: std::sync::mpsc::Receiver<CompendiumLoadMessage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompendiumPickKind {
+    Folder,
+    ZipFile,
+}
+
 struct AtelierApp {
     repaint: RepaintFn,
     campaign_load_gen: u64,
@@ -174,6 +196,19 @@ struct AtelierApp {
     saved_campaigns: SavedCampaignsStore,
     campaigns_dir: PathBuf,
     user_profiles: UserProfilesStore,
+    compendiums_dir: PathBuf,
+    compendium_registry: CompendiumRegistry,
+    compendium_load_gen: u64,
+    pending_compendium_load: Option<PendingCompendiumLoad>,
+    pending_compendium_path_pick: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
+    compendium_manager_open: bool,
+    compendium_browser_open: bool,
+    compendium_manager_system_filter: String,
+    compendium_browser_system_filter: String,
+    compendium_category_filter: String,
+    compendium_search_input: String,
+    compendium_selected_key: Option<String>,
+    compendium_view_campaign_snapshots: bool,
     profile_modal_open: bool,
     profile_editing_id: Option<String>,
     profile_name_input: String,
@@ -241,7 +276,15 @@ impl AtelierApp {
             UserProfilesStore::open(std::env::temp_dir().join("rpg_atelier_user_profiles.json"))
                 .expect("fallback user profiles path")
         });
-        Self {
+        let compendiums_dir = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_compendiums_{}",
+                std::process::id()
+            ))
+        } else {
+            default_compendiums_dir()
+        };
+        let mut app = Self {
             repaint,
             campaign_load_gen: 0,
             pending_campaign_load: None,
@@ -298,6 +341,19 @@ impl AtelierApp {
             saved_campaigns,
             campaigns_dir,
             user_profiles,
+            compendiums_dir,
+            compendium_registry: CompendiumRegistry::default(),
+            compendium_load_gen: 0,
+            pending_compendium_load: None,
+            pending_compendium_path_pick: None,
+            compendium_manager_open: false,
+            compendium_browser_open: false,
+            compendium_manager_system_filter: String::new(),
+            compendium_browser_system_filter: String::new(),
+            compendium_category_filter: String::new(),
+            compendium_search_input: String::new(),
+            compendium_selected_key: None,
+            compendium_view_campaign_snapshots: false,
             profile_modal_open: false,
             profile_editing_id: None,
             profile_name_input: String::new(),
@@ -311,7 +367,11 @@ impl AtelierApp {
             last_synced_camera: None,
             canvas: CanvasState::default(),
             net,
+        };
+        if !cfg!(test) && app.compendiums_dir.is_dir() {
+            app.trigger_compendium_reload();
         }
+        app
     }
 
     fn reset_session_map_state(&mut self) {
@@ -553,6 +613,102 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(rx) = self.pending_compendium_path_pick.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(paths)) => {
+                    self.pending_compendium_path_pick = None;
+                    if paths.is_empty() {
+                        self.status_message = String::from("Compendium selection cancelled.");
+                    } else {
+                        self.import_compendium_paths(paths);
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.pending_compendium_path_pick = None;
+                    self.status_message = format!("File picker error: {err}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_compendium_path_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(pending) = self.pending_compendium_load.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    if msg.gen == self.compendium_load_gen {
+                        let packs = msg.registry.total_packs();
+                        let entries = msg.registry.total_entries();
+                        self.compendium_registry = msg.registry;
+                        if let Some(report) = msg.import_report {
+                            self.status_message = format_import_status(&report, packs, entries);
+                        } else if self.compendium_manager_open || self.compendium_browser_open {
+                            self.status_message = format!(
+                                "Indexed {entries} compendium entry/entries across {packs} pack(s)."
+                            );
+                        }
+                    }
+                    self.pending_compendium_load = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.compendium_load_gen {
+                        self.pending_compendium_load = None;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn trigger_compendium_reload(&mut self) {
+        self.compendium_load_gen += 1;
+        let gen = self.compendium_load_gen;
+        let dir = self.compendiums_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let registry = CompendiumRegistry::reload_from_dir(&dir);
+            let _ = tx.send(CompendiumLoadMessage {
+                gen,
+                registry,
+                import_report: None,
+            });
+            (repaint)();
+        });
+        self.pending_compendium_load = Some(PendingCompendiumLoad { gen, rx });
+    }
+
+    fn import_compendium_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.compendium_load_gen += 1;
+        let gen = self.compendium_load_gen;
+        let dir = self.compendiums_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let report = import_compendium_sources(&dir, &paths);
+            let registry = CompendiumRegistry::reload_from_dir(&dir);
+            let _ = tx.send(CompendiumLoadMessage {
+                gen,
+                registry,
+                import_report: Some(report),
+            });
+            (repaint)();
+        });
+        self.pending_compendium_load = Some(PendingCompendiumLoad { gen, rx });
+    }
+
+    #[cfg(test)]
+    fn wait_for_compendium_load(&mut self) {
+        if let Some(pending) = self.pending_compendium_load.take() {
+            if let Ok(msg) = pending.rx.recv() {
+                if msg.gen == self.compendium_load_gen {
+                    self.compendium_registry = msg.registry;
+                }
+            }
+        }
     }
 
     fn open_map_file_picker(&mut self) {
@@ -582,6 +738,20 @@ impl AtelierApp {
             }
         }
         self.status_message = format!("Selected map file '{}'", path.display());
+    }
+
+    fn open_compendium_path_picker(&mut self, kind: CompendiumPickKind) {
+        if self.pending_compendium_path_pick.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let outcome = pick_compendium_paths_native(kind);
+            let _ = tx.send(outcome);
+            (repaint)();
+        });
+        self.pending_compendium_path_pick = Some(rx);
     }
 
     #[cfg(test)]
@@ -1013,6 +1183,188 @@ impl AtelierApp {
                 ServerBroadcast::ActorDeleted { actor_id },
             ));
         }
+    }
+
+    fn open_compendium_manager(&mut self) {
+        self.compendium_manager_open = true;
+        self.compendium_browser_open = false;
+        self.maps_popup_open = false;
+    }
+
+    fn open_compendium_browser(&mut self, preferred_system: Option<String>) {
+        self.compendium_browser_open = true;
+        self.compendium_manager_open = false;
+        self.maps_popup_open = false;
+        self.compendium_browser_system_filter = preferred_system
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.active_compendium_context().0)
+            .unwrap_or_default();
+    }
+
+    fn remove_installed_compendium(&mut self, path: &Path) {
+        match remove_compendium_item(&self.compendiums_dir, path) {
+            Ok(true) => {
+                self.trigger_compendium_reload();
+                self.status_message = String::from("Removed compendium pack from local folder.");
+            }
+            Ok(false) => {}
+            Err(err) => self.status_message = format!("Compendium remove error: {err}"),
+        }
+    }
+
+    fn active_compendium_context(&self) -> (Option<String>, Option<String>) {
+        if let Some(snap) = &self.snapshot {
+            let edition = self
+                .active_pack
+                .as_ref()
+                .and_then(|p| p.manifest.config.get("edition"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return (Some(snap.metadata.system_id.clone()), edition);
+        }
+        if let Some(lobby_id) = &self.offline_draft_lobby_id {
+            if let Some(lobby) = self
+                .saved_lobbies
+                .list()
+                .iter()
+                .find(|l| &l.lobby_id == lobby_id)
+            {
+                let edition = lobby.system_config.as_ref().and_then(|cfg| {
+                    serde_json::from_str::<atelier_core::system_pack::PackManifest>(
+                        &cfg.manifest_json,
+                    )
+                    .ok()
+                    .and_then(|m| {
+                        m.config
+                            .get("edition")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                });
+                let sys = (!lobby.system_id.trim().is_empty()).then(|| lobby.system_id.clone());
+                return (sys, edition);
+            }
+        }
+        let edition = self
+            .campaign_pack_selection
+            .get("edition")
+            .and_then(|v| v.first())
+            .cloned();
+        (self.campaign_system_id.clone(), edition)
+    }
+
+    fn save_and_broadcast_compendium_snapshot(&mut self, snapshot: CompendiumSnapshot) -> bool {
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return false;
+        };
+        match store.upsert_compendium_snapshot(&snapshot) {
+            Ok(saved) => {
+                upsert_snapshot_in_memory(&mut snap.compendium_snapshots, saved.clone());
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::CompendiumSnapshotUpserted {
+                            snapshot: saved.clone(),
+                        },
+                    ));
+                }
+                self.status_message = format!("Saved compendium snapshot '{}'.", saved.name);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Compendium snapshot save error: {err}");
+                false
+            }
+        }
+    }
+
+    fn add_compendium_entry_to_campaign(&mut self, pack_id: &str, entry: &CompendiumEntry) -> bool {
+        let Ok(comp_snap) =
+            CompendiumSnapshot::from_entry(pack_id, entry, current_unix_seconds() as i64)
+        else {
+            return false;
+        };
+        if self.is_remote_player {
+            if let Some(snap) = &mut self.snapshot {
+                upsert_snapshot_in_memory(&mut snap.compendium_snapshots, comp_snap.clone());
+            }
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::UpsertCompendiumSnapshot {
+                    snapshot: comp_snap,
+                },
+            ));
+            self.status_message = format!("Synced '{}' snapshot to GM.", entry.name);
+            return true;
+        }
+        self.save_and_broadcast_compendium_snapshot(comp_snap)
+    }
+
+    fn remove_compendium_snapshot_from_campaign(&mut self, snapshot_id: &str) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        match store.delete_compendium_snapshot(snapshot_id) {
+            Ok(true) => {
+                snap.compendium_snapshots.retain(|s| s.id != snapshot_id);
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::CompendiumSnapshotDeleted {
+                            snapshot_id: snapshot_id.to_string(),
+                        },
+                    ));
+                }
+                self.status_message = String::from("Removed compendium snapshot from campaign.");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.status_message = format!("Snapshot delete error: {err}");
+            }
+        }
+    }
+
+    fn add_compendium_entry_to_selected_character(
+        &mut self,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> bool {
+        let actors = self.visible_actors();
+        let Some(mut actor) = self
+            .selected_actor_id
+            .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
+            .or_else(|| actors.first().cloned())
+        else {
+            self.status_message = String::from("Select a character before applying a compendium entry.");
+            return false;
+        };
+        if !self.can_edit_actor(&actor) {
+            self.status_message = String::from("Selected character is read-only.");
+            return false;
+        }
+        let mut sheet = self
+            .active_pack
+            .as_ref()
+            .map(|p| p.parse_sheet(&actor.sheet_json))
+            .unwrap_or_else(|| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    &actor.sheet_json,
+                )
+                .unwrap_or_default()
+            });
+        apply_entry_to_sheet(&mut sheet, pack_id, entry);
+        let Ok(json) = serde_json::to_string(&sheet) else {
+            return false;
+        };
+        actor.sheet_json = json;
+        self.apply_actor_update(actor.clone());
+        let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+        self.status_message = format!("Applied '{}' to '{}'.", entry.name, actor.name);
+        true
     }
 
     fn visible_challenges_for_actor(&self, actor_id: i64) -> Vec<OppositionChallenge> {
@@ -2157,6 +2509,11 @@ impl AtelierApp {
                     self.broadcast_challenge_queue();
                 }
             }
+            NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
+                if !self.is_remote_player {
+                    let _ = self.save_and_broadcast_compendium_snapshot(snapshot);
+                }
+            }
             NetEvent::ClientConnected {
                 snapshot, peers, ..
             } => {
@@ -2339,6 +2696,16 @@ impl AtelierApp {
                     ServerBroadcast::ChallengeQueueUpdated { queue } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.opposition_queue = queue;
+                        }
+                    }
+                    ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            upsert_snapshot_in_memory(&mut snap.compendium_snapshots, snapshot);
+                        }
+                    }
+                    ServerBroadcast::CompendiumSnapshotDeleted { snapshot_id } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.compendium_snapshots.retain(|s| s.id != snapshot_id);
                         }
                     }
                     ServerBroadcast::LogAppended { entry } => {
@@ -2555,10 +2922,20 @@ impl AtelierApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        if self.compendium_manager_open {
+            let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+            if !paths.is_empty() {
+                self.import_compendium_paths(paths);
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let Some(file) = dropped.into_iter().next() else {
             return;
         };
@@ -2621,6 +2998,7 @@ impl AtelierApp {
             if self.profile_modal_open && self.launcher_role == Some(LauncherRole::Player) {
                 self.render_profile_modal(&ctx);
             }
+            self.render_compendium_modals(&ctx);
             return;
         }
 
@@ -2679,6 +3057,7 @@ impl AtelierApp {
         if self.maps_popup_open && !self.is_remote_player {
             self.render_maps_popup(&ctx);
         }
+        self.render_compendium_modals(&ctx);
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
@@ -2830,6 +3209,20 @@ impl AtelierApp {
                     };
                     if resp.clicked() {
                         go_back = true;
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::SPARKLE, "Browser"))
+                        .on_hover_text("Browse installed compendium packs")
+                        .clicked()
+                    {
+                        self.open_compendium_browser(None);
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
+                        .on_hover_text("Import, reload, or remove local JSON compendium packs")
+                        .clicked()
+                    {
+                        self.open_compendium_manager();
                     }
                 });
             });
@@ -3658,6 +4051,880 @@ impl AtelierApp {
             let _ = self.save_profile_modal();
         } else if cancel_clicked {
             self.profile_modal_open = false;
+        }
+    }
+
+    fn render_compendium_modals(&mut self, ctx: &egui::Context) {
+        if self.compendium_manager_open {
+            self.render_compendium_manager_modal(ctx);
+        } else if self.compendium_browser_open {
+            self.render_compendium_browser_modal(ctx);
+        }
+    }
+
+    fn render_compendium_manager_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.compendium_manager_open;
+        let items = self.compendium_registry.item_statuses().to_vec();
+        let is_loading = self.pending_compendium_load.is_some();
+        let browsing = self.pending_compendium_path_pick.is_some();
+        let total_packs = self.compendium_registry.total_packs();
+        let total_entries = self.compendium_registry.total_entries();
+        let dir_display = self.compendiums_dir.display().to_string();
+
+        let mut browse_kind: Option<CompendiumPickKind> = None;
+        let mut open_folder_clicked = false;
+        let mut reload_clicked = false;
+        let mut open_browser = false;
+        let mut remove_item: Option<PathBuf> = None;
+
+        let screen_rect = ctx.content_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let modal_w = (screen_rect.width() - 64.0).clamp(400.0, 680.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(320.0, 540.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
+
+        egui::Area::new(egui::Id::new("compendium_manager_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::FOLDER_OPEN,
+                                "Compendium Manager",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close compendium manager (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        theme::show_full_width_subcard(ui, |ui| {
+                            ui.label(theme::muted(
+                                "Selected compendium folders and .zip archives are copied into the OS-standard local compendium folder.",
+                            ));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Folder"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(theme::icon_text(
+                                                icons::FOLDER_OPEN,
+                                                "Open Folder",
+                                            ))
+                                            .on_hover_text(&dir_display)
+                                            .clicked()
+                                        {
+                                            open_folder_clicked = true;
+                                        }
+                                        ui.add(
+                                            egui::Label::new(theme::mono(&dir_display)).truncate(),
+                                        )
+                                        .on_hover_text(&dir_display);
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let folder_label = if browsing {
+                                    "Selecting..."
+                                } else {
+                                    "Import Folders..."
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !browsing && !is_loading,
+                                        theme::primary_button(icons::FOLDER_OPEN, folder_label),
+                                    )
+                                    .on_hover_text(
+                                        "Choose one or more pack folders to copy into the local compendium folder",
+                                    )
+                                    .clicked()
+                                {
+                                    browse_kind = Some(CompendiumPickKind::Folder);
+                                }
+                                let zip_label = if browsing {
+                                    "Selecting..."
+                                } else {
+                                    "Import .zip Files..."
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !browsing && !is_loading,
+                                        theme::secondary_accent_button(icons::PLUS, zip_label),
+                                    )
+                                    .on_hover_text(
+                                        "Choose one or more .zip archives to copy into the local compendium folder",
+                                    )
+                                    .clicked()
+                                {
+                                    browse_kind = Some(CompendiumPickKind::ZipFile);
+                                }
+                                if ui
+                                    .add_enabled(!is_loading, egui::Button::new("Reload"))
+                                    .clicked()
+                                {
+                                    reload_clicked = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(theme::muted(
+                                "Select one or more pack folders / .zip archives, or drop them onto this window.",
+                            ));
+                        });
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            if is_loading {
+                                ui.add(egui::Spinner::new());
+                                ui.label(theme::muted("Importing / indexing compendium packs..."));
+                            } else {
+                                ui.label(theme::muted(format!(
+                                    "Library: {total_packs} pack(s), {total_entries} entries"
+                                )));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(theme::secondary_accent_button(
+                                            icons::SPARKLE,
+                                            "Open Browser",
+                                        ))
+                                        .clicked()
+                                    {
+                                        open_browser = true;
+                                    }
+                                },
+                            );
+                        });
+                        let system_tabs = collect_compendium_system_tabs(
+                            items
+                                .iter()
+                                .flat_map(|item| item.system_ids.iter().map(String::as_str)),
+                        );
+                        if !self.compendium_manager_system_filter.is_empty()
+                            && !system_tabs
+                                .iter()
+                                .any(|(id, _)| id.eq_ignore_ascii_case(&self.compendium_manager_system_filter))
+                        {
+                            self.compendium_manager_system_filter.clear();
+                        }
+
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("compendium_manager_systems")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let all_label = if items.is_empty() {
+                                        String::from("All")
+                                    } else {
+                                        format!("All ({})", items.len())
+                                    };
+                                    ui.selectable_value(
+                                        &mut self.compendium_manager_system_filter,
+                                        String::new(),
+                                        all_label,
+                                    );
+                                    for (sys_id, sys_label) in &system_tabs {
+                                        let count = items
+                                            .iter()
+                                            .filter(|item| {
+                                                item.system_ids
+                                                    .iter()
+                                                    .any(|s| s.eq_ignore_ascii_case(sys_id))
+                                            })
+                                            .count();
+                                        let tab_label = if count > 0 {
+                                            format!("{sys_label} ({count})")
+                                        } else {
+                                            sys_label.clone()
+                                        };
+                                        ui.selectable_value(
+                                            &mut self.compendium_manager_system_filter,
+                                            sys_id.clone(),
+                                            tab_label,
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        let scroll_h = ui.available_height().max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("compendium_items_scroll")
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if !self.compendium_manager_system_filter.is_empty() {
+                                    let selected_sys = &self.compendium_manager_system_filter;
+                                    let filtered: Vec<&CompendiumItemStatus> = items
+                                        .iter()
+                                        .filter(|item| {
+                                            item.system_ids
+                                                .iter()
+                                                .any(|s| s.eq_ignore_ascii_case(selected_sys))
+                                        })
+                                        .collect();
+                                    if filtered.is_empty() {
+                                        ui.label(theme::muted(format!(
+                                            "No compendium packs imported for {} yet.",
+                                            system_display_name(selected_sys)
+                                        )));
+                                        return;
+                                    }
+                                    for item in filtered {
+                                        render_compendium_item_card(ui, item, &mut remove_item);
+                                    }
+                                    return;
+                                }
+
+                                if items.is_empty() {
+                                    ui.label(theme::muted(
+                                        "No compendium packs imported yet.",
+                                    ));
+                                    return;
+                                }
+
+                                for (sys_id, sys_label) in &system_tabs {
+                                    let group: Vec<&CompendiumItemStatus> = items
+                                        .iter()
+                                        .filter(|item| {
+                                            item.system_ids
+                                                .iter()
+                                                .any(|s| s.eq_ignore_ascii_case(sys_id))
+                                        })
+                                        .collect();
+                                    if group.is_empty() {
+                                        continue;
+                                    }
+                                    let group_packs: usize =
+                                        group.iter().map(|i| i.pack_count).sum();
+                                    let group_entries: usize =
+                                        group.iter().map(|i| i.entry_count).sum();
+                                    ui.horizontal(|ui| {
+                                        ui.strong(sys_label);
+                                        ui.label(theme::muted(format!(
+                                            "· {group_packs} pack(s) · {group_entries} entries"
+                                        )));
+                                    });
+                                    ui.add_space(4.0);
+                                    for item in group {
+                                        render_compendium_item_card(ui, item, &mut remove_item);
+                                    }
+                                    ui.add_space(6.0);
+                                }
+
+                                let unassigned: Vec<&CompendiumItemStatus> = items
+                                    .iter()
+                                    .filter(|item| item.system_ids.is_empty())
+                                    .collect();
+                                if !unassigned.is_empty() {
+                                    ui.strong("Other / Errors");
+                                    ui.add_space(4.0);
+                                    for item in unassigned {
+                                        render_compendium_item_card(ui, item, &mut remove_item);
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+        self.compendium_manager_open = open;
+        if open_folder_clicked {
+            if let Err(err) = open_folder_in_file_manager(&self.compendiums_dir) {
+                self.status_message = format!("Could not open compendium folder: {err}");
+            }
+        }
+        if let Some(kind) = browse_kind {
+            self.open_compendium_path_picker(kind);
+        }
+        if reload_clicked {
+            self.trigger_compendium_reload();
+        }
+        if let Some(path) = remove_item {
+            self.remove_installed_compendium(&path);
+        }
+        if open_browser {
+            let preferred = (!self.compendium_manager_system_filter.is_empty())
+                .then(|| self.compendium_manager_system_filter.clone());
+            self.open_compendium_browser(preferred);
+        }
+    }
+
+    fn render_compendium_browser_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.compendium_browser_open;
+        let (active_system_id, active_edition) = self.active_compendium_context();
+        let has_campaign = self.snapshot.is_some();
+        if !has_campaign {
+            self.compendium_view_campaign_snapshots = false;
+        }
+        let campaign_snapshots: Vec<CompendiumSnapshot> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.compendium_snapshots.clone())
+            .unwrap_or_default();
+
+        let system_tabs = collect_compendium_system_tabs(
+            self.compendium_registry
+                .packs()
+                .iter()
+                .map(|p| p.system_id.as_str()),
+        );
+        if !self.compendium_browser_system_filter.is_empty()
+            && !system_tabs
+                .iter()
+                .any(|(id, _)| id.eq_ignore_ascii_case(&self.compendium_browser_system_filter))
+        {
+            self.compendium_browser_system_filter.clear();
+        }
+        let selected_system = self.compendium_browser_system_filter.clone();
+        let effective_system_id = (!selected_system.is_empty()).then_some(selected_system.as_str());
+        let edition_for = |sys_id: Option<&str>| -> Option<&str> {
+            match (sys_id, active_edition.as_deref()) {
+                (Some(sel), Some(ed))
+                    if active_system_id
+                        .as_deref()
+                        .is_some_and(|act| act.eq_ignore_ascii_case(sel)) =>
+                {
+                    Some(ed)
+                }
+                _ => None,
+            }
+        };
+        let effective_edition = edition_for(effective_system_id);
+
+        let categories: Vec<String> = if self.compendium_view_campaign_snapshots {
+            let mut set = std::collections::BTreeSet::new();
+            for s in &campaign_snapshots {
+                if !s.category.is_empty() {
+                    set.insert(s.category.clone());
+                }
+            }
+            set.into_iter().collect()
+        } else {
+            self.compendium_registry
+                .categories_for(effective_system_id, effective_edition)
+        };
+        if !self.compendium_category_filter.is_empty()
+            && !categories
+                .iter()
+                .any(|c| c == &self.compendium_category_filter)
+        {
+            self.compendium_category_filter.clear();
+        }
+
+        let writable_actor_name = self
+            .visible_actors()
+            .into_iter()
+            .find(|a| Some(a.id) == self.selected_actor_id && self.can_edit_actor(a))
+            .or_else(|| {
+                self.visible_actors()
+                    .into_iter()
+                    .find(|a| self.can_edit_actor(a))
+            })
+            .map(|a| a.name);
+
+        let mut open_manager = false;
+        let mut add_campaign_target: Option<(String, CompendiumEntry)> = None;
+        let mut add_character_target: Option<(String, CompendiumEntry)> = None;
+        let mut remove_snapshot_id: Option<String> = None;
+
+        let screen_rect = ctx.content_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let modal_w = (screen_rect.width() - 64.0).clamp(520.0, 880.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(360.0, 620.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
+
+        egui::Area::new(egui::Id::new("compendium_browser_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::SPARKLE,
+                                "Compendium Browser",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close compendium browser (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                    if ui
+                                        .button(theme::icon_text(
+                                            icons::FOLDER_OPEN,
+                                            "Manage Packs",
+                                        ))
+                                        .clicked()
+                                    {
+                                        open_manager = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            let (header_sys, header_ed) = if self.compendium_view_campaign_snapshots {
+                                (active_system_id.as_deref(), active_edition.as_deref())
+                            } else {
+                                (effective_system_id, effective_edition)
+                            };
+                            let sys_label = header_sys
+                                .map(system_display_name)
+                                .unwrap_or_else(|| String::from("All Systems"));
+                            let ed_label = header_ed
+                                .map(|e| format!(" · {e}"))
+                                .unwrap_or_default();
+                            ui.label(theme::muted(format!("Filter: {sys_label}{ed_label}")));
+                            if has_campaign {
+                                ui.separator();
+                                ui.selectable_value(
+                                    &mut self.compendium_view_campaign_snapshots,
+                                    false,
+                                    "Installed Packs",
+                                );
+                                ui.selectable_value(
+                                    &mut self.compendium_view_campaign_snapshots,
+                                    true,
+                                    format!("Campaign Snapshots ({})", campaign_snapshots.len()),
+                                );
+                            }
+                        });
+                        if !self.compendium_view_campaign_snapshots {
+                            ui.add_space(4.0);
+                            let total_all = self.compendium_registry.total_entries();
+                            egui::ScrollArea::horizontal()
+                                .id_salt("compendium_browser_systems")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let all_label = if total_all > 0 {
+                                            format!("All ({total_all})")
+                                        } else {
+                                            String::from("All")
+                                        };
+                                        ui.selectable_value(
+                                            &mut self.compendium_browser_system_filter,
+                                            String::new(),
+                                            all_label,
+                                        );
+                                        for (sys_id, sys_label) in &system_tabs {
+                                            let count = self
+                                                .compendium_registry
+                                                .query(&CompendiumQuery {
+                                                    system_id: Some(sys_id.as_str()),
+                                                    edition: edition_for(Some(sys_id.as_str())),
+                                                    category: None,
+                                                    search: "",
+                                                })
+                                                .len();
+                                            let tab_label = if count > 0 {
+                                                format!("{sys_label} ({count})")
+                                            } else {
+                                                sys_label.clone()
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.compendium_browser_system_filter,
+                                                sys_id.clone(),
+                                                tab_label,
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                        ui.add_space(6.0);
+
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.compendium_search_input)
+                                .hint_text("Search name, tag, or summary...")
+                                .desired_width(ui.available_width()),
+                        );
+                        if !categories.is_empty() {
+                            ui.add_space(4.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("compendium_browser_categories")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(
+                                            &mut self.compendium_category_filter,
+                                            String::new(),
+                                            "All",
+                                        );
+                                        for cat in &categories {
+                                            ui.selectable_value(
+                                                &mut self.compendium_category_filter,
+                                                cat.clone(),
+                                                cat,
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        let body_h = ui.available_height().max(160.0);
+                        let preview_max_h = (body_h - 110.0).max(120.0);
+
+                        if self.compendium_view_campaign_snapshots {
+                            let tokens: Vec<String> = self
+                                .compendium_search_input
+                                .split_whitespace()
+                                .map(str::to_ascii_lowercase)
+                                .collect();
+                            let filtered: Vec<&CompendiumSnapshot> = campaign_snapshots
+                                .iter()
+                                .filter(|s| {
+                                    self.compendium_category_filter.is_empty()
+                                        || s.category
+                                            .eq_ignore_ascii_case(&self.compendium_category_filter)
+                                })
+                                .filter(|s| {
+                                    let hay = format!(
+                                        "{} {} {}",
+                                        s.name.to_ascii_lowercase(),
+                                        s.category.to_ascii_lowercase(),
+                                        s.source_pack_id.to_ascii_lowercase()
+                                    );
+                                    tokens.iter().all(|t| hay.contains(t.as_str()))
+                                })
+                                .collect();
+                            ui.columns(2, |cols| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("compendium_snapshot_list")
+                                    .max_height(body_h)
+                                    .auto_shrink([false, false])
+                                    .show(&mut cols[0], |ui| {
+                                        if filtered.is_empty() {
+                                            ui.label(theme::muted(
+                                                "No campaign snapshots match filter.",
+                                            ));
+                                            return;
+                                        }
+                                        for snap in &filtered {
+                                            let selected = self.compendium_selected_key.as_deref()
+                                                == Some(snap.id.as_str());
+                                            if ui
+                                                .selectable_label(
+                                                    selected,
+                                                    format!("{} [{}]", snap.name, snap.category),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.compendium_selected_key =
+                                                    Some(snap.id.clone());
+                                            }
+                                        }
+                                    });
+                                let active = self
+                                    .compendium_selected_key
+                                    .as_deref()
+                                    .and_then(|k| filtered.iter().find(|s| s.id == k).copied())
+                                    .or_else(|| filtered.first().copied());
+                                if let Some(snap) = active {
+                                    self.compendium_selected_key = Some(snap.id.clone());
+                                    if let Ok(entry) = snap.parse_entry() {
+                                        render_compendium_entry_preview(
+                                            &mut cols[1],
+                                            &entry,
+                                            &snap.source_pack_id,
+                                            None,
+                                            None,
+                                            preview_max_h,
+                                        );
+                                        cols[1].add_space(8.0);
+                                        cols[1].horizontal(|ui| {
+                                            if let Some(char_name) = &writable_actor_name {
+                                                if ui
+                                                    .add(theme::primary_button(
+                                                        icons::PLUS,
+                                                        "Add to Character",
+                                                    ))
+                                                    .on_hover_text(format!(
+                                                        "Apply to '{char_name}'"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    add_character_target = Some((
+                                                        snap.source_pack_id.clone(),
+                                                        entry.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            if !self.is_remote_player
+                                                && ui
+                                                    .add(theme::danger_button(
+                                                        icons::TRASH,
+                                                        "Remove",
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                remove_snapshot_id = Some(snap.id.clone());
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    cols[1].label(theme::muted(
+                                        "Select a snapshot to inspect details.",
+                                    ));
+                                }
+                            });
+                        } else {
+                            let query_cat = (!self.compendium_category_filter.is_empty())
+                                .then_some(self.compendium_category_filter.as_str());
+                            let results: Vec<IndexedCompendiumEntry> = self
+                                .compendium_registry
+                                .query(&CompendiumQuery {
+                                    system_id: effective_system_id,
+                                    edition: effective_edition,
+                                    category: query_cat,
+                                    search: &self.compendium_search_input,
+                                })
+                                .into_iter()
+                                .cloned()
+                                .collect();
+
+                            ui.columns(2, |cols| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("compendium_entry_list")
+                                    .max_height(body_h)
+                                    .auto_shrink([false, false])
+                                    .show(&mut cols[0], |ui| {
+                                        if results.is_empty() {
+                                            let hint = if self.compendium_registry.total_packs() == 0
+                                            {
+                                                String::from(
+                                                    "Import a compendium pack to browse entries.",
+                                                )
+                                            } else if let Some(sel) = effective_system_id {
+                                                format!(
+                                                    "No installed entries for {} match active filter.",
+                                                    system_display_name(sel)
+                                                )
+                                            } else {
+                                                String::from(
+                                                    "No installed entries match active filter.",
+                                                )
+                                            };
+                                            ui.label(theme::muted(hint));
+                                            return;
+                                        }
+
+                                        let mut draw_entry_row =
+                                            |ui: &mut egui::Ui, item: &IndexedCompendiumEntry| {
+                                                let key = item.composite_key();
+                                                let selected =
+                                                    self.compendium_selected_key.as_deref()
+                                                        == Some(key.as_str());
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!(
+                                                            "{} [{}]",
+                                                            item.entry.name, item.entry.category
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.compendium_selected_key = Some(key);
+                                                }
+                                            };
+
+                                        if effective_system_id.is_none() {
+                                            for (sys_id, sys_label) in &system_tabs {
+                                                let group: Vec<&IndexedCompendiumEntry> = results
+                                                    .iter()
+                                                    .filter(|r| {
+                                                        r.system_id.eq_ignore_ascii_case(sys_id)
+                                                    })
+                                                    .collect();
+                                                if group.is_empty() {
+                                                    continue;
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.strong(sys_label);
+                                                    ui.label(theme::muted(format!(
+                                                        "({})",
+                                                        group.len()
+                                                    )));
+                                                });
+                                                ui.add_space(2.0);
+                                                for item in group {
+                                                    draw_entry_row(ui, item);
+                                                }
+                                                ui.add_space(6.0);
+                                            }
+                                            let unlisted: Vec<&IndexedCompendiumEntry> = results
+                                                .iter()
+                                                .filter(|r| {
+                                                    !system_tabs.iter().any(|(id, _)| {
+                                                        r.system_id.eq_ignore_ascii_case(id)
+                                                    })
+                                                })
+                                                .collect();
+                                            if !unlisted.is_empty() {
+                                                ui.strong("Other");
+                                                ui.add_space(2.0);
+                                                for item in unlisted {
+                                                    draw_entry_row(ui, item);
+                                                }
+                                            }
+                                        } else {
+                                            for item in &results {
+                                                draw_entry_row(ui, item);
+                                            }
+                                        }
+                                    });
+
+                                let selected_item = self
+                                    .compendium_selected_key
+                                    .as_deref()
+                                    .and_then(|k| results.iter().find(|r| r.composite_key() == k))
+                                    .or_else(|| results.first());
+
+                                if let Some(item) = selected_item {
+                                    self.compendium_selected_key = Some(item.composite_key());
+                                    render_compendium_entry_preview(
+                                        &mut cols[1],
+                                        &item.entry,
+                                        &item.pack_name,
+                                        item.edition.as_deref(),
+                                        item.source.as_deref(),
+                                        preview_max_h,
+                                    );
+                                    if has_campaign {
+                                        cols[1].add_space(8.0);
+                                        cols[1].horizontal(|ui| {
+                                            if ui
+                                                .add(theme::secondary_accent_button(
+                                                    icons::PLUS,
+                                                    "Add to Campaign",
+                                                ))
+                                                .clicked()
+                                            {
+                                                add_campaign_target = Some((
+                                                    item.pack_id.clone(),
+                                                    item.entry.clone(),
+                                                ));
+                                            }
+                                            if let Some(char_name) = &writable_actor_name {
+                                                if ui
+                                                    .add(theme::primary_button(
+                                                        icons::PLUS,
+                                                        "Add to Character",
+                                                    ))
+                                                    .on_hover_text(format!(
+                                                        "Apply to '{char_name}'"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    add_character_target = Some((
+                                                        item.pack_id.clone(),
+                                                        item.entry.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    cols[1].label(theme::muted(
+                                        "Select an entry to inspect details.",
+                                    ));
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+        self.compendium_browser_open = open;
+        if open_manager {
+            self.open_compendium_manager();
+        }
+        if let Some((pack_id, entry)) = add_campaign_target {
+            let _ = self.add_compendium_entry_to_campaign(&pack_id, &entry);
+        }
+        if let Some((pack_id, entry)) = add_character_target {
+            let _ = self.add_compendium_entry_to_selected_character(&pack_id, &entry);
+        }
+        if let Some(snapshot_id) = remove_snapshot_id {
+            self.remove_compendium_snapshot_from_campaign(&snapshot_id);
         }
     }
 
@@ -4668,6 +5935,36 @@ impl AtelierApp {
         self.render_scene_controls(ui);
         if !self.is_remote_player {
             ui.add_space(8.0);
+            let snap_count = self
+                .snapshot
+                .as_ref()
+                .map(|s| s.compendium_snapshots.len())
+                .unwrap_or(0);
+            let entry_count = self.compendium_registry.total_entries();
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_icon_title(icons::SPARKLE, "Compendium"));
+                    ui.label(theme::muted(format!(
+                        "{entry_count} indexed · {snap_count} in campaign"
+                    )));
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::SPARKLE, "Browse"))
+                        .clicked()
+                    {
+                        self.open_compendium_browser(None);
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::FOLDER_OPEN, "Manage Packs"))
+                        .clicked()
+                    {
+                        self.open_compendium_manager();
+                    }
+                });
+            });
+            ui.add_space(8.0);
         }
 
         if !self.is_remote_player {
@@ -5246,6 +6543,22 @@ impl AtelierApp {
             ui.horizontal(|ui| {
                 ui.label(theme::section_icon_title(icons::USERS, "Characters"));
                 ui.label(theme::muted(format!("({pack_name})")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Packs")
+                        .on_hover_text("Import, reload, or remove local compendium packs")
+                        .clicked()
+                    {
+                        self.open_compendium_manager();
+                    }
+                    if ui
+                        .small_button("Compendium")
+                        .on_hover_text("Browse compendium entries to copy into campaign or sheet")
+                        .clicked()
+                    {
+                        self.open_compendium_browser(None);
+                    }
+                });
             });
             ui.add_space(4.0);
 
@@ -7532,6 +8845,61 @@ fn shorten_lobby_id(id: &str) -> String {
     }
 }
 
+fn render_compendium_entry_preview(
+    ui: &mut egui::Ui,
+    entry: &CompendiumEntry,
+    pack_label: &str,
+    edition: Option<&str>,
+    source: Option<&str>,
+    max_height: f32,
+) {
+    ui.strong(&entry.name);
+    let mut meta = vec![pack_label.to_string(), entry.category.clone()];
+    if let Some(ed) = edition.filter(|s| !s.is_empty()) {
+        meta.push(ed.to_string());
+    }
+    if let Some(src) = source.filter(|s| !s.is_empty()) {
+        meta.push(src.to_string());
+    }
+    ui.label(theme::muted(meta.join(" · ")));
+    if !entry.tags.is_empty() {
+        ui.label(theme::mono(entry.tags.join(", ")));
+    }
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("compendium_entry_preview", &entry.id))
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if !entry.summary.is_empty() {
+                ui.add(egui::Label::new(&entry.summary).wrap());
+                ui.add_space(6.0);
+            }
+            if !entry.data.is_null() {
+                if let Ok(pretty) = serde_json::to_string_pretty(&entry.data) {
+                    ui.add(egui::Label::new(theme::mono(pretty)).wrap());
+                }
+            }
+        });
+}
+
+fn upsert_snapshot_in_memory(
+    list: &mut Vec<CompendiumSnapshot>,
+    snap: CompendiumSnapshot,
+) {
+    if let Some(existing) = list.iter_mut().find(|s| s.id == snap.id) {
+        *existing = snap;
+    } else {
+        list.push(snap);
+    }
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
     let script = r#"POSIX path of (choose file of type {"png", "jpg", "jpeg", "webp", "public.image"} with prompt "Select Map Image")"#;
@@ -7619,6 +8987,283 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
     ))
 }
 
+fn collect_compendium_system_tabs<'a>(
+    extra_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    let mut tabs: Vec<(String, String)> = builtin_systems()
+        .iter()
+        .map(|(id, name)| ((*id).to_string(), (*name).to_string()))
+        .collect();
+    let mut extra = std::collections::BTreeSet::new();
+    for sys in extra_ids {
+        let trimmed = sys.trim();
+        if !trimmed.is_empty()
+            && !tabs
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(trimmed))
+        {
+            extra.insert(trimmed.to_string());
+        }
+    }
+    for sys in extra {
+        let label = system_display_name(&sys);
+        tabs.push((sys, label));
+    }
+    tabs
+}
+
+fn system_display_name(system_id: &str) -> String {
+    builtin_systems()
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(system_id))
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| system_id.to_string())
+}
+
+fn render_compendium_item_card(
+    ui: &mut egui::Ui,
+    item: &CompendiumItemStatus,
+    remove_item: &mut Option<PathBuf>,
+) {
+    let kind_tag = if item.is_archive { " [zip]" } else { "" };
+    let hover = if item.pack_ids.is_empty() {
+        item.path.display().to_string()
+    } else {
+        format!(
+            "{}\nPacks: {}",
+            item.path.display(),
+            item.pack_ids.join(", ")
+        )
+    };
+    theme::show_full_width_subcard(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(theme::mono(format!("{}{kind_tag}", item.name))).truncate())
+                .on_hover_text(&hover);
+            if !item.editions.is_empty() {
+                ui.label(theme::muted(format!("({})", item.editions.join(", "))));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme::danger_button(icons::TRASH, ""))
+                    .on_hover_text("Remove copied pack from compendium folder")
+                    .clicked()
+                {
+                    *remove_item = Some(item.path.clone());
+                }
+                ui.label(theme::muted(format!(
+                    "{} pack(s) · {} entries",
+                    item.pack_count, item.entry_count
+                )));
+            });
+        });
+        if let Some(err) = item.error.as_deref() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(err)
+                    .size(11.5)
+                    .color(theme::STATUS_DANGER),
+            );
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn format_import_status(report: &CompendiumImportReport, packs: usize, entries: usize) -> String {
+    match (report.imported.len(), report.errors.len()) {
+        (0, 0) => String::from("No valid compendium packs found in selection."),
+        (0, err_count) => {
+            let first_err = &report.errors[0].1;
+            format!("Compendium import failed ({err_count} error(s)): {first_err}")
+        }
+        (ok_count, 0) => format!(
+            "Imported {ok_count} compendium source(s) ({entries} entries across {packs} pack(s))."
+        ),
+        (ok_count, err_count) => {
+            let first_err = &report.errors[0].1;
+            format!("Imported {ok_count} source(s) ({err_count} failed: {first_err}).")
+        }
+    }
+}
+
+fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to prepare '{}': {e}", dir.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch file manager: {e}"))?;
+        Ok(())
+    }
+}
+
+fn trim_picked_path_lines(stdout: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|raw| {
+            let clean = if raw.len() > 1 {
+                raw.trim_end_matches('/')
+            } else {
+                raw
+            };
+            PathBuf::from(clean)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
+    let script = match kind {
+        CompendiumPickKind::Folder => concat!(
+            r#"set picked to choose folder with prompt "Select Compendium Pack Folder(s)" with multiple selections allowed"#,
+            "\n",
+            r#"set outText to """#,
+            "\n",
+            "repeat with itemRef in picked\n",
+            "    set outText to outText & POSIX path of itemRef & linefeed\n",
+            "end repeat\n",
+            "return outText"
+        ),
+        CompendiumPickKind::ZipFile => concat!(
+            r#"set picked to choose file of type {"zip", "public.zip-archive"} with prompt "Select Compendium Pack Archive(s) (.zip)" with multiple selections allowed"#,
+            "\n",
+            r#"set outText to """#,
+            "\n",
+            "repeat with itemRef in picked\n",
+            "    set outText to outText & POSIX path of itemRef & linefeed\n",
+            "end repeat\n",
+            "return outText"
+        ),
+    };
+    let output = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("failed to launch Finder file picker: {e}"))?;
+    if output.status.success() {
+        return Ok(trim_picked_path_lines(&output.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+        Ok(Vec::new())
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
+    let ps_script = match kind {
+        CompendiumPickKind::Folder => concat!(
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+            "$d.Description = 'Select Compendium Pack Folder'; ",
+            "$d.UseDescriptionForTitle = $true; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+            "Write-Output $d.SelectedPath ",
+            "}"
+        ),
+        CompendiumPickKind::ZipFile => concat!(
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.Title = 'Select Compendium Pack Archive(s) (.zip)'; ",
+            "$d.Filter = 'Compendium Archives|*.zip|All Files|*.*'; ",
+            "$d.Multiselect = $true; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+            "foreach ($f in $d.FileNames) { Write-Output $f } ",
+            "}"
+        ),
+    };
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", ps_script])
+        .output()
+        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(trim_picked_path_lines(&output.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
+    let zenity_args: &[&str] = match kind {
+        CompendiumPickKind::Folder => &[
+            "--file-selection",
+            "--directory",
+            "--multiple",
+            "--separator=\n",
+            "--title=Select Compendium Pack Folder(s)",
+        ],
+        CompendiumPickKind::ZipFile => &[
+            "--file-selection",
+            "--multiple",
+            "--separator=\n",
+            "--title=Select Compendium Pack Archive(s) (.zip)",
+            "--file-filter=Compendium Archives | *.zip *.ZIP",
+        ],
+    };
+    if let Ok(output) = std::process::Command::new("zenity")
+        .args(zenity_args)
+        .output()
+    {
+        if output.status.success() {
+            return Ok(trim_picked_path_lines(&output.stdout));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+    }
+    let kdialog_args: &[&str] = match kind {
+        CompendiumPickKind::Folder => &["--getexistingdirectory", "."],
+        CompendiumPickKind::ZipFile => &[
+            "--getopenfilename",
+            ".",
+            "*.zip | Compendium Archives",
+            "--multiple",
+            "--separate-output",
+        ],
+    };
+    if let Ok(output) = std::process::Command::new("kdialog")
+        .args(kdialog_args)
+        .output()
+    {
+        if output.status.success() {
+            return Ok(trim_picked_path_lines(&output.stdout));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+    }
+    Err(String::from(
+        "no supported native file picker found (install zenity or kdialog)",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn pick_compendium_paths_native(_kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
+    Err(String::from(
+        "native file picker is not supported on this OS; drop pack folders or .zip archives onto the Compendium Manager",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7698,6 +9343,7 @@ mod tests {
             log_entries: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
 
         app.handle_net_event(NetEvent::ClientConnected {
@@ -7766,6 +9412,7 @@ mod tests {
             log_entries: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: Box::new(snap),
@@ -10698,5 +12345,258 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compendium_manager_imports_filters_and_copies_snapshots_to_campaign_and_character() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_app_compendium_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        let source_dir = test_dir.join("sources");
+        let pack_2014 = source_dir.join("syn-2014");
+        fs::create_dir_all(&pack_2014).unwrap();
+        fs::write(
+            pack_2014.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"classes":"classes.json","items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2014.join("classes.json"),
+            r#"[{"id":"cls_warden","name":"Example Warden","tags":["martials"],"summary":"Synthetic 2014 class.","sheet_patch":{"class_name":"Example Warden"}}]"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2014.join("items.json"),
+            r#"[{"id":"item_torch","name":"Example Beacon","tags":["gear"],"summary":"Synthetic light source.","data":{"weight":1}}]"#,
+        )
+        .unwrap();
+
+        let pack_2024 = source_dir.join("syn-2024");
+        fs::create_dir_all(&pack_2024).unwrap();
+        fs::write(
+            pack_2024.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"classes":"classes.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2024.join("classes.json"),
+            r#"[{"id":"cls_arcanist","name":"Example Arcanist","tags":["caster"],"summary":"Synthetic 2024 class."}]"#,
+        )
+        .unwrap();
+
+        let pack_pf = source_dir.join("syn-pf");
+        fs::create_dir_all(&pack_pf).unwrap();
+        fs::write(
+            pack_pf.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-pf","name":"Synthetic Pathfinder","system_id":"pathfinder","categories":{"ancestries":"ancestries.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_pf.join("ancestries.json"),
+            r#"[{"id":"anc_wayfarer","name":"Example Wayfarer","tags":["ancestry"],"summary":"Synthetic ancestry."}]"#,
+        )
+        .unwrap();
+
+        let db_path = test_dir.join("campaign.sqlite");
+        let compendiums_dir = test_dir.join("installed_compendiums");
+        let mut app = AtelierApp {
+            compendiums_dir: compendiums_dir.clone(),
+            ..Default::default()
+        };
+        app.campaign_name_input = String::from("Compendium Test");
+        app.campaign_path_input = db_path.display().to_string();
+        app.campaign_system_id = Some(String::from(DEFAULT_SYSTEM_ID));
+        app.campaign_pack_selection = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        app.create_campaign();
+        app.new_actor_name = String::from("Seren");
+        app.create_actor();
+
+        // Multi-select import separates copied packs into per-system folders inside compendiums_dir.
+        app.import_compendium_paths(vec![pack_2014.clone(), pack_2024.clone(), pack_pf.clone()]);
+        app.wait_for_compendium_load();
+        assert!(compendiums_dir.join("dnd5e").join("syn-2014").join("pack.json").is_file());
+        assert!(compendiums_dir.join("dnd5e").join("syn-2024").join("pack.json").is_file());
+        assert!(compendiums_dir.join("pathfinder").join("syn-pf").join("pack.json").is_file());
+        fs::remove_dir_all(&source_dir).unwrap();
+        app.trigger_compendium_reload();
+        app.wait_for_compendium_load();
+        assert_eq!(app.compendium_registry.total_packs(), 3);
+        assert_eq!(app.compendium_registry.total_entries(), 4);
+
+        let (sys_id, edition) = app.active_compendium_context();
+        assert_eq!(sys_id.as_deref(), Some("dnd5e"));
+        assert_eq!(edition.as_deref(), Some("2014"));
+
+        let filtered = app.compendium_registry.query(&CompendiumQuery {
+            system_id: sys_id.as_deref(),
+            edition: edition.as_deref(),
+            category: None,
+            search: "warden",
+        });
+        assert_eq!(filtered.len(), 1);
+        let warden_entry = filtered[0].entry.clone();
+        let item_entry = app
+            .compendium_registry
+            .get("syn-2014", "item_torch")
+            .unwrap()
+            .entry
+            .clone();
+
+        assert!(app.add_compendium_entry_to_selected_character("syn-2014", &warden_entry));
+        assert!(app.add_compendium_entry_to_campaign("syn-2014", &item_entry));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        app.compendium_manager_open = true;
+        app.compendium_browser_open = false;
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let manager_overlay_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("compendium_manager_modal_overlay")))
+            .expect("full-screen compendium manager overlay rect");
+        assert_eq!(manager_overlay_rect.size(), egui::vec2(1280.0, 800.0));
+        assert!(ctx.memory(|m| m.top_modal_layer()).is_some());
+
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        app.compendium_manager_system_filter = String::from("dnd5e");
+        let dnd_texts = collect_texts(&ctx.run_ui(input.clone(), |ui| app.render_ui(ui)));
+        assert!(dnd_texts.iter().any(|t| t == "syn-2014"));
+        assert!(!dnd_texts.iter().any(|t| t == "syn-pf"));
+
+        app.compendium_manager_system_filter = String::from("pathfinder");
+        let pf_texts = collect_texts(&ctx.run_ui(input.clone(), |ui| app.render_ui(ui)));
+        assert!(pf_texts.iter().any(|t| t == "syn-pf"));
+        assert!(!pf_texts.iter().any(|t| t == "syn-2014"));
+        app.compendium_manager_system_filter.clear();
+
+        app.open_compendium_browser(None);
+        assert_eq!(app.compendium_browser_system_filter, "dnd5e");
+        // First frame of a newly shown egui::Area is its invisible sizing pass.
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let browser_dnd_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let browser_overlay_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("compendium_browser_modal_overlay")))
+            .expect("full-screen compendium browser overlay rect");
+        assert_eq!(browser_overlay_rect.size(), egui::vec2(1280.0, 800.0));
+        assert!(ctx.memory(|m| m.top_modal_layer()).is_some());
+        let browser_dnd_texts = collect_texts(&browser_dnd_out);
+        assert!(
+            browser_dnd_texts.iter().any(|t| t == "Example Warden [classes]"),
+            "missing Example Warden in {browser_dnd_texts:?}"
+        );
+        assert!(
+            !browser_dnd_texts.iter().any(|t| t == "Example Wayfarer [ancestries]"),
+            "unexpected Example Wayfarer in {browser_dnd_texts:?}"
+        );
+
+        app.compendium_browser_system_filter = String::from("pathfinder");
+        let browser_pf_texts = collect_texts(&ctx.run_ui(input.clone(), |ui| app.render_ui(ui)));
+        assert!(
+            browser_pf_texts.iter().any(|t| t == "Example Wayfarer [ancestries]"),
+            "missing Example Wayfarer in {browser_pf_texts:?}"
+        );
+        assert!(
+            !browser_pf_texts.iter().any(|t| t == "Example Warden [classes]"),
+            "unexpected Example Warden in {browser_pf_texts:?}"
+        );
+
+        app.compendium_browser_system_filter.clear();
+        let browser_all_texts = collect_texts(&ctx.run_ui(input.clone(), |ui| app.render_ui(ui)));
+        assert!(
+            browser_all_texts.iter().any(|t| t == "D&D 5e"),
+            "missing D&D 5e header in {browser_all_texts:?}"
+        );
+        assert!(
+            browser_all_texts.iter().any(|t| t == "Pathfinder 2e"),
+            "missing Pathfinder 2e header in {browser_all_texts:?}"
+        );
+        assert!(
+            browser_all_texts.iter().any(|t| t == "Example Warden [classes]"),
+            "missing Example Warden in {browser_all_texts:?}"
+        );
+        assert!(
+            browser_all_texts.iter().any(|t| t == "Example Wayfarer [ancestries]"),
+            "missing Example Wayfarer in {browser_all_texts:?}"
+        );
+
+        app.compendium_view_campaign_snapshots = true;
+        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
+        assert!(ctx
+            .memory(|m| m.area_rect(egui::Id::new("compendium_browser_modal_overlay")))
+            .is_some());
+
+        // Import an additional standalone pack via batch import and verify remove_installed_compendium.
+        let picked_dir = test_dir.join("picked_sources");
+        let picked_pack = picked_dir.join("syn-picked");
+        fs::create_dir_all(&picked_pack).unwrap();
+        fs::write(
+            picked_pack.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-picked","name":"Synthetic Picked","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            picked_pack.join("items.json"),
+            r#"[{"id":"item_lantern","name":"Example Lantern","tags":["gear"],"summary":"Synthetic picked item."}]"#,
+        )
+        .unwrap();
+        app.import_compendium_paths(vec![picked_pack]);
+        app.wait_for_compendium_load();
+        assert!(app
+            .compendium_registry
+            .get("syn-picked", "item_lantern")
+            .is_some());
+
+        app.remove_installed_compendium(&compendiums_dir.join("dnd5e").join("syn-2014"));
+        app.wait_for_compendium_load();
+        assert!(app
+            .compendium_registry
+            .get("syn-2014", "cls_warden")
+            .is_none());
+
+        drop(app);
+        // Remove all installed packs and verify campaign SQLite retains snapshots and sheet update.
+        let _ = fs::remove_dir_all(&compendiums_dir);
+
+        let reopened = CampaignStore::open(&db_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert_eq!(snap.compendium_snapshots.len(), 2);
+        assert!(snap
+            .compendium_snapshots
+            .iter()
+            .any(|s| s.id == "syn-2014:cls_warden" && s.name == "Example Warden"));
+        assert!(snap
+            .compendium_snapshots
+            .iter()
+            .any(|s| s.id == "syn-2014:item_torch" && s.name == "Example Beacon"));
+        let actor_sheet: serde_json::Value =
+            serde_json::from_str(&snap.actors[0].sheet_json).unwrap();
+        assert_eq!(actor_sheet["class_name"], "Example Warden");
+        assert_eq!(
+            actor_sheet["_compendium_refs"][0]["entry_id"],
+            "cls_warden"
+        );
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }
