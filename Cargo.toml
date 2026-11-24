@@ -18,6 +18,7 @@ blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.34", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui-phosphor = "0.12"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 iroh = "1.4"
 iroh-blobs = "0.105"

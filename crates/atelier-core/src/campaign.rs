@@ -1,4 +1,5 @@
 use crate::assets::PreparedImage;
+use crate::compendium::CompendiumEntry;
 pub use crate::grid::MapKind;
 use crate::grid::GridKind;
 use crate::system_pack::{
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -153,6 +154,39 @@ pub struct OppositionChallenge {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompendiumSnapshot {
+    pub id: String,
+    pub source_pack_id: String,
+    pub category: String,
+    pub name: String,
+    pub payload_json: String,
+    pub added_at: i64,
+}
+
+impl CompendiumSnapshot {
+    pub fn from_entry(
+        source_pack_id: &str,
+        entry: &CompendiumEntry,
+        added_at: i64,
+    ) -> Result<Self, StorageError> {
+        let payload_json = serde_json::to_string(entry)
+            .map_err(|e| StorageError::InvalidDatabase(e.to_string()))?;
+        Ok(Self {
+            id: format!("{source_pack_id}:{}", entry.id),
+            source_pack_id: source_pack_id.to_string(),
+            category: entry.category.clone(),
+            name: entry.name.clone(),
+            payload_json,
+            added_at,
+        })
+    }
+
+    pub fn parse_entry(&self) -> Result<CompendiumEntry, serde_json::Error> {
+        serde_json::from_str(&self.payload_json)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
@@ -167,6 +201,8 @@ pub struct CampaignSnapshot {
     pub system_config: Option<SystemConfigRecord>,
     #[serde(default)]
     pub opposition_queue: Vec<OppositionChallenge>,
+    #[serde(default)]
+    pub compendium_snapshots: Vec<CompendiumSnapshot>,
 }
 
 impl CampaignSnapshot {
@@ -296,6 +332,14 @@ impl CampaignStore {
                 content TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS compendium_snapshots (
+                id TEXT PRIMARY KEY,
+                source_pack_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
             ",
         )?;
         conn.execute_batch(&sheet_ddl)?;
@@ -414,6 +458,9 @@ impl CampaignStore {
         }
         if version < 8 {
             migrate_v7_to_v8(&mut conn)?;
+        }
+        if version < 9 {
+            migrate_v8_to_v9(&mut conn)?;
         }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
@@ -567,6 +614,8 @@ impl CampaignStore {
             )
             .ok();
 
+        let compendium_snapshots = read_compendium_snapshots(&self.conn)?;
+
         Ok(CampaignSnapshot {
             metadata,
             active_scene_id,
@@ -576,6 +625,7 @@ impl CampaignStore {
             actors,
             system_config,
             opposition_queue: Vec::new(),
+            compendium_snapshots,
         })
     }
 
@@ -1014,6 +1064,87 @@ impl CampaignStore {
             created_at,
         })
     }
+
+    pub fn upsert_compendium_snapshot(
+        &self,
+        snap: &CompendiumSnapshot,
+    ) -> Result<CompendiumSnapshot, StorageError> {
+        let id = snap.id.trim();
+        let source_pack_id = snap.source_pack_id.trim();
+        let name = snap.name.trim();
+        if id.is_empty() || source_pack_id.is_empty() || name.is_empty() {
+            return Err(StorageError::InvalidDatabase(String::from(
+                "compendium snapshot requires non-blank id, source_pack_id, and name",
+            )));
+        }
+        let category = snap.category.trim().to_string();
+        let added_at = if snap.added_at > 0 {
+            snap.added_at
+        } else {
+            unix_timestamp()
+        };
+        self.conn.execute(
+            "INSERT INTO compendium_snapshots (id, source_pack_id, category, name, payload_json, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 source_pack_id = excluded.source_pack_id,
+                 category = excluded.category,
+                 name = excluded.name,
+                 payload_json = excluded.payload_json,
+                 added_at = excluded.added_at",
+            params![id, source_pack_id, category, name, snap.payload_json, added_at],
+        )?;
+        Ok(CompendiumSnapshot {
+            id: id.to_string(),
+            source_pack_id: source_pack_id.to_string(),
+            category,
+            name: name.to_string(),
+            payload_json: snap.payload_json.clone(),
+            added_at,
+        })
+    }
+
+    pub fn snapshot_compendium_entry(
+        &self,
+        source_pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> Result<CompendiumSnapshot, StorageError> {
+        let snap = CompendiumSnapshot::from_entry(source_pack_id, entry, unix_timestamp())?;
+        self.upsert_compendium_snapshot(&snap)
+    }
+
+    pub fn list_compendium_snapshots(&self) -> Result<Vec<CompendiumSnapshot>, StorageError> {
+        read_compendium_snapshots(&self.conn)
+    }
+
+    pub fn delete_compendium_snapshot(&self, snapshot_id: &str) -> Result<bool, StorageError> {
+        let removed = self.conn.execute(
+            "DELETE FROM compendium_snapshots WHERE id = ?1",
+            params![snapshot_id.trim()],
+        )?;
+        Ok(removed > 0)
+    }
+}
+
+fn read_compendium_snapshots(conn: &Connection) -> Result<Vec<CompendiumSnapshot>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source_pack_id, category, name, payload_json, added_at
+         FROM compendium_snapshots
+         ORDER BY name COLLATE NOCASE ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(CompendiumSnapshot {
+                id: r.get(0)?,
+                source_pack_id: r.get(1)?,
+                category: r.get(2)?,
+                name: r.get(3)?,
+                payload_json: r.get(4)?,
+                added_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StorageError> {
@@ -1200,6 +1331,26 @@ fn migrate_v7_to_v8(conn: &mut Connection) -> Result<(), StorageError> {
     }
     tx.execute("DELETE FROM schema_meta", [])?;
     tx.execute("INSERT INTO schema_meta (version) VALUES (8)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v8_to_v9(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS compendium_snapshots (
+            id TEXT PRIMARY KEY,
+            source_pack_id TEXT NOT NULL,
+            category TEXT NOT NULL,
+            name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            added_at INTEGER NOT NULL
+        );
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (9);
+        ",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -2432,5 +2583,133 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn migrates_v8_to_v9_and_persists_compendium_snapshots_after_unmounting_pack() {
+        let v8_path = temp_db_path("migrate_v8_v9");
+        let conn = Connection::open(&v8_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (8);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e',
+                active_scene_id INTEGER
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+            VALUES (1, 'Legacy v8', 1700000000, zeroblob(32), 'dnd5e', 1);
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                system_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                pack_version TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                script_src TEXT NOT NULL
+            );
+            CREATE TABLE assets (
+                hash TEXT PRIMARY KEY,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 5.0,
+                unit_label TEXT NOT NULL DEFAULT 'ft',
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            INSERT INTO scenes (id, name) VALUES (1, 'Keep');
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let pack_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_campaign_pack_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&pack_dir);
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(
+            pack_dir.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-temp","name":"Temp Pack","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("items.json"),
+            r#"[{"id":"item_rope","name":"Example Utility Rope","tags":["gear"],"summary":"Synthetic item snapshot.","data":{"weight":10}}]"#,
+        )
+        .unwrap();
+
+        let packs = crate::compendium::load_packs_from_path(&pack_dir).unwrap();
+        let entry = packs[0].entries[0].clone();
+
+        let store = CampaignStore::open(&v8_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let saved = store.snapshot_compendium_entry("syn-temp", &entry).unwrap();
+        assert_eq!(saved.id, "syn-temp:item_rope");
+        drop(store);
+
+        // Simulate unmounting/removing the external pack completely.
+        fs::remove_dir_all(&pack_dir).unwrap();
+
+        let reopened = CampaignStore::open(&v8_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert_eq!(snap.compendium_snapshots.len(), 1);
+        assert_eq!(snap.compendium_snapshots[0].name, "Example Utility Rope");
+        let parsed = snap.compendium_snapshots[0].parse_entry().unwrap();
+        assert_eq!(parsed.summary, "Synthetic item snapshot.");
+
+        assert!(reopened.delete_compendium_snapshot(&saved.id).unwrap());
+        assert!(reopened.list_compendium_snapshots().unwrap().is_empty());
+
+        drop(reopened);
+        let _ = fs::remove_file(&v8_path);
     }
 }

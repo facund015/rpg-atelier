@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RPG Atelier External Compendium Pack",
+  "description": "Versioned, system-agnostic JSON schema for external RPG Atelier compendium pack manifests (pack.json) and categorized entry arrays.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/PackManifest"
+    },
+    {
+      "$ref": "#/$defs/CategoryFile"
+    }
+  ],
+  "$defs": {
+    "CategoryPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\].*\\.json$"
+    },
+    "PackManifest": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "schema_version",
+        "id",
+        "name",
+        "system_id",
+        "categories"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1,
+          "description": "External compendium pack schema version."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*$",
+          "description": "Unique pack identifier slug."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable display name for the pack."
+        },
+        "system_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Target system pack identifier matching a built-in or installed system pack."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "default": "1.0.0",
+          "description": "Semantic version string for this compendium pack."
+        },
+        "edition": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional edition filter tag matched against active system configuration (e.g. \"2014\", \"2024\")."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional source tag identifying the external book or module set (e.g. \"core-phb\", \"core-mm\", \"core-dmg\")."
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional pack summary shown in the Compendium Manager."
+        },
+        "categories": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Map of category keys to relative JSON file paths inside the pack root.",
+          "properties": {
+            "classes": { "$ref": "#/$defs/CategoryPath" },
+            "subclasses": { "$ref": "#/$defs/CategoryPath" },
+            "species": { "$ref": "#/$defs/CategoryPath" },
+            "ancestries": { "$ref": "#/$defs/CategoryPath" },
+            "backgrounds": { "$ref": "#/$defs/CategoryPath" },
+            "items": { "$ref": "#/$defs/CategoryPath" },
+            "spells": { "$ref": "#/$defs/CategoryPath" },
+            "monsters": { "$ref": "#/$defs/CategoryPath" },
+            "feats": { "$ref": "#/$defs/CategoryPath" },
+            "traits": { "$ref": "#/$defs/CategoryPath" },
+            "tables": { "$ref": "#/$defs/CategoryPath" }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/CategoryPath"
+          }
+        }
+      }
+    },
+    "CompendiumEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable entry identifier, unique within the containing pack."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Display name shown in search results and sheet pickers."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional category key; defaults to the manifest category key when omitted."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Searchable keywords and classification tags."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short descriptive summary for browser inspection."
+        },
+        "data": {
+          "type": "object",
+          "description": "Arbitrary structured entry payload preserved in campaign snapshots."
+        },
+        "sheet_patch": {
+          "type": "object",
+          "description": "Optional declarative field updates applied when copying this entry onto a character sheet."
+        }
+      }
+    },
+    "CategoryFile": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CompendiumEntry"
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 use atelier_core::campaign::{
-    ActorRecord, CampaignSnapshot, LogEntry, OppositionChallenge, SceneRecord, TokenRecord,
+    ActorRecord, CampaignSnapshot, CompendiumSnapshot, LogEntry, OppositionChallenge, SceneRecord,
+    TokenRecord,
 };
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,9 @@ pub enum ClientRequest {
         #[serde(default)]
         contest_target_actor_id: Option<i64>,
     },
+    UpsertCompendiumSnapshot {
+        snapshot: CompendiumSnapshot,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +179,8 @@ pub enum ServerBroadcast {
     ActorUpserted { actor: ActorRecord },
     ActorDeleted { actor_id: i64 },
     ChallengeQueueUpdated { queue: Vec<OppositionChallenge> },
+    CompendiumSnapshotUpserted { snapshot: CompendiumSnapshot },
+    CompendiumSnapshotDeleted { snapshot_id: String },
     LogAppended { entry: LogEntry },
     PeerListUpdated { peers: Vec<PeerInfo> },
     Rejected { reason: String },
