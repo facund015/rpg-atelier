@@ -4,7 +4,9 @@ use crate::protocol::{
     InviteTarget, PeerInfo, ServerBroadcast, WireMessage,
 };
 use crate::ALPN_PROTOCOL;
-use atelier_core::campaign::{ActorRecord, CampaignSnapshot, OppositionChallenge};
+use atelier_core::campaign::{
+    ActorRecord, CampaignSnapshot, CompendiumSnapshot, OppositionChallenge,
+};
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
@@ -83,6 +85,10 @@ pub enum NetEvent {
         challenge_id: Option<i64>,
         push_as_contest: bool,
         contest_target_actor_id: Option<i64>,
+    },
+    RemoteUpsertCompendiumSnapshot {
+        peer_id: String,
+        snapshot: CompendiumSnapshot,
     },
     ClientConnected {
         snapshot: Box<CampaignSnapshot>,
@@ -392,6 +398,35 @@ impl HostShared {
                     ));
                 }
             }
+            ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
+                {
+                    let mut snap = self.snapshot.write().await;
+                    if let Some(existing) = snap
+                        .compendium_snapshots
+                        .iter_mut()
+                        .find(|s| s.id == snapshot.id)
+                    {
+                        *existing = snapshot.clone();
+                    } else {
+                        snap.compendium_snapshots.push(snapshot.clone());
+                    }
+                }
+                self.broadcast_all(WireMessage::Broadcast(
+                    ServerBroadcast::CompendiumSnapshotUpserted { snapshot },
+                ))
+                .await;
+            }
+            ServerBroadcast::CompendiumSnapshotDeleted { snapshot_id } => {
+                {
+                    let mut snap = self.snapshot.write().await;
+                    snap.compendium_snapshots
+                        .retain(|s| s.id != snapshot_id);
+                }
+                self.broadcast_all(WireMessage::Broadcast(
+                    ServerBroadcast::CompendiumSnapshotDeleted { snapshot_id },
+                ))
+                .await;
+            }
             other => {
                 self.broadcast_all(WireMessage::Broadcast(other)).await;
             }
@@ -625,6 +660,20 @@ impl ProtocolHandler for AtelierProtocol {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
                                 reason: String::from("you do not own this character"),
                             }));
+                        }
+                    }
+                    ClientRequest::UpsertCompendiumSnapshot { snapshot } => {
+                        if snapshot.id.trim().is_empty() || snapshot.name.trim().is_empty() {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from(
+                                    "compendium snapshot id and name must not be blank",
+                                ),
+                            }));
+                        } else {
+                            self.shared.emit(NetEvent::RemoteUpsertCompendiumSnapshot {
+                                peer_id: peer_id.clone(),
+                                snapshot,
+                            });
                         }
                     }
                 },
@@ -1159,6 +1208,7 @@ mod tests {
             actors: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1300,6 +1350,7 @@ mod tests {
             actors: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1370,6 +1421,7 @@ mod tests {
             actors: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1411,6 +1463,7 @@ mod tests {
             actors: vec![],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1519,6 +1572,7 @@ mod tests {
             }],
             system_config: None,
             opposition_queue: vec![],
+            compendium_snapshots: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1915,6 +1969,147 @@ mod tests {
             "late events from cancelled join attempt must be suppressed"
         );
 
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn replicates_active_compendium_snapshots_via_welcome_and_broadcast() {
+        let existing_snap = CompendiumSnapshot {
+            id: String::from("syn-pack:item_lantern"),
+            source_pack_id: String::from("syn-pack"),
+            category: String::from("items"),
+            name: String::from("Example Lantern"),
+            payload_json: String::from(r#"{"id":"item_lantern","name":"Example Lantern"}"#),
+            added_at: 100,
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Snapshot Sync"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![existing_snap.clone()],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [91u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_comp_snap_sync_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let client_cache = cache_dir.clone();
+        let client_repaint = repaint.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Lyra"),
+                String::from("#22c55e"),
+                [92u8; 32],
+                InviteTarget::Addr(host_addr),
+                client_cache,
+                1024 * 1024,
+                &mut client_cmd_rx,
+                client_ev_tx,
+                client_repaint,
+                false,
+            )
+            .await
+        });
+
+        let mut welcome_snaps = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && welcome_snaps.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_snaps = Some(snapshot.compendium_snapshots);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(welcome_snaps.unwrap(), vec![existing_snap]);
+
+        let new_snap = CompendiumSnapshot {
+            id: String::from("syn-pack:spell_spark"),
+            source_pack_id: String::from("syn-pack"),
+            category: String::from("spells"),
+            name: String::from("Example Spark"),
+            payload_json: String::from(r#"{"id":"spell_spark","name":"Example Spark"}"#),
+            added_at: 200,
+        };
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::UpsertCompendiumSnapshot {
+                snapshot: new_snap.clone(),
+            },
+        ));
+
+        let mut host_received = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && host_received.is_none() {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } = ev {
+                    host_received = Some(snapshot);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(host_received.as_ref(), Some(&new_snap));
+
+        host.shared
+            .broadcast_server_message(ServerBroadcast::CompendiumSnapshotUpserted {
+                snapshot: new_snap.clone(),
+            })
+            .await;
+        assert_eq!(host.shared.snapshot.read().await.compendium_snapshots.len(), 2);
+
+        let mut client_saw_upserted = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !client_saw_upserted {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::CompendiumSnapshotUpserted {
+                    snapshot,
+                }) = ev
+                {
+                    if snapshot == new_snap {
+                        client_saw_upserted = true;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(client_saw_upserted);
+
+        host.shared
+            .broadcast_server_message(ServerBroadcast::CompendiumSnapshotDeleted {
+                snapshot_id: new_snap.id.clone(),
+            })
+            .await;
+        assert_eq!(host.shared.snapshot.read().await.compendium_snapshots.len(), 1);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }
