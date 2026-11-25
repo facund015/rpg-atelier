@@ -100,3 +100,11 @@ The system SHALL sync `system_config`, `opposition_queue`, and actor state per p
 #### Scenario: Reconnecting player submits offline draft for fast-forward or GM conflict resolution
 - **WHEN** a strict actor owner reconnects with dirty cached drafts and submits `SubmitActorDraft` against `base_rev`, OR a non-owner / unowned peer submits `SubmitActorDraft`
 - **THEN** unauthorized submissions are rejected, matching revisions fast-forward onto canonical SQLite storage with incremented `rev` and broadcast `ActorUpserted`, and diverged revisions queue a host conflict pending GM accept, three-way merge, or reject
+
+
+### Requirement: Synchronize persistently linked offline vault characters under GM authority
+The system SHALL allow an authenticated player to bind a local vault character to an actor strictly owned by their peer ID (or request a new owned actor populated from the vault character), and SHALL automatically submit offline linked updates on reconnect (and process explicit `Push` updates) through `SubmitActorDraft` against `last_synced_rev` with `gm_only` sanitization, fast-forward on matching revisions, and GM three-way conflict resolution on diverged revisions.
+
+#### Scenario: Pushing a linked offline vault character update on reconnect
+- **WHEN** a strict actor owner edits their linked local vault character offline and reconnects to the hosted lobby (or triggers `Push`) against `last_synced_rev`
+- **THEN** the client submits the linked draft automatically, and the host verifies peer ownership and `system_id` compatibility, strips `gm_only` fields, fast-forwards and broadcasts `ActorUpserted` if canonical `rev == last_synced_rev`, or queues a host conflict for GM accept, merge, or reject if canonical `rev` has advanced

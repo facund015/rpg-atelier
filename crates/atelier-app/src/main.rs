@@ -7,6 +7,9 @@ use atelier_core::campaign::{
     CompendiumSnapshot, OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
+use atelier_core::character_vault::{
+    CharacterVaultStore, LocalCharacter, VaultSyncStatus,
+};
 use atelier_core::compendium::{
     apply_entry_to_sheet, default_compendiums_dir, import_compendium_sources,
     remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
@@ -196,6 +199,17 @@ struct AtelierApp {
     saved_campaigns: SavedCampaignsStore,
     campaigns_dir: PathBuf,
     user_profiles: UserProfilesStore,
+    character_vault: CharacterVaultStore,
+    local_vault_view_open: bool,
+    local_vault_creating: bool,
+    local_vault_selected_id: Option<String>,
+    local_vault_system_filter: String,
+    vault_new_name: String,
+    vault_new_system_id: Option<String>,
+    vault_new_pack_selection: PackSelection,
+    vault_link_picker_id: Option<String>,
+    pending_vault_create_link: Option<(String, String)>,
+    pending_vault_pushes: HashMap<(String, i64), String>,
     compendiums_dir: PathBuf,
     compendium_registry: CompendiumRegistry,
     compendium_load_gen: u64,
@@ -276,6 +290,20 @@ impl AtelierApp {
             UserProfilesStore::open(std::env::temp_dir().join("rpg_atelier_user_profiles.json"))
                 .expect("fallback user profiles path")
         });
+        let character_vault_path = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_character_vault_{}.json",
+                std::process::id()
+            ))
+        } else {
+            CharacterVaultStore::default_path()
+        };
+        let character_vault = CharacterVaultStore::open(&character_vault_path).unwrap_or_else(|_| {
+            CharacterVaultStore::open(
+                std::env::temp_dir().join("rpg_atelier_character_vault.json"),
+            )
+            .expect("fallback character vault path")
+        });
         let compendiums_dir = if cfg!(test) {
             std::env::temp_dir().join(format!(
                 "rpg_atelier_test_compendiums_{}",
@@ -341,6 +369,17 @@ impl AtelierApp {
             saved_campaigns,
             campaigns_dir,
             user_profiles,
+            character_vault,
+            local_vault_view_open: false,
+            local_vault_creating: false,
+            local_vault_selected_id: None,
+            local_vault_system_filter: String::new(),
+            vault_new_name: String::new(),
+            vault_new_system_id: None,
+            vault_new_pack_selection: HashMap::new(),
+            vault_link_picker_id: None,
+            pending_vault_create_link: None,
+            pending_vault_pushes: HashMap::new(),
             compendiums_dir,
             compendium_registry: CompendiumRegistry::default(),
             compendium_load_gen: 0,
@@ -409,6 +448,10 @@ impl AtelierApp {
         self.connected_lobby_id = None;
         self.offline_draft_lobby_id = None;
         self.offline_selected_actor_id = None;
+        self.local_vault_view_open = false;
+        self.local_vault_creating = false;
+        self.pending_vault_create_link = None;
+        self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
         self.host_ticket = None;
         self.peers.clear();
@@ -505,6 +548,10 @@ impl AtelierApp {
         self.connected_lobby_id = None;
         self.offline_draft_lobby_id = None;
         self.offline_selected_actor_id = None;
+        self.local_vault_view_open = false;
+        self.local_vault_creating = false;
+        self.pending_vault_create_link = None;
+        self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
         self.host_ticket = None;
         self.peers.clear();
@@ -561,6 +608,7 @@ impl AtelierApp {
                 self.store = Some(bundle.store);
                 self.canvas = CanvasState::default();
                 self.reset_session_map_state();
+                self.auto_sync_linked_vault_characters_on_local_open();
                 self.ready_decoded_thumbnails = bundle.decoded_thumbnails;
                 if let Some(res) = bundle.decoded_map {
                     match res {
@@ -897,6 +945,9 @@ impl AtelierApp {
     fn switch_active_profile(&mut self, id: &str) {
         match self.user_profiles.set_active(id) {
             Ok(()) => {
+                self.local_vault_selected_id = None;
+                self.local_vault_system_filter.clear();
+                self.vault_link_picker_id = None;
                 self.status_message = format!(
                     "Switched active profile to '{}'.",
                     self.user_profiles.active().display_name
@@ -930,6 +981,8 @@ impl AtelierApp {
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
+        self.pending_vault_create_link = None;
+        self.pending_vault_pushes.clear();
         self.pending_return_to_launcher = false;
         self.snapshot = None;
         self.active_pack = None;
@@ -955,6 +1008,10 @@ impl AtelierApp {
         self.connected_lobby_id = None;
         self.offline_draft_lobby_id = None;
         self.offline_selected_actor_id = None;
+        self.local_vault_view_open = false;
+        self.local_vault_creating = false;
+        self.pending_vault_create_link = None;
+        self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
         self.pending_return_to_launcher = false;
         self.host_ticket = None;
@@ -1016,6 +1073,31 @@ impl AtelierApp {
                             actor: saved.clone(),
                         },
                     ));
+                }
+                if !self.is_remote_player {
+                    let profile_id = self.user_profiles.active().id.clone();
+                    if let Ok(secret) = store.host_secret_key() {
+                        let lobby_id = peer_id_for_secret_key(&secret);
+                        let is_clean_match = self
+                            .character_vault
+                            .find_by_link(&profile_id, &lobby_id, saved.id)
+                            .and_then(|local| {
+                                local
+                                    .link_for(&lobby_id, saved.id)
+                                    .map(|link| (local.id.clone(), !local.is_dirty_for_link(link)))
+                            });
+                        if let Some((local_id, true)) = is_clean_match {
+                            let _ = self.character_vault.pull_from_campaign(
+                                &local_id,
+                                &lobby_id,
+                                saved.id,
+                                saved.rev,
+                                &saved.name,
+                                &saved.sheet_json,
+                                current_unix_seconds(),
+                            );
+                        }
+                    }
                 }
                 Some(saved)
             }
@@ -1105,6 +1187,9 @@ impl AtelierApp {
                 ClientRequest::CreateActor {
                     name,
                     sheet_json: default_sheet_json,
+                    system_id: None,
+                    edition: None,
+                    from_vault: false,
                 },
             ));
             self.status_message = String::from("Creating character...");
@@ -1245,6 +1330,42 @@ impl AtelierApp {
                 return (sys, edition);
             }
         }
+        if self.local_vault_view_open {
+            let profile_id = self.user_profiles.active().id.as_str();
+            let list = self.character_vault.list_for_profile(profile_id);
+            let selected = self
+                .local_vault_selected_id
+                .as_deref()
+                .and_then(|id| list.iter().find(|c| c.id == id).copied())
+                .filter(|c| {
+                    self.local_vault_system_filter.is_empty()
+                        || c.system_id
+                            .eq_ignore_ascii_case(&self.local_vault_system_filter)
+                })
+                .or_else(|| {
+                    list.iter()
+                        .copied()
+                        .find(|c| {
+                            self.local_vault_system_filter.is_empty()
+                                || c.system_id
+                                    .eq_ignore_ascii_case(&self.local_vault_system_filter)
+                        })
+                });
+            if let Some(ch) = selected {
+                return (Some(ch.system_id.clone()), ch.edition.clone());
+            }
+            if !self.local_vault_system_filter.is_empty() {
+                return (Some(self.local_vault_system_filter.clone()), None);
+            }
+            if let Some(sys) = &self.vault_new_system_id {
+                let ed = self
+                    .vault_new_pack_selection
+                    .get("edition")
+                    .and_then(|v| v.first())
+                    .cloned();
+                return (Some(sys.clone()), ed);
+            }
+        }
         let edition = self
             .campaign_pack_selection
             .get("edition")
@@ -1365,6 +1486,590 @@ impl AtelierApp {
         let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
         self.status_message = format!("Applied '{}' to '{}'.", entry.name, actor.name);
         true
+    }
+
+    fn current_campaign_lobby_id(&self) -> Option<String> {
+        if self.is_remote_player {
+            self.connected_lobby_id.clone()
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|s| s.host_secret_key().ok())
+                .map(|k| peer_id_for_secret_key(&k))
+        }
+    }
+
+    fn current_campaign_edition(&self) -> Option<String> {
+        self.active_pack
+            .as_ref()
+            .and_then(|p| p.manifest.config.get("edition"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                self.snapshot.as_ref().and_then(|s| {
+                    s.system_config.as_ref().and_then(|cfg| {
+                        atelier_core::character_vault::extract_manifest_edition(&cfg.manifest_json)
+                    })
+                })
+            })
+    }
+
+    fn add_compendium_entry_to_selected_vault_character(
+        &mut self,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> bool {
+        let profile_id = self.user_profiles.active().id.clone();
+        let target_id = {
+            let list = self.character_vault.list_for_profile(&profile_id);
+            self.local_vault_selected_id
+                .as_deref()
+                .and_then(|id| list.iter().find(|c| c.id == id).map(|c| c.id.clone()))
+                .or_else(|| list.first().map(|c| c.id.clone()))
+        };
+        let Some(local_id) = target_id else {
+            self.status_message =
+                String::from("Create or select a local character before applying an entry.");
+            return false;
+        };
+        match self.character_vault.apply_compendium_entry(
+            &local_id,
+            pack_id,
+            entry,
+            current_unix_seconds(),
+        ) {
+            Ok(updated) => {
+                self.status_message = format!("Applied '{}' to '{}'.", entry.name, updated.name);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to apply entry: {err}");
+                false
+            }
+        }
+    }
+
+    fn create_vault_character(&mut self) -> bool {
+        let Some(system_id) = self
+            .vault_new_system_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.status_message =
+                String::from("Select a system pack before creating a local character.");
+            return false;
+        };
+        let name = if self.vault_new_name.trim().is_empty() {
+            String::from("New Character")
+        } else {
+            self.vault_new_name.trim().to_string()
+        };
+        let selection = if self.vault_new_pack_selection.is_empty() {
+            default_pack_selection(&system_id).unwrap_or_default()
+        } else {
+            self.vault_new_pack_selection.clone()
+        };
+        let profile_id = self.user_profiles.active().id.clone();
+        match self.character_vault.create(
+            &profile_id,
+            &name,
+            &system_id,
+            selection,
+            current_unix_seconds(),
+        ) {
+            Ok(created) => {
+                self.local_vault_selected_id = Some(created.id.clone());
+                if !self.local_vault_system_filter.is_empty()
+                    && !self
+                        .local_vault_system_filter
+                        .eq_ignore_ascii_case(&created.system_id)
+                {
+                    self.local_vault_system_filter = created.system_id.clone();
+                }
+                self.local_vault_creating = false;
+                self.vault_new_name.clear();
+                self.status_message = format!("Created local character '{}'.", created.name);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Local character create error: {err}");
+                false
+            }
+        }
+    }
+
+    fn import_vault_character_as_gm(&mut self, local_id: &str) -> bool {
+        if self.is_remote_player {
+            return false;
+        }
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return false;
+        };
+        let Some(local) = self.character_vault.get(local_id).cloned() else {
+            return false;
+        };
+        let edition = self.current_campaign_edition();
+        let (camp_name, camp_sys) = {
+            let Some(snap) = &self.snapshot else {
+                return false;
+            };
+            if let Err(err) =
+                local.check_campaign_compatibility(&snap.metadata.system_id, edition.as_deref())
+            {
+                self.status_message = err.to_string();
+                return false;
+            }
+            (snap.metadata.name.clone(), snap.metadata.system_id.clone())
+        };
+        let created_actor = {
+            let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+                return false;
+            };
+            match store.create_actor(&local.name, None, &local.sheet_json) {
+                Ok(actor) => {
+                    self.selected_actor_id = Some(actor.id);
+                    snap.actors.push(actor.clone());
+                    if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::ActorUpserted {
+                                actor: actor.clone(),
+                            },
+                        ));
+                    }
+                    actor
+                }
+                Err(err) => {
+                    self.status_message = format!("Vault import error: {err}");
+                    return false;
+                }
+            }
+        };
+        for comp_snap in local.compendium_snapshots {
+            let _ = self.save_and_broadcast_compendium_snapshot(comp_snap);
+        }
+        if let Err(err) = self.character_vault.bind_link(
+            &local.id,
+            &lobby_id,
+            &camp_name,
+            &camp_sys,
+            edition.as_deref(),
+            created_actor.id,
+            created_actor.rev,
+            &created_actor.name,
+            &created_actor.sheet_json,
+            current_unix_seconds(),
+        ) {
+            self.status_message = format!("Vault link error: {err}");
+            return false;
+        }
+        self.set_campaign_actor_vault_linked(created_actor.id, true);
+        self.status_message = format!("Imported and linked '{}' from Vault.", created_actor.name);
+        true
+    }
+
+    fn request_create_actor_from_vault(&mut self, local_id: &str) -> bool {
+        if !self.is_remote_player {
+            return false;
+        }
+        let Some(local) = self.character_vault.get(local_id).cloned() else {
+            return false;
+        };
+        let edition = self.current_campaign_edition();
+        let Some(snap) = &self.snapshot else {
+            return false;
+        };
+        if let Err(err) =
+            local.check_campaign_compatibility(&snap.metadata.system_id, edition.as_deref())
+        {
+            self.status_message = err.to_string();
+            return false;
+        }
+        let default_sheet_json = self
+            .active_pack
+            .as_ref()
+            .and_then(|p| serde_json::to_string(&p.default_sheet()).ok())
+            .unwrap_or_else(|| String::from("{}"));
+        let clean_sheet = sanitize_player_sheet_json(
+            self.active_pack.as_ref(),
+            &default_sheet_json,
+            &local.sheet_json,
+        )
+        .unwrap_or_else(|| local.sheet_json.clone());
+        self.pending_vault_create_link = Some((local.id.clone(), local.name.clone()));
+        for comp_snap in local.compendium_snapshots {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::UpsertCompendiumSnapshot {
+                    snapshot: comp_snap,
+                },
+            ));
+        }
+        self.net
+            .send_client(ClientCommand::SendRequest(ClientRequest::CreateActor {
+                name: local.name.clone(),
+                sheet_json: clean_sheet,
+                system_id: Some(local.system_id),
+                edition: local.edition,
+                from_vault: true,
+            }));
+        self.status_message = format!("Creating linked character '{}' from Vault...", local.name);
+        true
+    }
+
+    fn link_vault_character_to_actor(
+        &mut self,
+        local_id: &str,
+        actor: &ActorRecord,
+        push_after: bool,
+    ) -> bool {
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return false;
+        };
+        if self.is_remote_player
+            && actor.owner_peer_id.as_deref() != Some(self.local_peer_id().as_str())
+        {
+            self.status_message = String::from(
+                "Only characters strictly assigned to your profile can link to Vault.",
+            );
+            return false;
+        }
+        let edition = self.current_campaign_edition();
+        let (camp_name, camp_sys) = {
+            let Some(snap) = &self.snapshot else {
+                return false;
+            };
+            (snap.metadata.name.clone(), snap.metadata.system_id.clone())
+        };
+        if let Err(err) = self.character_vault.bind_link(
+            local_id,
+            &lobby_id,
+            &camp_name,
+            &camp_sys,
+            edition.as_deref(),
+            actor.id,
+            actor.rev,
+            &actor.name,
+            &actor.sheet_json,
+            current_unix_seconds(),
+        ) {
+            self.status_message = err.to_string();
+            return false;
+        }
+        if self.is_remote_player {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::SetActorVaultLinked {
+                    actor_id: actor.id,
+                    linked: true,
+                },
+            ));
+        } else {
+            self.set_campaign_actor_vault_linked(actor.id, true);
+        }
+        if push_after {
+            self.push_vault_character_to_campaign(local_id, actor)
+        } else {
+            self.pull_campaign_actor_to_vault(local_id, actor)
+        }
+    }
+
+    fn push_vault_character_to_campaign(&mut self, local_id: &str, actor: &ActorRecord) -> bool {
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return false;
+        };
+        let Some(local) = self.character_vault.get(local_id).cloned() else {
+            return false;
+        };
+        let Some(link) = local.link_for(&lobby_id, actor.id).cloned() else {
+            return false;
+        };
+        let edition = self.current_campaign_edition();
+        if let Some(snap) = &self.snapshot {
+            if let Err(err) =
+                local.check_campaign_compatibility(&snap.metadata.system_id, edition.as_deref())
+            {
+                self.status_message = err.to_string();
+                return false;
+            }
+        }
+
+        if self.is_remote_player {
+            if actor.owner_peer_id.as_deref() != Some(self.local_peer_id().as_str()) {
+                self.status_message = String::from(
+                    "Only characters strictly assigned to your profile can push from Vault.",
+                );
+                return false;
+            }
+            self.pending_vault_pushes
+                .insert((lobby_id, actor.id), local.id.clone());
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::SubmitActorDraft {
+                    actor_id: actor.id,
+                    base_rev: link.last_synced_rev,
+                    base_name: link.last_synced_name,
+                    base_sheet_json: link.last_synced_sheet_json,
+                    draft_name: local.name.clone(),
+                    draft_sheet_json: local.sheet_json.clone(),
+                    system_id: Some(local.system_id),
+                    edition: local.edition,
+                },
+            ));
+            self.status_message = format!("Pushed '{}' to GM for sync...", local.name);
+            return true;
+        }
+
+        let mut updated = actor.clone();
+        updated.name = local.name.clone();
+        updated.sheet_json = sanitize_player_sheet_json(
+            self.active_pack.as_ref(),
+            &actor.sheet_json,
+            &local.sheet_json,
+        )
+        .unwrap_or(local.sheet_json);
+        let Some(saved) = self.save_and_broadcast_actor_update(&updated) else {
+            return false;
+        };
+        let _ = self.character_vault.pull_from_campaign(
+            local_id,
+            &lobby_id,
+            saved.id,
+            saved.rev,
+            &saved.name,
+            &saved.sheet_json,
+            current_unix_seconds(),
+        );
+        self.status_message = format!("Pushed '{}' to campaign (rev {}).", saved.name, saved.rev);
+        true
+    }
+
+    fn pull_campaign_actor_to_vault(&mut self, local_id: &str, actor: &ActorRecord) -> bool {
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return false;
+        };
+        match self.character_vault.pull_from_campaign(
+            local_id,
+            &lobby_id,
+            actor.id,
+            actor.rev,
+            &actor.name,
+            &actor.sheet_json,
+            current_unix_seconds(),
+        ) {
+            Ok(updated) => {
+                self.status_message =
+                    format!("Pulled '{}' (rev {}) into Vault.", updated.name, actor.rev);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Pull to Vault error: {err}");
+                false
+            }
+        }
+    }
+
+    fn set_campaign_actor_vault_linked(&mut self, actor_id: i64, linked: bool) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        if let Ok(Some(saved)) = store.set_actor_vault_linked(actor_id, linked) {
+            if let Some(existing) = snap.actors.iter_mut().find(|a| a.id == saved.id) {
+                *existing = saved.clone();
+            }
+            if self.net.is_hosting() {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                self.net
+                    .send_host(HostCommand::Broadcast(ServerBroadcast::ActorUpserted {
+                        actor: saved,
+                    }));
+            }
+        }
+    }
+
+    fn unlink_vault_character(&mut self, local_id: &str, actor_id: i64) -> bool {
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return false;
+        };
+        match self
+            .character_vault
+            .unlink(local_id, &lobby_id, actor_id, current_unix_seconds())
+        {
+            Ok(removed) => {
+                if removed {
+                    if self.is_remote_player {
+                        self.net.send_client(ClientCommand::SendRequest(
+                            ClientRequest::SetActorVaultLinked {
+                                actor_id,
+                                linked: false,
+                            },
+                        ));
+                    } else {
+                        self.set_campaign_actor_vault_linked(actor_id, false);
+                    }
+                    self.status_message = String::from("Unlinked character from campaign.");
+                }
+                removed
+            }
+            Err(err) => {
+                self.status_message = format!("Unlink error: {err}");
+                false
+            }
+        }
+    }
+
+    fn auto_sync_linked_vault_characters_on_connect(&mut self, lobby_id: &str) {
+        let local_peer_id = self.local_peer_id();
+        let active_profile_id = self.user_profiles.active().id.clone();
+        let edition = self.current_campaign_edition();
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let camp_sys = snap.metadata.system_id.clone();
+        let owned_actors: Vec<ActorRecord> = snap
+            .actors
+            .iter()
+            .filter(|a| a.owner_peer_id.as_deref() == Some(local_peer_id.as_str()))
+            .cloned()
+            .collect();
+        let camp_name = snap.metadata.name.clone();
+
+        let mut pushed_count = 0usize;
+        let mut pulled_count = 0usize;
+        let mut diverged_count = 0usize;
+        for actor in owned_actors {
+            let local_link_match = self
+                .character_vault
+                .find_by_link(&active_profile_id, lobby_id, actor.id)
+                .map(|c| c.id.clone());
+            let linked_now = local_link_match.is_some();
+            if actor.vault_linked != linked_now {
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::SetActorVaultLinked {
+                        actor_id: actor.id,
+                        linked: linked_now,
+                    },
+                ));
+            }
+            let Some((local_id, status)) = self
+                .character_vault
+                .find_by_link(&active_profile_id, lobby_id, actor.id)
+                .and_then(|local| {
+                    local
+                        .check_campaign_compatibility(&camp_sys, edition.as_deref())
+                        .ok()?;
+                    let st = local.sync_status(lobby_id, actor.id, actor.rev)?;
+                    Some((local.id.clone(), st))
+                })
+            else {
+                continue;
+            };
+            match status {
+                VaultSyncStatus::Synced => {}
+                VaultSyncStatus::LocalAhead => {
+                    if self.push_vault_character_to_campaign(&local_id, &actor) {
+                        pushed_count += 1;
+                    }
+                }
+                VaultSyncStatus::Diverged => {
+                    if self.push_vault_character_to_campaign(&local_id, &actor) {
+                        diverged_count += 1;
+                    }
+                }
+                VaultSyncStatus::CampaignAhead => {
+                    if self.pull_campaign_actor_to_vault(&local_id, &actor) {
+                        pulled_count += 1;
+                    }
+                }
+            }
+        }
+
+        let mut parts = Vec::new();
+        if pushed_count + diverged_count > 0 {
+            parts.push(format!(
+                "submitted {} linked Vault character(s) for sync",
+                pushed_count + diverged_count
+            ));
+        }
+        if pulled_count > 0 {
+            parts.push(format!(
+                "updated {} linked Vault character(s) from campaign",
+                pulled_count
+            ));
+        }
+        if !parts.is_empty() {
+            self.status_message = format!("Joined '{}' — {}.", camp_name, parts.join("; "));
+        }
+    }
+
+    fn auto_sync_linked_vault_characters_on_local_open(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return;
+        };
+        let active_profile_id = self.user_profiles.active().id.clone();
+        let edition = self.current_campaign_edition();
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let camp_sys = snap.metadata.system_id.clone();
+        let actors = snap.actors.clone();
+
+        let mut pushed = 0usize;
+        let mut pulled = 0usize;
+        let mut diverged = 0usize;
+        for actor in actors {
+            let Some((local_id, status)) = self
+                .character_vault
+                .find_by_link(&active_profile_id, &lobby_id, actor.id)
+                .and_then(|local| {
+                    local
+                        .check_campaign_compatibility(&camp_sys, edition.as_deref())
+                        .ok()?;
+                    let st = local.sync_status(&lobby_id, actor.id, actor.rev)?;
+                    Some((local.id.clone(), st))
+                })
+            else {
+                continue;
+            };
+            match status {
+                VaultSyncStatus::Synced => {}
+                VaultSyncStatus::LocalAhead => {
+                    if self.push_vault_character_to_campaign(&local_id, &actor) {
+                        pushed += 1;
+                    }
+                }
+                VaultSyncStatus::CampaignAhead => {
+                    if self.pull_campaign_actor_to_vault(&local_id, &actor) {
+                        pulled += 1;
+                    }
+                }
+                VaultSyncStatus::Diverged => {
+                    diverged += 1;
+                }
+            }
+        }
+        if pushed > 0 || pulled > 0 || diverged > 0 {
+            let mut notes = Vec::new();
+            if pushed > 0 {
+                notes.push(format!("pushed {pushed} local Vault update(s)"));
+            }
+            if pulled > 0 {
+                notes.push(format!("pulled {pulled} campaign update(s)"));
+            }
+            if diverged > 0 {
+                notes.push(format!(
+                    "{diverged} diverged Vault character(s) need Push/Pull in Characters"
+                ));
+            }
+            self.status_message = format!("Vault sync: {}.", notes.join(", "));
+        }
     }
 
     fn visible_challenges_for_actor(&self, actor_id: i64) -> Vec<OppositionChallenge> {
@@ -2298,6 +3003,7 @@ impl AtelierApp {
                 peer_id,
                 name,
                 sheet_json,
+                from_vault,
             } => {
                 if self.is_remote_player {
                     return;
@@ -2310,14 +3016,25 @@ impl AtelierApp {
                 let clean_sheet_json = if serde_json::from_str::<serde_json::Value>(&sheet_json)
                     .is_ok_and(|v| v.is_object())
                 {
-                    sheet_json
+                    sanitize_player_sheet_json(
+                        self.active_pack.as_ref(),
+                        &default_sheet_json,
+                        &sheet_json,
+                    )
+                    .unwrap_or(default_sheet_json)
                 } else {
                     default_sheet_json
                 };
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Ok(actor) =
+                    if let Ok(mut actor) =
                         store.create_actor(&name, Some(&peer_id), &clean_sheet_json)
                     {
+                        if from_vault {
+                            if let Ok(Some(marked)) = store.set_actor_vault_linked(actor.id, true)
+                            {
+                                actor = marked;
+                            }
+                        }
                         snap.actors.push(actor.clone());
                         self.net
                             .send_host(HostCommand::UpdateSnapshot(snap.clone()));
@@ -2325,6 +3042,23 @@ impl AtelierApp {
                             ServerBroadcast::ActorUpserted { actor },
                         ));
                     }
+                }
+            }
+            NetEvent::RemoteSetActorVaultLinked {
+                peer_id,
+                actor_id,
+                linked,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let authorized = self.snapshot.as_ref().is_some_and(|snap| {
+                    snap.actors.iter().any(|a| {
+                        a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id.as_str())
+                    })
+                });
+                if authorized {
+                    self.set_campaign_actor_vault_linked(actor_id, linked);
                 }
             }
             NetEvent::RemoteUpdateActorSheet {
@@ -2523,10 +3257,15 @@ impl AtelierApp {
                 self.remote_assets.clear();
                 self.offline_draft_lobby_id = None;
                 self.offline_selected_actor_id = None;
+                self.local_vault_view_open = false;
+                self.local_vault_creating = false;
+                self.pending_vault_create_link = None;
+                self.pending_vault_pushes.clear();
                 let nick = self.user_profiles.active().display_name.clone();
                 self.actor_input = nick.clone();
                 self.status_message = format!("Joined lobby '{}'", snapshot.metadata.name);
                 let local_id = self.local_peer_id();
+                let active_profile_id = self.user_profiles.active().id.clone();
                 let canonical_id = self
                     .pending_join_id
                     .take()
@@ -2554,9 +3293,17 @@ impl AtelierApp {
                         &snapshot.actors,
                         now,
                     ) {
-                        if !dirty_drafts.is_empty() {
-                            let count = dirty_drafts.len();
-                            for draft in dirty_drafts {
+                        let drafts_to_submit: Vec<_> = dirty_drafts
+                            .into_iter()
+                            .filter(|d| {
+                                self.character_vault
+                                    .find_by_link(&active_profile_id, lobby_id, d.actor_id)
+                                    .is_none()
+                            })
+                            .collect();
+                        if !drafts_to_submit.is_empty() {
+                            let count = drafts_to_submit.len();
+                            for draft in drafts_to_submit {
                                 self.net.send_client(ClientCommand::SendRequest(
                                     ClientRequest::SubmitActorDraft {
                                         actor_id: draft.actor_id,
@@ -2565,6 +3312,8 @@ impl AtelierApp {
                                         base_sheet_json: draft.base_sheet_json,
                                         draft_name: draft.draft_name,
                                         draft_sheet_json: draft.draft_sheet_json,
+                                        system_id: None,
+                                        edition: None,
                                     },
                                 ));
                             }
@@ -2589,6 +3338,9 @@ impl AtelierApp {
                 self.peers = peers;
                 self.canvas = CanvasState::default();
                 self.reset_session_map_state();
+                if let Some(lobby_id) = self.connected_lobby_id.clone() {
+                    self.auto_sync_linked_vault_characters_on_connect(&lobby_id);
+                }
             }
             NetEvent::ClientBroadcast(msg) => {
                 if !self.is_remote_player {
@@ -2651,12 +3403,86 @@ impl AtelierApp {
                     ServerBroadcast::ActorUpserted { actor } => {
                         if let Some(lobby_id) = self.connected_lobby_id.clone() {
                             let local_id = self.local_peer_id();
+                            let now = current_unix_seconds();
                             let _ = self.saved_lobbies.sync_actor_from_host(
                                 &lobby_id,
                                 &local_id,
                                 &actor,
-                                current_unix_seconds(),
+                                now,
                             );
+                            let profile_id = self.user_profiles.active().id.clone();
+                            let camp_name = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.metadata.name.clone())
+                                .unwrap_or_default();
+                            let camp_sys = self
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.metadata.system_id.clone())
+                                .unwrap_or_else(|| String::from(DEFAULT_SYSTEM_ID));
+                            let camp_ed = self.current_campaign_edition();
+                            if actor.owner_peer_id.as_deref() == Some(local_id.as_str()) {
+                                if let Some((pending_id, expected_name)) =
+                                    &self.pending_vault_create_link
+                                {
+                                    if actor.name.trim() == expected_name.trim() {
+                                        let bind_id = pending_id.clone();
+                                        self.pending_vault_create_link = None;
+                                        let _ = self.character_vault.bind_link(
+                                            &bind_id,
+                                            &lobby_id,
+                                            &camp_name,
+                                            &camp_sys,
+                                            camp_ed.as_deref(),
+                                            actor.id,
+                                            actor.rev,
+                                            &actor.name,
+                                            &actor.sheet_json,
+                                            now,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(pushed_id) =
+                                self.pending_vault_pushes.remove(&(lobby_id.clone(), actor.id))
+                            {
+                                if self
+                                    .character_vault
+                                    .get(&pushed_id)
+                                    .is_some_and(|c| c.profile_id == profile_id)
+                                {
+                                    let _ = self.character_vault.pull_from_campaign(
+                                        &pushed_id,
+                                        &lobby_id,
+                                        actor.id,
+                                        actor.rev,
+                                        &actor.name,
+                                        &actor.sheet_json,
+                                        now,
+                                    );
+                                }
+                            } else if let Some((linked_id, is_clean)) = self
+                                .character_vault
+                                .find_by_link(&profile_id, &lobby_id, actor.id)
+                                .and_then(|local| {
+                                    local.link_for(&lobby_id, actor.id).map(|link| {
+                                        (local.id.clone(), !local.is_dirty_for_link(link))
+                                    })
+                                })
+                            {
+                                if is_clean {
+                                    let _ = self.character_vault.pull_from_campaign(
+                                        &linked_id,
+                                        &lobby_id,
+                                        actor.id,
+                                        actor.rev,
+                                        &actor.name,
+                                        &actor.sheet_json,
+                                        now,
+                                    );
+                                }
+                            }
                         }
                         if let Some(snap) = &mut self.snapshot {
                             sync_linked_token_labels(snap, &actor);
@@ -2722,6 +3548,8 @@ impl AtelierApp {
                     ServerBroadcast::HostClosed => {
                         self.is_remote_player = false;
                         self.connected_lobby_id = None;
+                        self.pending_vault_create_link = None;
+                        self.pending_vault_pushes.clear();
                         self.snapshot = None;
                         self.active_pack = None;
                         self.gm_sheet.clear();
@@ -2747,6 +3575,8 @@ impl AtelierApp {
             }
             NetEvent::Disconnected { reason } => {
                 self.pending_join_id = None;
+                self.pending_vault_create_link = None;
+                self.pending_vault_pushes.clear();
                 self.status_message = reason;
                 if self.is_remote_player {
                     self.is_remote_player = false;
@@ -3067,6 +3897,8 @@ impl AtelierApp {
             self.profile_id_popup = None;
             self.offline_draft_lobby_id = None;
             self.offline_selected_actor_id = None;
+            self.local_vault_view_open = false;
+            self.local_vault_creating = false;
         }
     }
 
@@ -3079,6 +3911,8 @@ impl AtelierApp {
         self.profile_id_popup = None;
         self.offline_draft_lobby_id = None;
         self.offline_selected_actor_id = None;
+        self.local_vault_view_open = false;
+        self.local_vault_creating = false;
     }
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
@@ -3459,6 +4293,10 @@ impl AtelierApp {
     }
 
     fn render_player_launcher(&mut self, ui: &mut egui::Ui) {
+        if self.local_vault_view_open {
+            self.render_local_character_vault(ui);
+            return;
+        }
         if let Some(lobby_id) = &self.offline_draft_lobby_id {
             let local_id = self.local_peer_id();
             if !self.saved_lobbies.actors_for_peer(lobby_id, &local_id).is_empty() {
@@ -3470,6 +4308,38 @@ impl AtelierApp {
         }
 
         self.render_active_profile_bar(ui);
+        ui.add_space(16.0);
+
+        let profile_id = self.user_profiles.active().id.clone();
+        let vault_count = self.character_vault.list_for_profile(&profile_id).len();
+        theme::show_full_width_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(icons::USERS, "Local Characters"));
+                ui.label(theme::muted(format!("({vault_count} in vault)")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(theme::primary_button(icons::PLUS, "New Character"))
+                        .clicked()
+                    {
+                        self.local_vault_view_open = true;
+                        self.local_vault_creating = true;
+                        self.vault_new_name.clear();
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::SLIDERS, "Open Vault"))
+                        .on_hover_text("Create, edit, and organize standalone offline characters")
+                        .clicked()
+                    {
+                        self.local_vault_view_open = true;
+                        self.local_vault_creating = false;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(theme::muted(
+                "Build standalone offline characters per system and edition, then link them persistently to campaigns.",
+            ));
+        });
         ui.add_space(16.0);
 
         let is_joining = self.is_joining_lobby();
@@ -3792,6 +4662,525 @@ impl AtelierApp {
             } else {
                 self.status_message = format!("Saved offline draft for '{}'.", actor.draft_name);
             }
+        }
+    }
+
+    fn render_local_character_vault(&mut self, ui: &mut egui::Ui) {
+        enum VaultAction {
+            Close,
+            Create,
+            Duplicate(String),
+            Delete(String),
+            UpdateSheet {
+                id: String,
+                name: String,
+                sheet_json: String,
+            },
+            RemoveSnapshot {
+                id: String,
+                snapshot_id: String,
+            },
+            Unlink {
+                id: String,
+                lobby_id: String,
+                actor_id: i64,
+            },
+            OpenCompendium(Option<String>),
+            OpenManager,
+        }
+
+        let active_profile = self.user_profiles.active().clone();
+        let chars: Vec<LocalCharacter> = self
+            .character_vault
+            .list_for_profile(&active_profile.id)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        let system_tabs = collect_compendium_system_tabs(
+            chars.iter().map(|c| c.system_id.as_str()),
+        );
+        if !self.local_vault_system_filter.is_empty()
+            && !system_tabs
+                .iter()
+                .any(|(id, _)| id.eq_ignore_ascii_case(&self.local_vault_system_filter))
+        {
+            self.local_vault_system_filter.clear();
+        }
+        let filtered_chars: Vec<LocalCharacter> = chars
+            .iter()
+            .filter(|c| {
+                self.local_vault_system_filter.is_empty()
+                    || c.system_id
+                        .eq_ignore_ascii_case(&self.local_vault_system_filter)
+            })
+            .cloned()
+            .collect();
+
+        if let Some(sel) = &self.local_vault_selected_id {
+            if !filtered_chars.iter().any(|c| &c.id == sel) {
+                self.local_vault_selected_id = filtered_chars.first().map(|c| c.id.clone());
+            }
+        } else {
+            self.local_vault_selected_id = filtered_chars.first().map(|c| c.id.clone());
+        }
+
+        let mut action: Option<VaultAction> = None;
+        let selected_char_system = self
+            .local_vault_selected_id
+            .as_deref()
+            .and_then(|id| filtered_chars.iter().find(|c| c.id == id))
+            .map(|c| c.system_id.clone())
+            .or_else(|| {
+                (!self.local_vault_system_filter.is_empty())
+                    .then(|| self.local_vault_system_filter.clone())
+            });
+
+        theme::show_full_width_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(theme::icon_text(icons::CARET_LEFT, "Back"))
+                    .on_hover_text("Return to Player menu")
+                    .clicked()
+                {
+                    action = Some(VaultAction::Close);
+                }
+                ui.separator();
+                ui.label(theme::section_icon_title(icons::USERS, "Local Characters"));
+                ui.label(theme::muted(format!("({})", active_profile.display_name)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(theme::primary_button(icons::PLUS, "New Character"))
+                        .clicked()
+                    {
+                        self.local_vault_creating = !self.local_vault_creating;
+                        if self.local_vault_creating && !self.local_vault_system_filter.is_empty() {
+                            self.vault_new_system_id =
+                                Some(self.local_vault_system_filter.clone());
+                            self.vault_new_pack_selection =
+                                default_pack_selection(&self.local_vault_system_filter)
+                                    .unwrap_or_default();
+                        }
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::SPARKLE, "Compendium"))
+                        .on_hover_text("Browse local compendium packs for the active character")
+                        .clicked()
+                    {
+                        action = Some(VaultAction::OpenCompendium(selected_char_system.clone()));
+                    }
+                    if ui
+                        .button(theme::icon_text(icons::FOLDER_OPEN, "Packs"))
+                        .on_hover_text("Manage installed local compendium packs")
+                        .clicked()
+                    {
+                        action = Some(VaultAction::OpenManager);
+                    }
+                });
+            });
+            if !chars.is_empty() {
+                ui.add_space(8.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("local_vault_system_tabs")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let prev_filter = self.local_vault_system_filter.clone();
+                            ui.selectable_value(
+                                &mut self.local_vault_system_filter,
+                                String::new(),
+                                format!("All ({})", chars.len()),
+                            );
+                            for (sys_id, sys_label) in &system_tabs {
+                                let count = chars
+                                    .iter()
+                                    .filter(|c| c.system_id.eq_ignore_ascii_case(sys_id))
+                                    .count();
+                                let tab_label = if count > 0 {
+                                    format!("{sys_label} ({count})")
+                                } else {
+                                    sys_label.clone()
+                                };
+                                ui.selectable_value(
+                                    &mut self.local_vault_system_filter,
+                                    sys_id.clone(),
+                                    tab_label,
+                                );
+                            }
+                            if self.local_vault_system_filter != prev_filter {
+                                self.local_vault_selected_id = chars
+                                    .iter()
+                                    .find(|c| {
+                                        self.local_vault_system_filter.is_empty()
+                                            || c.system_id
+                                                .eq_ignore_ascii_case(&self.local_vault_system_filter)
+                                    })
+                                    .map(|c| c.id.clone());
+                            }
+                        });
+                    });
+            }
+        });
+
+        if self.local_vault_creating {
+            ui.add_space(12.0);
+            theme::show_full_width_card(ui, |ui| {
+                ui.label(theme::section_icon_title(icons::PLUS, "Create Local Character"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_new_name)
+                            .hint_text("Character name")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                ui.add_space(6.0);
+                if self.vault_new_system_id.is_none() {
+                    self.vault_new_system_id = Some(String::from(DEFAULT_SYSTEM_ID));
+                }
+                let prev_sys = self.vault_new_system_id.clone();
+                ui.horizontal(|ui| {
+                    ui.label("System");
+                    let selected_label = self
+                        .vault_new_system_id
+                        .as_deref()
+                        .and_then(|id| {
+                            builtin_systems()
+                                .iter()
+                                .find(|(k, _)| *k == id)
+                                .map(|(_, label)| *label)
+                        })
+                        .unwrap_or("Choose a system...");
+                    egui::ComboBox::from_id_salt("vault_new_system")
+                        .selected_text(selected_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in builtin_systems() {
+                                ui.selectable_value(
+                                    &mut self.vault_new_system_id,
+                                    Some(id.to_string()),
+                                    label,
+                                );
+                            }
+                        });
+                });
+                if self.vault_new_system_id != prev_sys
+                    || (self.vault_new_system_id.is_some()
+                        && self.vault_new_pack_selection.is_empty())
+                {
+                    self.vault_new_pack_selection = self
+                        .vault_new_system_id
+                        .as_deref()
+                        .and_then(|id| default_pack_selection(id).ok())
+                        .unwrap_or_default();
+                }
+
+                let mut setup_error: Option<String> = None;
+                if let Some(spec) = self
+                    .vault_new_system_id
+                    .as_deref()
+                    .and_then(|id| builtin_pack_setup(id).ok().flatten())
+                {
+                    ui.add_space(6.0);
+                    theme::show_full_width_subcard(ui, |ui| {
+                        ui.label(theme::section_title("System Preset & Modules"));
+                        ui.add_space(4.0);
+                        render_pack_setup_ui(ui, &spec, &mut self.vault_new_pack_selection);
+                    });
+                    if let Err(err) =
+                        validate_pack_selection(&spec, &self.vault_new_pack_selection)
+                    {
+                        let msg = err.to_string();
+                        ui.label(
+                            egui::RichText::new(&msg)
+                                .color(theme::STATUS_DANGER)
+                                .small(),
+                        );
+                        setup_error = Some(msg);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can_create =
+                        self.vault_new_system_id.is_some() && setup_error.is_none();
+                    if ui
+                        .add_enabled(can_create, theme::primary_button(icons::PLUS, "Create"))
+                        .clicked()
+                    {
+                        action = Some(VaultAction::Create);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.local_vault_creating = false;
+                    }
+                });
+            });
+        }
+
+        ui.add_space(12.0);
+        if chars.is_empty() {
+            theme::show_full_width_card(ui, |ui| {
+                ui.label(theme::muted(
+                    "No standalone characters saved for this profile yet. Click 'New Character' above to build one offline.",
+                ));
+            });
+        } else if filtered_chars.is_empty() {
+            let sys_name = system_display_name(&self.local_vault_system_filter);
+            theme::show_full_width_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted(format!(
+                        "No {sys_name} characters in this profile yet."
+                    )));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::secondary_accent_button(
+                                icons::PLUS,
+                                &format!("New {sys_name} Character"),
+                            ))
+                            .clicked()
+                        {
+                            self.local_vault_creating = true;
+                            self.vault_new_system_id =
+                                Some(self.local_vault_system_filter.clone());
+                            self.vault_new_pack_selection =
+                                default_pack_selection(&self.local_vault_system_filter)
+                                    .unwrap_or_default();
+                        }
+                    });
+                });
+            });
+        } else {
+            let selected_id = self
+                .local_vault_selected_id
+                .clone()
+                .unwrap_or_else(|| filtered_chars[0].id.clone());
+            if let Some(mut selected) = filtered_chars
+                .iter()
+                .find(|c| c.id == selected_id)
+                .cloned()
+            {
+                theme::show_full_width_card(ui, |ui| {
+                    let selector_label = format_vault_char_label(&selected);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Character"));
+                        egui::ComboBox::from_id_salt((
+                            "vault_char_selector",
+                            &active_profile.id,
+                            &self.local_vault_system_filter,
+                        ))
+                        .selected_text(selector_label)
+                        .truncate()
+                        .width((ui.available_width() - 180.0).max(160.0))
+                        .show_ui(ui, |ui| {
+                            for c in &filtered_chars {
+                                let selected_row = c.id == selected.id;
+                                if ui
+                                    .selectable_label(selected_row, format_vault_char_label(c))
+                                    .clicked()
+                                {
+                                    self.local_vault_selected_id = Some(c.id.clone());
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::danger_button(icons::TRASH, "Delete"))
+                                .on_hover_text("Delete local character from vault")
+                                .clicked()
+                            {
+                                action = Some(VaultAction::Delete(selected.id.clone()));
+                            }
+                            if ui
+                                .button(theme::icon_text(icons::COPY, "Duplicate"))
+                                .clicked()
+                            {
+                                action = Some(VaultAction::Duplicate(selected.id.clone()));
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Name"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut selected.name)
+                                    .desired_width((ui.available_width() - 160.0).max(120.0)),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let sys_badge = match selected.edition.as_deref() {
+                            Some(ed) => format!("{} · {ed}", system_display_name(&selected.system_id)),
+                            None => system_display_name(&selected.system_id),
+                        };
+                        ui.label(theme::muted(format!("{sys_badge} · rev {}", selected.local_rev)));
+                    });
+
+                    if !selected.links.is_empty() {
+                        ui.add_space(6.0);
+                        theme::show_full_width_subcard(ui, |ui| {
+                            ui.label(theme::section_title("Linked Campaigns"));
+                            ui.add_space(4.0);
+                            for link in &selected.links {
+                                let dirty = selected.is_dirty_for_link(link);
+                                ui.horizontal(|ui| {
+                                    ui.strong(&link.campaign_name);
+                                    ui.label(theme::muted(format!(
+                                        "Actor #{} · synced rev {}",
+                                        link.actor_id, link.last_synced_rev
+                                    )));
+                                    if dirty {
+                                        ui.label(
+                                            egui::RichText::new("Local Ahead")
+                                                .size(11.0)
+                                                .color(theme::ACCENT_BRASS)
+                                                .strong(),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Unlink").clicked() {
+                                                action = Some(VaultAction::Unlink {
+                                                    id: selected.id.clone(),
+                                                    lobby_id: link.lobby_id.clone(),
+                                                    actor_id: link.actor_id,
+                                                });
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                    }
+
+                    if !selected.compendium_snapshots.is_empty() {
+                        ui.add_space(6.0);
+                        theme::show_full_width_subcard(ui, |ui| {
+                            ui.label(theme::section_title("Attached Compendium Entries"));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for snap in &selected.compendium_snapshots {
+                                    if ui
+                                        .small_button(format!("{} ×", snap.name))
+                                        .on_hover_text("Remove attached snapshot metadata")
+                                        .clicked()
+                                    {
+                                        action = Some(VaultAction::RemoveSnapshot {
+                                            id: selected.id.clone(),
+                                            snapshot_id: snap.id.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    match selected.compile_pack() {
+                        Ok(pack) => {
+                            let mut sheet = pack.parse_sheet(&selected.sheet_json);
+                            render_pack_sections(
+                                ui,
+                                "vault",
+                                stable_vault_widget_id(&selected.id),
+                                &pack,
+                                &mut sheet,
+                                true,
+                                &mut changed,
+                            );
+                            if changed && !selected.name.trim().is_empty() {
+                                if let Ok(json) = serde_json::to_string(&sheet) {
+                                    action = Some(VaultAction::UpdateSheet {
+                                        id: selected.id.clone(),
+                                        name: selected.name.clone(),
+                                        sheet_json: json,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            ui.label(
+                                egui::RichText::new(format!("Sheet pack compile error: {err}"))
+                                    .color(theme::STATUS_DANGER),
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        match action {
+            Some(VaultAction::Close) => {
+                self.local_vault_view_open = false;
+                self.local_vault_creating = false;
+            }
+            Some(VaultAction::Create) => {
+                self.create_vault_character();
+            }
+            Some(VaultAction::Duplicate(id)) => {
+                match self.character_vault.duplicate(&id, current_unix_seconds()) {
+                    Ok(copy) => {
+                        self.local_vault_selected_id = Some(copy.id.clone());
+                        self.status_message = format!("Duplicated character as '{}'.", copy.name);
+                    }
+                    Err(err) => self.status_message = format!("Duplicate error: {err}"),
+                }
+            }
+            Some(VaultAction::Delete(id)) => {
+                match self.character_vault.delete(&id) {
+                    Ok(true) => {
+                        self.local_vault_selected_id = None;
+                        self.status_message = String::from("Deleted character from Local Vault.");
+                    }
+                    Ok(false) => {}
+                    Err(err) => self.status_message = format!("Delete error: {err}"),
+                }
+            }
+            Some(VaultAction::UpdateSheet {
+                id,
+                name,
+                sheet_json,
+            }) => {
+                if let Err(err) = self.character_vault.update_sheet(
+                    &id,
+                    &name,
+                    &sheet_json,
+                    current_unix_seconds(),
+                ) {
+                    self.status_message = format!("Vault save error: {err}");
+                } else {
+                    self.status_message = format!("Saved local character '{}'.", name.trim());
+                }
+            }
+            Some(VaultAction::RemoveSnapshot { id, snapshot_id }) => {
+                let _ = self.character_vault.remove_compendium_snapshot(
+                    &id,
+                    &snapshot_id,
+                    current_unix_seconds(),
+                );
+            }
+            Some(VaultAction::Unlink {
+                id,
+                lobby_id,
+                actor_id,
+            }) => {
+                let _ = self.character_vault.unlink(
+                    &id,
+                    &lobby_id,
+                    actor_id,
+                    current_unix_seconds(),
+                );
+            }
+            Some(VaultAction::OpenCompendium(sys)) => {
+                self.open_compendium_browser(sys);
+            }
+            Some(VaultAction::OpenManager) => {
+                self.open_compendium_manager();
+            }
+            None => {}
         }
     }
 
@@ -4465,6 +5854,17 @@ impl AtelierApp {
                     .find(|a| self.can_edit_actor(a))
             })
             .map(|a| a.name);
+        let writable_vault_char_name = if !has_campaign && self.local_vault_view_open {
+            let profile_id = self.user_profiles.active().id.as_str();
+            let list = self.character_vault.list_for_profile(profile_id);
+            self.local_vault_selected_id
+                .as_deref()
+                .and_then(|id| list.iter().find(|c| c.id == id).copied())
+                .or_else(|| list.first().copied())
+                .map(|c| c.name.clone())
+        } else {
+            None
+        };
 
         let mut open_manager = false;
         let mut add_campaign_target: Option<(String, CompendiumEntry)> = None;
@@ -4868,22 +6268,26 @@ impl AtelierApp {
                                         item.source.as_deref(),
                                         preview_max_h,
                                     );
-                                    if has_campaign {
+                                    if has_campaign || writable_vault_char_name.is_some() {
                                         cols[1].add_space(8.0);
                                         cols[1].horizontal(|ui| {
-                                            if ui
-                                                .add(theme::secondary_accent_button(
-                                                    icons::PLUS,
-                                                    "Add to Campaign",
-                                                ))
-                                                .clicked()
+                                            if has_campaign
+                                                && ui
+                                                    .add(theme::secondary_accent_button(
+                                                        icons::PLUS,
+                                                        "Add to Campaign",
+                                                    ))
+                                                    .clicked()
                                             {
                                                 add_campaign_target = Some((
                                                     item.pack_id.clone(),
                                                     item.entry.clone(),
                                                 ));
                                             }
-                                            if let Some(char_name) = &writable_actor_name {
+                                            if let Some(char_name) = writable_actor_name
+                                                .as_ref()
+                                                .or(writable_vault_char_name.as_ref())
+                                            {
                                                 if ui
                                                     .add(theme::primary_button(
                                                         icons::PLUS,
@@ -4921,7 +6325,11 @@ impl AtelierApp {
             let _ = self.add_compendium_entry_to_campaign(&pack_id, &entry);
         }
         if let Some((pack_id, entry)) = add_character_target {
-            let _ = self.add_compendium_entry_to_selected_character(&pack_id, &entry);
+            if has_campaign {
+                let _ = self.add_compendium_entry_to_selected_character(&pack_id, &entry);
+            } else if self.local_vault_view_open {
+                let _ = self.add_compendium_entry_to_selected_vault_character(&pack_id, &entry);
+            }
         }
         if let Some(snapshot_id) = remove_snapshot_id {
             self.remove_compendium_snapshot_from_campaign(&snapshot_id);
@@ -6527,6 +7935,27 @@ impl AtelierApp {
     }
 
     fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
+        enum SessionVaultAction {
+            CreateOrImport(String),
+            Link {
+                local_id: String,
+                actor: ActorRecord,
+                push_after: bool,
+            },
+            Push {
+                local_id: String,
+                actor: ActorRecord,
+            },
+            Pull {
+                local_id: String,
+                actor: ActorRecord,
+            },
+            Unlink {
+                local_id: String,
+                actor_id: i64,
+            },
+        }
+
         let pack_name = self
             .active_pack
             .as_ref()
@@ -6538,7 +7967,51 @@ impl AtelierApp {
             ui.add_space(8.0);
         }
 
+        let lobby_id_opt = self.current_campaign_lobby_id();
+        let active_profile_id = self.user_profiles.active().id.clone();
+        let local_peer_id = self.local_peer_id();
+        let vault_chars: Vec<LocalCharacter> = self
+            .character_vault
+            .list_for_profile(&active_profile_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let campaign_system_id = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.metadata.system_id.clone())
+            .unwrap_or_else(|| String::from(DEFAULT_SYSTEM_ID));
+        let campaign_edition = self.current_campaign_edition();
+        let compatible_vault_chars: Vec<&LocalCharacter> = vault_chars
+            .iter()
+            .filter(|c| {
+                c.check_campaign_compatibility(&campaign_system_id, campaign_edition.as_deref())
+                    .is_ok()
+            })
+            .collect();
+        let campaign_manifest_json = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.system_config.as_ref().map(|c| c.manifest_json.clone()));
+
+        if let Some(picked_id) = &self.vault_link_picker_id {
+            if !compatible_vault_chars.iter().any(|c| &c.id == picked_id) {
+                self.vault_link_picker_id = None;
+            }
+        }
+        if self.vault_link_picker_id.is_none() {
+            let unlinked_compat = compatible_vault_chars.iter().copied().find(|c| {
+                lobby_id_opt
+                    .as_deref()
+                    .is_some_and(|lid| c.link_for_lobby(lid).is_none())
+            });
+            self.vault_link_picker_id = unlinked_compat
+                .or_else(|| compatible_vault_chars.first().copied())
+                .map(|c| c.id.clone());
+        }
+
         let mut create_clicked = false;
+        let mut vault_action: Option<SessionVaultAction> = None;
         theme::show_full_width_subcard(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::section_icon_title(icons::USERS, "Characters"));
@@ -6575,6 +8048,43 @@ impl AtelierApp {
                         .desired_width(ui.available_width()),
                 );
             });
+            if !compatible_vault_chars.is_empty() && lobby_id_opt.is_some() {
+                ui.add_space(4.0);
+                let picker_label = self
+                    .vault_link_picker_id
+                    .as_deref()
+                    .and_then(|id| compatible_vault_chars.iter().find(|c| c.id == id))
+                    .map(|c| format_vault_char_label(c))
+                    .unwrap_or_else(|| String::from("Choose Vault character..."));
+                theme::action_row(ui, |ui| {
+                    let btn_label = if self.is_remote_player {
+                        "Create from Vault"
+                    } else {
+                        "Import from Vault"
+                    };
+                    if let Some(picked_id) = self.vault_link_picker_id.clone() {
+                        if ui
+                            .add(theme::secondary_accent_button(icons::PLUS, btn_label))
+                            .clicked()
+                        {
+                            vault_action = Some(SessionVaultAction::CreateOrImport(picked_id));
+                        }
+                    }
+                    egui::ComboBox::from_id_salt("session_vault_import_picker")
+                        .selected_text(picker_label)
+                        .truncate()
+                        .width(ui.available_width().max(60.0))
+                        .show_ui(ui, |ui| {
+                            for c in &compatible_vault_chars {
+                                ui.selectable_value(
+                                    &mut self.vault_link_picker_id,
+                                    Some(c.id.clone()),
+                                    format_vault_char_label(c),
+                                );
+                            }
+                        });
+                });
+            }
             ui.add_space(6.0);
 
             if actors.is_empty() {
@@ -6587,7 +8097,17 @@ impl AtelierApp {
                 ui.horizontal_wrapped(|ui| {
                     for actor in &actors {
                         let selected = self.selected_actor_id == Some(actor.id);
-                        if ui.selectable_label(selected, &actor.name).clicked() {
+                        let is_linked = actor.vault_linked
+                            || lobby_id_opt.as_deref().is_some_and(|lid| {
+                                vault_chars.iter().any(|c| c.link_for(lid, actor.id).is_some())
+                            });
+                        let resp = if is_linked {
+                            ui.selectable_label(selected, theme::icon_text(icons::LINK, &actor.name))
+                                .on_hover_text("Linked to Character Vault")
+                        } else {
+                            ui.selectable_label(selected, &actor.name)
+                        };
+                        if resp.clicked() {
                             self.selected_actor_id = Some(actor.id);
                         }
                     }
@@ -6597,6 +8117,14 @@ impl AtelierApp {
 
         if create_clicked {
             self.create_actor();
+            return;
+        }
+        if let Some(SessionVaultAction::CreateOrImport(local_id)) = vault_action.take() {
+            if self.is_remote_player {
+                let _ = self.request_create_actor_from_vault(&local_id);
+            } else {
+                let _ = self.import_vault_character_as_gm(&local_id);
+            }
             return;
         }
 
@@ -6658,37 +8186,52 @@ impl AtelierApp {
                 }
 
                 theme::show_full_width_subcard(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if can_edit {
+                    if !self.is_remote_player {
+                        theme::action_row(ui, |ui| {
                             if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut updated_actor.name)
-                                        .desired_width((ui.available_width() - 80.0).max(100.0)),
-                                )
-                                .changed()
+                                .add(theme::danger_button(icons::TRASH, ""))
+                                .on_hover_text("Delete character")
+                                .clicked()
                             {
-                                actor_changed = true;
+                                delete_actor_id = Some(updated_actor.id);
                             }
-                        } else {
-                            ui.strong(&updated_actor.name);
+                            if can_edit {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut updated_actor.name)
+                                            .desired_width(ui.available_width()),
+                                    )
+                                    .changed()
+                                {
+                                    actor_changed = true;
+                                }
+                            } else {
+                                ui.allocate_ui_with_layout(
+                                    ui.available_size(),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.strong(&updated_actor.name);
+                                    },
+                                );
+                            }
+                        });
+                    } else if can_edit {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut updated_actor.name)
+                                    .desired_width(ui.available_width()),
+                            )
+                            .changed()
+                        {
+                            actor_changed = true;
                         }
-                        if !self.is_remote_player {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(theme::danger_button(icons::TRASH, ""))
-                                        .on_hover_text("Delete character")
-                                        .clicked()
-                                    {
-                                        delete_actor_id = Some(updated_actor.id);
-                                    }
-                                },
-                            );
-                        }
-                    });
+                    } else {
+                        ui.strong(&updated_actor.name);
+                    }
 
                     if !self.is_remote_player {
+                        const META_LABEL_W: f32 = 46.0;
+                        let row_h = ui.spacing().interact_size.y;
                         ui.add_space(4.0);
                         let owner_label = match updated_actor.owner_peer_id.as_deref() {
                             None => String::from("GM Only"),
@@ -6701,9 +8244,16 @@ impl AtelierApp {
                                 .unwrap_or_else(|| shorten_lobby_id(oid)),
                         };
                         ui.horizontal(|ui| {
-                            ui.label(theme::muted("Owner"));
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(META_LABEL_W, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(theme::muted("Owner"));
+                                },
+                            );
                             egui::ComboBox::from_id_salt(("actor_owner", updated_actor.id))
                                 .selected_text(owner_label)
+                                .truncate()
                                 .width(ui.available_width())
                                 .show_ui(ui, |ui| {
                                     if ui
@@ -6714,6 +8264,7 @@ impl AtelierApp {
                                         )
                                         .changed()
                                     {
+                                        updated_actor.vault_linked = false;
                                         actor_changed = true;
                                     }
                                     if ui
@@ -6724,6 +8275,7 @@ impl AtelierApp {
                                         )
                                         .changed()
                                     {
+                                        updated_actor.vault_linked = false;
                                         actor_changed = true;
                                     }
                                     for peer in self.peers.iter().filter(|p| !p.is_gm) {
@@ -6740,15 +8292,246 @@ impl AtelierApp {
                                             )
                                             .changed()
                                         {
+                                            updated_actor.vault_linked = false;
                                             actor_changed = true;
                                         }
                                     }
                                 });
                         });
+                        ui.add_space(2.0);
+                        let local_gm_link_name = lobby_id_opt.as_deref().and_then(|lid| {
+                            vault_chars
+                                .iter()
+                                .find(|c| c.link_for(lid, updated_actor.id).is_some())
+                                .map(|c| c.name.as_str())
+                        });
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(META_LABEL_W, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(theme::muted("Vault"));
+                                },
+                            );
+                            if let Some(local_name) = local_gm_link_name {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "Linked (Local Vault — {local_name})"
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::STATUS_OK)
+                                        .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                            } else if updated_actor.vault_linked {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Linked (Player Vault)")
+                                            .size(12.0)
+                                            .color(theme::STATUS_OK)
+                                            .strong(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(
+                                    "Automatically synced with the owning player's local Character Vault",
+                                );
+                            } else {
+                                ui.add(egui::Label::new(theme::muted("Not linked")).truncate());
+                            }
+                        });
                     } else if !can_edit {
                         ui.label(theme::muted("Read-only (assigned to another player or GM)."));
                     }
                 });
+
+                if can_edit {
+                    if let Some(lobby_id) = &lobby_id_opt {
+                        let linked_char = vault_chars
+                            .iter()
+                            .find(|c| c.link_for(lobby_id, updated_actor.id).is_some());
+                        let strict_owner_or_gm = !self.is_remote_player
+                            || updated_actor.owner_peer_id.as_deref()
+                                == Some(local_peer_id.as_str());
+                        if let Some(linked) = linked_char {
+                            let link = linked.link_for(lobby_id, updated_actor.id).unwrap();
+                            let status = linked
+                                .sync_status(lobby_id, updated_actor.id, updated_actor.rev)
+                                .unwrap_or(VaultSyncStatus::Synced);
+                            let is_pushing = self
+                                .pending_vault_pushes
+                                .contains_key(&(lobby_id.clone(), updated_actor.id));
+                            let (badge_text, badge_color) = if is_pushing {
+                                ("Syncing...", theme::ACCENT_BRASS)
+                            } else {
+                                let color = match status {
+                                    VaultSyncStatus::Synced => theme::STATUS_OK,
+                                    VaultSyncStatus::LocalAhead => theme::ACCENT_BRASS,
+                                    VaultSyncStatus::CampaignAhead => theme::ACCENT_SAPPHIRE,
+                                    VaultSyncStatus::Diverged => theme::STATUS_DANGER,
+                                };
+                                (status.label(), color)
+                            };
+                            ui.add_space(6.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                theme::action_row(ui, |ui| {
+                                    if ui.small_button("Unlink").clicked() {
+                                        vault_action = Some(SessionVaultAction::Unlink {
+                                            local_id: linked.id.clone(),
+                                            actor_id: updated_actor.id,
+                                        });
+                                    }
+                                    ui.allocate_ui_with_layout(
+                                        ui.available_size(),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(theme::section_icon_title(
+                                                icons::ARROW_CLOCKWISE,
+                                                "Vault Link",
+                                            ));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&linked.name)
+                                                        .size(13.0)
+                                                        .color(theme::ACCENT_BRASS)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        egui::RichText::new(badge_text)
+                                            .size(12.0)
+                                            .color(badge_color)
+                                            .strong(),
+                                    );
+                                    ui.label(theme::muted(format!(
+                                        "· Campaign rev {} · Synced rev {}",
+                                        updated_actor.rev, link.last_synced_rev
+                                    )));
+                                });
+                                ui.add_space(4.0);
+                                let row_h = ui.spacing().interact_size.y;
+                                let half_w =
+                                    ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5)
+                                        .max(80.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            theme::secondary_accent_button(
+                                                icons::UPLOAD,
+                                                "Push to Campaign",
+                                            )
+                                            .min_size(egui::vec2(half_w, row_h)),
+                                        )
+                                        .clicked()
+                                    {
+                                        vault_action = Some(SessionVaultAction::Push {
+                                            local_id: linked.id.clone(),
+                                            actor: updated_actor.clone(),
+                                        });
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(theme::icon_text(
+                                                icons::DOWNLOAD,
+                                                "Pull to Vault",
+                                            ))
+                                            .min_size(egui::vec2(
+                                                ui.available_width().max(80.0),
+                                                row_h,
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        vault_action = Some(SessionVaultAction::Pull {
+                                            local_id: linked.id.clone(),
+                                            actor: updated_actor.clone(),
+                                        });
+                                    }
+                                });
+                            });
+                        } else if strict_owner_or_gm
+                            && !compatible_vault_chars.is_empty()
+                            && (self.is_remote_player || !updated_actor.vault_linked)
+                        {
+                            ui.add_space(6.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                egui::CollapsingHeader::new(theme::section_title(
+                                    "Link Vault Character",
+                                ))
+                                .id_salt(("link_vault_actor", updated_actor.id))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let picked = self
+                                        .vault_link_picker_id
+                                        .as_deref()
+                                        .and_then(|id| {
+                                            compatible_vault_chars
+                                                .iter()
+                                                .copied()
+                                                .find(|c| c.id == id)
+                                        });
+                                    let picker_label = picked
+                                        .map(format_vault_char_label)
+                                        .unwrap_or_else(|| String::from("Choose Vault character..."));
+                                    egui::ComboBox::from_id_salt((
+                                        "actor_vault_link_picker",
+                                        updated_actor.id,
+                                    ))
+                                    .selected_text(picker_label)
+                                    .truncate()
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for c in &compatible_vault_chars {
+                                            ui.selectable_value(
+                                                &mut self.vault_link_picker_id,
+                                                Some(c.id.clone()),
+                                                format_vault_char_label(c),
+                                            );
+                                        }
+                                    });
+                                    if let Some(ch) = picked {
+                                        if let Some(camp_manifest) = &campaign_manifest_json {
+                                            if let Some(warn) =
+                                                ch.setup_mismatch_warning(camp_manifest)
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new(warn)
+                                                        .color(theme::ACCENT_BRASS)
+                                                        .small(),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Link & Push").clicked() {
+                                                vault_action = Some(SessionVaultAction::Link {
+                                                    local_id: ch.id.clone(),
+                                                    actor: updated_actor.clone(),
+                                                    push_after: true,
+                                                });
+                                            }
+                                            if ui.small_button("Link & Pull").clicked() {
+                                                vault_action = Some(SessionVaultAction::Link {
+                                                    local_id: ch.id.clone(),
+                                                    actor: updated_actor.clone(),
+                                                    push_after: false,
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    }
+                }
 
                 if let Some(pack) = &self.active_pack {
                     let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
@@ -7008,6 +8791,37 @@ impl AtelierApp {
                 }
             });
 
+        if let Some(action) = vault_action {
+            match action {
+                SessionVaultAction::CreateOrImport(local_id) => {
+                    if self.is_remote_player {
+                        let _ = self.request_create_actor_from_vault(&local_id);
+                    } else {
+                        let _ = self.import_vault_character_as_gm(&local_id);
+                    }
+                }
+                SessionVaultAction::Link {
+                    local_id,
+                    actor,
+                    push_after,
+                } => {
+                    let _ = self.link_vault_character_to_actor(&local_id, &actor, push_after);
+                }
+                SessionVaultAction::Push { local_id, actor } => {
+                    let _ = self.push_vault_character_to_campaign(&local_id, &actor);
+                }
+                SessionVaultAction::Pull { local_id, actor } => {
+                    let _ = self.pull_campaign_actor_to_vault(&local_id, &actor);
+                }
+                SessionVaultAction::Unlink {
+                    local_id,
+                    actor_id,
+                } => {
+                    let _ = self.unlink_vault_character(&local_id, actor_id);
+                }
+            }
+            return;
+        }
         if let Some(id) = delete_actor_id {
             self.delete_actor(id);
             return;
@@ -9020,6 +10834,28 @@ fn system_display_name(system_id: &str) -> String {
         .unwrap_or_else(|| system_id.to_string())
 }
 
+fn stable_vault_widget_id(local_id: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in local_id.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
+fn format_vault_char_label(ch: &LocalCharacter) -> String {
+    let sys = system_display_name(&ch.system_id);
+    let badge = match ch.edition.as_deref() {
+        Some(ed) => format!("{sys} · {ed}"),
+        None => sys,
+    };
+    if ch.links.is_empty() {
+        format!("{} ({badge})", ch.name)
+    } else {
+        format!("{} ({badge}, linked)", ch.name)
+    }
+}
+
 fn render_compendium_item_card(
     ui: &mut egui::Ui,
     item: &CompendiumItemStatus,
@@ -10116,6 +11952,7 @@ mod tests {
             peer_id: String::from("peer-alice"),
             name: String::from("Alice Hero"),
             sheet_json: String::from("{}"),
+            from_vault: false,
         });
 
         // GM sees all actors (GM NPC + Alice Hero).
@@ -10127,6 +11964,7 @@ mod tests {
             peer_id: alice_id.clone(),
             name: String::from("Local Player Hero"),
             sheet_json: String::from("{}"),
+            from_vault: false,
         });
         assert_eq!(gm.visible_actors().len(), 3);
         // Shared ("Everyone") character becomes visible and editable to all players.
@@ -12598,5 +14436,861 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_rendered_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_shape_texts(&c.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn local_character_vault_create_edit_compendium_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_local_vault_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut user_profiles = UserProfilesStore::open(&profiles_path).unwrap();
+        let _alt = user_profiles
+            .create("Alt Player", "#22c55e", 10)
+            .unwrap()
+            .clone();
+        let active_id = user_profiles.active().id.clone();
+
+        let mut app = AtelierApp {
+            user_profiles,
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.local_vault_creating = true;
+        app.vault_new_name = String::from("Aria");
+        app.vault_new_system_id = Some(String::from("dnd5e"));
+        app.vault_new_pack_selection = default_pack_selection("dnd5e").unwrap();
+        assert!(app.create_vault_character());
+        let aria_id = app.local_vault_selected_id.clone().unwrap();
+
+        let entry = CompendiumEntry {
+            id: String::from("sunfire-blade"),
+            name: String::from("Sunfire Blade"),
+            category: String::from("items"),
+            tags: vec![String::from("weapon")],
+            summary: String::from("Synthetic weapon."),
+            data: serde_json::json!({}),
+            sheet_patch: Some(
+                serde_json::from_value(serde_json::json!({"str": 18, "level": 5})).unwrap(),
+            ),
+        };
+        assert!(app.add_compendium_entry_to_selected_vault_character("syn-pack", &entry));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        });
+        let out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        });
+        let texts = collect_rendered_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains("Local Characters")),
+            "missing Local Characters in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Sunfire Blade ×"),
+            "missing Sunfire Blade chip in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "+3"),
+            "missing +3 prof bonus in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "(+4)"),
+            "missing (+4) STR mod in {texts:?}"
+        );
+
+        let copy = app.character_vault.duplicate(&aria_id, 50).unwrap().clone();
+        assert_eq!(copy.name, "Aria (Copy)");
+        assert!(app.character_vault.delete(&copy.id).unwrap());
+
+        // Add a Cortex Prime character and verify Vault system filter tabs isolate systems cleanly.
+        app.vault_new_name = String::from("Jax");
+        app.vault_new_system_id = Some(String::from("cortex"));
+        app.vault_new_pack_selection = default_pack_selection("cortex").unwrap();
+        assert!(app.create_vault_character());
+        let jax_id = app.local_vault_selected_id.clone().unwrap();
+
+        let tab_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tab_input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        });
+        let all_texts = collect_rendered_texts(&ctx.run_ui(tab_input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        }));
+        assert!(all_texts.iter().any(|t| t == "All (2)"));
+        assert!(all_texts.iter().any(|t| t == "D&D 5e (1)"));
+        assert!(all_texts.iter().any(|t| t == "Cortex Prime (1)"));
+
+        app.local_vault_system_filter = String::from("cortex");
+        let _ = ctx.run_ui(tab_input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        });
+        let cortex_texts = collect_rendered_texts(&ctx.run_ui(tab_input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        }));
+        assert_eq!(app.local_vault_selected_id.as_deref(), Some(jax_id.as_str()));
+        assert!(cortex_texts.iter().any(|t| t == "Jax"));
+
+        app.local_vault_system_filter = String::from("pathfinder");
+        let pf_texts = collect_rendered_texts(&ctx.run_ui(tab_input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+        }));
+        assert!(pf_texts
+            .iter()
+            .any(|t| t == "No Pathfinder 2e characters in this profile yet."));
+        app.local_vault_system_filter.clear();
+        assert!(app.character_vault.delete(&jax_id).unwrap());
+
+        drop(app);
+        let reopened = CharacterVaultStore::open(&vault_path).unwrap();
+        let list = reopened.list_for_profile(&active_id);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Aria");
+        assert_eq!(list[0].compendium_snapshots.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gm_local_campaign_import_link_push_pull_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_gm_vault_link_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Harbor Watch"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        let profile_id = app.user_profiles.active().id.clone();
+
+        let aria = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Aria",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                10,
+            )
+            .unwrap()
+            .clone();
+        let entry = CompendiumEntry {
+            id: String::from("beacon"),
+            name: String::from("Example Beacon"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Light source."),
+            data: serde_json::json!({}),
+            sheet_patch: Some(serde_json::from_value(serde_json::json!({"hp": 14})).unwrap()),
+        };
+        app.character_vault
+            .apply_compendium_entry(&aria.id, "syn-pack", &entry, 20)
+            .unwrap();
+        let incompat = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Jax",
+                "cortex",
+                default_pack_selection("cortex").unwrap(),
+                30,
+            )
+            .unwrap()
+            .clone();
+
+        app.create_campaign();
+        assert!(!app.import_vault_character_as_gm(&incompat.id));
+        assert!(app.status_message.contains("system mismatch"));
+        assert!(app.import_vault_character_as_gm(&aria.id));
+
+        let actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(actor.name, "Aria");
+        let actor_sheet: serde_json::Value = serde_json::from_str(&actor.sheet_json).unwrap();
+        assert_eq!(actor_sheet["hp"], 14);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().compendium_snapshots.len(),
+            1
+        );
+
+        let lobby_id = app.current_campaign_lobby_id().unwrap();
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, actor.id, actor.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+
+        // 1. Live GM edit auto-mirrors into clean linked Vault character -> stays Synced.
+        let mut gm_edit = actor.clone();
+        gm_edit.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &gm_edit.sheet_json,
+            "hp",
+            serde_json::json!(9),
+        )
+        .unwrap();
+        app.apply_actor_update(gm_edit);
+        let after_gm = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(after_gm.rev, 2);
+        let vault_after_gm = app.character_vault.get(&aria.id).unwrap();
+        assert_eq!(
+            vault_after_gm.sync_status(&lobby_id, after_gm.id, after_gm.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        let vault_sheet_gm: serde_json::Value =
+            serde_json::from_str(&vault_after_gm.sheet_json).unwrap();
+        assert_eq!(vault_sheet_gm["hp"], 9);
+
+        // 2. Edit linked Vault while closed (LocalAhead) -> auto-pushes into SQLite on reopen -> Synced.
+        app.close_campaign();
+        let edited_sheet = atelier_core::character_vault::patch_sheet_value(
+            &app.character_vault.get(&aria.id).unwrap().sheet_json,
+            "hp",
+            serde_json::json!(22),
+        )
+        .unwrap();
+        app.character_vault
+            .update_sheet(&aria.id, "Aria", &edited_sheet, 40)
+            .unwrap();
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, actor.id, after_gm.rev),
+            Some(VaultSyncStatus::LocalAhead)
+        );
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        let after_local_open = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(after_local_open.rev, 3);
+        let camp_sheet_pushed: serde_json::Value =
+            serde_json::from_str(&after_local_open.sheet_json).unwrap();
+        assert_eq!(camp_sheet_pushed["hp"], 22);
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, after_local_open.id, after_local_open.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+
+        // 3. Edit SQLite externally while closed (CampaignAhead) -> auto-pulls into Vault on reopen -> Synced.
+        app.close_campaign();
+        let ext_store = CampaignStore::open(&db_path).unwrap();
+        let mut ext_actor = after_local_open;
+        ext_actor.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &ext_actor.sheet_json,
+            "hp",
+            serde_json::json!(5),
+        )
+        .unwrap();
+        let ext_saved = ext_store.update_actor(&ext_actor).unwrap();
+        drop(ext_store);
+        assert_eq!(ext_saved.rev, 4);
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, ext_saved.id, ext_saved.rev),
+            Some(VaultSyncStatus::CampaignAhead)
+        );
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        let reopened_actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(reopened_actor.rev, 4);
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, reopened_actor.id, reopened_actor.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        let vault_pulled: serde_json::Value =
+            serde_json::from_str(&app.character_vault.get(&aria.id).unwrap().sheet_json).unwrap();
+        assert_eq!(vault_pulled["hp"], 5);
+
+        // 4. Diverged on closed campaign -> stays Diverged on reopen, explicit pull resolves cleanly.
+        app.close_campaign();
+        let div_vault_sheet = atelier_core::character_vault::patch_sheet_value(
+            &app.character_vault.get(&aria.id).unwrap().sheet_json,
+            "str",
+            serde_json::json!(17),
+        )
+        .unwrap();
+        app.character_vault
+            .update_sheet(&aria.id, "Aria", &div_vault_sheet, 50)
+            .unwrap();
+        let div_store = CampaignStore::open(&db_path).unwrap();
+        let mut div_actor = reopened_actor;
+        div_actor.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &div_actor.sheet_json,
+            "hp",
+            serde_json::json!(2),
+        )
+        .unwrap();
+        let _ = div_store.update_actor(&div_actor).unwrap();
+        drop(div_store);
+
+        app.open_campaign_at(&db_path);
+        app.wait_for_campaign_load();
+        let reopened_div = app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert!(reopened_div.vault_linked);
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, reopened_div.id, reopened_div.rev),
+            Some(VaultSyncStatus::Diverged)
+        );
+        assert!(app.pull_campaign_actor_to_vault(&aria.id, &reopened_div));
+        assert_eq!(
+            app.character_vault
+                .get(&aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, reopened_div.id, reopened_div.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        assert!(app.unlink_vault_character(&aria.id, reopened_div.id));
+        assert!(!app.snapshot.as_ref().unwrap().actors[0].vault_linked);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_player_vault_link_push_pull_and_diverged_conflict_flow() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_remote_vault_sync_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let player_vault_path = dir.join("player_vault.json");
+        let player_profiles_path = dir.join("player_profiles.json");
+        let player_lobbies_path = dir.join("player_lobbies.json");
+
+        let mut gm_app = AtelierApp {
+            campaign_name_input: String::from("Cobalt Keep"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        gm_app.create_campaign();
+        let lobby_id = peer_id_for_secret_key(&gm_app.store.as_ref().unwrap().host_secret_key().unwrap());
+
+        let mut player_app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&player_profiles_path).unwrap(),
+            saved_lobbies: SavedLobbiesStore::open(&player_lobbies_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&player_vault_path).unwrap(),
+            ..Default::default()
+        };
+        let player_peer_id = player_app.local_peer_id();
+        let player_profile_id = player_app.user_profiles.active().id.clone();
+
+        // 0. With incompatible characters (cortex + dnd5e 2024) in Vault, Create from Vault hides them;
+        // once a compatible (dnd5e 2014) character exists, clicking Create from Vault auto-binds on ActorUpserted.
+        let _incompat_cortex = player_app
+            .character_vault
+            .create(
+                &player_profile_id,
+                "Jax",
+                "cortex",
+                default_pack_selection("cortex").unwrap(),
+                5,
+            )
+            .unwrap()
+            .clone();
+        let mut sel_2024 = default_pack_selection("dnd5e").unwrap();
+        sel_2024.insert(String::from("edition"), vec![String::from("2024")]);
+        let _incompat_2024 = player_app
+            .character_vault
+            .create(&player_profile_id, "Vesper", "dnd5e", sel_2024, 6)
+            .unwrap()
+            .clone();
+
+        let empty_snap = CampaignSnapshot {
+            actors: Vec::new(),
+            ..gm_app.snapshot.as_ref().unwrap().clone()
+        };
+        player_app.pending_join_id = Some(lobby_id.clone());
+        player_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(empty_snap.clone()),
+            peers: Vec::new(),
+            active_asset: None,
+        });
+        assert!(player_app.visible_actors().is_empty());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let empty_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(empty_input.clone(), |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let incompat_only_texts = collect_rendered_texts(&ctx.run_ui(empty_input.clone(), |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        }));
+        assert!(
+            !incompat_only_texts
+                .iter()
+                .any(|t| t.contains("Create from Vault")),
+            "Create from Vault must stay hidden when only incompatible characters exist"
+        );
+        assert_eq!(player_app.vault_link_picker_id, None);
+
+        let local_aria = player_app
+            .character_vault
+            .create(
+                &player_profile_id,
+                "Aria",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                10,
+            )
+            .unwrap()
+            .clone();
+
+        let _ = ctx.run_ui(empty_input.clone(), |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let btn_out = ctx.run_ui(empty_input, |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let btn_pos = btn_out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains("Create from Vault") => {
+                    Some(t.pos + egui::vec2(12.0, 6.0))
+                }
+                _ => None,
+            })
+            .expect("expected Create from Vault button rect");
+        let click_input = |pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_input(true), |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let _ = ctx.run_ui(click_input(false), |ui| {
+            egui::Panel::right("player_empty_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        assert_eq!(
+            player_app.pending_vault_create_link,
+            Some((local_aria.id.clone(), String::from("Aria"))),
+            "Create from Vault click must trigger even when campaign has no actors yet"
+        );
+        gm_app.handle_net_event(NetEvent::RemoteCreateActor {
+            peer_id: player_peer_id.clone(),
+            name: local_aria.name.clone(),
+            sheet_json: local_aria.sheet_json.clone(),
+            from_vault: true,
+        });
+        let created_gm_aria = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert!(created_gm_aria.vault_linked);
+        assert_eq!(created_gm_aria.rev, 1);
+
+        // Verify GM Characters UI shows the player-linked Vault status badge.
+        let gm_ctx = egui::Context::default();
+        theme::install(&gm_ctx);
+        let gm_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = gm_ctx.run_ui(gm_input.clone(), |ui| {
+            egui::Panel::right("gm_linked_view")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    gm_app.render_characters_tab(ui);
+                });
+        });
+        let gm_texts = collect_rendered_texts(&gm_ctx.run_ui(gm_input.clone(), |ui| {
+            egui::Panel::right("gm_linked_view")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    gm_app.render_characters_tab(ui);
+                });
+        }));
+        assert!(
+            gm_texts.iter().any(|t| t == "Linked (Player Vault)"),
+            "missing GM Linked (Player Vault) indicator in {gm_texts:?}"
+        );
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::ActorUpserted {
+                actor: created_gm_aria.clone(),
+            },
+        ));
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, created_gm_aria.id, created_gm_aria.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        let gm_aria = created_gm_aria;
+
+        // 1. Live GM edit while connected & clean -> ActorUpserted auto-pulls into Vault -> Synced.
+        let mut gm_live = gm_aria;
+        gm_live.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &gm_live.sheet_json,
+            "hp",
+            serde_json::json!(15),
+        )
+        .unwrap();
+        gm_app.apply_actor_update(gm_live);
+        let gm_live_saved = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::ActorUpserted {
+                actor: gm_live_saved.clone(),
+            },
+        ));
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, gm_live_saved.id, gm_live_saved.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        let vault_live_val: serde_json::Value = serde_json::from_str(
+            &player_app.character_vault.get(&local_aria.id).unwrap().sheet_json,
+        )
+        .unwrap();
+        assert_eq!(vault_live_val["hp"], 15);
+
+        // 2. Player disconnects -> edits Vault offline (LocalAhead) -> reconnect auto-pushes -> GM fast-forwards -> Synced.
+        player_app.leave_lobby();
+        let sheet_dex = atelier_core::character_vault::patch_sheet_value(
+            &player_app.character_vault.get(&local_aria.id).unwrap().sheet_json,
+            "dex",
+            serde_json::json!(18),
+        )
+        .unwrap();
+        player_app
+            .character_vault
+            .update_sheet(&local_aria.id, "Aria", &sheet_dex, 20)
+            .unwrap();
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, gm_live_saved.id, gm_live_saved.rev),
+            Some(VaultSyncStatus::LocalAhead)
+        );
+
+        player_app.pending_join_id = Some(lobby_id.clone());
+        player_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(gm_app.snapshot.as_ref().unwrap().clone()),
+            peers: Vec::new(),
+            active_asset: None,
+        });
+        assert!(
+            player_app.status_message.contains("submitted 1 linked Vault character(s)"),
+            "expected auto-submit status, got {}",
+            player_app.status_message
+        );
+
+        let linked_draft = player_app.character_vault.get(&local_aria.id).unwrap().clone();
+        let link_snap = linked_draft
+            .link_for(&lobby_id, gm_live_saved.id)
+            .unwrap()
+            .clone();
+        gm_app.handle_net_event(NetEvent::RemoteSubmitActorDraft {
+            peer_id: player_peer_id.clone(),
+            nickname: String::from("AriaPlayer"),
+            actor_id: gm_live_saved.id,
+            base_rev: link_snap.last_synced_rev,
+            base_name: link_snap.last_synced_name,
+            base_sheet_json: link_snap.last_synced_sheet_json,
+            draft_name: linked_draft.name,
+            draft_sheet_json: linked_draft.sheet_json,
+        });
+        assert!(gm_app.pending_draft_conflicts.is_empty());
+        let saved_ff = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::ActorUpserted {
+                actor: saved_ff.clone(),
+            },
+        ));
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, saved_ff.id, saved_ff.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+
+        // 3. Offline CampaignAhead: Player disconnects, GM edits hp -> 11 -> reconnect auto-pulls into Vault -> Synced.
+        player_app.leave_lobby();
+        let mut gm_only_edit = saved_ff;
+        gm_only_edit.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &gm_only_edit.sheet_json,
+            "hp",
+            serde_json::json!(11),
+        )
+        .unwrap();
+        gm_app.apply_actor_update(gm_only_edit);
+        player_app.pending_join_id = Some(lobby_id.clone());
+        player_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(gm_app.snapshot.as_ref().unwrap().clone()),
+            peers: Vec::new(),
+            active_asset: None,
+        });
+        let camp_after_ahead = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, camp_after_ahead.id, camp_after_ahead.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+        let vault_after_ahead: serde_json::Value = serde_json::from_str(
+            &player_app.character_vault.get(&local_aria.id).unwrap().sheet_json,
+        )
+        .unwrap();
+        assert_eq!(vault_after_ahead["hp"], 11);
+
+        // 4. Diverged flow: GM changes hp -> 5 (CampaignAhead), Player edits str -> 16 (Diverged) offline -> reconnect auto-submits!
+        let mut gm_edit = camp_after_ahead;
+        gm_edit.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &gm_edit.sheet_json,
+            "hp",
+            serde_json::json!(5),
+        )
+        .unwrap();
+        gm_app.apply_actor_update(gm_edit);
+        let gm_adv = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+
+        player_app.leave_lobby();
+        let local_str = atelier_core::character_vault::patch_sheet_value(
+            &player_app.character_vault.get(&local_aria.id).unwrap().sheet_json,
+            "str",
+            serde_json::json!(16),
+        )
+        .unwrap();
+        player_app
+            .character_vault
+            .update_sheet(&local_aria.id, "Aria", &local_str, 30)
+            .unwrap();
+        player_app.pending_join_id = Some(lobby_id.clone());
+        player_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(gm_app.snapshot.as_ref().unwrap().clone()),
+            peers: Vec::new(),
+            active_asset: None,
+        });
+        assert!(player_app
+            .pending_vault_pushes
+            .contains_key(&(lobby_id.clone(), gm_adv.id)));
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, gm_adv.id, gm_adv.rev),
+            Some(VaultSyncStatus::Diverged)
+        );
+
+        // Render Characters drawer and verify Syncing... + Diverged/action buttons render cleanly.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            egui::Panel::right("player_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let drawer_out = ctx.run_ui(input, |ui| {
+            egui::Panel::right("player_vault_tab")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    player_app.render_characters_tab(ui);
+                });
+        });
+        let texts = collect_rendered_texts(&drawer_out);
+        assert!(
+            texts.iter().any(|t| t.contains("Vault Link")),
+            "missing Vault Link in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Syncing..."),
+            "missing Syncing... badge in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Push to Campaign")),
+            "missing Push to Campaign in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Pull to Vault")),
+            "missing Pull to Vault in {texts:?}"
+        );
+
+        // GM processes auto-submitted diverged draft -> MergeThreeWay -> Player synced with hp=5 and str=16.
+        let div_char = player_app.character_vault.get(&local_aria.id).unwrap().clone();
+        let div_link = div_char.link_for(&lobby_id, gm_adv.id).unwrap().clone();
+        gm_app.handle_net_event(NetEvent::RemoteSubmitActorDraft {
+            peer_id: player_peer_id.clone(),
+            nickname: String::from("AriaPlayer"),
+            actor_id: gm_adv.id,
+            base_rev: div_link.last_synced_rev,
+            base_name: div_link.last_synced_name,
+            base_sheet_json: div_link.last_synced_sheet_json,
+            draft_name: div_char.name,
+            draft_sheet_json: div_char.sheet_json,
+        });
+        assert_eq!(gm_app.pending_draft_conflicts.len(), 1);
+        gm_app.resolve_draft_conflict(gm_adv.id, DraftResolution::MergeThreeWay);
+        let merged = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        let merged_val: serde_json::Value = serde_json::from_str(&merged.sheet_json).unwrap();
+        assert_eq!(merged_val["hp"], 5);
+        assert_eq!(merged_val["str"], 16);
+
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::ActorUpserted {
+                actor: merged.clone(),
+            },
+        ));
+        assert_eq!(
+            player_app
+                .character_vault
+                .get(&local_aria.id)
+                .unwrap()
+                .sync_status(&lobby_id, merged.id, merged.rev),
+            Some(VaultSyncStatus::Synced)
+        );
+
+        // Player unlinks -> GM receives RemoteSetActorVaultLinked(false) and sees "Not linked".
+        assert!(player_app.unlink_vault_character(&local_aria.id, merged.id));
+        gm_app.handle_net_event(NetEvent::RemoteSetActorVaultLinked {
+            peer_id: player_peer_id,
+            actor_id: merged.id,
+            linked: false,
+        });
+        assert!(!gm_app.snapshot.as_ref().unwrap().actors[0].vault_linked);
+        let _ = gm_ctx.run_ui(gm_input.clone(), |ui| {
+            egui::Panel::right("gm_linked_view")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    gm_app.render_characters_tab(ui);
+                });
+        });
+        let gm_unlinked_texts = collect_rendered_texts(&gm_ctx.run_ui(gm_input, |ui| {
+            egui::Panel::right("gm_linked_view")
+                .exact_size(320.0)
+                .show_inside(ui, |ui| {
+                    gm_app.render_characters_tab(ui);
+                });
+        }));
+        assert!(gm_unlinked_texts.iter().any(|t| t == "Not linked"));
+
+        drop(player_app);
+        drop(gm_app);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
