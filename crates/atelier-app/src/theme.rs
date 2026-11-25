@@ -15,9 +15,15 @@ pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(50, 56, 70); // #323846
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(72, 80, 99);
 
 pub const ACCENT_BRASS: Color32 = Color32::from_rgb(212, 163, 79); // #D4A34F
+pub const ACCENT_BRASS_HOVER: Color32 = Color32::from_rgb(230, 184, 102);
+pub const ACCENT_BRASS_ACTIVE: Color32 = Color32::from_rgb(186, 139, 58);
+pub const ACCENT_BRASS_BORDER_HOVER: Color32 = Color32::from_rgb(245, 206, 130);
 pub const ACCENT_BRASS_BG: Color32 = Color32::from_rgb(64, 49, 25);
 pub const ACCENT_SAPPHIRE: Color32 = Color32::from_rgb(79, 140, 245); // #4F8CF5
 pub const ACCENT_SAPPHIRE_BG: Color32 = Color32::from_rgb(26, 44, 78);
+pub const ACCENT_SAPPHIRE_HOVER_BG: Color32 = Color32::from_rgb(40, 72, 128);
+pub const ACCENT_SAPPHIRE_ACTIVE_BG: Color32 = Color32::from_rgb(20, 38, 70);
+pub const ACCENT_SAPPHIRE_BORDER_HOVER: Color32 = Color32::from_rgb(122, 174, 255);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 239, 244);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(152, 160, 178);
@@ -26,6 +32,9 @@ pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(17, 19, 24);
 pub const STATUS_OK: Color32 = Color32::from_rgb(72, 184, 132); // #48B884
 pub const STATUS_DANGER: Color32 = Color32::from_rgb(229, 107, 111); // #E56B6F
 pub const STATUS_DANGER_BG: Color32 = Color32::from_rgb(68, 30, 34);
+pub const STATUS_DANGER_HOVER_BG: Color32 = Color32::from_rgb(104, 42, 48);
+pub const STATUS_DANGER_ACTIVE_BG: Color32 = Color32::from_rgb(54, 22, 26);
+pub const STATUS_DANGER_BORDER_HOVER: Color32 = Color32::from_rgb(246, 136, 140);
 
 pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(35, 36, 36, 38);
 pub const RULER_GOLD: Color32 = Color32::from_rgb(245, 194, 73);
@@ -37,8 +46,8 @@ pub const RADIUS_SUBCARD: u8 = 8;
 pub const RADIUS_CONTROL: u8 = 6;
 pub const MARGIN_CARD: i8 = 16;
 pub const MARGIN_SUBCARD: i8 = 10;
-pub const MARGIN_PANEL: i8 = 12;
-pub const ROLE_CARD_MIN_HEIGHT: f32 = 185.0;
+pub const MARGIN_PANEL: i8 = 14;
+pub const ROLE_CARD_MIN_HEIGHT: f32 = 200.0;
 pub const SWATCH_SIZE: f32 = 20.0;
 
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -99,11 +108,32 @@ pub fn build_font_definitions() -> FontDefinitions {
 
 fn install_style(ctx: &egui::Context) {
     let mut style = Style::default();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.menu_margin = Margin::same(8);
-    style.spacing.interact_size.y = 26.0;
-    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(11.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(13.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::new(13.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(12.5, FontFamily::Monospace),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::new(20.0, semibold_family()));
+
+    style.spacing.item_spacing = egui::vec2(9.0, 7.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.menu_margin = Margin::same(10);
+    style.spacing.window_margin = Margin::same(14);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
 
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_PANEL;
@@ -121,7 +151,7 @@ fn install_style(ctx: &egui::Context) {
     visuals.error_fg_color = STATUS_DANGER;
 
     visuals.selection.bg_fill = ACCENT_BRASS_BG;
-    visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_BRASS);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
 
     let r = CornerRadius::same(RADIUS_CONTROL);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
@@ -129,24 +159,35 @@ fn install_style(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = r;
+    visuals.widgets.noninteractive.expansion = 0.0;
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = r;
+    visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 63, 82);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 63, 82);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.corner_radius = r;
+    visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = ACCENT_BRASS_BG;
     visuals.widgets.active.weak_bg_fill = ACCENT_BRASS_BG;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, ACCENT_BRASS);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT_BRASS);
     visuals.widgets.active.corner_radius = r;
+    visuals.widgets.active.expansion = 0.0;
+
+    visuals.widgets.open.bg_fill = BG_ELEVATED;
+    visuals.widgets.open.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.open.corner_radius = r;
+    visuals.widgets.open.expansion = 0.0;
 
     style.visuals = visuals;
     ctx.set_global_style(style);
@@ -196,12 +237,29 @@ pub fn show_full_width_subcard<R>(
     show_full_width_frame(ui, subcard_frame(), add_contents)
 }
 
+pub fn field_group_frame() -> Frame {
+    Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(Margin::symmetric(5, 5))
+}
+
+pub fn show_field_group_block<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    show_full_width_frame(ui, field_group_frame(), add_contents)
+}
+
 fn show_full_width_frame<R>(
     ui: &mut egui::Ui,
     frame: Frame,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let inner_width = (ui.available_width() - frame.total_margin().sum().x).max(40.0);
+    let inner_width = (ui.available_width() - frame.total_margin().sum().x)
+        .floor()
+        .max(40.0);
     frame.show(ui, |ui| {
         ui.set_width(inner_width);
         add_contents(ui)
@@ -219,14 +277,26 @@ pub fn action_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)
     .inner
 }
 
-pub fn color_swatch_button(swatch: Color32, selected: bool) -> egui::Button<'static> {
-    egui::Button::new("")
-        .fill(swatch)
-        .stroke(Stroke::new(
-            if selected { 2.0_f32 } else { 1.0_f32 },
-            if selected { TEXT_PRIMARY } else { BORDER_SUBTLE },
-        ))
-        .min_size(egui::vec2(SWATCH_SIZE, SWATCH_SIZE))
+pub fn color_swatch_button(swatch: Color32, selected: bool) -> ThemedButton {
+    let border = if selected { TEXT_PRIMARY } else { BORDER_SUBTLE };
+    ThemedButton {
+        text: WidgetText::from(""),
+        inactive_fill: swatch,
+        inactive_stroke: border,
+        hover_fill: swatch,
+        hover_stroke: TEXT_PRIMARY,
+        active_fill: swatch,
+        active_stroke: TEXT_PRIMARY,
+        text_color: TEXT_PRIMARY,
+        stroke_width: 2.0_f32,
+        min_size: Some(egui::vec2(SWATCH_SIZE, SWATCH_SIZE)),
+    }
+}
+
+pub fn small_button(label: impl Into<WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label.into())
+        .small()
+        .min_size(egui::vec2(0.0, 22.0))
 }
 
 fn build_icon_job(
@@ -276,12 +346,12 @@ pub fn hero_title(icon: &str, text: &str) -> WidgetText {
 pub fn section_title(text: &str) -> RichText {
     RichText::new(text)
         .family(semibold_family())
-        .size(14.5)
+        .size(15.0)
         .color(TEXT_PRIMARY)
 }
 
 pub fn section_icon_title(icon: &str, text: &str) -> WidgetText {
-    build_icon_job(icon, text, 14.5, semibold_family(), TEXT_PRIMARY)
+    build_icon_job(icon, text, 15.0, semibold_family(), TEXT_PRIMARY)
 }
 
 pub fn icon_text(icon: &str, text: &str) -> WidgetText {
@@ -289,39 +359,136 @@ pub fn icon_text(icon: &str, text: &str) -> WidgetText {
 }
 
 pub fn muted_icon(icon: &str, text: &str) -> WidgetText {
-    build_icon_job(icon, text, 12.5, FontFamily::Proportional, TEXT_MUTED)
+    build_icon_job(icon, text, 13.0, FontFamily::Proportional, TEXT_MUTED)
 }
 
 pub fn muted(text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).size(12.0).color(TEXT_MUTED)
+    RichText::new(text.into()).size(12.5).color(TEXT_MUTED)
 }
 
 pub fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text.into())
         .family(FontFamily::Monospace)
-        .size(12.0)
+        .size(12.5)
         .color(TEXT_PRIMARY)
 }
 
-pub fn primary_button(icon: &str, label: &str) -> egui::Button<'static> {
+pub struct ThemedButton {
+    text: WidgetText,
+    inactive_fill: Color32,
+    inactive_stroke: Color32,
+    hover_fill: Color32,
+    hover_stroke: Color32,
+    active_fill: Color32,
+    active_stroke: Color32,
+    text_color: Color32,
+    stroke_width: f32,
+    min_size: Option<egui::Vec2>,
+}
+
+impl ThemedButton {
+    pub fn min_size(mut self, min_size: egui::Vec2) -> Self {
+        self.min_size = Some(min_size);
+        self
+    }
+}
+
+impl egui::Widget for ThemedButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let prev_widgets = ui.style().visuals.widgets.clone();
+        {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.inactive.bg_fill = self.inactive_fill;
+            widgets.inactive.weak_bg_fill = self.inactive_fill;
+            widgets.inactive.bg_stroke = Stroke::new(self.stroke_width, self.inactive_stroke);
+            widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_color);
+            widgets.inactive.expansion = 0.0;
+
+            widgets.hovered.bg_fill = self.hover_fill;
+            widgets.hovered.weak_bg_fill = self.hover_fill;
+            widgets.hovered.bg_stroke = Stroke::new(self.stroke_width, self.hover_stroke);
+            widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_color);
+            widgets.hovered.expansion = 0.0;
+
+            widgets.active.bg_fill = self.active_fill;
+            widgets.active.weak_bg_fill = self.active_fill;
+            widgets.active.bg_stroke = Stroke::new(self.stroke_width, self.active_stroke);
+            widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_color);
+            widgets.active.expansion = 0.0;
+        }
+
+        let mut btn = egui::Button::new(self.text);
+        if let Some(min) = self.min_size {
+            btn = btn.min_size(min);
+        }
+        let resp = ui.add(btn);
+        ui.style_mut().visuals.widgets = prev_widgets;
+        resp
+    }
+}
+
+pub fn chip_button(label: impl Into<String>) -> ThemedButton {
+    let text = WidgetText::from(RichText::new(label.into()).size(11.5).color(TEXT_PRIMARY));
+    ThemedButton {
+        text,
+        inactive_fill: BG_ELEVATED,
+        inactive_stroke: BORDER_STRONG,
+        hover_fill: Color32::from_rgb(56, 63, 82),
+        hover_stroke: ACCENT_BRASS,
+        active_fill: ACCENT_BRASS_BG,
+        active_stroke: ACCENT_BRASS,
+        text_color: TEXT_PRIMARY,
+        stroke_width: 1.0_f32,
+        min_size: None,
+    }
+}
+
+pub fn primary_button(icon: &str, label: &str) -> ThemedButton {
     let text = build_icon_job(icon, label, 13.5, semibold_family(), TEXT_ON_ACCENT);
-    egui::Button::new(text)
-        .fill(ACCENT_BRASS)
-        .stroke(Stroke::new(1.0_f32, ACCENT_BRASS))
+    ThemedButton {
+        text,
+        inactive_fill: ACCENT_BRASS,
+        inactive_stroke: ACCENT_BRASS,
+        hover_fill: ACCENT_BRASS_HOVER,
+        hover_stroke: ACCENT_BRASS_BORDER_HOVER,
+        active_fill: ACCENT_BRASS_ACTIVE,
+        active_stroke: ACCENT_BRASS_BORDER_HOVER,
+        text_color: TEXT_ON_ACCENT,
+        stroke_width: 1.0_f32,
+        min_size: None,
+    }
 }
 
-pub fn secondary_accent_button(icon: &str, label: &str) -> egui::Button<'static> {
+pub fn secondary_accent_button(icon: &str, label: &str) -> ThemedButton {
     let text = build_icon_job(icon, label, 13.5, semibold_family(), TEXT_PRIMARY);
-    egui::Button::new(text)
-        .fill(ACCENT_SAPPHIRE_BG)
-        .stroke(Stroke::new(1.0_f32, ACCENT_SAPPHIRE))
+    ThemedButton {
+        text,
+        inactive_fill: ACCENT_SAPPHIRE_BG,
+        inactive_stroke: ACCENT_SAPPHIRE,
+        hover_fill: ACCENT_SAPPHIRE_HOVER_BG,
+        hover_stroke: ACCENT_SAPPHIRE_BORDER_HOVER,
+        active_fill: ACCENT_SAPPHIRE_ACTIVE_BG,
+        active_stroke: ACCENT_SAPPHIRE_BORDER_HOVER,
+        text_color: TEXT_PRIMARY,
+        stroke_width: 1.0_f32,
+        min_size: None,
+    }
 }
 
-pub fn danger_button(icon: &str, label: &str) -> egui::Button<'static> {
+pub fn danger_button(icon: &str, label: &str) -> ThemedButton {
     let text = build_icon_job(icon, label, 13.5, semibold_family(), STATUS_DANGER);
-    egui::Button::new(text)
-        .fill(STATUS_DANGER_BG)
-        .stroke(Stroke::new(1.0_f32, STATUS_DANGER))
+    ThemedButton {
+        text,
+        inactive_fill: STATUS_DANGER_BG,
+        inactive_stroke: STATUS_DANGER,
+        hover_fill: STATUS_DANGER_HOVER_BG,
+        hover_stroke: STATUS_DANGER_BORDER_HOVER,
+        active_fill: STATUS_DANGER_ACTIVE_BG,
+        active_stroke: STATUS_DANGER_BORDER_HOVER,
+        text_color: STATUS_DANGER,
+        stroke_width: 1.0_f32,
+        min_size: None,
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +573,210 @@ mod tests {
             hint_alpha.is_some_and(|a| a < 140),
             "expected dimmed hint_text alpha, got {hint_alpha:?}"
         );
+    }
+
+    #[test]
+    fn themed_buttons_change_fill_on_hover_without_expanding_rect() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let style = ctx.global_style();
+        for w in [
+            style.visuals.widgets.noninteractive,
+            style.visuals.widgets.inactive,
+            style.visuals.widgets.hovered,
+            style.visuals.widgets.active,
+            style.visuals.widgets.open,
+        ] {
+            assert_eq!(w.expansion, 0.0, "widget visuals must not expand on hover/press");
+        }
+
+        let mut btn_rects = [egui::Rect::NOTHING; 3];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let draw_buttons = |ctx: &egui::Context, input: egui::RawInput, rects: &mut [egui::Rect; 3]| {
+            use egui_phosphor::regular as icons;
+            ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        rects[0] = ui.add(primary_button(icons::PLAY, "Primary")).rect;
+                        rects[1] = ui.add(secondary_accent_button(icons::BROADCAST, "Host Lobby")).rect;
+                        rects[2] = ui.add(danger_button(icons::TRASH, "Delete")).rect;
+                    });
+                });
+            })
+        };
+
+        let find_fill = |shapes: &[egui::epaint::ClippedShape], rect: egui::Rect| -> Option<Color32> {
+            shapes.iter().find_map(|cs| {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    if (r.rect.center() - rect.center()).length() < 1.0
+                        && (r.rect.width() - rect.width()).abs() < 2.0
+                    {
+                        return Some(r.fill);
+                    }
+                }
+                None
+            })
+        };
+
+        let idle_out = draw_buttons(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut btn_rects,
+        );
+        let idle_rects = btn_rects;
+        let idle_sapphire = find_fill(&idle_out.shapes, idle_rects[1]);
+        assert_eq!(idle_sapphire, Some(ACCENT_SAPPHIRE_BG));
+
+        let mut hover_rects = [egui::Rect::NOTHING; 3];
+        let hover_out = draw_buttons(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(idle_rects[1].center())],
+                ..Default::default()
+            },
+            &mut hover_rects,
+        );
+        let hover_sapphire = find_fill(&hover_out.shapes, hover_rects[1]);
+        assert_eq!(hover_sapphire, Some(ACCENT_SAPPHIRE_HOVER_BG));
+        assert_ne!(idle_sapphire, hover_sapphire);
+        assert!((idle_rects[1].width() - hover_rects[1].width()).abs() < 0.01);
+        assert!((idle_rects[1].height() - hover_rects[1].height()).abs() < 0.01);
+        assert!((idle_rects[2].min.x - hover_rects[2].min.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn all_button_variants_keep_exact_size_on_hover_press_and_select() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 240.0));
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GridKindMock {
+            Square,
+            Hex,
+        }
+
+        let mut grid_val = GridKindMock::Square;
+        let mut sel_flag = false;
+        let mut color_sel = false;
+
+        let run = |ctx: &egui::Context,
+                   input: egui::RawInput,
+                   grid_val: &mut GridKindMock,
+                   sel_flag: &mut bool,
+                   color_sel: &mut bool|
+         -> Vec<egui::Rect> {
+            let mut rects = Vec::new();
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        rects.push(ui.selectable_value(grid_val, GridKindMock::Square, "Square").rect);
+                        rects.push(ui.selectable_value(grid_val, GridKindMock::Hex, "Hex").rect);
+                        rects.push(ui.selectable_label(*sel_flag, "Tab").rect);
+                        rects.push(ui.button("Regular").rect);
+                        rects.push(ui.add(small_button("Small")).rect);
+                        rects.push(ui.add(chip_button("Physical (d8) ×")).rect);
+                        rects.push(ui.add(color_swatch_button(ACCENT_BRASS, *color_sel)).rect);
+                    });
+                });
+            });
+            rects
+        };
+
+        let idle_rects = run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut grid_val,
+            &mut sel_flag,
+            &mut color_sel,
+        );
+
+        // Hover and press over every interactive control (Hex, Tab, Regular, Small, Chip, Swatch)
+        for idx in 1..idle_rects.len() {
+            let pos = idle_rects[idx].center();
+            let hover_rects = run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                &mut grid_val,
+                &mut sel_flag,
+                &mut color_sel,
+            );
+            for (i, (a, b)) in idle_rects.iter().zip(hover_rects.iter()).enumerate() {
+                assert!(
+                    (a.width() - b.width()).abs() < 0.01 && (a.height() - b.height()).abs() < 0.01,
+                    "widget {i} changed size when hovering widget {idx}: {a:?} vs {b:?}"
+                );
+                assert!(
+                    (a.min.x - b.min.x).abs() < 0.01,
+                    "widget {i} shifted X when hovering widget {idx}: {a:?} vs {b:?}"
+                );
+            }
+
+            let press_rects = run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut grid_val,
+                &mut sel_flag,
+                &mut color_sel,
+            );
+            for (i, (a, b)) in idle_rects.iter().zip(press_rects.iter()).enumerate() {
+                assert!(
+                    (a.width() - b.width()).abs() < 0.01 && (a.height() - b.height()).abs() < 0.01,
+                    "widget {i} changed size when pressing widget {idx}: {a:?} vs {b:?}"
+                );
+                assert!(
+                    (a.min.x - b.min.x).abs() < 0.01,
+                    "widget {i} shifted X when pressing widget {idx}: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        // Select Hex, Tab, and Color Swatch and confirm geometry stays exact.
+        grid_val = GridKindMock::Hex;
+        sel_flag = true;
+        color_sel = true;
+        let sel_rects = run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut grid_val,
+            &mut sel_flag,
+            &mut color_sel,
+        );
+        for (i, (a, b)) in idle_rects.iter().zip(sel_rects.iter()).enumerate() {
+            assert!(
+                (a.width() - b.width()).abs() < 0.01 && (a.height() - b.height()).abs() < 0.01,
+                "widget {i} changed size when selected: {a:?} vs {b:?}"
+            );
+            assert!(
+                (a.min.x - b.min.x).abs() < 0.01,
+                "widget {i} shifted X when selected: {a:?} vs {b:?}"
+            );
+        }
     }
 }

@@ -154,6 +154,8 @@ pub struct PackField {
     pub pool_toggle_default: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pips: bool,
     #[serde(flatten)]

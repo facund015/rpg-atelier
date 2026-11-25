@@ -21,18 +21,18 @@
       "label": "Vitals & Resources",
       "fields": [
         { "id": "level", "label": "Level", "kind": "int", "min": 0, "max": 20, "default": 1 },
-        { "id": "hp", "label": "Current HP", "kind": "int", "min": 0, "max": 999, "default": 15 },
-        { "id": "max_hp", "label": "Base Max HP", "kind": "int", "min": 1, "max": 999, "default": 15 },
-        { "id": "effective_max_hp", "label": "Effective Max HP", "kind": "derived_int" },
-        { "id": "temp_hp", "label": "Temp HP", "kind": "int", "min": 0, "max": 999, "default": 0 },
+        { "id": "hp", "label": "Current HP", "group": "pf_hp", "kind": "int", "min": 0, "max": 999, "default": 15 },
+        { "id": "max_hp", "label": "Base Max HP", "group": "pf_hp", "kind": "int", "min": 1, "max": 999, "default": 15 },
+        { "id": "effective_max_hp", "label": "Effective Max HP", "group": "pf_hp", "kind": "derived_int" },
+        { "id": "temp_hp", "label": "Temp HP", "group": "pf_hp", "kind": "int", "min": 0, "max": 999, "default": 0 },
         { "id": "hero_points", "label": "Hero Points", "kind": "int", "min": 0, "max": 3, "default": 1 },
         { "id": "actions_remaining", "label": "Actions Left", "kind": "int", "min": 0, "max": 4, "default": 3 },
         { "id": "speed", "label": "Speed (ft)", "kind": "int", "min": 0, "max": 200, "default": 25 },
-        { "id": "dying", "label": "Dying", "kind": "int", "min": 0, "max": 4, "default": 0 },
-        { "id": "recovery_dc", "label": "Recovery DC", "kind": "derived_int" },
-        { "id": "wounded", "label": "Wounded", "kind": "int", "min": 0, "max": 4, "default": 0 },
-        { "id": "doomed", "label": "Doomed", "kind": "int", "min": 0, "max": 4, "default": 0 },
-        { "id": "dying_threshold", "label": "Death Threshold", "kind": "derived_int" },
+        { "id": "dying", "label": "Dying", "group": "pf_dying", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "recovery_dc", "label": "Recovery DC", "group": "pf_dying", "kind": "derived_int" },
+        { "id": "wounded", "label": "Wounded", "group": "pf_dying", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "doomed", "label": "Doomed", "group": "pf_dying", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "dying_threshold", "label": "Death Threshold", "group": "pf_dying", "kind": "derived_int" },
         { "id": "target_dc", "label": "Target DC (0 = none)", "kind": "int", "min": 0, "max": 99, "default": 0 }
       ]
     },
@@ -83,6 +83,7 @@
         {
           "id": "prof_armor",
           "label": "Armor Rank",
+          "group": "pf_armor",
           "kind": "choice",
           "default": "trained",
           "options": [
@@ -93,15 +94,16 @@
             { "id": "legendary", "label": "Legendary" }
           ]
         },
-        { "id": "armor_item_bonus", "label": "Armor Item", "kind": "int", "min": 0, "max": 10, "default": 0 },
-        { "id": "armor_dex_cap", "label": "Armor DEX Cap", "kind": "int", "min": 0, "max": 10, "default": 5 },
-        { "id": "armor_check_penalty", "label": "Armor Skill Penalty", "kind": "int", "min": -5, "max": 0, "default": 0 },
-        { "id": "shield_bonus", "label": "Shield Bonus", "kind": "int", "min": 0, "max": 4, "default": 2 },
-        { "id": "shield_raised", "label": "Shield Raised", "kind": "bool", "default": false },
-        { "id": "ac_total", "label": "Armor Class (AC)", "kind": "derived_int" },
+        { "id": "armor_item_bonus", "label": "Armor Item", "group": "pf_armor", "kind": "int", "min": 0, "max": 10, "default": 0 },
+        { "id": "armor_dex_cap", "label": "Armor DEX Cap", "group": "pf_armor", "kind": "int", "min": 0, "max": 10, "default": 5 },
+        { "id": "armor_check_penalty", "label": "Armor Skill Penalty", "group": "pf_armor", "kind": "int", "min": -5, "max": 0, "default": 0 },
+        { "id": "shield_bonus", "label": "Shield Bonus", "group": "pf_armor", "kind": "int", "min": 0, "max": 4, "default": 2 },
+        { "id": "shield_raised", "label": "Shield Raised", "group": "pf_armor", "kind": "bool", "default": false },
+        { "id": "ac_total", "label": "Armor Class (AC)", "group": "pf_armor", "kind": "derived_int" },
         {
           "id": "prof_perception",
           "label": "Perception",
+          "group": "pf_perception",
           "kind": "choice",
           "default": "trained",
           "derived_id": "perception_bonus",
@@ -113,11 +115,12 @@
             { "id": "legendary", "label": "Legendary" }
           ]
         },
-        { "id": "perception_item_bonus", "label": "Perception Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
-        { "id": "perception_dc", "label": "Perception DC", "kind": "derived_int" },
+        { "id": "perception_item_bonus", "label": "Perception Item", "group": "pf_perception", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "perception_dc", "label": "Perception DC", "group": "pf_perception", "kind": "derived_int" },
         {
           "id": "prof_fortitude",
           "label": "Fortitude (CON)",
+          "group": "pf_saves",
           "kind": "choice",
           "default": "trained",
           "derived_id": "save_fort_bonus",
@@ -132,6 +135,7 @@
         {
           "id": "prof_reflex",
           "label": "Reflex (DEX)",
+          "group": "pf_saves",
           "kind": "choice",
           "default": "trained",
           "derived_id": "save_ref_bonus",
@@ -146,6 +150,7 @@
         {
           "id": "prof_will",
           "label": "Will (WIS)",
+          "group": "pf_saves",
           "kind": "choice",
           "default": "trained",
           "derived_id": "save_will_bonus",
@@ -157,7 +162,7 @@
             { "id": "legendary", "label": "Legendary" }
           ]
         },
-        { "id": "save_item_bonus", "label": "Saves Item Bonus", "kind": "int", "min": 0, "max": 5, "default": 0 }
+        { "id": "save_item_bonus", "label": "Saves Item Bonus", "group": "pf_saves", "kind": "int", "min": 0, "max": 5, "default": 0 }
       ]
     },
     {
@@ -167,6 +172,7 @@
         {
           "id": "prof_melee",
           "label": "Melee Strike Rank",
+          "group": "pf_melee",
           "kind": "choice",
           "default": "trained",
           "derived_id": "melee_attack_bonus",
@@ -178,16 +184,17 @@
             { "id": "legendary", "label": "Legendary" }
           ]
         },
-        { "id": "melee_finesse", "label": "Melee Finesse", "kind": "bool", "default": false },
-        { "id": "melee_agile", "label": "Melee Agile", "kind": "bool", "default": false },
-        { "id": "melee_item_bonus", "label": "Melee Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
-        { "id": "melee_damage_dice", "label": "Melee Dmg Dice", "kind": "int", "min": 1, "max": 4, "default": 1 },
-        { "id": "melee_damage_die", "label": "Melee Dmg Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
-        { "id": "melee_damage_bonus", "label": "Melee Dmg Extra", "kind": "int", "min": -5, "max": 30, "default": 0 },
-        { "id": "melee_damage_summary", "label": "Melee Damage", "kind": "derived_text" },
+        { "id": "melee_finesse", "label": "Melee Finesse", "group": "pf_melee", "kind": "bool", "default": false },
+        { "id": "melee_agile", "label": "Melee Agile", "group": "pf_melee", "kind": "bool", "default": false },
+        { "id": "melee_item_bonus", "label": "Melee Item", "group": "pf_melee", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "melee_damage_dice", "label": "Melee Dmg Dice", "group": "pf_melee", "kind": "int", "min": 1, "max": 4, "default": 1 },
+        { "id": "melee_damage_die", "label": "Melee Dmg Die", "group": "pf_melee", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+        { "id": "melee_damage_bonus", "label": "Melee Dmg Extra", "group": "pf_melee", "kind": "int", "min": -5, "max": 30, "default": 0 },
+        { "id": "melee_damage_summary", "label": "Melee Damage", "group": "pf_melee", "kind": "derived_text" },
         {
           "id": "prof_ranged",
           "label": "Ranged Strike Rank",
+          "group": "pf_ranged",
           "kind": "choice",
           "default": "trained",
           "derived_id": "ranged_attack_bonus",
@@ -199,13 +206,13 @@
             { "id": "legendary", "label": "Legendary" }
           ]
         },
-        { "id": "ranged_agile", "label": "Ranged Agile", "kind": "bool", "default": false },
-        { "id": "ranged_item_bonus", "label": "Ranged Item", "kind": "int", "min": 0, "max": 5, "default": 0 },
-        { "id": "ranged_damage_dice", "label": "Ranged Dmg Dice", "kind": "int", "min": 1, "max": 4, "default": 1 },
-        { "id": "ranged_damage_die", "label": "Ranged Dmg Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
-        { "id": "ranged_propulsive", "label": "Propulsive", "kind": "bool", "default": false },
-        { "id": "ranged_damage_bonus", "label": "Ranged Dmg Extra", "kind": "int", "min": -5, "max": 30, "default": 0 },
-        { "id": "ranged_damage_summary", "label": "Ranged Damage", "kind": "derived_text" },
+        { "id": "ranged_agile", "label": "Ranged Agile", "group": "pf_ranged", "kind": "bool", "default": false },
+        { "id": "ranged_item_bonus", "label": "Ranged Item", "group": "pf_ranged", "kind": "int", "min": 0, "max": 5, "default": 0 },
+        { "id": "ranged_damage_dice", "label": "Ranged Dmg Dice", "group": "pf_ranged", "kind": "int", "min": 1, "max": 4, "default": 1 },
+        { "id": "ranged_damage_die", "label": "Ranged Dmg Die", "group": "pf_ranged", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
+        { "id": "ranged_propulsive", "label": "Propulsive", "group": "pf_ranged", "kind": "bool", "default": false },
+        { "id": "ranged_damage_bonus", "label": "Ranged Dmg Extra", "group": "pf_ranged", "kind": "int", "min": -5, "max": 30, "default": 0 },
+        { "id": "ranged_damage_summary", "label": "Ranged Damage", "group": "pf_ranged", "kind": "derived_text" },
         {
           "id": "map_stage",
           "label": "Active MAP Stage",
