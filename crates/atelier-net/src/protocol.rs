@@ -130,6 +130,16 @@ pub enum ClientRequest {
     CreateActor {
         name: String,
         sheet_json: String,
+        #[serde(default)]
+        system_id: Option<String>,
+        #[serde(default)]
+        edition: Option<String>,
+        #[serde(default)]
+        from_vault: bool,
+    },
+    SetActorVaultLinked {
+        actor_id: i64,
+        linked: bool,
     },
     UpdateActorSheet {
         actor_id: i64,
@@ -143,6 +153,10 @@ pub enum ClientRequest {
         base_sheet_json: String,
         draft_name: String,
         draft_sheet_json: String,
+        #[serde(default)]
+        system_id: Option<String>,
+        #[serde(default)]
+        edition: Option<String>,
     },
     RollActorCheck {
         actor_id: i64,

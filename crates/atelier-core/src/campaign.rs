@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -100,6 +100,8 @@ pub struct ActorRecord {
     pub sheet_json: String,
     #[serde(default = "default_actor_rev")]
     pub rev: i64,
+    #[serde(default)]
+    pub vault_linked: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -322,6 +324,7 @@ impl CampaignStore {
                 owner_peer_id TEXT,
                 sheet_json TEXT NOT NULL,
                 rev INTEGER NOT NULL DEFAULT 1,
+                vault_linked INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -462,6 +465,9 @@ impl CampaignStore {
         if version < 9 {
             migrate_v8_to_v9(&mut conn)?;
         }
+        if version < 10 {
+            migrate_v9_to_v10(&mut conn)?;
+        }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
@@ -581,7 +587,7 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut actor_stmt = self.conn.prepare(
-            "SELECT id, name, owner_peer_id, sheet_json, rev, created_at, updated_at FROM actors ORDER BY id ASC",
+            "SELECT id, name, owner_peer_id, sheet_json, rev, vault_linked, created_at, updated_at FROM actors ORDER BY id ASC",
         )?;
         let actors = actor_stmt
             .query_map([], |r| {
@@ -591,8 +597,9 @@ impl CampaignStore {
                     owner_peer_id: r.get(2)?,
                     sheet_json: r.get(3)?,
                     rev: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
+                    vault_linked: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -960,6 +967,7 @@ impl CampaignStore {
             owner_peer_id: clean_owner,
             sheet_json: sheet_json.to_string(),
             rev: 1,
+            vault_linked: false,
             created_at: now,
             updated_at: now,
         })
@@ -980,8 +988,15 @@ impl CampaignStore {
         let pack = self.active_pack()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, rev = rev + 1, updated_at = ?4 WHERE id = ?5",
-            params![trimmed, clean_owner, actor.sheet_json, now, actor.id],
+            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, vault_linked = ?4, rev = rev + 1, updated_at = ?5 WHERE id = ?6",
+            params![
+                trimmed,
+                clean_owner,
+                actor.sheet_json,
+                i64::from(actor.vault_linked),
+                now,
+                actor.id
+            ],
         )?;
         let new_rev: i64 = tx
             .query_row("SELECT rev FROM actors WHERE id = ?1", params![actor.id], |r| r.get(0))
@@ -998,9 +1013,43 @@ impl CampaignStore {
             owner_peer_id: clean_owner,
             sheet_json: actor.sheet_json.clone(),
             rev: new_rev,
+            vault_linked: actor.vault_linked,
             created_at: actor.created_at,
             updated_at: now,
         })
+    }
+
+    /// Updates `vault_linked` metadata on an actor without incrementing `rev`.
+    pub fn set_actor_vault_linked(
+        &self,
+        actor_id: i64,
+        linked: bool,
+    ) -> Result<Option<ActorRecord>, StorageError> {
+        let now = unix_timestamp();
+        let changed = self.conn.execute(
+            "UPDATE actors SET vault_linked = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(linked), now, actor_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let actor = self.conn.query_row(
+            "SELECT id, name, owner_peer_id, sheet_json, rev, vault_linked, created_at, updated_at FROM actors WHERE id = ?1",
+            params![actor_id],
+            |r| {
+                Ok(ActorRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_peer_id: r.get(2)?,
+                    sheet_json: r.get(3)?,
+                    rev: r.get(4)?,
+                    vault_linked: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            },
+        )?;
+        Ok(Some(actor))
     }
 
     pub fn delete_actor(&self, actor_id: i64) -> Result<(), StorageError> {
@@ -1349,6 +1398,19 @@ fn migrate_v8_to_v9(conn: &mut Connection) -> Result<(), StorageError> {
         );
         DELETE FROM schema_meta;
         INSERT INTO schema_meta (version) VALUES (9);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        ALTER TABLE actors ADD COLUMN vault_linked INTEGER NOT NULL DEFAULT 0;
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (10);
         ",
     )?;
     tx.commit()?;
@@ -2711,5 +2773,34 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&v8_path);
+    }
+
+    #[test]
+    fn persists_actor_vault_linked_without_bumping_rev() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_v10_vault_linked_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let store = CampaignStore::create(&path, "Vault Link Meta", "dnd5e").unwrap();
+        let actor = store.create_actor("Aria", Some("peer_a"), "{}").unwrap();
+        assert!(!actor.vault_linked);
+        assert_eq!(actor.rev, 1);
+
+        let linked = store.set_actor_vault_linked(actor.id, true).unwrap().unwrap();
+        assert!(linked.vault_linked);
+        assert_eq!(linked.rev, 1);
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert!(snap.actors[0].vault_linked);
+        assert_eq!(snap.actors[0].rev, 1);
+
+        let unlinked = reopened.set_actor_vault_linked(actor.id, false).unwrap().unwrap();
+        assert!(!unlinked.vault_linked);
+        assert_eq!(unlinked.rev, 1);
+
+        drop(reopened);
+        let _ = fs::remove_file(&path);
     }
 }
