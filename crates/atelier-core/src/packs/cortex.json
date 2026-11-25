@@ -365,24 +365,24 @@
                 "pool_group": "values",
                 "fields": [
                   { "id": "value_steps_summary", "label": "Value Steps (Target 15)", "kind": "derived_text" },
-                  { "id": "val_devotion", "label": "Devotion", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 10 },
-                  { "id": "val_devotion_stmt", "label": "Devotion Statement", "kind": "text", "default": "" },
-                  { "id": "val_devotion_pool", "label": "Devotion Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "use" },
-                  { "id": "val_glory", "label": "Glory", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
-                  { "id": "val_glory_stmt", "label": "Glory Statement", "kind": "text", "default": "" },
-                  { "id": "val_glory_pool", "label": "Glory Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
-                  { "id": "val_justice", "label": "Justice", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
-                  { "id": "val_justice_stmt", "label": "Justice Statement", "kind": "text", "default": "" },
-                  { "id": "val_justice_pool", "label": "Justice Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
-                  { "id": "val_liberty", "label": "Liberty", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
-                  { "id": "val_liberty_stmt", "label": "Liberty Statement", "kind": "text", "default": "" },
-                  { "id": "val_liberty_pool", "label": "Liberty Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
-                  { "id": "val_mastery", "label": "Mastery", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
-                  { "id": "val_mastery_stmt", "label": "Mastery Statement", "kind": "text", "default": "" },
-                  { "id": "val_mastery_pool", "label": "Mastery Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
-                  { "id": "val_truth", "label": "Truth", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4 },
-                  { "id": "val_truth_stmt", "label": "Truth Statement", "kind": "text", "default": "" },
-                  { "id": "val_truth_pool", "label": "Truth Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" }
+                  { "id": "val_devotion", "label": "Devotion", "group": "val_devotion", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 10 },
+                  { "id": "val_devotion_stmt", "label": "Devotion Statement", "group": "val_devotion", "kind": "text", "default": "" },
+                  { "id": "val_devotion_pool", "label": "Devotion Pool", "group": "val_devotion", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "use" },
+                  { "id": "val_glory", "label": "Glory", "group": "val_glory", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
+                  { "id": "val_glory_stmt", "label": "Glory Statement", "group": "val_glory", "kind": "text", "default": "" },
+                  { "id": "val_glory_pool", "label": "Glory Pool", "group": "val_glory", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_justice", "label": "Justice", "group": "val_justice", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "val_justice_stmt", "label": "Justice Statement", "group": "val_justice", "kind": "text", "default": "" },
+                  { "id": "val_justice_pool", "label": "Justice Pool", "group": "val_justice", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_liberty", "label": "Liberty", "group": "val_liberty", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "val_liberty_stmt", "label": "Liberty Statement", "group": "val_liberty", "kind": "text", "default": "" },
+                  { "id": "val_liberty_pool", "label": "Liberty Pool", "group": "val_liberty", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_mastery", "label": "Mastery", "group": "val_mastery", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 6 },
+                  { "id": "val_mastery_stmt", "label": "Mastery Statement", "group": "val_mastery", "kind": "text", "default": "" },
+                  { "id": "val_mastery_pool", "label": "Mastery Pool", "group": "val_mastery", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" },
+                  { "id": "val_truth", "label": "Truth", "group": "val_truth", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 4 },
+                  { "id": "val_truth_stmt", "label": "Truth Statement", "group": "val_truth", "kind": "text", "default": "" },
+                  { "id": "val_truth_pool", "label": "Truth Pool", "group": "val_truth", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use" }, { "id": "question", "label": "Question (3x)" }], "default": "off" }
                 ]
               }
             ]
@@ -405,15 +405,15 @@
                 "label": "Distinctions",
                 "pool_group": "distinctions",
                 "fields": [
-                  { "id": "dist_1_name", "label": "Distinction 1", "kind": "text", "default": "Distinction 1" },
-                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "d8" },
-                  { "id": "dist_2_name", "label": "Distinction 2", "kind": "text", "default": "Distinction 2" },
-                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
-                  { "id": "dist_3_name", "label": "Distinction 3", "kind": "text", "default": "Distinction 3" },
-                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
+                  { "id": "dist_1_name", "label": "Distinction 1", "group": "dist_1", "kind": "text", "default": "Distinction 1" },
+                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "group": "dist_1", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "group": "dist_1", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "d8" },
+                  { "id": "dist_2_name", "label": "Distinction 2", "group": "dist_2", "kind": "text", "default": "Distinction 2" },
+                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "group": "dist_2", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "group": "dist_2", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
+                  { "id": "dist_3_name", "label": "Distinction 3", "group": "dist_3", "kind": "text", "default": "Distinction 3" },
+                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "group": "dist_3", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "group": "dist_3", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "d8", "label": "d8" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
                 ]
               }
             ]
@@ -428,18 +428,18 @@
                 "label": "Distinctions",
                 "pool_group": "distinctions",
                 "fields": [
-                  { "id": "dist_1_name", "label": "Distinction 1", "kind": "text", "default": "Distinction 1" },
-                  { "id": "dist_1_die", "label": "Distinction 1 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
-                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "use" },
-                  { "id": "dist_2_name", "label": "Distinction 2", "kind": "text", "default": "Distinction 2" },
-                  { "id": "dist_2_die", "label": "Distinction 2 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
-                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
-                  { "id": "dist_3_name", "label": "Distinction 3", "kind": "text", "default": "Distinction 3" },
-                  { "id": "dist_3_die", "label": "Distinction 3 Die", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
-                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
-                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
+                  { "id": "dist_1_name", "label": "Distinction 1", "group": "dist_1", "kind": "text", "default": "Distinction 1" },
+                  { "id": "dist_1_die", "label": "Distinction 1 Die", "group": "dist_1", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_1_sfx", "label": "Distinction 1 SFX", "group": "dist_1", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_1_pool", "label": "Distinction 1 Pool", "group": "dist_1", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "use" },
+                  { "id": "dist_2_name", "label": "Distinction 2", "group": "dist_2", "kind": "text", "default": "Distinction 2" },
+                  { "id": "dist_2_die", "label": "Distinction 2 Die", "group": "dist_2", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_2_sfx", "label": "Distinction 2 SFX", "group": "dist_2", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_2_pool", "label": "Distinction 2 Pool", "group": "dist_2", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" },
+                  { "id": "dist_3_name", "label": "Distinction 3", "group": "dist_3", "kind": "text", "default": "Distinction 3" },
+                  { "id": "dist_3_die", "label": "Distinction 3 Die", "group": "dist_3", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+                  { "id": "dist_3_sfx", "label": "Distinction 3 SFX", "group": "dist_3", "kind": "text", "default": "Hinder: d4 (+1 PP)" },
+                  { "id": "dist_3_pool", "label": "Distinction 3 Pool", "group": "dist_3", "kind": "choice", "options": [{ "id": "off", "label": "Off" }, { "id": "use", "label": "Use Die" }, { "id": "hinder", "label": "Hinder d4 (+1 PP)" }], "default": "off" }
                 ]
               }
             ]
@@ -546,8 +546,8 @@
                 "label": "Catalyst Rating",
                 "pool_group": "catalyst",
                 "fields": [
-                  { "id": "catalyst_die", "label": "Catalyst Die", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_catalyst_die" },
-                  { "id": "catalyst_status", "label": "Catalyst Status", "kind": "derived_text" }
+                  { "id": "catalyst_die", "label": "Catalyst Die", "group": "catalyst", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_catalyst_die" },
+                  { "id": "catalyst_status", "label": "Catalyst Status", "group": "catalyst", "kind": "derived_text" }
                 ]
               }
             ]
@@ -627,12 +627,12 @@
                 "label": "Stress & Trauma",
                 "pool_group": "stress",
                 "fields": [
-                  { "id": "stress_physical", "label": "Physical Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_physical" },
-                  { "id": "stress_mental", "label": "Mental Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_mental" },
-                  { "id": "stress_social", "label": "Social Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_social" },
-                  { "id": "trauma_physical", "label": "Physical Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_mental", "label": "Mental Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_social", "label": "Social Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
+                  { "id": "stress_physical", "label": "Physical Stress", "group": "harm_physical", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_physical" },
+                  { "id": "trauma_physical", "label": "Physical Trauma", "group": "harm_physical", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_mental", "label": "Mental Stress", "group": "harm_mental", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_mental" },
+                  { "id": "trauma_mental", "label": "Mental Trauma", "group": "harm_mental", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_social", "label": "Social Stress", "group": "harm_social", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_social" },
+                  { "id": "trauma_social", "label": "Social Trauma", "group": "harm_social", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
                 ]
               },
               {
@@ -655,16 +655,16 @@
                 "label": "Stress & Trauma",
                 "pool_group": "stress",
                 "fields": [
-                  { "id": "stress_afraid", "label": "Afraid Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
-                  { "id": "stress_angry", "label": "Angry Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
-                  { "id": "stress_exhausted", "label": "Exhausted Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
-                  { "id": "stress_injured", "label": "Injured Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
-                  { "id": "stress_insecure", "label": "Insecure Stress", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
-                  { "id": "trauma_afraid", "label": "Afraid Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_angry", "label": "Angry Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_injured", "label": "Injured Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_insecure", "label": "Insecure Trauma", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
+                  { "id": "stress_afraid", "label": "Afraid Stress", "group": "harm_afraid", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
+                  { "id": "trauma_afraid", "label": "Afraid Trauma", "group": "harm_afraid", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_angry", "label": "Angry Stress", "group": "harm_angry", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
+                  { "id": "trauma_angry", "label": "Angry Trauma", "group": "harm_angry", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_exhausted", "label": "Exhausted Stress", "group": "harm_exhausted", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
+                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "group": "harm_exhausted", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_injured", "label": "Injured Stress", "group": "harm_injured", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
+                  { "id": "trauma_injured", "label": "Injured Trauma", "group": "harm_injured", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_insecure", "label": "Insecure Stress", "group": "harm_insecure", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
+                  { "id": "trauma_insecure", "label": "Insecure Trauma", "group": "harm_insecure", "kind": "die", "options": [0, 4, 6, 8, 10, 12], "default": 0 }
                 ]
               },
               {
@@ -687,18 +687,18 @@
                 "label": "Stress & Trauma",
                 "pool_group": "stress",
                 "fields": [
-                  { "id": "stress_afraid", "label": "Afraid Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
-                  { "id": "stress_angry", "label": "Angry Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
-                  { "id": "stress_corrupted", "label": "Corrupted Stress (0 PP)", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_corrupted" },
-                  { "id": "stress_exhausted", "label": "Exhausted Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
-                  { "id": "stress_injured", "label": "Injured Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
-                  { "id": "stress_insecure", "label": "Insecure Stress", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
-                  { "id": "trauma_afraid", "label": "Afraid Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_angry", "label": "Angry Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_corrupted", "label": "Corrupted Trauma (0 PP)", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_trauma_corrupted" },
-                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_injured", "label": "Injured Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
-                  { "id": "trauma_insecure", "label": "Insecure Trauma", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 }
+                  { "id": "stress_afraid", "label": "Afraid Stress", "group": "harm_afraid", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_afraid" },
+                  { "id": "trauma_afraid", "label": "Afraid Trauma", "group": "harm_afraid", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_angry", "label": "Angry Stress", "group": "harm_angry", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_angry" },
+                  { "id": "trauma_angry", "label": "Angry Trauma", "group": "harm_angry", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_corrupted", "label": "Corrupted Stress (0 PP)", "group": "harm_corrupted", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_corrupted" },
+                  { "id": "trauma_corrupted", "label": "Corrupted Trauma (0 PP)", "group": "harm_corrupted", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_trauma_corrupted" },
+                  { "id": "stress_exhausted", "label": "Exhausted Stress", "group": "harm_exhausted", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_exhausted" },
+                  { "id": "trauma_exhausted", "label": "Exhausted Trauma", "group": "harm_exhausted", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_injured", "label": "Injured Stress", "group": "harm_injured", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_injured" },
+                  { "id": "trauma_injured", "label": "Injured Trauma", "group": "harm_injured", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 },
+                  { "id": "stress_insecure", "label": "Insecure Stress", "group": "harm_insecure", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0, "pool_toggle_id": "pool_stress_insecure" },
+                  { "id": "trauma_insecure", "label": "Insecure Trauma", "group": "harm_insecure", "kind": "die", "options": [0, 6, 8, 10, 12], "default": 0 }
                 ]
               }
             ]
