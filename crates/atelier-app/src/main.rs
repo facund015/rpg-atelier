@@ -45,7 +45,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RPG Atelier")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([960.0, 640.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -142,6 +143,70 @@ enum CompendiumPickKind {
     ZipFile,
 }
 
+#[derive(Debug, Clone)]
+enum TraitRemoveTarget {
+    CampaignActor(i64),
+    OfflineActor { lobby_id: String, actor_id: i64 },
+    VaultCharacter(String),
+    GmOpposition,
+}
+
+#[derive(Debug, Clone)]
+enum PendingDeleteAction {
+    SavedCampaign {
+        path: PathBuf,
+        name: String,
+    },
+    SavedLobby {
+        lobby_id: String,
+        name: String,
+    },
+    Profile {
+        id: String,
+        name: String,
+    },
+    VaultCharacter {
+        id: String,
+        name: String,
+    },
+    VaultCompendiumSnapshot {
+        local_id: String,
+        snapshot_id: String,
+        name: String,
+    },
+    CampaignActor {
+        actor_id: i64,
+        name: String,
+    },
+    CampaignScene {
+        scene_id: i64,
+        name: String,
+        token_count: usize,
+    },
+    CampaignToken {
+        token_id: i64,
+        label: String,
+    },
+    InstalledCompendium {
+        path: PathBuf,
+        name: String,
+    },
+    CampaignCompendiumSnapshot {
+        snapshot_id: String,
+        name: String,
+    },
+    OppositionChallenge {
+        challenge_id: i64,
+        label: String,
+    },
+    TraitListItem {
+        target: TraitRemoveTarget,
+        field_id: String,
+        index: usize,
+        item_label: String,
+    },
+}
+
 struct AtelierApp {
     repaint: RepaintFn,
     campaign_load_gen: u64,
@@ -231,6 +296,9 @@ struct AtelierApp {
     drawer_open: bool,
     dice_log_expanded: bool,
     lobby_id_popup_open: bool,
+    hud_two_row: bool,
+    hud_show_status: bool,
+    pending_delete: Option<PendingDeleteAction>,
     pending_return_to_launcher: bool,
     camera_dirty_since: Option<f64>,
     last_synced_camera: Option<(i64, egui::Vec2, f32)>,
@@ -401,6 +469,9 @@ impl AtelierApp {
             drawer_open: true,
             dice_log_expanded: false,
             lobby_id_popup_open: false,
+            hud_two_row: false,
+            hud_show_status: true,
+            pending_delete: None,
             pending_return_to_launcher: false,
             camera_dirty_since: None,
             last_synced_camera: None,
@@ -983,6 +1054,9 @@ impl AtelierApp {
         self.connected_lobby_id = None;
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
+        self.pending_delete = None;
+        self.hud_two_row = false;
+        self.hud_show_status = true;
         self.pending_return_to_launcher = false;
         self.snapshot = None;
         self.active_pack = None;
@@ -1013,6 +1087,9 @@ impl AtelierApp {
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
+        self.pending_delete = None;
+        self.hud_two_row = false;
+        self.hud_show_status = true;
         self.pending_return_to_launcher = false;
         self.host_ticket = None;
         self.lobby_id_popup_open = false;
@@ -1267,6 +1344,325 @@ impl AtelierApp {
             self.net.send_host(HostCommand::Broadcast(
                 ServerBroadcast::ActorDeleted { actor_id },
             ));
+        }
+    }
+
+    fn delete_token(&mut self, token_id: i64) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if let Err(err) = store.delete_token(token_id) {
+            self.status_message = format!("Token delete error: {err}");
+            return;
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.tokens.retain(|t| t.id != token_id);
+            if self.canvas.selected_token_id == Some(token_id) {
+                self.canvas.selected_token_id = None;
+            }
+            if self.net.is_hosting() {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                self.net.send_host(HostCommand::Broadcast(
+                    ServerBroadcast::TokenDeleted { token_id },
+                ));
+            }
+        }
+    }
+
+    fn execute_pending_delete(&mut self, action: PendingDeleteAction) {
+        match action {
+            PendingDeleteAction::SavedCampaign { path, .. } => {
+                if let Err(err) = self.saved_campaigns.remove(&path) {
+                    self.status_message = format!("Failed to remove saved campaign: {err}");
+                }
+            }
+            PendingDeleteAction::SavedLobby { lobby_id, .. } => {
+                if self.offline_draft_lobby_id.as_deref() == Some(lobby_id.as_str()) {
+                    self.offline_draft_lobby_id = None;
+                    self.offline_selected_actor_id = None;
+                }
+                if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
+                    self.status_message = format!("Failed to remove saved lobby: {err}");
+                }
+            }
+            PendingDeleteAction::Profile { id, .. } => {
+                self.remove_profile(&id);
+            }
+            PendingDeleteAction::VaultCharacter { id, .. } => match self.character_vault.delete(&id)
+            {
+                Ok(true) => {
+                    if self.local_vault_selected_id.as_deref() == Some(id.as_str()) {
+                        self.local_vault_selected_id = None;
+                    }
+                    self.status_message = String::from("Deleted character from Local Vault.");
+                }
+                Ok(false) => {}
+                Err(err) => self.status_message = format!("Delete error: {err}"),
+            },
+            PendingDeleteAction::VaultCompendiumSnapshot {
+                local_id,
+                snapshot_id,
+                ..
+            } => {
+                let _ = self.character_vault.remove_compendium_snapshot(
+                    &local_id,
+                    &snapshot_id,
+                    current_unix_seconds(),
+                );
+            }
+            PendingDeleteAction::CampaignActor { actor_id, .. } => {
+                self.delete_actor(actor_id);
+            }
+            PendingDeleteAction::CampaignScene { scene_id, .. } => {
+                self.delete_scene(scene_id);
+            }
+            PendingDeleteAction::CampaignToken { token_id, .. } => {
+                self.delete_token(token_id);
+            }
+            PendingDeleteAction::InstalledCompendium { path, .. } => {
+                self.remove_installed_compendium(&path);
+            }
+            PendingDeleteAction::CampaignCompendiumSnapshot { snapshot_id, .. } => {
+                self.remove_compendium_snapshot_from_campaign(&snapshot_id);
+            }
+            PendingDeleteAction::OppositionChallenge { challenge_id, .. } => {
+                self.remove_challenge(challenge_id);
+            }
+            PendingDeleteAction::TraitListItem {
+                target,
+                field_id,
+                index,
+                ..
+            } => match target {
+                TraitRemoveTarget::CampaignActor(actor_id) => {
+                    if let (Some(snap), Some(pack)) = (&self.snapshot, &self.active_pack) {
+                        if let Some(mut actor) =
+                            snap.actors.iter().find(|a| a.id == actor_id).cloned()
+                        {
+                            let mut sheet = pack.parse_sheet(&actor.sheet_json);
+                            if remove_trait_list_item_from_sheet(
+                                &mut sheet,
+                                Some(pack),
+                                &field_id,
+                                index,
+                            ) {
+                                if let Ok(json) = serde_json::to_string(&sheet) {
+                                    actor.sheet_json = json;
+                                    self.apply_actor_update(actor);
+                                }
+                            }
+                        }
+                    }
+                }
+                TraitRemoveTarget::OfflineActor { lobby_id, actor_id } => {
+                    let local_id = self.local_peer_id();
+                    if let Some(cached) = self
+                        .saved_lobbies
+                        .actors_for_peer(&lobby_id, &local_id)
+                        .into_iter()
+                        .find(|c| c.actor_id == actor_id)
+                    {
+                        let pack_opt = self
+                            .saved_lobbies
+                            .list()
+                            .iter()
+                            .find(|l| l.lobby_id == lobby_id)
+                            .and_then(|l| {
+                                compile_pack_for_campaign(
+                                    &l.system_id,
+                                    l.system_config.as_ref(),
+                                )
+                                .0
+                            });
+                        let mut sheet = pack_opt
+                            .as_ref()
+                            .map(|p| p.parse_sheet(&cached.draft_sheet_json))
+                            .unwrap_or_else(|| {
+                                serde_json::from_str(&cached.draft_sheet_json).unwrap_or_default()
+                            });
+                        if remove_trait_list_item_from_sheet(
+                            &mut sheet,
+                            pack_opt.as_ref(),
+                            &field_id,
+                            index,
+                        ) {
+                            if let Ok(json) = serde_json::to_string(&sheet) {
+                                let _ = self.saved_lobbies.update_actor_draft(
+                                    &lobby_id,
+                                    &local_id,
+                                    actor_id,
+                                    &cached.draft_name,
+                                    &json,
+                                    current_unix_seconds(),
+                                );
+                            }
+                        }
+                    }
+                }
+                TraitRemoveTarget::VaultCharacter(local_id) => {
+                    if let Some(ch) = self.character_vault.get(&local_id).cloned() {
+                        let pack_opt = ch.compile_pack().ok();
+                        let mut sheet = pack_opt
+                            .as_ref()
+                            .map(|p| p.parse_sheet(&ch.sheet_json))
+                            .unwrap_or_else(|| {
+                                serde_json::from_str(&ch.sheet_json).unwrap_or_default()
+                            });
+                        if remove_trait_list_item_from_sheet(
+                            &mut sheet,
+                            pack_opt.as_ref(),
+                            &field_id,
+                            index,
+                        ) {
+                            if let Ok(json) = serde_json::to_string(&sheet) {
+                                let _ = self.character_vault.update_sheet(
+                                    &local_id,
+                                    &ch.name,
+                                    &json,
+                                    current_unix_seconds(),
+                                );
+                            }
+                        }
+                    }
+                }
+                TraitRemoveTarget::GmOpposition => {
+                    let _ = remove_trait_list_item_from_sheet(
+                        &mut self.gm_sheet,
+                        self.active_pack.as_ref(),
+                        &field_id,
+                        index,
+                    );
+                }
+            },
+        }
+    }
+
+    fn render_delete_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_delete.clone() else {
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pending_delete = None;
+            return;
+        }
+
+        let (headline, detail, confirm_label) = match &pending {
+            PendingDeleteAction::SavedCampaign { name, .. } => (
+                format!("Remove saved campaign \"{name}\"?"),
+                String::from("Removes this campaign from the saved list (keeps its .sqlite file on disk)."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::SavedLobby { name, .. } => (
+                format!("Remove saved lobby \"{name}\"?"),
+                String::from("Removes this lobby bookmark and its cached offline drafts from local storage."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::Profile { name, .. } => (
+                format!("Delete profile \"{name}\"?"),
+                String::from("Permanently deletes this profile and its peer identity key from disk."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::VaultCharacter { name, .. } => (
+                format!("Delete vault character \"{name}\"?"),
+                String::from("Permanently deletes this local character from your Character Vault on disk."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::VaultCompendiumSnapshot { name, .. } => (
+                format!("Remove snapshot \"{name}\"?"),
+                String::from("Removes this attached compendium snapshot from the local vault character."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::CampaignActor { name, .. } => (
+                format!("Delete character \"{name}\"?"),
+                String::from("Permanently removes this character sheet from the campaign database and unlinks its tokens."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::CampaignScene {
+                name, token_count, ..
+            } => (
+                format!("Delete map \"{name}\"?"),
+                format!("Permanently deletes this map and its {token_count} token(s) from the campaign database."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::CampaignToken { label, .. } => (
+                format!("Delete token \"{label}\"?"),
+                String::from("Permanently removes this token from the active scene."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::InstalledCompendium { name, .. } => (
+                format!("Remove compendium pack \"{name}\"?"),
+                String::from("Deletes the copied compendium pack file from your local compendiums folder on disk."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::CampaignCompendiumSnapshot { name, .. } => (
+                format!("Remove snapshot \"{name}\"?"),
+                String::from("Removes this compendium snapshot from the campaign database."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::OppositionChallenge { label, .. } => (
+                format!("Dismiss challenge \"{label}\"?"),
+                String::from("Removes this queued opposition challenge for this session."),
+                "Confirm Delete",
+            ),
+            PendingDeleteAction::TraitListItem { item_label, .. } => (
+                format!("Remove \"{item_label}\"?"),
+                String::from("Removes this row from the sheet."),
+                "Confirm Delete",
+            ),
+        };
+
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("delete_confirm_backdrop"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_premultiplied(8, 10, 14, 175),
+                );
+            });
+
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
+        egui::Window::new("Confirm Delete")
+            .id(egui::Id::new("delete_confirm_modal"))
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .fixed_size(egui::vec2(380.0, 0.0))
+            .frame(theme::card_frame().fill(theme::BG_PANEL))
+            .show(ctx, |ui| {
+                ui.label(theme::section_icon_title(icons::TRASH, &headline));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(theme::muted(detail)).wrap());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::danger_button(icons::TRASH, confirm_label))
+                            .clicked()
+                        {
+                            confirm_clicked = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if confirm_clicked {
+            if let Some(action) = self.pending_delete.take() {
+                self.execute_pending_delete(action);
+            }
+        } else if cancel_clicked {
+            self.pending_delete = None;
         }
     }
 
@@ -3829,13 +4225,14 @@ impl AtelierApp {
                 self.render_profile_modal(&ctx);
             }
             self.render_compendium_modals(&ctx);
+            self.render_delete_confirm_modal(&ctx);
             return;
         }
 
         if self.drawer_open {
             egui::Panel::right("session_panel")
-                .default_size(310.0)
-                .min_size(260.0)
+                .default_size(340.0)
+                .min_size(280.0)
                 .frame(
                     egui::Frame::side_top_panel(&ctx.global_style())
                         .fill(theme::BG_PANEL)
@@ -3888,6 +4285,7 @@ impl AtelierApp {
             self.render_maps_popup(&ctx);
         }
         self.render_compendium_modals(&ctx);
+        self.render_delete_confirm_modal(&ctx);
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
@@ -3919,13 +4317,21 @@ impl AtelierApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(36.0);
-                    let content_w = (ui.available_width() - 32.0).clamp(320.0, 820.0);
+                let avail_w = ui.available_width().floor();
+                let content_w = (avail_w - 32.0).clamp(320.0, 820.0).floor();
+                let side_pad = ((avail_w - content_w) * 0.5).floor().max(0.0);
+                let default_spacing_x = ui.spacing().item_spacing.x;
+                ui.add_space(36.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
                     ui.allocate_ui_with_layout(
                         egui::vec2(content_w, 0.0),
                         egui::Layout::top_down(egui::Align::Center),
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = default_spacing_x;
                             ui.label(theme::hero_title(icons::SPARKLE, "RPG Atelier"));
                             ui.add_space(4.0);
                             ui.label(theme::muted("Cloudless Peer-to-Peer Virtual Tabletop"));
@@ -4224,7 +4630,7 @@ impl AtelierApp {
                 ui.add_space(8.0);
 
                 let mut open_target: Option<SavedCampaign> = None;
-                let mut remove_target: Option<PathBuf> = None;
+                let mut remove_target: Option<(PathBuf, String)> = None;
 
                 for campaign in self.saved_campaigns.list() {
                     let exists = campaign.path.is_file();
@@ -4263,7 +4669,7 @@ impl AtelierApp {
                                         )
                                         .clicked()
                                     {
-                                        remove_target = Some(campaign.path.clone());
+                                        remove_target = Some((campaign.path.clone(), campaign.name.clone()));
                                     }
                                     if ui
                                         .add_enabled(
@@ -4283,10 +4689,8 @@ impl AtelierApp {
 
                 if let Some(campaign) = open_target {
                     self.open_campaign_at(&campaign.path);
-                } else if let Some(path) = remove_target {
-                    if let Err(err) = self.saved_campaigns.remove(&path) {
-                        self.status_message = format!("Failed to remove saved campaign: {err}");
-                    }
+                } else if let Some((path, name)) = remove_target {
+                    self.pending_delete = Some(PendingDeleteAction::SavedCampaign { path, name });
                 }
             });
         }
@@ -4406,7 +4810,7 @@ impl AtelierApp {
 
                 let mut join_target: Option<SavedLobby> = None;
                 let mut open_offline_id: Option<String> = None;
-                let mut remove_target: Option<String> = None;
+                let mut remove_target: Option<(String, String)> = None;
                 let local_id = self.local_peer_id();
 
                 for lobby in self.saved_lobbies.list() {
@@ -4437,7 +4841,10 @@ impl AtelierApp {
                                         .add(theme::danger_button(icons::TRASH, "Remove"))
                                         .clicked()
                                     {
-                                        remove_target = Some(lobby.lobby_id.clone());
+                                        remove_target = Some((
+                                            lobby.lobby_id.clone(),
+                                            lobby.campaign_name.clone(),
+                                        ));
                                     }
                                     if cached_count > 0 {
                                         let draft_label = if has_dirty {
@@ -4486,14 +4893,8 @@ impl AtelierApp {
                         self.offline_draft_lobby_id = Some(lobby_id);
                         self.offline_selected_actor_id = first_id;
                     }
-                } else if let Some(lobby_id) = remove_target {
-                    if self.offline_draft_lobby_id.as_deref() == Some(lobby_id.as_str()) {
-                        self.offline_draft_lobby_id = None;
-                        self.offline_selected_actor_id = None;
-                    }
-                    if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
-                        self.status_message = format!("Failed to remove saved lobby: {err}");
-                    }
+                } else if let Some((lobby_id, name)) = remove_target {
+                    self.pending_delete = Some(PendingDeleteAction::SavedLobby { lobby_id, name });
                 }
             });
         }
@@ -4612,6 +5013,7 @@ impl AtelierApp {
                 }
             });
 
+            let mut pending_trait_remove = None;
             if let Some(pack) = &pack_opt {
                 let mut sheet = pack.parse_sheet(&actor.draft_sheet_json);
                 render_pack_sections(
@@ -4622,12 +5024,24 @@ impl AtelierApp {
                     &mut sheet,
                     true,
                     &mut changed,
+                    &mut pending_trait_remove,
                 );
                 if changed {
                     if let Ok(json) = serde_json::to_string(&sheet) {
                         actor.draft_sheet_json = json;
                     }
                 }
+            }
+            if let Some((field_id, index, item_label)) = pending_trait_remove {
+                self.pending_delete = Some(PendingDeleteAction::TraitListItem {
+                    target: TraitRemoveTarget::OfflineActor {
+                        lobby_id: lobby_id.clone(),
+                        actor_id: actor.actor_id,
+                    },
+                    field_id,
+                    index,
+                    item_label,
+                });
             }
         });
 
@@ -4670,7 +5084,7 @@ impl AtelierApp {
             Close,
             Create,
             Duplicate(String),
-            Delete(String),
+            Delete { id: String, name: String },
             UpdateSheet {
                 id: String,
                 name: String,
@@ -4679,6 +5093,13 @@ impl AtelierApp {
             RemoveSnapshot {
                 id: String,
                 snapshot_id: String,
+                name: String,
+            },
+            RemoveTraitItem {
+                id: String,
+                field_id: String,
+                index: usize,
+                item_label: String,
             },
             Unlink {
                 id: String,
@@ -4988,7 +5409,10 @@ impl AtelierApp {
                                 .on_hover_text("Delete local character from vault")
                                 .clicked()
                             {
-                                action = Some(VaultAction::Delete(selected.id.clone()));
+                                action = Some(VaultAction::Delete {
+                                    id: selected.id.clone(),
+                                    name: selected.name.clone(),
+                                });
                             }
                             if ui
                                 .button(theme::icon_text(icons::COPY, "Duplicate"))
@@ -5043,7 +5467,7 @@ impl AtelierApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Unlink").clicked() {
+                                            if ui.add(theme::small_button("Unlink")).clicked() {
                                                 action = Some(VaultAction::Unlink {
                                                     id: selected.id.clone(),
                                                     lobby_id: link.lobby_id.clone(),
@@ -5065,13 +5489,14 @@ impl AtelierApp {
                             ui.horizontal_wrapped(|ui| {
                                 for snap in &selected.compendium_snapshots {
                                     if ui
-                                        .small_button(format!("{} ×", snap.name))
+                                        .add(theme::small_button(format!("{} ×", snap.name)))
                                         .on_hover_text("Remove attached snapshot metadata")
                                         .clicked()
                                     {
                                         action = Some(VaultAction::RemoveSnapshot {
                                             id: selected.id.clone(),
                                             snapshot_id: snap.id.clone(),
+                                            name: snap.name.clone(),
                                         });
                                     }
                                 }
@@ -5082,6 +5507,7 @@ impl AtelierApp {
                     match selected.compile_pack() {
                         Ok(pack) => {
                             let mut sheet = pack.parse_sheet(&selected.sheet_json);
+                            let mut pending_trait_remove = None;
                             render_pack_sections(
                                 ui,
                                 "vault",
@@ -5090,8 +5516,16 @@ impl AtelierApp {
                                 &mut sheet,
                                 true,
                                 &mut changed,
+                                &mut pending_trait_remove,
                             );
-                            if changed && !selected.name.trim().is_empty() {
+                            if let Some((field_id, index, item_label)) = pending_trait_remove {
+                                action = Some(VaultAction::RemoveTraitItem {
+                                    id: selected.id.clone(),
+                                    field_id,
+                                    index,
+                                    item_label,
+                                });
+                            } else if changed && !selected.name.trim().is_empty() {
                                 if let Ok(json) = serde_json::to_string(&sheet) {
                                     action = Some(VaultAction::UpdateSheet {
                                         id: selected.id.clone(),
@@ -5129,15 +5563,8 @@ impl AtelierApp {
                     Err(err) => self.status_message = format!("Duplicate error: {err}"),
                 }
             }
-            Some(VaultAction::Delete(id)) => {
-                match self.character_vault.delete(&id) {
-                    Ok(true) => {
-                        self.local_vault_selected_id = None;
-                        self.status_message = String::from("Deleted character from Local Vault.");
-                    }
-                    Ok(false) => {}
-                    Err(err) => self.status_message = format!("Delete error: {err}"),
-                }
+            Some(VaultAction::Delete { id, name }) => {
+                self.pending_delete = Some(PendingDeleteAction::VaultCharacter { id, name });
             }
             Some(VaultAction::UpdateSheet {
                 id,
@@ -5155,12 +5582,29 @@ impl AtelierApp {
                     self.status_message = format!("Saved local character '{}'.", name.trim());
                 }
             }
-            Some(VaultAction::RemoveSnapshot { id, snapshot_id }) => {
-                let _ = self.character_vault.remove_compendium_snapshot(
-                    &id,
-                    &snapshot_id,
-                    current_unix_seconds(),
-                );
+            Some(VaultAction::RemoveSnapshot {
+                id,
+                snapshot_id,
+                name,
+            }) => {
+                self.pending_delete = Some(PendingDeleteAction::VaultCompendiumSnapshot {
+                    local_id: id,
+                    snapshot_id,
+                    name,
+                });
+            }
+            Some(VaultAction::RemoveTraitItem {
+                id,
+                field_id,
+                index,
+                item_label,
+            }) => {
+                self.pending_delete = Some(PendingDeleteAction::TraitListItem {
+                    target: TraitRemoveTarget::VaultCharacter(id),
+                    field_id,
+                    index,
+                    item_label,
+                });
             }
             Some(VaultAction::Unlink {
                 id,
@@ -5251,7 +5695,7 @@ impl AtelierApp {
 
         let mut switch_id: Option<String> = None;
         let mut edit_target: Option<UserProfile> = None;
-        let mut remove_id: Option<String> = None;
+        let mut remove_id: Option<(String, String)> = None;
         let mut id_popup_anchor: Option<(String, String, egui::Rect, bool)> = None;
         let mut start_new = false;
         let mut save_clicked = false;
@@ -5297,7 +5741,10 @@ impl AtelierApp {
                                                 .on_hover_text("Remove profile")
                                                 .clicked()
                                             {
-                                                remove_id = Some(profile.id.clone());
+                                                remove_id = Some((
+                                                    profile.id.clone(),
+                                                    profile.display_name.clone(),
+                                                ));
                                             }
                                             if ui.button("Edit").clicked() {
                                                 edit_target = Some(profile.clone());
@@ -5430,8 +5877,8 @@ impl AtelierApp {
         if let Some(profile) = edit_target {
             self.open_edit_profile_modal(&profile);
         }
-        if let Some(id) = remove_id {
-            self.remove_profile(&id);
+        if let Some((id, name)) = remove_id {
+            self.pending_delete = Some(PendingDeleteAction::Profile { id, name });
         }
         if start_new {
             self.open_create_profile_modal();
@@ -5467,7 +5914,7 @@ impl AtelierApp {
         let mut remove_item: Option<PathBuf> = None;
 
         let screen_rect = ctx.content_rect();
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
         let modal_w = (screen_rect.width() - 64.0).clamp(400.0, 680.0);
@@ -5773,7 +6220,17 @@ impl AtelierApp {
             self.trigger_compendium_reload();
         }
         if let Some(path) = remove_item {
-            self.remove_installed_compendium(&path);
+            let name = items
+                .iter()
+                .find(|i| i.path == path)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Compendium pack")
+                        .to_string()
+                });
+            self.pending_delete = Some(PendingDeleteAction::InstalledCompendium { path, name });
         }
         if open_browser {
             let preferred = (!self.compendium_manager_system_filter.is_empty())
@@ -5872,7 +6329,7 @@ impl AtelierApp {
         let mut remove_snapshot_id: Option<String> = None;
 
         let screen_rect = ctx.content_rect();
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
         let modal_w = (screen_rect.width() - 64.0).clamp(520.0, 880.0);
@@ -6332,15 +6789,22 @@ impl AtelierApp {
             }
         }
         if let Some(snapshot_id) = remove_snapshot_id {
-            self.remove_compendium_snapshot_from_campaign(&snapshot_id);
+            let name = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.compendium_snapshots.iter().find(|c| c.id == snapshot_id))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| String::from("Compendium snapshot"));
+            self.pending_delete =
+                Some(PendingDeleteAction::CampaignCompendiumSnapshot { snapshot_id, name });
         }
     }
 
     fn render_hud_overlays(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
-        let canvas_width = canvas_rect.width();
-        let top_y = canvas_rect.min.y + 14.0;
-        let left_x = canvas_rect.min.x + 14.0;
-        let top_right_pos = egui::pos2(canvas_rect.max.x - 14.0, top_y);
+        let canvas_width = canvas_rect.width().floor();
+        let top_y = (canvas_rect.min.y + 14.0).floor();
+        let left_x = (canvas_rect.min.x + 14.0).floor();
+        let top_right_pos = egui::pos2((canvas_rect.max.x - 14.0).floor(), top_y);
         let right_max_w = (canvas_width - 28.0).max(160.0);
         let mut copy_button_rect: Option<egui::Rect> = None;
         let mut copy_button_hovered = false;
@@ -6349,7 +6813,6 @@ impl AtelierApp {
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(top_right_pos)
-            .constrain_to(canvas_rect)
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.set_max_width(right_max_w);
@@ -6434,18 +6897,33 @@ impl AtelierApp {
             });
 
         let right_rect = right_area.response.rect;
-        let row1_budget = right_rect.left() - left_x - 10.0;
-        let (top_left_pos, left_max_w) = if row1_budget >= 260.0 {
+        let row1_budget = (right_rect.left() - left_x - 10.0).floor();
+        if self.hud_two_row {
+            if row1_budget >= 280.0 {
+                self.hud_two_row = false;
+            }
+        } else if row1_budget < 260.0 {
+            self.hud_two_row = true;
+        }
+        let two_row = self.hud_two_row;
+        let (top_left_pos, left_max_w) = if !two_row {
             (egui::pos2(left_x, top_y), row1_budget)
         } else {
             (
-                egui::pos2(left_x, right_rect.bottom() + 8.0),
+                egui::pos2(left_x, (right_rect.bottom() + 8.0).floor()),
                 (canvas_width - 28.0).max(120.0),
             )
         };
         let inner_left_max = (left_max_w - theme::hud_pill_frame().inner_margin.sum().x).max(80.0);
         let actions_reserve = if self.is_remote_player { 64.0 } else { 160.0 };
-        let show_status = inner_left_max >= 380.0;
+        if self.hud_show_status {
+            if inner_left_max < 380.0 {
+                self.hud_show_status = false;
+            }
+        } else if inner_left_max >= 400.0 {
+            self.hud_show_status = true;
+        }
+        let show_status = self.hud_show_status;
         let title_cap = if show_status {
             ((inner_left_max - actions_reserve) * 0.55).max(80.0)
         } else {
@@ -6455,7 +6933,6 @@ impl AtelierApp {
         let left_area = egui::Area::new(egui::Id::new("hud_top_left"))
             .order(egui::Order::Foreground)
             .fixed_pos(top_left_pos)
-            .constrain_to(canvas_rect)
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.set_max_width(left_max_w);
@@ -6501,7 +6978,7 @@ impl AtelierApp {
                             ui.add(egui::Spinner::new());
                             ui.label(theme::muted("Loading map..."));
                             if ui
-                                .small_button("Cancel")
+                                .add(theme::small_button("Cancel"))
                                 .on_hover_text("Cancel background battlemap decoding")
                                 .clicked()
                             {
@@ -6522,7 +6999,7 @@ impl AtelierApp {
             canvas_rect,
             right_rect,
             left_area.response.rect,
-            row1_budget,
+            two_row,
         );
 
         if copy_button_hovered {
@@ -6544,7 +7021,10 @@ impl AtelierApp {
             }
         }
 
-        let bottom_center_pos = egui::pos2(canvas_rect.center().x, canvas_rect.max.y - 14.0);
+        let bottom_center_pos = egui::pos2(
+            canvas_rect.center().x.floor(),
+            (canvas_rect.max.y - 14.0).floor(),
+        );
         egui::Area::new(egui::Id::new("hud_bottom_tools"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -6636,27 +7116,31 @@ impl AtelierApp {
         canvas_rect: egui::Rect,
         right_rect: egui::Rect,
         left_rect: egui::Rect,
-        row1_budget: f32,
+        two_row: bool,
     ) {
-        let dice_top_y = if row1_budget >= 260.0 {
-            right_rect.bottom() + 8.0
+        let dice_top_y = if !two_row {
+            (right_rect.bottom() + 8.0).floor()
         } else {
-            left_rect
+            (left_rect
                 .bottom()
                 .max(right_rect.bottom() + 8.0 + right_rect.height())
-                + 8.0
+                + 8.0)
+                .floor()
         };
-        let bar_w = (canvas_rect.width() - 28.0).clamp(180.0, 310.0);
+        let frame_margin_x = theme::hud_pill_frame().total_margin().sum().x;
+        let bar_w = (canvas_rect.width() - 28.0 - frame_margin_x)
+            .clamp(180.0, 310.0)
+            .floor();
         let max_body_h = (canvas_rect.max.y - dice_top_y - 120.0).max(80.0);
-        let pos = egui::pos2(canvas_rect.max.x - 14.0, dice_top_y);
+        let bar_left = (canvas_rect.max.x - 14.0 - (bar_w + frame_margin_x))
+            .max(canvas_rect.min.x + 14.0)
+            .floor();
+        let pos = egui::pos2(bar_left, dice_top_y);
         let mut roll_triggered = false;
 
         egui::Area::new(egui::Id::new("hud_dice_log_bar"))
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .default_size(egui::vec2(bar_w, 80.0))
             .fixed_pos(pos)
-            .constrain_to(canvas_rect)
             .show(ctx, |ui| {
                 theme::hud_pill_frame().show(ui, |ui| {
                     ui.set_width(bar_w);
@@ -6928,7 +7412,7 @@ impl AtelierApp {
         let mut delete_scene_id: Option<i64> = None;
 
         let screen_rect = ctx.content_rect();
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
         let modal_w = (screen_rect.width() - 64.0).clamp(360.0, 760.0);
@@ -7153,7 +7637,7 @@ impl AtelierApp {
                                                             if dirty
                                                                 && (submitted
                                                                     || ui
-                                                                        .small_button("Rename")
+                                                                        .add(theme::small_button("Rename"))
                                                                         .clicked())
                                                             {
                                                                 rename_request = Some((
@@ -7264,7 +7748,17 @@ impl AtelierApp {
             self.select_active_scene(scene_id);
         }
         if let Some(scene_id) = delete_scene_id {
-            self.delete_scene(scene_id);
+            if let Some((name, token_count)) = entries
+                .iter()
+                .find(|e| e.id == scene_id)
+                .map(|e| (e.name.clone(), e.token_count))
+            {
+                self.pending_delete = Some(PendingDeleteAction::CampaignScene {
+                    scene_id,
+                    name,
+                    token_count,
+                });
+            }
         }
     }
 
@@ -7517,23 +8011,16 @@ impl AtelierApp {
                 }
 
                 if delete_requested {
-                    if let Some(store) = &self.store {
-                        if let Err(err) = store.delete_token(selected_id) {
-                            self.status_message = format!("Token delete error: {err}");
-                        } else if let Some(snap) = &mut self.snapshot {
-                            snap.tokens.retain(|t| t.id != selected_id);
-                            self.canvas.selected_token_id = None;
-                            if self.net.is_hosting() {
-                                self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
-                                self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::TokenDeleted {
-                                        token_id: selected_id,
-                                    },
-                                ));
-                            }
-                        }
-                    }
+                    let label = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.tokens.iter().find(|t| t.id == selected_id))
+                        .map(|t| t.label.clone())
+                        .unwrap_or_else(|| format!("Token #{selected_id}"));
+                    self.pending_delete = Some(PendingDeleteAction::CampaignToken {
+                        token_id: selected_id,
+                        label,
+                    });
                 }
             }
             ui.add_space(8.0);
@@ -7593,10 +8080,10 @@ impl AtelierApp {
                 }
                 ui.label(theme::muted(summary));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Accept Draft").clicked() {
+                    if ui.add(theme::small_button("Accept Draft")).clicked() {
                         action = Some((conflict.actor_id, DraftResolution::AcceptDraft));
                     }
-                    if ui.small_button("Merge (3-Way)").clicked() {
+                    if ui.add(theme::small_button("Merge (3-Way)")).clicked() {
                         action = Some((conflict.actor_id, DraftResolution::MergeThreeWay));
                     }
                     if ui
@@ -7642,7 +8129,7 @@ impl AtelierApp {
                 ));
                 if !queue.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
+                        if ui.add(theme::small_button("Clear")).clicked() {
                             clear_all = true;
                         }
                     });
@@ -7798,6 +8285,7 @@ impl AtelierApp {
                     } = &field.kind
                     {
                         let mut changed = false;
+                        let mut pending_trait_remove = None;
                         render_trait_list_field(
                             ui,
                             0,
@@ -7812,7 +8300,16 @@ impl AtelierApp {
                             &mut self.gm_sheet,
                             true,
                             &mut changed,
+                            &mut pending_trait_remove,
                         );
+                        if let Some((field_id, index, item_label)) = pending_trait_remove {
+                            self.pending_delete = Some(PendingDeleteAction::TraitListItem {
+                                target: TraitRemoveTarget::GmOpposition,
+                                field_id,
+                                index,
+                                item_label,
+                            });
+                        }
                         continue;
                     }
                     if let FieldKind::Int { min, max, default } = &field.kind {
@@ -7883,7 +8380,11 @@ impl AtelierApp {
                             ch.target
                         )));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("x").on_hover_text("Dismiss").clicked() {
+                            if ui
+                                .add(theme::small_button("x"))
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
                                 remove_id = Some(ch.id);
                             }
                         });
@@ -7900,7 +8401,18 @@ impl AtelierApp {
             return;
         }
         if let Some(cid) = remove_id {
-            self.remove_challenge(cid);
+            let label = self
+                .visible_challenges_for_actor(
+                    self.opposition_target_actor_id.unwrap_or(0),
+                )
+                .into_iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.label)
+                .unwrap_or_else(|| format!("Challenge #{cid}"));
+            self.pending_delete = Some(PendingDeleteAction::OppositionChallenge {
+                challenge_id: cid,
+                label,
+            });
         }
         if let Some((act_id, act_label)) = trigger_selected {
             if act_id == OPP_ACTION_CUSTOM_TARGET {
@@ -8018,14 +8530,14 @@ impl AtelierApp {
                 ui.label(theme::muted(format!("({pack_name})")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Packs")
+                        .add(theme::small_button("Packs"))
                         .on_hover_text("Import, reload, or remove local compendium packs")
                         .clicked()
                     {
                         self.open_compendium_manager();
                     }
                     if ui
-                        .small_button("Compendium")
+                        .add(theme::small_button("Compendium"))
                         .on_hover_text("Browse compendium entries to copy into campaign or sheet")
                         .clicked()
                     {
@@ -8142,6 +8654,7 @@ impl AtelierApp {
         let actor_challenges = self.visible_challenges_for_actor(updated_actor.id);
         let mut actor_changed = false;
         let mut delete_actor_id: Option<i64> = None;
+        let mut pending_trait_remove: Option<(String, usize, String)> = None;
         let mut trigger_check: Option<(String, String)> = None;
 
         ui.add_space(8.0);
@@ -8377,7 +8890,7 @@ impl AtelierApp {
                             ui.add_space(6.0);
                             theme::show_full_width_subcard(ui, |ui| {
                                 theme::action_row(ui, |ui| {
-                                    if ui.small_button("Unlink").clicked() {
+                                    if ui.add(theme::small_button("Unlink")).clicked() {
                                         vault_action = Some(SessionVaultAction::Unlink {
                                             local_id: linked.id.clone(),
                                             actor_id: updated_actor.id,
@@ -8511,14 +9024,14 @@ impl AtelierApp {
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            if ui.small_button("Link & Push").clicked() {
+                                            if ui.add(theme::small_button("Link & Push")).clicked() {
                                                 vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
                                                     push_after: true,
                                                 });
                                             }
-                                            if ui.small_button("Link & Pull").clicked() {
+                                            if ui.add(theme::small_button("Link & Pull")).clicked() {
                                                 vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
@@ -8581,7 +9094,7 @@ impl AtelierApp {
                                         if ui
                                             .add_enabled(
                                                 can_edit && !entries.is_empty(),
-                                                egui::Button::new("Clear Pool").small(),
+                                                theme::small_button("Clear Pool"),
                                             )
                                             .clicked()
                                         {
@@ -8620,15 +9133,8 @@ impl AtelierApp {
                                         } else {
                                             format!("{} ({})", entry.label, entry.die_summary)
                                         };
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(chip_text)
-                                                .size(11.5)
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .fill(theme::BG_ELEVATED)
-                                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_STRONG));
                                         let resp = ui
-                                            .add_enabled(can_edit, btn)
+                                            .add_enabled(can_edit, theme::chip_button(chip_text))
                                             .on_hover_text("Click to remove from selected pool");
                                         if resp.clicked() {
                                             pool_changed |=
@@ -8781,6 +9287,7 @@ impl AtelierApp {
                         &mut sheet,
                         can_edit,
                         &mut actor_changed,
+                        &mut pending_trait_remove,
                     );
 
                     if actor_changed {
@@ -8791,6 +9298,15 @@ impl AtelierApp {
                 }
             });
 
+        if let Some((field_id, index, item_label)) = pending_trait_remove {
+            self.pending_delete = Some(PendingDeleteAction::TraitListItem {
+                target: TraitRemoveTarget::CampaignActor(updated_actor.id),
+                field_id,
+                index,
+                item_label,
+            });
+            return;
+        }
         if let Some(action) = vault_action {
             match action {
                 SessionVaultAction::CreateOrImport(local_id) => {
@@ -8823,7 +9339,10 @@ impl AtelierApp {
             return;
         }
         if let Some(id) = delete_actor_id {
-            self.delete_actor(id);
+            self.pending_delete = Some(PendingDeleteAction::CampaignActor {
+                actor_id: id,
+                name: updated_actor.name.clone(),
+            });
             return;
         }
         if actor_changed && !updated_actor.name.trim().is_empty() {
@@ -8844,7 +9363,7 @@ fn render_pack_setup_ui(
         ui.label(theme::muted("Presets"));
         ui.horizontal_wrapped(|ui| {
             for preset in &spec.presets {
-                if ui.small_button(&preset.label).clicked() {
+                if ui.add(theme::small_button(preset.label.as_str())).clicked() {
                     *selection = preset.selection.clone();
                 }
             }
@@ -8922,6 +9441,39 @@ fn render_pack_setup_ui(
     }
 }
 
+fn remove_trait_list_item_from_sheet(
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    pack: Option<&SystemPack>,
+    field_id: &str,
+    index: usize,
+) -> bool {
+    let mut items: Vec<TraitListItem> = if let Some(val) = sheet.get(field_id) {
+        serde_json::from_value(val.clone()).unwrap_or_default()
+    } else if let Some(pack) = pack {
+        pack.manifest
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .find_map(|f| match (f.id == field_id, &f.kind) {
+                (true, FieldKind::TraitList { default_items, .. }) => Some(default_items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if index >= items.len() {
+        return false;
+    }
+    items.remove(index);
+    if let Ok(val) = serde_json::to_value(&items) {
+        sheet.insert(field_id.to_string(), val);
+        true
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_trait_list_field(
     ui: &mut egui::Ui,
@@ -8937,6 +9489,7 @@ fn render_trait_list_field(
     sheet: &mut serde_json::Map<String, serde_json::Value>,
     can_edit: bool,
     actor_changed: &mut bool,
+    pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
     let mut items: Vec<TraitListItem> = sheet
         .get(field_id)
@@ -8948,7 +9501,7 @@ fn render_trait_list_field(
     ui.horizontal(|ui| {
         ui.label(theme::muted(field_label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if can_edit && ui.small_button("+ Add").clicked() {
+            if can_edit && ui.add(theme::small_button("+ Add")).clicked() {
                 items.push(TraitListItem {
                     name: String::new(),
                     die: default_die,
@@ -8996,7 +9549,12 @@ fn render_trait_list_field(
                 ui.label(shown);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if can_edit && ui.small_button("x").on_hover_text("Remove").clicked() {
+                if can_edit
+                    && ui
+                        .add(theme::small_button("x"))
+                        .on_hover_text("Remove")
+                        .clicked()
+                {
                     remove_idx = Some(idx);
                 }
                 if !die_options.is_empty() {
@@ -9056,8 +9614,22 @@ fn render_trait_list_field(
     }
 
     if let Some(idx) = remove_idx {
-        items.remove(idx);
-        list_changed = true;
+        let item_label = items
+            .get(idx)
+            .map(|it| {
+                let trimmed = it.name.trim();
+                if trimmed.is_empty() {
+                    if field_id == "challenge_pool_dice" {
+                        format!("Challenge {}", idx + 1)
+                    } else {
+                        format!("Item {}", idx + 1)
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .unwrap_or_else(|| format!("Item {}", idx + 1));
+        *pending_trait_remove = Some((field_id.to_string(), idx, item_label));
     }
     if list_changed {
         if let Ok(val) = serde_json::to_value(&items) {
@@ -9224,6 +9796,33 @@ fn measure_field_label_width(ui: &egui::Ui, label: &str) -> f32 {
     }
 }
 
+fn effective_field_group(
+    field: &atelier_core::system_pack::PackField,
+    all_fields: &[atelier_core::system_pack::PackField],
+) -> Option<String> {
+    if let Some(g) = &field.group {
+        return Some(g.clone());
+    }
+    for prefix in ["dist_1_", "dist_2_", "dist_3_"] {
+        if field.id.starts_with(prefix) {
+            return Some(prefix.trim_end_matches('_').to_string());
+        }
+    }
+    if field.id.starts_with("val_") {
+        let base = field
+            .id
+            .strip_suffix("_stmt")
+            .or_else(|| field.id.strip_suffix("_pool"))
+            .unwrap_or(field.id.as_str());
+        let stmt_id = format!("{base}_stmt");
+        if field.id != base || all_fields.iter().any(|f| f.id == stmt_id) {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_pack_sections(
     ui: &mut egui::Ui,
     id_scope: &str,
@@ -9232,6 +9831,7 @@ fn render_pack_sections(
     sheet: &mut serde_json::Map<String, serde_json::Value>,
     can_edit: bool,
     actor_changed: &mut bool,
+    pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
     let derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
 
@@ -9257,6 +9857,7 @@ fn render_pack_sections(
                         sheet,
                         can_edit,
                         actor_changed,
+                        pending_trait_remove,
                     );
                 });
         });
@@ -9273,57 +9874,49 @@ fn render_section_fields(
     sheet: &mut serde_json::Map<String, serde_json::Value>,
     can_edit: bool,
     actor_changed: &mut bool,
+    pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
+    enum SectionChunk<'a> {
+        TraitList(&'a atelier_core::system_pack::PackField),
+        RowRun {
+            grouped: bool,
+            rows: Vec<&'a [atelier_core::system_pack::PackField]>,
+        },
+    }
+
+    let mut chunks: Vec<SectionChunk<'_>> = Vec::new();
     let mut pending_rows: Vec<&[atelier_core::system_pack::PackField]> = Vec::new();
+    let mut pending_group: Option<String> = None;
     let mut i = 0;
     while i < fields.len() {
         let field = &fields[i];
-        if let FieldKind::TraitList {
-            die_options,
-            default_die,
-            pool_toggle,
-            has_count,
-            has_note,
-            default_items,
-        } = &field.kind
-        {
+        if matches!(field.kind, FieldKind::TraitList { .. }) {
             if !pending_rows.is_empty() {
-                render_aligned_row_run(
-                    ui,
-                    id_scope,
-                    actor_id,
-                    &pending_rows,
-                    derived,
-                    sheet,
-                    can_edit,
-                    actor_changed,
-                );
-                pending_rows.clear();
+                chunks.push(SectionChunk::RowRun {
+                    grouped: pending_group.is_some(),
+                    rows: std::mem::take(&mut pending_rows),
+                });
             }
-            render_trait_list_field(
-                ui,
-                actor_id,
-                &field.id,
-                &field.label,
-                die_options,
-                *default_die,
-                *pool_toggle,
-                *has_count,
-                *has_note,
-                default_items,
-                sheet,
-                can_edit,
-                actor_changed,
-            );
+            pending_group = None;
+            chunks.push(SectionChunk::TraitList(field));
             i += 1;
             continue;
         }
+        let field_group = effective_field_group(field, fields);
+        if !pending_rows.is_empty() && pending_group != field_group {
+            chunks.push(SectionChunk::RowRun {
+                grouped: pending_group.is_some(),
+                rows: std::mem::take(&mut pending_rows),
+            });
+        }
+        pending_group = field_group.clone();
         let end = match &field.row {
             Some(row_id) => {
                 let mut j = i + 1;
                 while j < fields.len()
                     && fields[j].row.as_deref() == Some(row_id.as_str())
                     && !matches!(fields[j].kind, FieldKind::TraitList { .. })
+                    && effective_field_group(&fields[j], fields) == field_group
                 {
                     j += 1;
                 }
@@ -9335,17 +9928,125 @@ fn render_section_fields(
         i = end;
     }
     if !pending_rows.is_empty() {
-        render_aligned_row_run(
-            ui,
-            id_scope,
-            actor_id,
-            &pending_rows,
-            derived,
-            sheet,
-            can_edit,
-            actor_changed,
-        );
+        chunks.push(SectionChunk::RowRun {
+            grouped: pending_group.is_some(),
+            rows: pending_rows,
+        });
     }
+
+    let section_col0_w = chunks
+        .iter()
+        .filter_map(|c| match c {
+            SectionChunk::RowRun { rows, .. } => Some(rows.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|r| measure_field_label_width(ui, &r[0].label))
+        .fold(0.0_f32, f32::max);
+
+    let outer_avail_w = ui.available_width();
+    let group_frame_margin_x = theme::field_group_frame().total_margin().sum().x;
+    let prepared: Vec<Option<PreparedRowRun>> = chunks
+        .iter()
+        .map(|c| match c {
+            SectionChunk::RowRun { grouped, rows } => {
+                let run_avail = if *grouped {
+                    (outer_avail_w - group_frame_margin_x).floor().max(40.0)
+                } else {
+                    outer_avail_w
+                };
+                Some(prepare_aligned_row_run(
+                    ui,
+                    id_scope,
+                    actor_id,
+                    rows,
+                    derived,
+                    run_avail,
+                    section_col0_w,
+                ))
+            }
+            SectionChunk::TraitList(_) => None,
+        })
+        .collect();
+    let section_max_w = prepared
+        .iter()
+        .flatten()
+        .map(|p| p.max_row_w)
+        .fold(0.0_f32, f32::max);
+
+    for (chunk, prep) in chunks.into_iter().zip(prepared) {
+        match (chunk, prep) {
+            (SectionChunk::TraitList(field), _) => {
+                if let FieldKind::TraitList {
+                    die_options,
+                    default_die,
+                    pool_toggle,
+                    has_count,
+                    has_note,
+                    default_items,
+                } = &field.kind
+                {
+                    render_trait_list_field(
+                        ui,
+                        actor_id,
+                        &field.id,
+                        &field.label,
+                        die_options,
+                        *default_die,
+                        *pool_toggle,
+                        *has_count,
+                        *has_note,
+                        default_items,
+                        sheet,
+                        can_edit,
+                        actor_changed,
+                        pending_trait_remove,
+                    );
+                }
+            }
+            (SectionChunk::RowRun { grouped, rows }, Some(prep)) => {
+                if grouped {
+                    theme::show_field_group_block(ui, |ui| {
+                        render_aligned_row_run(
+                            ui,
+                            id_scope,
+                            actor_id,
+                            &rows,
+                            &prep.per_row_cols,
+                            &prep.row_keys,
+                            section_max_w,
+                            derived,
+                            sheet,
+                            can_edit,
+                            actor_changed,
+                        );
+                    });
+                    ui.add_space(4.0);
+                } else {
+                    render_aligned_row_run(
+                        ui,
+                        id_scope,
+                        actor_id,
+                        &rows,
+                        &prep.per_row_cols,
+                        &prep.row_keys,
+                        section_max_w,
+                        derived,
+                        sheet,
+                        can_edit,
+                        actor_changed,
+                    );
+                }
+            }
+            (SectionChunk::RowRun { .. }, None) => {}
+        }
+    }
+}
+
+struct PreparedRowRun {
+    per_row_cols: Vec<Option<Vec<f32>>>,
+    row_keys: Vec<egui::Id>,
+    max_row_w: f32,
 }
 
 fn pack_row_width_key(
@@ -9353,7 +10054,6 @@ fn pack_row_width_key(
     actor_id: i64,
     row_fields: &[atelier_core::system_pack::PackField],
     derived: &HashMap<String, DerivedValue>,
-    avail_w: f32,
     has_aligned_cols: bool,
 ) -> egui::Id {
     let derived_text_len: usize = row_fields
@@ -9372,31 +10072,19 @@ fn pack_row_width_key(
         actor_id,
         &row_fields[0].id,
         derived_text_len,
-        avail_w.round() as i32,
         has_aligned_cols,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_aligned_row_run(
-    ui: &mut egui::Ui,
+fn prepare_aligned_row_run(
+    ui: &egui::Ui,
     id_scope: &str,
     actor_id: i64,
     rows: &[&[atelier_core::system_pack::PackField]],
     derived: &HashMap<String, DerivedValue>,
-    sheet: &mut serde_json::Map<String, serde_json::Value>,
-    can_edit: bool,
-    actor_changed: &mut bool,
-) {
-    if rows.is_empty() {
-        return;
-    }
-    let avail_w = ui.available_width();
-    let section_col0_w = rows
-        .iter()
-        .map(|r| measure_field_label_width(ui, &r[0].label))
-        .fold(0.0_f32, f32::max);
-
+    avail_w: f32,
+    section_col0_w: f32,
+) -> PreparedRowRun {
     let mut per_row_cols: Vec<Option<Vec<f32>>> = Vec::with_capacity(rows.len());
     let mut start = 0;
     while start < rows.len() {
@@ -9465,7 +10153,6 @@ fn render_aligned_row_run(
             actor_id,
             row,
             derived,
-            avail_w,
             col_widths.is_some(),
         );
         let est_w = estimate_pack_field_row_width(
@@ -9482,10 +10169,36 @@ fn render_aligned_row_run(
         max_row_w = max_row_w.max(row_w);
         row_keys.push(key);
     }
-    let block_w = max_row_w.min(avail_w);
+
+    PreparedRowRun {
+        per_row_cols,
+        row_keys,
+        max_row_w,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_aligned_row_run(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    rows: &[&[atelier_core::system_pack::PackField]],
+    per_row_cols: &[Option<Vec<f32>>],
+    row_keys: &[egui::Id],
+    section_max_w: f32,
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let avail_w = ui.available_width();
+    let block_w = section_max_w.min(avail_w);
     let left_pad = ((avail_w - block_w) * 0.5).max(0.0);
 
-    for ((row, col_widths), row_key) in rows.iter().zip(&per_row_cols).zip(row_keys) {
+    for ((row, col_widths), &row_key) in rows.iter().zip(per_row_cols).zip(row_keys) {
         render_pack_field_row(
             ui,
             id_scope,
@@ -9526,9 +10239,9 @@ fn render_pack_field_row(
     let is_grouped = row_fields.len() > 1;
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = if is_grouped { 3.0 } else { 4.0 };
         if is_grouped {
-            ui.spacing_mut().interact_size.x = 24.0;
+            ui.spacing_mut().interact_size.x = 22.0;
         }
         if left_pad > 0.5 {
             ui.add_space(left_pad);
@@ -9537,7 +10250,7 @@ fn render_pack_field_row(
         let row_h = ui.spacing().interact_size.y;
         for (idx, field) in row_fields.iter().enumerate() {
             if idx > 0 {
-                ui.add_space(4.0);
+                ui.add_space(if is_grouped { 2.0 } else { 4.0 });
             }
             if !field.label.is_empty() {
                 if let Some(col_w) = col_label_widths.and_then(|w| w.get(idx).copied()) {
@@ -9621,7 +10334,7 @@ fn render_field_label(ui: &mut egui::Ui, label: &str) {
         ui.label(theme::muted_icon(icons::SHIELD, ""))
             .on_hover_text("Shield");
     } else {
-        ui.label(theme::muted(label));
+        ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_MUTED));
     }
 }
 
@@ -9818,7 +10531,11 @@ fn render_pack_field_control(
         }
         FieldKind::Bool { default } => {
             if is_proficiency_checkbox(field) {
-                ui.label(theme::muted("Prof"));
+                ui.label(
+                    egui::RichText::new("Prof")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
             }
             let mut val = sheet
                 .get(&field.id)
@@ -13871,6 +14588,7 @@ mod tests {
                             &mut sheet,
                             true,
                             &mut changed,
+                            &mut None,
                         );
                     });
                 });
@@ -13959,6 +14677,7 @@ mod tests {
                                 &mut sheet,
                                 true,
                                 &mut changed,
+                                &mut None,
                             );
                         });
                     });
@@ -14001,6 +14720,7 @@ mod tests {
                                     &mut s,
                                     true,
                                     &mut c,
+                                    &mut None,
                                 );
                             });
                         }
@@ -14056,6 +14776,7 @@ mod tests {
                                         &mut sheet,
                                         true,
                                         &mut changed,
+                                        &mut None,
                                     );
                                 });
                         });
@@ -15292,5 +16013,332 @@ mod tests {
         drop(player_app);
         drop(gm_app);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_actions_require_confirmation_and_cancel_preserves_state() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rpg_atelier_del_confirm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let camp_path = dir.join("confirm.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Confirm Gate"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: camp_path.display().to_string(),
+            new_actor_name: String::from("Vesper"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        assert_eq!(app.snapshot.as_ref().unwrap().actors.len(), 1);
+        app.drawer_tab = DrawerTab::Characters;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut trash_rect = None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.render_ui(ui);
+                trash_rect = ui
+                    .ctx()
+                    .memory(|m| m.area_rect(egui::Id::new("session_panel")));
+            },
+        );
+        // Locate Delete character icon text in rendered shapes.
+        let idle_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        fn find_glyph(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+            for cs in shapes {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        return Some(t.visual_bounding_rect().center());
+                    }
+                    egui::epaint::Shape::Vec(inner) => {
+                        for s in inner {
+                            if let egui::epaint::Shape::Text(t) = s {
+                                if t.galley.text() == needle {
+                                    return Some(t.visual_bounding_rect().center());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let trash_pos = find_glyph(&idle_out.shapes, icons::TRASH);
+        let trash_pos = trash_pos.expect("expected delete character trash icon in Characters tab");
+
+        // 1. Clicking trash opens confirmation modal WITHOUT deleting actor.
+        let _ = ctx.run_ui(click(trash_pos), |ui| app.render_ui(ui));
+        let modal_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        assert!(app.pending_delete.is_some());
+        assert_eq!(app.snapshot.as_ref().unwrap().actors.len(), 1);
+        let modal_texts = collect_rendered_texts(&modal_out);
+        assert!(modal_texts.iter().any(|t| t.contains("Confirm Delete")));
+        assert!(modal_texts.iter().any(|t| t.contains("Delete character")));
+
+        // 2. Clicking Cancel dismisses modal and keeps Vesper intact.
+        let cancel_pos = find_glyph(&modal_out.shapes, "Cancel").expect("missing Cancel button");
+        let _ = ctx.run_ui(click(cancel_pos), |ui| app.render_ui(ui));
+        assert!(app.pending_delete.is_none());
+        assert_eq!(app.snapshot.as_ref().unwrap().actors.len(), 1);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+
+        // 3. Open modal again and click Confirm Delete -> removes Vesper.
+        let _ = ctx.run_ui(click(trash_pos), |ui| app.render_ui(ui));
+        let modal_out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        assert!(app.pending_delete.is_some());
+        let confirm_pos = find_glyph(&modal_out2.shapes, &format!("{} Confirm Delete", icons::TRASH))
+            .or_else(|| {
+                collect_shape_text_rects(&modal_out2.shapes)
+                    .into_iter()
+                    .find(|(t, _)| t.contains("Confirm Delete"))
+                    .map(|(_, r)| r.center())
+            })
+            .expect("missing Confirm Delete button");
+        let _ = ctx.run_ui(click(confirm_pos), |ui| app.render_ui(ui));
+        assert!(app.pending_delete.is_none());
+        assert!(app.snapshot.as_ref().unwrap().actors.is_empty());
+
+        // 4. Close campaign and verify saved campaign Remove also prompts before removing.
+        app.close_campaign();
+        assert_eq!(app.saved_campaigns.list().len(), 1);
+        let launcher_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        let remove_pos = collect_shape_text_rects(&launcher_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Remove"))
+            .map(|(_, r)| r.center())
+            .expect("missing saved campaign Remove button");
+        let _ = ctx.run_ui(click(remove_pos), |ui| app.render_ui(ui));
+        let modal_camp = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        assert!(app.pending_delete.is_some());
+        assert_eq!(app.saved_campaigns.list().len(), 1);
+        let camp_texts = collect_rendered_texts(&modal_camp);
+        assert!(camp_texts.iter().any(|t| t.contains("Remove saved campaign")));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn collect_shape_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn visit(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    let s = t.galley.text();
+                    if !s.is_empty() {
+                        out.push((s.to_string(), t.visual_bounding_rect()));
+                    }
+                }
+                egui::epaint::Shape::Vec(inner) => {
+                    for child in inner {
+                        visit(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn cortex_distinctions_render_grouped_in_visual_blocks() {
+        let mut selection = default_pack_selection("cortex").unwrap();
+        selection.insert(String::from("distinctions_mode"), vec![String::from("rated")]);
+        let (pack, _, _) =
+            atelier_core::system_pack::assemble_pack("cortex", &selection).unwrap();
+        let mut sheet = pack.default_sheet();
+        let derived = pack.evaluate_derived_values(&sheet).unwrap();
+        let dist_sec = pack
+            .manifest
+            .sections
+            .iter()
+            .find(|s| s.id == "distinctions")
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::right("cortex_group_test")
+                    .exact_size(340.0)
+                    .show_inside(ui, |ui| {
+                        render_section_fields(
+                            ui,
+                            "cortex_grp",
+                            1,
+                            &dist_sec.fields,
+                            &derived,
+                            &mut sheet,
+                            true,
+                            &mut false,
+                            &mut None,
+                        );
+                    });
+            },
+        );
+
+        let block_rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == theme::BG_CARD
+                        && r.rect.width() > 200.0
+                        && r.rect.height() > 60.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            block_rects.len(),
+            3,
+            "Expected 3 visual group blocks for 3 Cortex distinctions, got {block_rects:?}"
+        );
+
+        let text_rects = collect_shape_text_rects(&out.shapes);
+        let d1_sfx = text_rects
+            .iter()
+            .find(|(t, _)| t == "Distinction 1 SFX")
+            .map(|(_, r)| r.center())
+            .expect("missing Distinction 1 SFX");
+        let d2_sfx = text_rects
+            .iter()
+            .find(|(t, _)| t == "Distinction 2 SFX")
+            .map(|(_, r)| r.center())
+            .expect("missing Distinction 2 SFX");
+        assert!(block_rects[0].contains(d1_sfx));
+        assert!(!block_rects[0].contains(d2_sfx));
+        assert!(block_rects[1].contains(d2_sfx));
+    }
+
+    #[test]
+    fn hud_overlays_remain_non_overlapping_across_resize_sweep() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_resize_sweep_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Resize Sweep Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        for w in (900..=1360).step_by(20) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w as f32, 760.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let canvas_rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2((w as f32) - 340.0, 760.0),
+                );
+                app.render_hud_overlays(ui.ctx(), canvas_rect);
+            });
+            let left_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_top_left")))
+                .unwrap();
+            let right_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_top_right")))
+                .unwrap();
+            let dice_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+                .unwrap();
+            assert!(!left_rect.intersects(right_rect), "overlap at width {w}");
+            assert!(!dice_rect.intersects(left_rect), "dice/left overlap at width {w}");
+            assert!(!dice_rect.intersects(right_rect), "dice/right overlap at width {w}");
+        }
+
+        drop(app);
+        let _ = fs::remove_file(&path);
     }
 }

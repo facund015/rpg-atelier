@@ -112,19 +112,19 @@
       "id": "combat",
       "label": "Combat & Attacks",
       "fields": [
-        { "id": "melee_proficient", "label": "Melee", "row": "melee_atk", "kind": "bool", "default": true },
-        { "id": "melee_finesse", "label": "Fin", "row": "melee_atk", "kind": "bool", "default": false },
-        { "id": "melee_magic_bonus", "label": "+", "row": "melee_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
-        { "id": "melee_attack_bonus", "label": "Atk", "row": "melee_atk", "kind": "derived_int" },
-        { "id": "melee_damage_dice", "label": "Melee Dmg", "row": "melee_dmg", "kind": "int", "min": 1, "max": 6, "default": 1 },
-        { "id": "melee_damage_die", "label": "x", "row": "melee_dmg", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
-        { "id": "melee_damage_summary", "label": "", "row": "melee_dmg", "kind": "derived_text" },
-        { "id": "ranged_proficient", "label": "Ranged", "row": "ranged_atk", "kind": "bool", "default": true },
-        { "id": "ranged_magic_bonus", "label": "+", "row": "ranged_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
-        { "id": "ranged_attack_bonus", "label": "Atk", "row": "ranged_atk", "kind": "derived_int" },
-        { "id": "ranged_damage_dice", "label": "Ranged Dmg", "row": "ranged_dmg", "kind": "int", "min": 1, "max": 6, "default": 1 },
-        { "id": "ranged_damage_die", "label": "x", "row": "ranged_dmg", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
-        { "id": "ranged_damage_summary", "label": "", "row": "ranged_dmg", "kind": "derived_text" }
+        { "id": "melee_proficient", "label": "Melee", "row": "melee_atk", "group": "dnd_melee", "kind": "bool", "default": true },
+        { "id": "melee_finesse", "label": "Fin", "row": "melee_atk", "group": "dnd_melee", "kind": "bool", "default": false },
+        { "id": "melee_magic_bonus", "label": "+", "row": "melee_atk", "group": "dnd_melee", "kind": "int", "min": -5, "max": 10, "default": 0 },
+        { "id": "melee_attack_bonus", "label": "Atk", "row": "melee_atk", "group": "dnd_melee", "kind": "derived_int" },
+        { "id": "melee_damage_dice", "label": "Melee Dmg", "row": "melee_dmg", "group": "dnd_melee", "kind": "int", "min": 1, "max": 6, "default": 1 },
+        { "id": "melee_damage_die", "label": "x", "row": "melee_dmg", "group": "dnd_melee", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 8 },
+        { "id": "melee_damage_summary", "label": "", "row": "melee_dmg", "group": "dnd_melee", "kind": "derived_text" },
+        { "id": "ranged_proficient", "label": "Ranged", "row": "ranged_atk", "group": "dnd_ranged", "kind": "bool", "default": true },
+        { "id": "ranged_magic_bonus", "label": "+", "row": "ranged_atk", "group": "dnd_ranged", "kind": "int", "min": -5, "max": 10, "default": 0 },
+        { "id": "ranged_attack_bonus", "label": "Atk", "row": "ranged_atk", "group": "dnd_ranged", "kind": "derived_int" },
+        { "id": "ranged_damage_dice", "label": "Ranged Dmg", "row": "ranged_dmg", "group": "dnd_ranged", "kind": "int", "min": 1, "max": 6, "default": 1 },
+        { "id": "ranged_damage_die", "label": "x", "row": "ranged_dmg", "group": "dnd_ranged", "kind": "die", "options": [4, 6, 8, 10, 12], "default": 6 },
+        { "id": "ranged_damage_summary", "label": "", "row": "ranged_dmg", "group": "dnd_ranged", "kind": "derived_text" }
       ]
     },
     {
