@@ -60,6 +60,12 @@ pub enum NetEvent {
         peer_id: String,
         name: String,
         sheet_json: String,
+        from_vault: bool,
+    },
+    RemoteSetActorVaultLinked {
+        peer_id: String,
+        actor_id: i64,
+        linked: bool,
     },
     RemoteUpdateActorSheet {
         peer_id: String,
@@ -451,6 +457,37 @@ impl HostShared {
             .iter()
             .any(|a| a.id == actor_id && a.owner_peer_id.as_deref() == Some(peer_id))
     }
+
+    async fn validate_system_compatibility(
+        &self,
+        req_system_id: Option<&str>,
+        req_edition: Option<&str>,
+    ) -> Result<(), String> {
+        let snap = self.snapshot.read().await;
+        let campaign_system = snap.metadata.system_id.as_str();
+        let campaign_edition = snap.system_config.as_ref().and_then(|cfg| {
+            atelier_core::character_vault::extract_manifest_edition(&cfg.manifest_json)
+        });
+        if let Some(sys) = req_system_id {
+            atelier_core::character_vault::check_system_edition_compatibility(
+                sys,
+                req_edition,
+                campaign_system,
+                campaign_edition.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        } else if let Some(ed) = req_edition {
+            atelier_core::character_vault::check_system_edition_compatibility(
+                campaign_system,
+                Some(ed),
+                campaign_system,
+                campaign_edition.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn challenge_visible_to(
@@ -578,17 +615,47 @@ impl ProtocolHandler for AtelierProtocol {
                             expression,
                         });
                     }
-                    ClientRequest::CreateActor { name, sheet_json } => {
+                    ClientRequest::CreateActor {
+                        name,
+                        sheet_json,
+                        system_id,
+                        edition,
+                        from_vault,
+                    } => {
                         if name.trim().is_empty() {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
                                 reason: String::from("character name must not be blank"),
+                            }));
+                        } else if let Err(reason) = self
+                            .shared
+                            .validate_system_compatibility(system_id.as_deref(), edition.as_deref())
+                            .await
+                        {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason,
                             }));
                         } else {
                             self.shared.emit(NetEvent::RemoteCreateActor {
                                 peer_id: peer_id.clone(),
                                 name,
                                 sheet_json,
+                                from_vault,
                             });
+                        }
+                    }
+                    ClientRequest::SetActorVaultLinked { actor_id, linked } => {
+                        if self.shared.is_strict_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteSetActorVaultLinked {
+                                peer_id: peer_id.clone(),
+                                actor_id,
+                                linked,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from(
+                                    "only strict actor owners can change vault link state",
+                                ),
+                            }));
                         }
                     }
                     ClientRequest::UpdateActorSheet {
@@ -616,12 +683,26 @@ impl ProtocolHandler for AtelierProtocol {
                         base_sheet_json,
                         draft_name,
                         draft_sheet_json,
+                        system_id,
+                        edition,
                     } => {
                         if draft_name.trim().is_empty() {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
                                 reason: String::from("character name must not be blank"),
                             }));
-                        } else if self.shared.is_strict_actor_owner(actor_id, &peer_id).await {
+                        } else if !self.shared.is_strict_actor_owner(actor_id, &peer_id).await {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        } else if let Err(reason) = self
+                            .shared
+                            .validate_system_compatibility(system_id.as_deref(), edition.as_deref())
+                            .await
+                        {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason,
+                            }));
+                        } else {
                             self.shared.emit(NetEvent::RemoteSubmitActorDraft {
                                 peer_id: peer_id.clone(),
                                 nickname: clean_nick.clone(),
@@ -632,10 +713,6 @@ impl ProtocolHandler for AtelierProtocol {
                                 draft_name,
                                 draft_sheet_json,
                             });
-                        } else {
-                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
-                                reason: String::from("you do not own this character"),
-                            }));
                         }
                     }
                     ClientRequest::RollActorCheck {
@@ -1567,6 +1644,7 @@ mod tests {
                 owner_peer_id: Some(owner_peer_id),
                 sheet_json: String::from(r#"{"level":1}"#),
                 rev: 1,
+                vault_linked: false,
                 created_at: 1,
                 updated_at: 1,
             }],
@@ -1705,6 +1783,9 @@ mod tests {
             .send(ClientCommand::SendRequest(ClientRequest::CreateActor {
                 name: String::from("Kael"),
                 sheet_json: String::from(r#"{"level":1}"#),
+                system_id: None,
+                edition: None,
+                from_vault: false,
             }))
             .unwrap();
         let other_id = iroh::SecretKey::from_bytes(&key_other).public().to_string();
@@ -1728,6 +1809,7 @@ mod tests {
             owner_peer_id: Some(other_id),
             sheet_json: String::from(r#"{"level":1}"#),
             rev: 1,
+            vault_linked: false,
             created_at: 1,
             updated_at: 1,
         };
@@ -1760,6 +1842,7 @@ mod tests {
             owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
             sheet_json: String::from("{}"),
             rev: 1,
+            vault_linked: false,
             created_at: 1,
             updated_at: 1,
         };
@@ -1859,6 +1942,8 @@ mod tests {
                 base_sheet_json: String::from(r#"{"level":1}"#),
                 draft_name: String::from("Hacked"),
                 draft_sheet_json: String::from("{}"),
+                system_id: None,
+                edition: None,
             }))
             .unwrap();
         other_cmd_tx
@@ -1869,6 +1954,8 @@ mod tests {
                 base_sheet_json: String::from("{}"),
                 draft_name: String::from("My Wagon"),
                 draft_sheet_json: String::from("{}"),
+                system_id: None,
+                edition: None,
             }))
             .unwrap();
         // Owner can submit an offline draft for their strictly owned character (actor 10).
@@ -1880,6 +1967,8 @@ mod tests {
                 base_sheet_json: String::from(r#"{"level":1}"#),
                 draft_name: String::from("Lyra Draft"),
                 draft_sheet_json: String::from(r#"{"level":2}"#),
+                system_id: None,
+                edition: None,
             }))
             .unwrap();
 
@@ -2109,6 +2198,314 @@ mod tests {
 
         let _ = client_cmd_tx.send(ClientCommand::Disconnect);
         let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn validates_vault_create_and_linked_draft_push_ownership_and_system() {
+        let key_owner = [93u8; 32];
+        let key_other = [94u8; 32];
+        let owner_peer_id = crate::protocol::peer_id_for_secret_key(&key_owner);
+
+        let sel_2014 =
+            atelier_core::system_pack::default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let (pack, manifest_json, script_src) =
+            atelier_core::system_pack::assemble_pack(DEFAULT_SYSTEM_ID, &sel_2014).unwrap();
+
+        let owned_actor = ActorRecord {
+            id: 21,
+            name: String::from("Aria"),
+            owner_peer_id: Some(owner_peer_id.clone()),
+            sheet_json: String::from(r#"{"level":1}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let shared_actor = ActorRecord {
+            id: 22,
+            name: String::from("Party Cart"),
+            owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
+            sheet_json: String::from("{}"),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Vault Sync Host"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![owned_actor, shared_actor],
+            system_config: Some(atelier_core::campaign::SystemConfigRecord {
+                system_id: pack.manifest.id,
+                pack_name: pack.manifest.name,
+                pack_version: pack.manifest.version,
+                manifest_json,
+                script_src,
+            }),
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [95u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_vault_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let (owner_cmd_tx, mut owner_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (owner_ev_tx, owner_ev_rx) = std_mpsc::channel();
+        let c1 = cache_dir.join("owner");
+        let r1 = repaint.clone();
+        let a1 = host_addr.clone();
+        let t1 = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("AriaPlayer"),
+                String::from("#3b82f6"),
+                key_owner,
+                InviteTarget::Addr(a1),
+                c1,
+                1024 * 1024,
+                &mut owner_cmd_rx,
+                owner_ev_tx,
+                r1,
+                false,
+            )
+            .await
+        });
+
+        let (other_cmd_tx, mut other_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (other_ev_tx, other_ev_rx) = std_mpsc::channel();
+        let c2 = cache_dir.join("other");
+        let r2 = repaint.clone();
+        let t2 = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("BramPlayer"),
+                String::from("#22c55e"),
+                key_other,
+                InviteTarget::Addr(host_addr),
+                c2,
+                1024 * 1024,
+                &mut other_cmd_rx,
+                other_ev_tx,
+                r2,
+                false,
+            )
+            .await
+        });
+
+        let mut owner_ready = false;
+        let mut other_ready = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (!owner_ready || !other_ready) {
+            while let Ok(ev) = owner_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientConnected { .. }) {
+                    owner_ready = true;
+                }
+            }
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientConnected { .. }) {
+                    other_ready = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(owner_ready && other_ready);
+
+        // Mismatched CreateActor (cortex and 2024 vs 2014 host) are rejected.
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::CreateActor {
+                name: String::from("Jax"),
+                sheet_json: String::from("{}"),
+                system_id: Some(String::from("cortex")),
+                edition: None,
+                from_vault: true,
+            }))
+            .unwrap();
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::CreateActor {
+                name: String::from("Vesper"),
+                sheet_json: String::from("{}"),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2024")),
+                from_vault: true,
+            }))
+            .unwrap();
+        // Mismatched SubmitActorDraft (cortex and 2024 vs 2014) are rejected.
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 21,
+                base_rev: 1,
+                base_name: String::from("Aria"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Aria"),
+                draft_sheet_json: String::from(r#"{"level":2}"#),
+                system_id: Some(String::from("cortex")),
+                edition: None,
+            }))
+            .unwrap();
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 21,
+                base_rev: 1,
+                base_name: String::from("Aria"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Aria"),
+                draft_sheet_json: String::from(r#"{"level":2}"#),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2024")),
+            }))
+            .unwrap();
+
+        // Compatible CreateActor + compatible SubmitActorDraft + SetActorVaultLinked succeed.
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::CreateActor {
+                name: String::from("Kaelen"),
+                sheet_json: String::from(r#"{"level":3}"#),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2014")),
+                from_vault: true,
+            }))
+            .unwrap();
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 21,
+                base_rev: 1,
+                base_name: String::from("Aria"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Aria"),
+                draft_sheet_json: String::from(r#"{"level":4}"#),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2014")),
+            }))
+            .unwrap();
+        owner_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SetActorVaultLinked {
+                actor_id: 21,
+                linked: true,
+            }))
+            .unwrap();
+
+        // Non-owner and shared "*" actor pushes and vault link flags are rejected.
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 21,
+                base_rev: 1,
+                base_name: String::from("Aria"),
+                base_sheet_json: String::from(r#"{"level":1}"#),
+                draft_name: String::from("Hijacked"),
+                draft_sheet_json: String::from(r#"{"level":9}"#),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2014")),
+            }))
+            .unwrap();
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SubmitActorDraft {
+                actor_id: 22,
+                base_rev: 1,
+                base_name: String::from("Party Cart"),
+                base_sheet_json: String::from("{}"),
+                draft_name: String::from("Stolen Cart"),
+                draft_sheet_json: String::from("{}"),
+                system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+                edition: Some(String::from("2014")),
+            }))
+            .unwrap();
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SetActorVaultLinked {
+                actor_id: 21,
+                linked: false,
+            }))
+            .unwrap();
+        other_cmd_tx
+            .send(ClientCommand::SendRequest(ClientRequest::SetActorVaultLinked {
+                actor_id: 22,
+                linked: true,
+            }))
+            .unwrap();
+
+        let mut owner_rejects = 0usize;
+        let mut other_rejects = 0usize;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (owner_rejects < 4 || other_rejects < 4) {
+            while let Ok(ev) = owner_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) {
+                    owner_rejects += 1;
+                }
+            }
+            while let Ok(ev) = other_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) {
+                    other_rejects += 1;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(owner_rejects, 4);
+        assert_eq!(other_rejects, 4);
+
+        let mut saw_create = false;
+        let mut saw_draft = false;
+        let mut saw_vault_link = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && (!saw_create || !saw_draft || !saw_vault_link) {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                match ev {
+                    NetEvent::RemoteCreateActor {
+                        name, from_vault, ..
+                    } => {
+                        assert_eq!(name, "Kaelen");
+                        assert!(from_vault);
+                        saw_create = true;
+                    }
+                    NetEvent::RemoteSubmitActorDraft {
+                        actor_id,
+                        draft_sheet_json,
+                        ..
+                    } => {
+                        assert_eq!(actor_id, 21);
+                        assert_eq!(draft_sheet_json, r#"{"level":4}"#);
+                        saw_draft = true;
+                    }
+                    NetEvent::RemoteSetActorVaultLinked {
+                        actor_id, linked, ..
+                    } => {
+                        assert_eq!(actor_id, 21);
+                        assert!(linked);
+                        saw_vault_link = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(saw_create && saw_draft && saw_vault_link);
+
+        let _ = owner_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = other_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = t1.await;
+        let _ = t2.await;
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
     }
