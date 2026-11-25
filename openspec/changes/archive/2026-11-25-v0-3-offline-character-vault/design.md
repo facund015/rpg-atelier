@@ -31,8 +31,8 @@
      - Or "Create owned actor from vault": sends `CreateActorFromVault` / `UpsertActor` (creating an actor owned by `PeerInfo.id` with sanitized fields) and stores the returned `(actor_id, rev)` in `CampaignActorLink`.
    - **Subsequent Sessions**:
      - Compare `local_dirty` (diff against `last_synced_sheet_json`) and remote `actor.rev` vs `last_synced_rev` to derive status: `Synced`, `Local Ahead`, `Campaign Ahead`, or `Diverged`.
-     - `Push` sends `SubmitActorDraft` with `base_rev = last_synced_rev`; GM fast-forwards or resolves conflicts via existing UI.
-     - `Pull` overwrites local sheet with canonical actor payload and updates `last_synced_rev` and `last_synced_sheet_json`.
+     - On lobby connect or local campaign open, linked characters auto-sync cleanly: `Local Ahead` (and on P2P connect, `Diverged`) submits `SubmitActorDraft` through GM authority (`DEC-009`), while `Campaign Ahead` auto-pulls canonical updates into the local vault. During active sessions, live `ActorUpserted` and GM edits mirror into clean linked vault characters automatically.
+     - Explicit `Push to Campaign` and `Pull to Vault` remain available to resolve `Diverged` states or force-resync on demand.
 
 ## Risks / Trade-offs
 

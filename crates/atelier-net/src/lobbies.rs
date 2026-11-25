@@ -401,6 +401,7 @@ mod tests {
             owner_peer_id: Some(String::from("peer_a")),
             sheet_json: String::from(r#"{"hp":12}"#),
             rev: 2,
+            vault_linked: false,
             created_at: 10,
             updated_at: 20,
         };
@@ -410,6 +411,7 @@ mod tests {
             owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
             sheet_json: String::from(r#"{"hp":30}"#),
             rev: 1,
+            vault_linked: false,
             created_at: 10,
             updated_at: 20,
         };
@@ -419,6 +421,7 @@ mod tests {
             owner_peer_id: Some(String::from("peer_b")),
             sheet_json: String::from(r#"{"hp":18}"#),
             rev: 1,
+            vault_linked: false,
             created_at: 10,
             updated_at: 20,
         };
