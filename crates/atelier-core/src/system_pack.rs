@@ -746,7 +746,10 @@ mod tests {
     #[test]
     fn dnd5e_edition_presets_assemble_validate_and_evaluate() {
         let setup = builtin_pack_setup("dnd5e").unwrap().expect("dnd5e setup");
-        assert_eq!(setup.presets.len(), 2);
+        assert!(setup.presets.is_empty());
+        assert_eq!(setup.groups[0].id, "edition");
+        assert!(setup.groups[0].options.iter().any(|o| o.id == "2014"));
+        assert!(setup.groups[0].options.iter().any(|o| o.id == "2024"));
 
         let default_sel = default_pack_selection("dnd5e").unwrap();
         assert_eq!(default_sel.get("edition"), Some(&vec![String::from("2014")]));
@@ -778,6 +781,13 @@ mod tests {
         assert!(ds_fail.pips);
         assert_eq!(ds_ok.label, "Death Saves");
         assert_eq!(ds_fail.label, "");
+        let hd_max = vitals
+            .fields
+            .iter()
+            .find(|f| f.id == "hit_dice_max")
+            .expect("hit_dice_max");
+        assert_eq!(hd_max.row.as_deref(), Some("hit_dice"));
+        assert_eq!(hd_max.label, "/");
         assert_eq!(ds_ok.row.as_deref(), Some("death_saves"));
         assert_eq!(ds_fail.row.as_deref(), Some("death_saves"));
         assert!(!vitals
@@ -924,12 +934,9 @@ mod tests {
             Some(&20)
         );
 
-        let preset_2024 = setup
-            .presets
-            .iter()
-            .find(|p| p.id == "55e_2024")
-            .expect("55e_2024 preset");
-        let (pack_2024, _, _) = assemble_pack("dnd5e", &preset_2024.selection).unwrap();
+        let selection_2024 =
+            HashMap::from([(String::from("edition"), vec![String::from("2024")])]);
+        let (pack_2024, _, _) = assemble_pack("dnd5e", &selection_2024).unwrap();
         assert_eq!(pack_2024.manifest.setup, None);
         assert_eq!(
             pack_2024.manifest.config.get("edition"),

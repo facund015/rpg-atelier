@@ -299,25 +299,54 @@ impl NetBridge {
     }
 
     pub fn leave_lobby(&mut self) {
+        self.leave_lobby_inner(false);
+    }
+
+    pub fn stop_all(&mut self) {
+        self.stop_host();
+        self.leave_lobby_inner(false);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_host();
+        let wait_for_flush = tokio::runtime::Handle::try_current().is_err();
+        self.leave_lobby_inner(wait_for_flush);
+    }
+
+    fn leave_lobby_inner(&mut self, wait_for_flush: bool) {
         // Bump generation first so any queued events from the cancelled/left session are ignored.
         self.client_gen = self.client_gen.wrapping_add(1);
         if let Some(tx) = self.client_tx.take() {
             let _ = tx.send(ClientCommand::Disconnect);
         }
         if let Some(handle) = self.client_task.take() {
-            handle.abort();
+            let abort_handle = handle.abort_handle();
+            if wait_for_flush {
+                self.runtime.block_on(async move {
+                    if tokio::time::timeout(std::time::Duration::from_millis(300), handle)
+                        .await
+                        .is_err()
+                    {
+                        abort_handle.abort();
+                    }
+                });
+            } else {
+                self.runtime.spawn(async move {
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                        .await
+                        .is_err()
+                    {
+                        abort_handle.abort();
+                    }
+                });
+            }
         }
-    }
-
-    pub fn stop_all(&mut self) {
-        self.stop_host();
-        self.leave_lobby();
     }
 }
 
 impl Drop for NetBridge {
     fn drop(&mut self) {
-        self.stop_all();
+        self.shutdown();
     }
 }
 
@@ -1000,7 +1029,7 @@ async fn run_client_with_preset(
 ) -> Result<(), String> {
     let events_tx = events_tx.into();
     let client_secret = SecretKey::from_bytes(&secret_key);
-    let (mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset) = tokio::select! {
+    let (conn, mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset) = tokio::select! {
         res = async {
             let endpoint = if use_n0 {
                 Endpoint::builder(presets::N0)
@@ -1054,7 +1083,16 @@ async fn run_client_with_preset(
                 return Err(String::from("unexpected handshake response from host"));
             };
 
-            Ok::<_, String>((send, recv, endpoint, host_id, snapshot, peers, active_asset))
+            Ok::<_, String>((
+                conn,
+                send,
+                recv,
+                endpoint,
+                host_id,
+                snapshot,
+                peers,
+                active_asset,
+            ))
         } => res?,
         _ = wait_for_disconnect(cmd_rx) => {
             return Ok(());
@@ -1152,7 +1190,8 @@ async fn run_client_with_preset(
     }
 
     let _ = send.finish();
-    let _ = endpoint.close().await;
+    conn.close(0u32.into(), b"left");
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), endpoint.close()).await;
     events_tx.send(NetEvent::Disconnected {
         reason: disconnect_reason,
     });
@@ -1642,6 +1681,7 @@ mod tests {
                 id: 10,
                 name: String::from("Lyra"),
                 owner_peer_id: Some(owner_peer_id),
+                owner_name: None,
                 sheet_json: String::from(r#"{"level":1}"#),
                 rev: 1,
                 vault_linked: false,
@@ -1807,6 +1847,7 @@ mod tests {
             id: 11,
             name: String::from("Kael"),
             owner_peer_id: Some(other_id),
+            owner_name: None,
             sheet_json: String::from(r#"{"level":1}"#),
             rev: 1,
             vault_linked: false,
@@ -1840,6 +1881,7 @@ mod tests {
             id: 12,
             name: String::from("Party Wagon"),
             owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
+            owner_name: None,
             sheet_json: String::from("{}"),
             rev: 1,
             vault_linked: false,
@@ -2217,6 +2259,7 @@ mod tests {
             id: 21,
             name: String::from("Aria"),
             owner_peer_id: Some(owner_peer_id.clone()),
+            owner_name: None,
             sheet_json: String::from(r#"{"level":1}"#),
             rev: 1,
             vault_linked: false,
@@ -2227,6 +2270,7 @@ mod tests {
             id: 22,
             name: String::from("Party Cart"),
             owner_peer_id: Some(atelier_core::campaign::EVERYONE_OWNER_ID.to_string()),
+            owner_name: None,
             sheet_json: String::from("{}"),
             rev: 1,
             vault_linked: false,
@@ -2507,6 +2551,109 @@ mod tests {
         let _ = t1.await;
         let _ = t2.await;
         let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn client_leave_lobby_notifies_host_immediately() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_leave_notify_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let repaint: RepaintFn = Arc::new(|| {});
+        let mut bridge = NetBridge::new(repaint.clone()).expect("bridge");
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Leave Notify"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (host, host_addr) = bridge
+            .runtime
+            .block_on(bind_host_with_preset(
+                [79u8; 32],
+                snapshot,
+                None,
+                host_ev_tx,
+                repaint.clone(),
+                false,
+            ))
+            .unwrap();
+
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+        bridge.client_gen = bridge.client_gen.wrapping_add(1);
+        bridge.client_tx = Some(cmd_tx);
+        let client_events_tx = EventSink::Tagged {
+            tx: bridge.events_tx.clone(),
+            client_gen: Some(bridge.client_gen),
+        };
+        let client_cache_dir = cache_dir.clone();
+        bridge.client_task = Some(bridge.runtime.spawn(async move {
+            let _ = run_client_with_preset(
+                String::from("Alice"),
+                String::from("#22c55e"),
+                [80u8; 32],
+                InviteTarget::Addr(host_addr),
+                client_cache_dir,
+                DEFAULT_CACHE_MAX_BYTES,
+                &mut cmd_rx,
+                client_events_tx,
+                repaint,
+                false,
+            )
+            .await;
+        }));
+
+        // Wait until host observes 2 peers (GM + Alice).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut joined_two = false;
+        while std::time::Instant::now() < deadline && !joined_two {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::PeerListUpdated { peers } = ev {
+                    if peers.len() == 2 {
+                        joined_two = true;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(joined_two, "host should observe connected client peer");
+
+        // Leaving must promptly close the QUIC connection so host removes peer immediately.
+        bridge.leave_lobby();
+        let leave_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut left_one = false;
+        while std::time::Instant::now() < leave_deadline && !left_one {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::PeerListUpdated { peers } = ev {
+                    if peers.len() == 1 && peers.iter().all(|p| p.is_gm) {
+                        left_one = true;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            left_one,
+            "host should observe PeerListUpdated dropping client within 2s of leave_lobby()"
+        );
+
+        bridge.shutdown();
+        let _ = bridge.runtime.block_on(host.router.shutdown());
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }
