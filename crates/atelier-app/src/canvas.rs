@@ -159,15 +159,28 @@ fn dynamic_image_to_decoded(hash: &str, decoded: image::DynamicImage) -> Decoded
 }
 
 pub fn decode_map_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let decoded =
+        atelier_core::assets::decode_map_dynamic_image(bytes).map_err(|e| e.to_string())?;
     Ok(dynamic_image_to_decoded(hash, decoded))
 }
 
 /// Decodes image bytes into a downscaled thumbnail (`<= MAP_THUMBNAIL_MAX_DIMENSION`) for map previews.
 pub fn decode_map_thumbnail(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let decoded =
+        atelier_core::assets::decode_map_dynamic_image(bytes).map_err(|e| e.to_string())?;
     let thumb = decoded.thumbnail(MAP_THUMBNAIL_MAX_DIMENSION, MAP_THUMBNAIL_MAX_DIMENSION);
     Ok(dynamic_image_to_decoded(hash, thumb))
+}
+
+/// Builds both full-size and thumbnail `DecodedMapImage` buffers directly from an in-memory image.
+pub fn decoded_map_and_thumbnail_from_image(
+    hash: &str,
+    image: image::DynamicImage,
+) -> (DecodedMapImage, DecodedMapImage) {
+    let thumb_img = image.thumbnail(MAP_THUMBNAIL_MAX_DIMENSION, MAP_THUMBNAIL_MAX_DIMENSION);
+    let full = dynamic_image_to_decoded(hash, image);
+    let thumb = dynamic_image_to_decoded(hash, thumb_img);
+    (full, thumb)
 }
 
 impl CanvasState {

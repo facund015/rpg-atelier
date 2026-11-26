@@ -44,12 +44,12 @@
       "id": "abilities",
       "label": "Abilities",
       "fields": [
-        { "id": "str", "label": "STR", "row": "abil_str_dex", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "str_mod" },
-        { "id": "dex", "label": "DEX", "row": "abil_str_dex", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "dex_mod" },
-        { "id": "con", "label": "CON", "row": "abil_con_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "con_mod" },
-        { "id": "int", "label": "INT", "row": "abil_con_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "int_mod" },
-        { "id": "wis", "label": "WIS", "row": "abil_wis_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "wis_mod" },
-        { "id": "cha", "label": "CHA", "row": "abil_wis_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "cha_mod" },
+        { "id": "str", "label": "STR", "row": "abil_str_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "str_mod" },
+        { "id": "int", "label": "INT", "row": "abil_str_int", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "int_mod" },
+        { "id": "dex", "label": "DEX", "row": "abil_dex_wis", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "dex_mod" },
+        { "id": "wis", "label": "WIS", "row": "abil_dex_wis", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "wis_mod" },
+        { "id": "con", "label": "CON", "row": "abil_con_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "con_mod" },
+        { "id": "cha", "label": "CHA", "row": "abil_con_cha", "kind": "int", "min": 1, "max": 30, "default": 10, "derived_id": "cha_mod" },
         { "id": "jack_of_all_trades", "label": "Jack of All Trades", "kind": "bool", "default": false }
       ]
     },
