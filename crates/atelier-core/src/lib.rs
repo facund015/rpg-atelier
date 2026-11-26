@@ -5,5 +5,6 @@ pub mod character_vault;
 pub mod compendium;
 pub mod dice;
 pub mod grid;
+pub mod importers;
 pub mod profiles;
 pub mod system_pack;
