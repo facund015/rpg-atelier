@@ -1,14 +1,16 @@
 mod canvas;
 mod theme;
 
-use atelier_core::assets::{prepare_map_image, PreparedImage};
+use atelier_core::assets::{
+    prepare_map_image_with_decoded_progress, MapPrepareStage, PreparedImage,
+};
 use atelier_core::campaign::{
     actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
     CompendiumSnapshot, OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
-    CharacterVaultStore, LocalCharacter, VaultSyncStatus,
+    CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, default_compendiums_dir, import_compendium_sources,
@@ -126,6 +128,77 @@ struct PendingMapDecode {
     rx: std::sync::mpsc::Receiver<MapDecodeMessage>,
 }
 
+enum MapImportSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+enum MapImportTarget {
+    ReplaceActiveScene { scene_id: i64 },
+    AddScene { map_kind: MapKind, custom_name: Option<String> },
+}
+
+struct ReadyMapImport {
+    prepared: PreparedImage,
+    decoded_map: canvas::DecodedMapImage,
+    decoded_thumb: canvas::DecodedMapImage,
+}
+
+struct MapImportMessage {
+    gen: u64,
+    source_label: String,
+    target: MapImportTarget,
+    outcome: Result<ReadyMapImport, String>,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapImportStage {
+    Reading = 0,
+    Decoding = 1,
+    Resizing = 2,
+    Encoding = 3,
+    BuildingPreview = 4,
+}
+
+impl MapImportStage {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Reading,
+            1 => Self::Decoding,
+            2 => Self::Resizing,
+            3 => Self::Encoding,
+            4 => Self::BuildingPreview,
+            _ => Self::Decoding,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reading => "Reading file...",
+            Self::Decoding => "Decoding image...",
+            Self::Resizing => "Resizing map...",
+            Self::Encoding => "Encoding map...",
+            Self::BuildingPreview => "Building preview...",
+        }
+    }
+}
+
+struct PendingMapImport {
+    gen: u64,
+    display_name: String,
+    map_kind: MapKind,
+    replace_scene_id: Option<i64>,
+    stage: Arc<std::sync::atomic::AtomicU8>,
+    rx: std::sync::mpsc::Receiver<MapImportMessage>,
+}
+
+impl PendingMapImport {
+    fn current_stage(&self) -> MapImportStage {
+        MapImportStage::from_u8(self.stage.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 struct CompendiumLoadMessage {
     gen: u64,
     registry: CompendiumRegistry,
@@ -213,6 +286,9 @@ struct AtelierApp {
     pending_campaign_load: Option<PendingCampaignLoad>,
     map_decode_gen: u64,
     pending_map_decode: Option<PendingMapDecode>,
+    map_import_gen: u64,
+    pending_map_import: Option<PendingMapImport>,
+    map_import_error: Option<String>,
     pending_map_file_pick: Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>,
     ready_decoded_map: Option<canvas::DecodedMapImage>,
     ready_decoded_thumbnails: Vec<canvas::DecodedMapImage>,
@@ -267,11 +343,16 @@ struct AtelierApp {
     character_vault: CharacterVaultStore,
     local_vault_view_open: bool,
     local_vault_creating: bool,
+    local_vault_importing: bool,
+    local_vault_editing: bool,
     local_vault_selected_id: Option<String>,
     local_vault_system_filter: String,
+    local_vault_search: String,
     vault_new_name: String,
     vault_new_system_id: Option<String>,
     vault_new_pack_selection: PackSelection,
+    vault_import_search: String,
+    vault_transfer_profile_id: Option<String>,
     vault_link_picker_id: Option<String>,
     pending_vault_create_link: Option<(String, String)>,
     pending_vault_pushes: HashMap<(String, i64), String>,
@@ -302,6 +383,7 @@ struct AtelierApp {
     pending_return_to_launcher: bool,
     camera_dirty_since: Option<f64>,
     last_synced_camera: Option<(i64, egui::Vec2, f32)>,
+    pending_camera_center_scene_id: Option<i64>,
     canvas: CanvasState,
     net: NetBridge,
 }
@@ -386,6 +468,9 @@ impl AtelierApp {
             pending_campaign_load: None,
             map_decode_gen: 0,
             pending_map_decode: None,
+            map_import_gen: 0,
+            pending_map_import: None,
+            map_import_error: None,
             pending_map_file_pick: None,
             ready_decoded_map: None,
             ready_decoded_thumbnails: Vec::new(),
@@ -440,11 +525,16 @@ impl AtelierApp {
             character_vault,
             local_vault_view_open: false,
             local_vault_creating: false,
+            local_vault_importing: false,
+            local_vault_editing: false,
             local_vault_selected_id: None,
             local_vault_system_filter: String::new(),
+            local_vault_search: String::new(),
             vault_new_name: String::new(),
             vault_new_system_id: None,
             vault_new_pack_selection: HashMap::new(),
+            vault_import_search: String::new(),
+            vault_transfer_profile_id: None,
             vault_link_picker_id: None,
             pending_vault_create_link: None,
             pending_vault_pushes: HashMap::new(),
@@ -475,6 +565,7 @@ impl AtelierApp {
             pending_return_to_launcher: false,
             camera_dirty_since: None,
             last_synced_camera: None,
+            pending_camera_center_scene_id: None,
             canvas: CanvasState::default(),
             net,
         };
@@ -487,6 +578,9 @@ impl AtelierApp {
     fn reset_session_map_state(&mut self) {
         self.map_decode_gen += 1;
         self.pending_map_decode = None;
+        self.map_import_gen += 1;
+        self.pending_map_import = None;
+        self.map_import_error = None;
         self.pending_map_file_pick = None;
         self.ready_decoded_map = None;
         self.ready_decoded_thumbnails.clear();
@@ -496,6 +590,7 @@ impl AtelierApp {
         self.map_rename_drafts.clear();
         self.camera_dirty_since = None;
         self.last_synced_camera = None;
+        self.pending_camera_center_scene_id = None;
     }
 
     fn create_campaign(&mut self) {
@@ -521,6 +616,10 @@ impl AtelierApp {
         self.offline_selected_actor_id = None;
         self.local_vault_view_open = false;
         self.local_vault_creating = false;
+        self.local_vault_importing = false;
+        self.local_vault_editing = false;
+        self.local_vault_search.clear();
+        self.vault_import_search.clear();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -590,6 +689,11 @@ impl AtelierApp {
         self.pending_map_decode.is_some()
     }
 
+    #[cfg(test)]
+    fn is_importing_map(&self) -> bool {
+        self.pending_map_import.is_some()
+    }
+
     fn cancel_campaign_load(&mut self) {
         if !self.is_loading_campaign() {
             return;
@@ -607,6 +711,14 @@ impl AtelierApp {
         }
     }
 
+    fn cancel_map_import(&mut self) {
+        if self.pending_map_import.take().is_some() {
+            self.map_import_gen += 1;
+            self.map_import_error = None;
+            self.status_message = String::from("Map import cancelled.");
+        }
+    }
+
     fn open_campaign_at(&mut self, path: &Path) {
         self.flush_active_scene_camera();
         self.net.stop_all();
@@ -621,6 +733,10 @@ impl AtelierApp {
         self.offline_selected_actor_id = None;
         self.local_vault_view_open = false;
         self.local_vault_creating = false;
+        self.local_vault_importing = false;
+        self.local_vault_editing = false;
+        self.local_vault_search.clear();
+        self.vault_import_search.clear();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -712,6 +828,23 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(pending) = self.pending_map_import.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    self.pending_map_import = None;
+                    self.apply_map_import_message(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.map_import_gen {
+                        self.pending_map_import = None;
+                        let err = String::from("Map import stopped unexpectedly.");
+                        self.map_import_error = Some(err.clone());
+                        self.status_message = err;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = self.pending_map_file_pick.as_ref() {
             match rx.try_recv() {
                 Ok(Ok(Some(path))) => {
@@ -724,7 +857,11 @@ impl AtelierApp {
                 }
                 Ok(Err(err)) => {
                     self.pending_map_file_pick = None;
-                    self.status_message = format!("File picker error: {err}");
+                    let msg = format!("File picker error: {err}");
+                    if self.maps_popup_open {
+                        self.map_import_error = Some(msg.clone());
+                    }
+                    self.status_message = msg;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending_map_file_pick = None;
@@ -882,7 +1019,17 @@ impl AtelierApp {
         }
     }
 
+    #[cfg(test)]
+    fn wait_for_map_import(&mut self) {
+        if let Some(pending) = self.pending_map_import.take() {
+            if let Ok(msg) = pending.rx.recv() {
+                self.apply_map_import_message(msg);
+            }
+        }
+    }
+
     fn start_hosting(&mut self) {
+        self.flush_active_scene_camera();
         let (Some(store), Some(snap)) = (&self.store, &self.snapshot) else {
             self.status_message = String::from("Open or create a campaign before hosting.");
             return;
@@ -1084,6 +1231,10 @@ impl AtelierApp {
         self.offline_selected_actor_id = None;
         self.local_vault_view_open = false;
         self.local_vault_creating = false;
+        self.local_vault_importing = false;
+        self.local_vault_editing = false;
+        self.local_vault_search.clear();
+        self.vault_import_search.clear();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -1152,7 +1303,7 @@ impl AtelierApp {
                     ));
                 }
                 if !self.is_remote_player {
-                    let profile_id = self.user_profiles.active().id.clone();
+                    let profile_id = self.active_vault_profile_id();
                     if let Ok(secret) = store.host_secret_key() {
                         let lobby_id = peer_id_for_secret_key(&secret);
                         let is_clean_match = self
@@ -1394,6 +1545,7 @@ impl AtelierApp {
                 Ok(true) => {
                     if self.local_vault_selected_id.as_deref() == Some(id.as_str()) {
                         self.local_vault_selected_id = None;
+                        self.local_vault_editing = false;
                     }
                     self.status_message = String::from("Deleted character from Local Vault.");
                 }
@@ -1727,8 +1879,8 @@ impl AtelierApp {
             }
         }
         if self.local_vault_view_open {
-            let profile_id = self.user_profiles.active().id.as_str();
-            let list = self.character_vault.list_for_profile(profile_id);
+            let profile_id = self.active_vault_profile_id();
+            let list = self.character_vault.list_for_profile(&profile_id);
             let selected = self
                 .local_vault_selected_id
                 .as_deref()
@@ -1910,12 +2062,28 @@ impl AtelierApp {
             })
     }
 
+    fn is_gm_vault_context(&self) -> bool {
+        if self.snapshot.is_some() {
+            !self.is_remote_player
+        } else {
+            self.launcher_role == Some(LauncherRole::Gm)
+        }
+    }
+
+    fn active_vault_profile_id(&self) -> String {
+        if self.is_gm_vault_context() {
+            String::from(GM_VAULT_PROFILE_ID)
+        } else {
+            self.user_profiles.active().id.clone()
+        }
+    }
+
     fn add_compendium_entry_to_selected_vault_character(
         &mut self,
         pack_id: &str,
         entry: &CompendiumEntry,
     ) -> bool {
-        let profile_id = self.user_profiles.active().id.clone();
+        let profile_id = self.active_vault_profile_id();
         let target_id = {
             let list = self.character_vault.list_for_profile(&profile_id);
             self.local_vault_selected_id
@@ -1967,7 +2135,7 @@ impl AtelierApp {
         } else {
             self.vault_new_pack_selection.clone()
         };
-        let profile_id = self.user_profiles.active().id.clone();
+        let profile_id = self.active_vault_profile_id();
         match self.character_vault.create(
             &profile_id,
             &name,
@@ -1985,6 +2153,7 @@ impl AtelierApp {
                     self.local_vault_system_filter = created.system_id.clone();
                 }
                 self.local_vault_creating = false;
+                self.local_vault_editing = true;
                 self.vault_new_name.clear();
                 self.status_message = format!("Created local character '{}'.", created.name);
                 true
@@ -2320,7 +2489,7 @@ impl AtelierApp {
 
     fn auto_sync_linked_vault_characters_on_connect(&mut self, lobby_id: &str) {
         let local_peer_id = self.local_peer_id();
-        let active_profile_id = self.user_profiles.active().id.clone();
+        let active_profile_id = self.active_vault_profile_id();
         let edition = self.current_campaign_edition();
         let Some(snap) = &self.snapshot else {
             return;
@@ -2409,7 +2578,7 @@ impl AtelierApp {
         let Some(lobby_id) = self.current_campaign_lobby_id() else {
             return;
         };
-        let active_profile_id = self.user_profiles.active().id.clone();
+        let active_profile_id = self.active_vault_profile_id();
         let edition = self.current_campaign_edition();
         let Some(snap) = &self.snapshot else {
             return;
@@ -2795,49 +2964,22 @@ impl AtelierApp {
         }
     }
 
-    fn prepare_and_store_map_asset(&mut self, bytes: &[u8]) -> Option<PreparedImage> {
-        if self.is_remote_player {
-            self.status_message = String::from("Only the GM can modify campaign maps.");
-            return None;
-        }
-        let Some(store) = &self.store else {
-            self.status_message =
-                String::from("Create or open a campaign before importing a map.");
-            return None;
-        };
-        if self.snapshot.is_none() {
-            self.status_message =
-                String::from("Create or open a campaign before importing a map.");
-            return None;
-        }
-        let prepared = match prepare_map_image(bytes) {
-            Ok(img) => img,
-            Err(err) => {
-                self.status_message = format!("Map import error: {err}");
-                return None;
-            }
-        };
-        if let Err(err) = store.store_asset(&prepared) {
-            self.status_message = format!("Asset storage error: {err}");
-            return None;
-        }
-        Some(prepared)
-    }
-
-    fn stage_prepared_map_textures(&mut self, prepared: &PreparedImage) {
+    fn stage_ready_map_textures(
+        &mut self,
+        width: u32,
+        height: u32,
+        decoded_map: canvas::DecodedMapImage,
+        decoded_thumb: canvas::DecodedMapImage,
+    ) {
         self.map_decode_gen += 1;
         self.pending_map_decode = None;
         self.failed_map_hash = None;
-        self.failed_thumbnail_hashes.remove(&prepared.hash);
-        self.ready_decoded_map = canvas::decode_map_image(&prepared.hash, &prepared.data).ok();
-        if let Ok(thumb) = canvas::decode_map_thumbnail(&prepared.hash, &prepared.data) {
-            self.ready_decoded_thumbnails
-                .retain(|t| t.hash != thumb.hash);
-            self.ready_decoded_thumbnails.push(thumb);
-        }
-        self.canvas
-            .camera
-            .reset(Some([prepared.width, prepared.height]));
+        self.failed_thumbnail_hashes.remove(&decoded_thumb.hash);
+        self.ready_decoded_map = Some(decoded_map);
+        self.ready_decoded_thumbnails
+            .retain(|t| t.hash != decoded_thumb.hash);
+        self.ready_decoded_thumbnails.push(decoded_thumb);
+        self.canvas.camera.reset(Some([width, height]));
         if let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) {
             self.last_synced_camera = Some((
                 scene_id,
@@ -2846,6 +2988,242 @@ impl AtelierApp {
             ));
         }
         self.camera_dirty_since = None;
+    }
+
+    fn resolve_map_import_name(
+        custom_name: Option<&str>,
+        source_label: &str,
+        map_kind: MapKind,
+        fallback_index: usize,
+    ) -> String {
+        let derived_stem = Path::new(source_label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| derived_stem.map(str::to_string))
+            .unwrap_or_else(|| format!("{} {}", map_kind.label(), fallback_index))
+    }
+
+    fn start_map_import(
+        &mut self,
+        source: MapImportSource,
+        source_label: String,
+        target: MapImportTarget,
+    ) {
+        if self.is_remote_player {
+            self.status_message = String::from("Only the GM can modify campaign maps.");
+            return;
+        }
+        if self.store.is_none() || self.snapshot.is_none() {
+            self.status_message =
+                String::from("Create or open a campaign before importing a map.");
+            return;
+        }
+        self.map_import_error = None;
+        if matches!(target, MapImportTarget::AddScene { .. }) {
+            self.flush_active_scene_camera();
+        }
+        let (display_name, map_kind, replace_scene_id) = match &target {
+            MapImportTarget::ReplaceActiveScene { scene_id } => {
+                let (name, kind) = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.scenes.iter().find(|sc| sc.id == *scene_id))
+                    .map(|sc| (sc.name.clone(), sc.map_kind))
+                    .unwrap_or_else(|| (source_label.clone(), MapKind::Zone));
+                (name, kind, Some(*scene_id))
+            }
+            MapImportTarget::AddScene {
+                map_kind,
+                custom_name,
+            } => {
+                let fallback_index = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.scenes.len() + 1)
+                    .unwrap_or(1);
+                let name = Self::resolve_map_import_name(
+                    custom_name.as_deref(),
+                    &source_label,
+                    *map_kind,
+                    fallback_index,
+                );
+                (name, *map_kind, None)
+            }
+        };
+        self.map_import_gen += 1;
+        let gen = self.map_import_gen;
+        self.status_message = format!("Importing map '{display_name}'...");
+
+        let stage = Arc::new(std::sync::atomic::AtomicU8::new(
+            MapImportStage::Reading as u8,
+        ));
+        let worker_stage = Arc::clone(&stage);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        let worker_label = source_label;
+
+        std::thread::spawn(move || {
+            let set_stage = |next: MapImportStage| {
+                worker_stage.store(next as u8, std::sync::atomic::Ordering::Relaxed);
+                (repaint)();
+            };
+            let outcome = (|| {
+                let raw_bytes = match source {
+                    MapImportSource::Path(path) => {
+                        std::fs::read(&path).map_err(|err| format!("Map read error: {err}"))?
+                    }
+                    MapImportSource::Bytes(bytes) => bytes,
+                };
+                let prepared_with_img =
+                    prepare_map_image_with_decoded_progress(&raw_bytes, |prep_stage| {
+                        let mapped = match prep_stage {
+                            MapPrepareStage::Decoding => MapImportStage::Decoding,
+                            MapPrepareStage::Resizing => MapImportStage::Resizing,
+                            MapPrepareStage::Encoding => MapImportStage::Encoding,
+                        };
+                        set_stage(mapped);
+                    })
+                    .map_err(|err| format!("Map import error: {err}"))?;
+                set_stage(MapImportStage::BuildingPreview);
+                let hash = prepared_with_img.prepared.hash.clone();
+                let (decoded_map, decoded_thumb) = canvas::decoded_map_and_thumbnail_from_image(
+                    &hash,
+                    prepared_with_img.image,
+                );
+                Ok(ReadyMapImport {
+                    prepared: prepared_with_img.prepared,
+                    decoded_map,
+                    decoded_thumb,
+                })
+            })();
+            let _ = tx.send(MapImportMessage {
+                gen,
+                source_label: worker_label,
+                target,
+                outcome,
+            });
+            (repaint)();
+        });
+
+        self.pending_map_import = Some(PendingMapImport {
+            gen,
+            display_name,
+            map_kind,
+            replace_scene_id,
+            stage,
+            rx,
+        });
+    }
+
+    fn apply_map_import_message(&mut self, msg: MapImportMessage) {
+        if msg.gen != self.map_import_gen || self.is_remote_player {
+            return;
+        }
+        let ready = match msg.outcome {
+            Ok(item) => item,
+            Err(err) => {
+                self.map_import_error = Some(err.clone());
+                self.status_message = err;
+                return;
+            }
+        };
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        if let Err(err) = store.store_asset(&ready.prepared) {
+            let err_msg = format!("Asset storage error: {err}");
+            self.map_import_error = Some(err_msg.clone());
+            self.status_message = err_msg;
+            return;
+        }
+
+        match msg.target {
+            MapImportTarget::ReplaceActiveScene { scene_id } => {
+                let Some(scene) = snap.scenes.iter_mut().find(|s| s.id == scene_id) else {
+                    return;
+                };
+                scene.map_asset_hash = Some(ready.prepared.hash.clone());
+                scene.camera_center_x = None;
+                scene.camera_center_y = None;
+                scene.camera_zoom = None;
+                if let Err(err) = store.update_scene(scene) {
+                    let err_msg = format!("Scene update error: {err}");
+                    self.map_import_error = Some(err_msg.clone());
+                    self.status_message = err_msg;
+                    return;
+                }
+                if snap.active_scene_id == Some(scene_id) {
+                    self.stage_ready_map_textures(
+                        ready.prepared.width,
+                        ready.prepared.height,
+                        ready.decoded_map,
+                        ready.decoded_thumb,
+                    );
+                } else {
+                    self.failed_thumbnail_hashes
+                        .remove(&ready.decoded_thumb.hash);
+                    self.ready_decoded_thumbnails
+                        .retain(|t| t.hash != ready.decoded_thumb.hash);
+                    self.ready_decoded_thumbnails.push(ready.decoded_thumb);
+                }
+                self.map_import_error = None;
+                self.status_message = format!(
+                    "Loaded map {} ({}x{})",
+                    msg.source_label, ready.prepared.width, ready.prepared.height
+                );
+                self.sync_active_scene_to_net();
+            }
+            MapImportTarget::AddScene {
+                map_kind,
+                custom_name,
+            } => {
+                let map_name = Self::resolve_map_import_name(
+                    custom_name.as_deref(),
+                    &msg.source_label,
+                    map_kind,
+                    snap.scenes.len() + 1,
+                );
+
+                match store.create_scene(&map_name, map_kind, Some(ready.prepared.hash.clone())) {
+                    Ok(scene) => {
+                        let scene_id = scene.id;
+                        let scene_name = scene.name.clone();
+                        snap.scenes.push(scene);
+                        snap.active_scene_id = Some(scene_id);
+                        self.canvas.selected_token_id = None;
+                        self.canvas.clear_ruler();
+                        self.stage_ready_map_textures(
+                            ready.prepared.width,
+                            ready.prepared.height,
+                            ready.decoded_map,
+                            ready.decoded_thumb,
+                        );
+                        self.new_map_name_input.clear();
+                        self.map_path_input.clear();
+                        self.map_import_error = None;
+                        self.status_message = format!(
+                            "Added {} '{}' ({}x{})",
+                            map_kind.label(),
+                            scene_name,
+                            ready.prepared.width,
+                            ready.prepared.height
+                        );
+                        self.sync_active_scene_to_net();
+                    }
+                    Err(err) => {
+                        let err_msg = format!("Add map error: {err}");
+                        self.map_import_error = Some(err_msg.clone());
+                        self.status_message = err_msg;
+                    }
+                }
+            }
+        }
     }
 
     fn restore_active_scene_camera(&mut self) {
@@ -2866,11 +3244,17 @@ impl AtelierApp {
             if let Some((cx, cy, zoom)) = saved {
                 self.canvas.camera.center = egui::vec2(cx, cy);
                 self.canvas.camera.zoom = zoom;
+                self.pending_camera_center_scene_id = None;
             } else {
                 let dims = self.ready_decoded_map.as_ref().map(|d| d.size).or_else(|| {
                     scene_image_dimensions(self.store.as_ref(), &self.canvas, map_hash.as_deref())
                 });
                 self.canvas.camera.reset(dims);
+                self.pending_camera_center_scene_id = if dims.is_none() && map_hash.is_some() {
+                    Some(scene_id)
+                } else {
+                    None
+                };
             }
             self.last_synced_camera = Some((
                 scene_id,
@@ -2879,6 +3263,7 @@ impl AtelierApp {
             ));
         } else {
             self.last_synced_camera = None;
+            self.pending_camera_center_scene_id = None;
         }
         self.camera_dirty_since = None;
     }
@@ -2951,54 +3336,56 @@ impl AtelierApp {
         scene.camera_zoom = Some(zoom);
         self.last_synced_camera = Some((scene.id, cam.center, zoom));
         let _ = store.update_scene_camera(scene.id, cam.center.x, cam.center.y, zoom);
-    }
-
-    fn import_map_from_path(&mut self, path: &Path) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                self.status_message = format!("Map read error: {err}");
-                return;
-            }
-        };
-        self.import_map_bytes(&bytes, &path.display().to_string());
-    }
-
-    fn import_map_bytes(&mut self, bytes: &[u8], source_label: &str) {
-        let Some(prepared) = self.prepare_and_store_map_asset(bytes) else {
-            return;
-        };
-        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
-            return;
-        };
-        if let Some(scene) = snap.active_scene_mut() {
-            scene.map_asset_hash = Some(prepared.hash.clone());
-            scene.camera_center_x = None;
-            scene.camera_center_y = None;
-            scene.camera_zoom = None;
-            if let Err(err) = store.update_scene(scene) {
-                self.status_message = format!("Scene update error: {err}");
-                return;
-            }
-            self.stage_prepared_map_textures(&prepared);
-            self.status_message = format!(
-                "Loaded map {} ({}x{})",
-                source_label, prepared.width, prepared.height
-            );
-            self.sync_active_scene_to_net();
+        if self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
         }
     }
 
-    fn add_map_from_path(&mut self, path: &Path, map_kind: MapKind) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                self.status_message = format!("Map read error: {err}");
-                return;
-            }
+    fn import_map_from_path(&mut self, path: &Path) {
+        if self.is_remote_player {
+            self.status_message = String::from("Only the GM can modify campaign maps.");
+            return;
+        }
+        let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) else {
+            self.status_message =
+                String::from("Create or open a campaign before importing a map.");
+            return;
         };
+        self.start_map_import(
+            MapImportSource::Path(path.to_path_buf()),
+            path.display().to_string(),
+            MapImportTarget::ReplaceActiveScene { scene_id },
+        );
+    }
+
+    fn import_map_bytes(&mut self, bytes: &[u8], source_label: &str) {
+        if self.is_remote_player {
+            self.status_message = String::from("Only the GM can modify campaign maps.");
+            return;
+        }
+        let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) else {
+            self.status_message =
+                String::from("Create or open a campaign before importing a map.");
+            return;
+        };
+        self.start_map_import(
+            MapImportSource::Bytes(bytes.to_vec()),
+            source_label.to_string(),
+            MapImportTarget::ReplaceActiveScene { scene_id },
+        );
+    }
+
+    fn add_map_from_path(&mut self, path: &Path, map_kind: MapKind) {
         let custom_name = self.new_map_name_input.clone();
-        self.add_map_bytes(&bytes, &path.display().to_string(), map_kind, Some(&custom_name));
+        self.start_map_import(
+            MapImportSource::Path(path.to_path_buf()),
+            path.display().to_string(),
+            MapImportTarget::AddScene {
+                map_kind,
+                custom_name: Some(custom_name),
+            },
+        );
     }
 
     fn add_map_bytes(
@@ -3008,47 +3395,14 @@ impl AtelierApp {
         map_kind: MapKind,
         custom_name: Option<&str>,
     ) {
-        self.flush_active_scene_camera();
-        let Some(prepared) = self.prepare_and_store_map_asset(bytes) else {
-            return;
-        };
-        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
-            return;
-        };
-        let derived_stem = Path::new(source_label)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let map_name = custom_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| derived_stem.map(str::to_string))
-            .unwrap_or_else(|| format!("{} {}", map_kind.label(), snap.scenes.len() + 1));
-
-        match store.create_scene(&map_name, map_kind, Some(prepared.hash.clone())) {
-            Ok(scene) => {
-                let scene_id = scene.id;
-                let scene_name = scene.name.clone();
-                snap.scenes.push(scene);
-                snap.active_scene_id = Some(scene_id);
-                self.canvas.selected_token_id = None;
-                self.canvas.clear_ruler();
-                self.stage_prepared_map_textures(&prepared);
-                self.new_map_name_input.clear();
-                self.map_path_input.clear();
-                self.status_message = format!(
-                    "Added {} '{}' ({}x{})",
-                    map_kind.label(),
-                    scene_name,
-                    prepared.width,
-                    prepared.height
-                );
-                self.sync_active_scene_to_net();
-            }
-            Err(err) => self.status_message = format!("Add map error: {err}"),
-        }
+        self.start_map_import(
+            MapImportSource::Bytes(bytes.to_vec()),
+            source_label.to_string(),
+            MapImportTarget::AddScene {
+                map_kind,
+                custom_name: custom_name.map(str::to_string),
+            },
+        );
     }
 
     fn select_active_scene(&mut self, scene_id: i64) {
@@ -3655,6 +4009,10 @@ impl AtelierApp {
                 self.offline_selected_actor_id = None;
                 self.local_vault_view_open = false;
                 self.local_vault_creating = false;
+                self.local_vault_importing = false;
+                self.local_vault_editing = false;
+                self.local_vault_search.clear();
+                self.vault_import_search.clear();
                 self.pending_vault_create_link = None;
                 self.pending_vault_pushes.clear();
                 let nick = self.user_profiles.active().display_name.clone();
@@ -3734,6 +4092,7 @@ impl AtelierApp {
                 self.peers = peers;
                 self.canvas = CanvasState::default();
                 self.reset_session_map_state();
+                self.restore_active_scene_camera();
                 if let Some(lobby_id) = self.connected_lobby_id.clone() {
                     self.auto_sync_linked_vault_characters_on_connect(&lobby_id);
                 }
@@ -3744,8 +4103,13 @@ impl AtelierApp {
                 }
                 match msg {
                     ServerBroadcast::SceneUpdated { scene, .. } => {
+                        let mut should_restore_camera = false;
                         if let Some(snap) = &mut self.snapshot {
                             let active_id = scene.id;
+                            let prev_active_id = snap.active_scene_id;
+                            let prev_map_hash =
+                                snap.active_scene().and_then(|s| s.map_asset_hash.clone());
+                            let new_map_hash = scene.map_asset_hash.clone();
                             snap.active_scene_id = Some(active_id);
                             if let Some(existing) =
                                 snap.scenes.iter_mut().find(|s| s.id == scene.id)
@@ -3762,6 +4126,11 @@ impl AtelierApp {
                             if !keep_selected {
                                 self.canvas.selected_token_id = None;
                             }
+                            should_restore_camera =
+                                prev_active_id != Some(active_id) || prev_map_hash != new_map_hash;
+                        }
+                        if should_restore_camera {
+                            self.restore_active_scene_camera();
                         }
                     }
                     ServerBroadcast::TokenCreated { token } => {
@@ -3990,6 +4359,27 @@ impl AtelierApp {
         }
     }
 
+    fn complete_pending_camera_center(&mut self, decoded_size: [u32; 2]) {
+        let active_id = self.snapshot.as_ref().and_then(|s| s.active_scene_id);
+        if self.pending_camera_center_scene_id.is_some()
+            && self.pending_camera_center_scene_id == active_id
+        {
+            self.pending_camera_center_scene_id = None;
+            if self.canvas.camera.center == egui::Vec2::ZERO
+                && (self.canvas.camera.zoom - 1.0).abs() < 1e-4
+            {
+                self.canvas.camera.reset(Some(decoded_size));
+                if let Some(scene_id) = active_id {
+                    self.last_synced_camera = Some((
+                        scene_id,
+                        self.canvas.camera.center,
+                        self.canvas.camera.zoom,
+                    ));
+                }
+            }
+        }
+    }
+
     fn sync_active_map_texture(&mut self, ctx: &egui::Context) {
         if let Some(pending) = self.pending_map_decode.as_ref() {
             match pending.rx.try_recv() {
@@ -4003,8 +4393,10 @@ impl AtelierApp {
                     if msg.gen == self.map_decode_gen && expected_hash == Some(msg.hash.as_str()) {
                         match msg.outcome {
                             Ok(Some(decoded)) => {
+                                let decoded_size = decoded.size;
                                 self.failed_map_hash = None;
                                 self.canvas.upload_decoded_map(ctx, decoded);
+                                self.complete_pending_camera_center(decoded_size);
                             }
                             Ok(None) => {
                                 self.failed_map_hash = Some(msg.hash);
@@ -4056,8 +4448,10 @@ impl AtelierApp {
             .is_some_and(|decoded| decoded.hash == hash)
         {
             if let Some(decoded) = self.ready_decoded_map.take() {
+                let decoded_size = decoded.size;
                 self.failed_map_hash = None;
                 self.canvas.upload_decoded_map(ctx, decoded);
+                self.complete_pending_camera_center(decoded_size);
             }
             return;
         }
@@ -4224,6 +4618,9 @@ impl AtelierApp {
             if self.profile_modal_open && self.launcher_role == Some(LauncherRole::Player) {
                 self.render_profile_modal(&ctx);
             }
+            if self.local_vault_view_open && self.local_vault_importing {
+                self.render_vault_import_modal(&ctx);
+            }
             self.render_compendium_modals(&ctx);
             self.render_delete_confirm_modal(&ctx);
             return;
@@ -4289,14 +4686,21 @@ impl AtelierApp {
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
+        if self.launcher_role != Some(role) {
+            self.local_vault_view_open = false;
+            self.local_vault_creating = false;
+            self.local_vault_importing = false;
+            self.local_vault_editing = false;
+            self.local_vault_selected_id = None;
+            self.local_vault_search.clear();
+            self.vault_import_search.clear();
+        }
         self.launcher_role = Some(role);
         if role != LauncherRole::Player {
             self.profile_modal_open = false;
             self.profile_id_popup = None;
             self.offline_draft_lobby_id = None;
             self.offline_selected_actor_id = None;
-            self.local_vault_view_open = false;
-            self.local_vault_creating = false;
         }
     }
 
@@ -4311,6 +4715,10 @@ impl AtelierApp {
         self.offline_selected_actor_id = None;
         self.local_vault_view_open = false;
         self.local_vault_creating = false;
+        self.local_vault_importing = false;
+        self.local_vault_editing = false;
+        self.local_vault_search.clear();
+        self.vault_import_search.clear();
     }
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
@@ -4318,10 +4726,28 @@ impl AtelierApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let avail_w = ui.available_width().floor();
-                let content_w = (avail_w - 32.0).clamp(320.0, 820.0).floor();
+                let side_margin = if avail_w >= 1100.0 {
+                    48.0
+                } else if avail_w >= 640.0 {
+                    32.0
+                } else {
+                    16.0
+                };
+                let max_w = if self.launcher_role.is_none() {
+                    1120.0
+                } else {
+                    1240.0
+                };
+                let min_w = avail_w.min(280.0);
+                let content_w = (avail_w - side_margin * 2.0).clamp(min_w, max_w).floor();
                 let side_pad = ((avail_w - content_w) * 0.5).floor().max(0.0);
+                let top_pad = if ui.available_height() < 640.0 {
+                    16.0
+                } else {
+                    32.0
+                };
                 let default_spacing_x = ui.spacing().item_spacing.x;
-                ui.add_space(36.0);
+                ui.add_space(top_pad);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if side_pad > 0.0 {
@@ -4345,18 +4771,28 @@ impl AtelierApp {
                             match self.launcher_role {
                                 None => self.render_role_selector(ui),
                                 Some(LauncherRole::Gm) => {
-                                    self.render_role_header(ui, "Game Master", None);
-                                    ui.add_space(14.0);
-                                    self.render_gm_launcher(ui);
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            self.render_role_header(ui, "Game Master", None);
+                                            ui.add_space(14.0);
+                                            self.render_gm_launcher(ui);
+                                        },
+                                    );
                                 }
                                 Some(LauncherRole::Player) => {
-                                    self.render_role_header(
-                                        ui,
-                                        "Player / Co-GM",
-                                        Some("Co-GM permissions and shared prep are planned for a future release."),
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            self.render_role_header(
+                                                ui,
+                                                "Player / Co-GM",
+                                                Some("Co-GM permissions and shared prep are planned for a future release."),
+                                            );
+                                            ui.add_space(14.0);
+                                            self.render_player_launcher(ui);
+                                        },
                                     );
-                                    ui.add_space(14.0);
-                                    self.render_player_launcher(ui);
                                 }
                             }
 
@@ -4370,40 +4806,60 @@ impl AtelierApp {
     fn render_role_selector(&mut self, ui: &mut egui::Ui) {
         ui.label(theme::section_title("Choose Your Role"));
         ui.add_space(4.0);
-        ui.label(theme::muted(
-            "Pick whether you are hosting a campaign as Game Master or joining as a Player / Co-GM.",
-        ));
+        ui.add(
+            egui::Label::new(theme::muted(
+                "Pick whether you are hosting a campaign as Game Master or joining as a Player / Co-GM.",
+            ))
+            .wrap(),
+        );
         ui.add_space(16.0);
 
         let mut picked: Option<LauncherRole> = None;
-        ui.columns(2, |cols| {
-            theme::show_full_width_card(&mut cols[0], |ui| {
-                ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
+        let two_col = ui.available_width() >= 640.0;
+
+        let draw_gm_card = |ui: &mut egui::Ui, picked: &mut Option<LauncherRole>| {
+            theme::show_full_width_card(ui, |ui| {
+                if two_col {
+                    ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
+                }
                 ui.label(theme::section_icon_title(icons::MAP_TRIFOLD, "Game Master"));
                 ui.add_space(6.0);
-                ui.label(theme::muted(
-                    "Create or open local SQLite campaigns, prepare battlemaps and tokens, and host cloudless P2P lobbies.",
-                ));
+                ui.add(
+                    egui::Label::new(theme::muted(
+                        "Create or open local SQLite campaigns, prepare battlemaps and tokens, and host cloudless P2P lobbies.",
+                    ))
+                    .wrap(),
+                );
                 ui.add_space(16.0);
                 if ui
                     .add(theme::primary_button(icons::PLAY, "Continue as GM"))
                     .clicked()
                 {
-                    picked = Some(LauncherRole::Gm);
+                    *picked = Some(LauncherRole::Gm);
                 }
             });
+        };
 
-            theme::show_full_width_card(&mut cols[1], |ui| {
-                ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
+        let draw_player_card = |ui: &mut egui::Ui, picked: &mut Option<LauncherRole>| {
+            theme::show_full_width_card(ui, |ui| {
+                if two_col {
+                    ui.set_min_height(theme::ROLE_CARD_MIN_HEIGHT);
+                }
                 ui.label(theme::section_icon_title(icons::USERS, "Player / Co-GM"));
                 ui.add_space(6.0);
-                ui.label(theme::muted(
-                    "Switch between your persistent user profiles and join a Game Master's hosted session.",
-                ));
+                ui.add(
+                    egui::Label::new(theme::muted(
+                        "Switch between your persistent user profiles and join a Game Master's hosted session.",
+                    ))
+                    .wrap(),
+                );
                 ui.add_space(6.0);
-                ui.label(theme::muted(
-                    "Co-GM delegation and shared prep permissions are coming in a future update.",
-                ));
+                ui.add(
+                    egui::Label::new(theme::muted(
+                        "Co-GM delegation and shared prep permissions are coming in a future update.",
+                    ))
+                    .wrap(),
+                );
                 ui.add_space(12.0);
                 if ui
                     .add(theme::secondary_accent_button(
@@ -4412,10 +4868,23 @@ impl AtelierApp {
                     ))
                     .clicked()
                 {
-                    picked = Some(LauncherRole::Player);
+                    *picked = Some(LauncherRole::Player);
                 }
             });
-        });
+        };
+
+        if two_col {
+            ui.columns(2, |cols| {
+                draw_gm_card(&mut cols[0], &mut picked);
+                draw_player_card(&mut cols[1], &mut picked);
+            });
+        } else {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                draw_gm_card(ui, &mut picked);
+                ui.add_space(12.0);
+                draw_player_card(ui, &mut picked);
+            });
+        }
 
         if let Some(role) = picked {
             self.select_launcher_role(role);
@@ -4427,104 +4896,152 @@ impl AtelierApp {
         let is_loading = self.is_loading_campaign();
         let role_switch_blocked = is_joining || is_loading;
         let mut go_back = false;
+        let mut open_browser = false;
+        let mut open_manager = false;
+
+        let draw_change_role = |ui: &mut egui::Ui, go_back: &mut bool| {
+            let resp = ui.add_enabled(
+                !role_switch_blocked,
+                egui::Button::new(theme::icon_text(icons::CARET_LEFT, "Change Role")),
+            );
+            let resp = if is_loading {
+                resp.on_hover_text("Cancel or wait for campaign loading to finish.")
+            } else if is_joining {
+                resp.on_hover_text("Cancel or wait for the active connection attempt to finish.")
+            } else {
+                resp.on_hover_text("Return to role selection")
+            };
+            if resp.clicked() {
+                *go_back = true;
+            }
+        };
 
         theme::show_full_width_subcard(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(format!("Role: {role_title}"));
-                if let Some(note) = subtitle {
+            if ui.available_width() >= 560.0 {
+                ui.horizontal(|ui| {
+                    draw_change_role(ui, &mut go_back);
                     ui.separator();
-                    ui.label(theme::muted(note));
+                    ui.strong(format!("Role: {role_title}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(theme::icon_text(icons::SPARKLE, "Browser"))
+                            .on_hover_text("Browse installed compendium packs")
+                            .clicked()
+                        {
+                            open_browser = true;
+                        }
+                        if ui
+                            .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
+                            .on_hover_text("Import, reload, or remove local JSON compendium packs")
+                            .clicked()
+                        {
+                            open_manager = true;
+                        }
+                    });
+                });
+                if let Some(note) = subtitle {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(theme::muted(note)).wrap());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let resp = ui.add_enabled(
-                        !role_switch_blocked,
-                        egui::Button::new(theme::icon_text(icons::SIGN_OUT, "Change Role")),
-                    );
-                    let resp = if is_loading {
-                        resp.on_hover_text("Cancel or wait for campaign loading to finish.")
-                    } else if is_joining {
-                        resp.on_hover_text("Cancel or wait for the active connection attempt to finish.")
-                    } else {
-                        resp.on_hover_text("Return to role selection")
-                    };
-                    if resp.clicked() {
-                        go_back = true;
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    draw_change_role(ui, &mut go_back);
+                    ui.separator();
+                    ui.strong(format!("Role: {role_title}"));
+                });
+                if let Some(note) = subtitle {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(theme::muted(note)).wrap());
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
+                        .on_hover_text("Import, reload, or remove local JSON compendium packs")
+                        .clicked()
+                    {
+                        open_manager = true;
                     }
                     if ui
                         .button(theme::icon_text(icons::SPARKLE, "Browser"))
                         .on_hover_text("Browse installed compendium packs")
                         .clicked()
                     {
-                        self.open_compendium_browser(None);
-                    }
-                    if ui
-                        .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
-                        .on_hover_text("Import, reload, or remove local JSON compendium packs")
-                        .clicked()
-                    {
-                        self.open_compendium_manager();
+                        open_browser = true;
                     }
                 });
-            });
+            }
         });
 
         if go_back {
             self.clear_launcher_role();
+        } else if open_browser {
+            self.open_compendium_browser(None);
+        } else if open_manager {
+            self.open_compendium_manager();
         }
     }
 
-    fn render_gm_launcher(&mut self, ui: &mut egui::Ui) {
-        let is_loading = self.is_loading_campaign();
-        if is_loading {
-            theme::show_full_width_subcard(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.strong("Opening campaign...");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(theme::danger_button(icons::X, "Cancel"))
-                            .on_hover_text("Cancel opening the selected campaign")
-                            .clicked()
-                        {
-                            self.cancel_campaign_load();
-                        }
-                    });
-                });
-            });
-            ui.add_space(12.0);
-        }
-
+    fn render_gm_workspace_card(&mut self, ui: &mut egui::Ui, is_loading: bool) {
         theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::MAP_TRIFOLD,
                 "Campaign Workspace",
             ));
-            ui.label(theme::muted(
-                "Create a campaign or open one from Saved Campaigns below.",
-            ));
+            ui.add(
+                egui::Label::new(theme::muted(
+                    "Create a campaign or open one from Saved Campaigns.",
+                ))
+                .wrap(),
+            );
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            if ui.available_width() >= 380.0 {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.campaign_name_input)
+                            .hint_text("Campaign title")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            } else {
                 ui.label("Name");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.campaign_name_input)
                         .hint_text("Campaign title")
                         .desired_width(ui.available_width()),
                 );
-            });
+            }
             ui.add_space(6.0);
             let prev_system = self.campaign_system_id.clone();
-            ui.horizontal(|ui| {
+            let selected_label = self
+                .campaign_system_id
+                .as_deref()
+                .and_then(|id| {
+                    builtin_systems()
+                        .iter()
+                        .find(|(k, _)| *k == id)
+                        .map(|(_, label)| *label)
+                })
+                .unwrap_or("Choose a system...");
+            if ui.available_width() >= 380.0 {
+                ui.horizontal(|ui| {
+                    ui.label("System");
+                    egui::ComboBox::from_id_salt("gm_campaign_system")
+                        .selected_text(selected_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in builtin_systems() {
+                                ui.selectable_value(
+                                    &mut self.campaign_system_id,
+                                    Some(id.to_string()),
+                                    label,
+                                );
+                            }
+                        });
+                });
+            } else {
                 ui.label("System");
-                let selected_label = self
-                    .campaign_system_id
-                    .as_deref()
-                    .and_then(|id| {
-                        builtin_systems()
-                            .iter()
-                            .find(|(k, _)| *k == id)
-                            .map(|(_, label)| *label)
-                    })
-                    .unwrap_or("Choose a system...");
                 egui::ComboBox::from_id_salt("gm_campaign_system")
                     .selected_text(selected_label)
                     .width(ui.available_width())
@@ -4537,7 +5054,7 @@ impl AtelierApp {
                             );
                         }
                     });
-            });
+            }
             if self.campaign_system_id != prev_system
                 || (self.campaign_system_id.is_some() && self.campaign_pack_selection.is_empty())
             {
@@ -4594,7 +5111,35 @@ impl AtelierApp {
             egui::CollapsingHeader::new(theme::muted("Custom file path..."))
                 .default_open(false)
                 .show(ui, |ui| {
-                    theme::action_row(ui, |ui| {
+                    if ui.available_width() >= 420.0 {
+                        theme::action_row(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_loading,
+                                    egui::Button::new(theme::icon_text(
+                                        icons::FOLDER_OPEN,
+                                        "Open",
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                self.open_campaign();
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.campaign_path_input)
+                                    .hint_text("Leave blank to auto-save")
+                                    .font(egui::FontId::monospace(12.0))
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.campaign_path_input)
+                                .hint_text("Leave blank to auto-save")
+                                .font(egui::FontId::monospace(12.0))
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
                         if ui
                             .add_enabled(
                                 !is_loading,
@@ -4604,55 +5149,54 @@ impl AtelierApp {
                         {
                             self.open_campaign();
                         }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.campaign_path_input)
-                                .hint_text("Leave blank to auto-save")
-                                .font(egui::FontId::monospace(12.0))
-                                .desired_width(ui.available_width()),
-                        );
-                    });
+                    }
                 });
         });
+    }
 
-        if !self.saved_campaigns.list().is_empty() {
-            ui.add_space(16.0);
-            theme::show_full_width_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::section_icon_title(
-                        icons::FOLDER_OPEN,
-                        "Saved Campaigns",
-                    ));
-                    ui.label(theme::muted(format!(
-                        "({} saved)",
-                        self.saved_campaigns.list().len()
-                    )));
-                });
-                ui.add_space(8.0);
+    fn render_saved_campaigns_card(&mut self, ui: &mut egui::Ui, is_loading: bool) {
+        theme::show_full_width_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(
+                    icons::FOLDER_OPEN,
+                    "Saved Campaigns",
+                ));
+                ui.label(theme::muted(format!(
+                    "({} saved)",
+                    self.saved_campaigns.list().len()
+                )));
+            });
+            ui.add_space(8.0);
 
-                let mut open_target: Option<SavedCampaign> = None;
-                let mut remove_target: Option<(PathBuf, String)> = None;
+            let mut open_target: Option<SavedCampaign> = None;
+            let mut remove_target: Option<(PathBuf, String)> = None;
 
-                for campaign in self.saved_campaigns.list() {
-                    let exists = campaign.path.is_file();
-                    let file_label = campaign
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(String::from)
-                        .unwrap_or_else(|| campaign.path.display().to_string());
-                    let full_path = campaign.path.display().to_string();
+            for campaign in self.saved_campaigns.list() {
+                let exists = campaign.path.is_file();
+                let file_label = campaign
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| campaign.path.display().to_string());
+                let full_path = campaign.path.display().to_string();
 
-                    theme::show_full_width_subcard(ui, |ui| {
+                theme::show_full_width_subcard(ui, |ui| {
+                    let wide_row = ui.available_width() >= 460.0;
+                    if wide_row {
                         ui.horizontal(|ui| {
                             ui.strong(&campaign.name);
                             if exists {
-                                ui.label(theme::mono(&file_label))
+                                ui.add(egui::Label::new(theme::mono(&file_label)).truncate())
                                     .on_hover_text(&full_path);
                             } else {
-                                ui.label(
-                                    egui::RichText::new(format!("{file_label} (missing)"))
-                                        .size(12.0)
-                                        .color(theme::STATUS_DANGER),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{file_label} (missing)"))
+                                            .size(12.0)
+                                            .color(theme::STATUS_DANGER),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(&full_path);
                             }
@@ -4669,7 +5213,8 @@ impl AtelierApp {
                                         )
                                         .clicked()
                                     {
-                                        remove_target = Some((campaign.path.clone(), campaign.name.clone()));
+                                        remove_target =
+                                            Some((campaign.path.clone(), campaign.name.clone()));
                                     }
                                     if ui
                                         .add_enabled(
@@ -4683,70 +5228,217 @@ impl AtelierApp {
                                 },
                             );
                         });
-                    });
-                    ui.add_space(4.0);
-                }
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&campaign.name);
+                            if exists {
+                                ui.label(theme::mono(&file_label)).on_hover_text(&full_path);
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("{file_label} (missing)"))
+                                        .size(12.0)
+                                        .color(theme::STATUS_DANGER),
+                                )
+                                .on_hover_text(&full_path);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    exists && !is_loading,
+                                    theme::primary_button(icons::FOLDER_OPEN, "Open"),
+                                )
+                                .clicked()
+                            {
+                                open_target = Some(campaign.clone());
+                            }
+                            if ui
+                                .add_enabled(
+                                    !is_loading,
+                                    theme::danger_button(icons::TRASH, "Remove"),
+                                )
+                                .on_hover_text("Remove from list (keeps .sqlite file on disk)")
+                                .clicked()
+                            {
+                                remove_target =
+                                    Some((campaign.path.clone(), campaign.name.clone()));
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+            }
 
-                if let Some(campaign) = open_target {
-                    self.open_campaign_at(&campaign.path);
-                } else if let Some((path, name)) = remove_target {
-                    self.pending_delete = Some(PendingDeleteAction::SavedCampaign { path, name });
-                }
-            });
-        }
+            if let Some(campaign) = open_target {
+                self.open_campaign_at(&campaign.path);
+            } else if let Some((path, name)) = remove_target {
+                self.pending_delete = Some(PendingDeleteAction::SavedCampaign { path, name });
+            }
+        });
     }
 
-    fn render_player_launcher(&mut self, ui: &mut egui::Ui) {
+    fn render_gm_launcher(&mut self, ui: &mut egui::Ui) {
         if self.local_vault_view_open {
             self.render_local_character_vault(ui);
             return;
         }
-        if let Some(lobby_id) = &self.offline_draft_lobby_id {
-            let local_id = self.local_peer_id();
-            if !self.saved_lobbies.actors_for_peer(lobby_id, &local_id).is_empty() {
-                self.render_offline_draft_editor(ui);
-                return;
-            }
-            self.offline_draft_lobby_id = None;
-            self.offline_selected_actor_id = None;
+        let is_loading = self.is_loading_campaign();
+        if is_loading {
+            theme::show_full_width_subcard(ui, |ui| {
+                if ui.available_width() >= 460.0 {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.strong("Opening campaign...");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::danger_button(icons::X, "Cancel"))
+                                .on_hover_text("Cancel opening the selected campaign")
+                                .clicked()
+                            {
+                                self.cancel_campaign_load();
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.strong("Opening campaign...");
+                    });
+                    ui.add_space(6.0);
+                    if ui
+                        .add(theme::danger_button(icons::X, "Cancel"))
+                        .on_hover_text("Cancel opening the selected campaign")
+                        .clicked()
+                    {
+                        self.cancel_campaign_load();
+                    }
+                }
+            });
+            ui.add_space(12.0);
         }
 
-        self.render_active_profile_bar(ui);
-        ui.add_space(16.0);
+        let gm_vault_count = self
+            .character_vault
+            .list_for_profile(GM_VAULT_PROFILE_ID)
+            .len();
+        let has_saved = !self.saved_campaigns.list().is_empty();
+        if ui.available_width() >= 960.0 {
+            if has_saved {
+                ui.columns(2, |cols| {
+                    self.render_gm_workspace_card(&mut cols[0], is_loading);
+                    cols[0].add_space(16.0);
+                    self.render_local_characters_summary_card(&mut cols[0], gm_vault_count, true);
+                    self.render_saved_campaigns_card(&mut cols[1], is_loading);
+                });
+            } else {
+                ui.columns(2, |cols| {
+                    self.render_gm_workspace_card(&mut cols[0], is_loading);
+                    self.render_local_characters_summary_card(&mut cols[1], gm_vault_count, true);
+                });
+            }
+        } else {
+            self.render_gm_workspace_card(ui, is_loading);
+            ui.add_space(16.0);
+            self.render_local_characters_summary_card(ui, gm_vault_count, true);
+            if has_saved {
+                ui.add_space(16.0);
+                self.render_saved_campaigns_card(ui, is_loading);
+            }
+        }
+    }
 
-        let profile_id = self.user_profiles.active().id.clone();
-        let vault_count = self.character_vault.list_for_profile(&profile_id).len();
+    fn render_local_characters_summary_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        vault_count: usize,
+        is_gm_vault: bool,
+    ) {
+        let title = if is_gm_vault {
+            "GM Character Vault"
+        } else {
+            "Local Characters"
+        };
+        let count_text = if is_gm_vault {
+            format!("({vault_count} in GM vault)")
+        } else {
+            format!("({vault_count} in vault)")
+        };
+        let subtitle = if is_gm_vault {
+            "Build NPCs, monsters, and reusable campaign characters in the GM vault, or transfer copies with Player vaults."
+        } else {
+            "Build standalone offline characters per system and edition, then link them persistently to campaigns."
+        };
+        let open_tooltip = if is_gm_vault {
+            "Create, edit, and organize GM vault characters"
+        } else {
+            "Create, edit, and organize standalone offline characters"
+        };
+
         theme::show_full_width_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::section_icon_title(icons::USERS, "Local Characters"));
-                ui.label(theme::muted(format!("({vault_count} in vault)")));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let wide_header = ui.available_width() >= 480.0;
+            if wide_header {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_icon_title(icons::USERS, title));
+                    ui.label(theme::muted(&count_text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::primary_button(icons::PLUS, "New Character"))
+                            .clicked()
+                        {
+                            self.local_vault_view_open = true;
+                            self.local_vault_creating = true;
+                            self.local_vault_importing = false;
+                            self.local_vault_editing = false;
+                            self.vault_new_name.clear();
+                        }
+                        if ui
+                            .button(theme::icon_text(icons::SLIDERS, "Open Vault"))
+                            .on_hover_text(open_tooltip)
+                            .clicked()
+                        {
+                            self.local_vault_view_open = true;
+                            self.local_vault_creating = false;
+                            self.local_vault_importing = false;
+                            self.local_vault_editing = false;
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::section_icon_title(icons::USERS, title));
+                    ui.label(theme::muted(&count_text));
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::SLIDERS, "Open Vault"))
+                        .on_hover_text(open_tooltip)
+                        .clicked()
+                    {
+                        self.local_vault_view_open = true;
+                        self.local_vault_creating = false;
+                        self.local_vault_importing = false;
+                        self.local_vault_editing = false;
+                    }
                     if ui
                         .add(theme::primary_button(icons::PLUS, "New Character"))
                         .clicked()
                     {
                         self.local_vault_view_open = true;
                         self.local_vault_creating = true;
+                        self.local_vault_importing = false;
+                        self.local_vault_editing = false;
                         self.vault_new_name.clear();
                     }
-                    if ui
-                        .button(theme::icon_text(icons::SLIDERS, "Open Vault"))
-                        .on_hover_text("Create, edit, and organize standalone offline characters")
-                        .clicked()
-                    {
-                        self.local_vault_view_open = true;
-                        self.local_vault_creating = false;
-                    }
                 });
-            });
+            }
             ui.add_space(4.0);
-            ui.label(theme::muted(
-                "Build standalone offline characters per system and edition, then link them persistently to campaigns.",
-            ));
+            ui.add(egui::Label::new(theme::muted(subtitle)).wrap());
         });
-        ui.add_space(16.0);
+    }
 
-        let is_joining = self.is_joining_lobby();
+    fn render_join_p2p_card(&mut self, ui: &mut egui::Ui, is_joining: bool) {
         theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::BROADCAST,
@@ -4760,7 +5452,17 @@ impl AtelierApp {
                 ui.strong(&active.display_name);
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            if ui.available_width() >= 380.0 {
+                ui.horizontal(|ui| {
+                    ui.label("Lobby ID");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ticket_input)
+                            .hint_text("Lobby ID or atelier1:...")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            } else {
                 ui.label("Lobby ID");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.ticket_input)
@@ -4768,9 +5470,9 @@ impl AtelierApp {
                         .font(egui::FontId::monospace(12.0))
                         .desired_width(ui.available_width()),
                 );
-            });
+            }
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let join_label = if is_joining {
                     "Connecting..."
                 } else {
@@ -4795,6 +5497,39 @@ impl AtelierApp {
                 }
             });
         });
+    }
+
+    fn render_player_launcher(&mut self, ui: &mut egui::Ui) {
+        if self.local_vault_view_open {
+            self.render_local_character_vault(ui);
+            return;
+        }
+        if let Some(lobby_id) = &self.offline_draft_lobby_id {
+            let local_id = self.local_peer_id();
+            if !self.saved_lobbies.actors_for_peer(lobby_id, &local_id).is_empty() {
+                self.render_offline_draft_editor(ui);
+                return;
+            }
+            self.offline_draft_lobby_id = None;
+            self.offline_selected_actor_id = None;
+        }
+
+        self.render_active_profile_bar(ui);
+        ui.add_space(16.0);
+
+        let profile_id = self.user_profiles.active().id.clone();
+        let vault_count = self.character_vault.list_for_profile(&profile_id).len();
+        let is_joining = self.is_joining_lobby();
+        if ui.available_width() >= 920.0 {
+            ui.columns(2, |cols| {
+                self.render_local_characters_summary_card(&mut cols[0], vault_count, false);
+                self.render_join_p2p_card(&mut cols[1], is_joining);
+            });
+        } else {
+            self.render_local_characters_summary_card(ui, vault_count, false);
+            ui.add_space(16.0);
+            self.render_join_p2p_card(ui, is_joining);
+        }
 
         if !self.saved_lobbies.list().is_empty() {
             ui.add_space(16.0);
@@ -4812,8 +5547,9 @@ impl AtelierApp {
                 let mut open_offline_id: Option<String> = None;
                 let mut remove_target: Option<(String, String)> = None;
                 let local_id = self.local_peer_id();
+                let lobbies: Vec<SavedLobby> = self.saved_lobbies.list().to_vec();
 
-                for lobby in self.saved_lobbies.list() {
+                let mut draw_lobby_subcard = |ui: &mut egui::Ui, lobby: &SavedLobby| {
                     let cached_count = lobby
                         .cached_actors
                         .iter()
@@ -4823,59 +5559,123 @@ impl AtelierApp {
                         .cached_actors
                         .iter()
                         .any(|c| c.owner_peer_id == local_id && c.dirty);
-                    let editing_this =
-                        self.offline_draft_lobby_id.as_deref() == Some(lobby.lobby_id.as_str());
 
                     theme::show_full_width_subcard(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(&lobby.campaign_name);
-                            ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
-                                .on_hover_text(&lobby.lobby_id);
-                            if !lobby.last_nickname.is_empty() {
-                                ui.label(theme::muted(format!("as {}", lobby.last_nickname)));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(theme::danger_button(icons::TRASH, "Remove"))
-                                        .clicked()
-                                    {
-                                        remove_target = Some((
-                                            lobby.lobby_id.clone(),
-                                            lobby.campaign_name.clone(),
-                                        ));
-                                    }
-                                    if cached_count > 0 {
-                                        let draft_label = if has_dirty {
-                                            "Offline Sheet ●"
-                                        } else {
-                                            "Offline Sheet"
-                                        };
+                        let wide_row = ui.available_width() >= 620.0;
+                        if wide_row {
+                            ui.horizontal(|ui| {
+                                ui.strong(&lobby.campaign_name);
+                                ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
+                                    .on_hover_text(&lobby.lobby_id);
+                                if !lobby.last_nickname.is_empty() {
+                                    ui.label(theme::muted(format!("as {}", lobby.last_nickname)));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
                                         if ui
-                                            .selectable_label(editing_this, draft_label)
-                                            .on_hover_text(
-                                                "Edit owned character sheet(s) offline",
+                                            .add(theme::danger_button(icons::TRASH, "Remove"))
+                                            .clicked()
+                                        {
+                                            remove_target = Some((
+                                                lobby.lobby_id.clone(),
+                                                lobby.campaign_name.clone(),
+                                            ));
+                                        }
+                                        if cached_count > 0 {
+                                            let draft_label = if has_dirty {
+                                                "Offline Sheet ●"
+                                            } else {
+                                                "Offline Sheet"
+                                            };
+                                            if ui
+                                                .button(theme::icon_text(
+                                                    icons::SLIDERS,
+                                                    draft_label,
+                                                ))
+                                                .on_hover_text(
+                                                    "Edit owned character sheet(s) offline",
+                                                )
+                                                .clicked()
+                                            {
+                                                open_offline_id = Some(lobby.lobby_id.clone());
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !is_joining,
+                                                theme::secondary_accent_button(icons::PLAY, "Join"),
                                             )
                                             .clicked()
                                         {
-                                            open_offline_id = Some(lobby.lobby_id.clone());
+                                            join_target = Some(lobby.clone());
                                         }
-                                    }
+                                    },
+                                );
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&lobby.campaign_name);
+                                ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
+                                    .on_hover_text(&lobby.lobby_id);
+                                if !lobby.last_nickname.is_empty() {
+                                    ui.label(theme::muted(format!("as {}", lobby.last_nickname)));
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !is_joining,
+                                        theme::secondary_accent_button(icons::PLAY, "Join"),
+                                    )
+                                    .clicked()
+                                {
+                                    join_target = Some(lobby.clone());
+                                }
+                                if cached_count > 0 {
+                                    let draft_label = if has_dirty {
+                                        "Offline Sheet ●"
+                                    } else {
+                                        "Offline Sheet"
+                                    };
                                     if ui
-                                        .add_enabled(
-                                            !is_joining,
-                                            theme::secondary_accent_button(icons::PLAY, "Join"),
-                                        )
+                                        .button(theme::icon_text(icons::SLIDERS, draft_label))
+                                        .on_hover_text("Edit owned character sheet(s) offline")
                                         .clicked()
                                     {
-                                        join_target = Some(lobby.clone());
+                                        open_offline_id = Some(lobby.lobby_id.clone());
                                     }
-                                },
-                            );
-                        });
+                                }
+                                if ui
+                                    .add(theme::danger_button(icons::TRASH, "Remove"))
+                                    .clicked()
+                                {
+                                    remove_target = Some((
+                                        lobby.lobby_id.clone(),
+                                        lobby.campaign_name.clone(),
+                                    ));
+                                }
+                            });
+                        }
                     });
-                    ui.add_space(4.0);
+                };
+
+                if ui.available_width() >= 920.0 && lobbies.len() >= 2 {
+                    for pair in lobbies.chunks(2) {
+                        ui.columns(2, |cols| {
+                            draw_lobby_subcard(&mut cols[0], &pair[0]);
+                            if let Some(second) = pair.get(1) {
+                                draw_lobby_subcard(&mut cols[1], second);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                } else {
+                    for lobby in &lobbies {
+                        draw_lobby_subcard(ui, lobby);
+                        ui.add_space(4.0);
+                    }
                 }
 
                 if let Some(lobby) = join_target {
@@ -4941,35 +5741,60 @@ impl AtelierApp {
         let mut changed = false;
 
         theme::show_full_width_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .button(theme::icon_text(icons::CARET_LEFT, "Back"))
-                    .on_hover_text("Return to Player menu")
-                    .clicked()
-                {
-                    close_editor = true;
+            let draw_status_and_discard = |ui: &mut egui::Ui, discard_clicked: &mut bool| {
+                if actor.dirty && ui.button("Discard Draft").clicked() {
+                    *discard_clicked = true;
                 }
-                ui.separator();
-                ui.label(theme::section_icon_title(
-                    icons::SLIDERS,
-                    &format!("Offline Character Sheets — {}", lobby.campaign_name),
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if actor.dirty && ui.button("Discard Draft").clicked() {
-                        discard_clicked = true;
+                if actor.dirty {
+                    ui.label(
+                        egui::RichText::new("Unsynced Draft")
+                            .size(11.0)
+                            .color(theme::ACCENT_BRASS)
+                            .strong(),
+                    );
+                } else {
+                    ui.label(theme::muted(format!("Base rev {}", actor.base_rev)));
+                }
+            };
+
+            if ui.available_width() >= 560.0 {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::CARET_LEFT, "Back"))
+                        .on_hover_text("Return to Player menu")
+                        .clicked()
+                    {
+                        close_editor = true;
                     }
-                    if actor.dirty {
-                        ui.label(
-                            egui::RichText::new("Unsynced Draft")
-                                .size(11.0)
-                                .color(theme::ACCENT_BRASS)
-                                .strong(),
-                        );
-                    } else {
-                        ui.label(theme::muted(format!("Base rev {}", actor.base_rev)));
-                    }
+                    ui.separator();
+                    ui.label(theme::section_icon_title(
+                        icons::SLIDERS,
+                        &format!("Offline Character Sheets — {}", lobby.campaign_name),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_status_and_discard(ui, &mut discard_clicked);
+                    });
                 });
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::CARET_LEFT, "Back"))
+                        .on_hover_text("Return to Player menu")
+                        .clicked()
+                    {
+                        close_editor = true;
+                    }
+                    ui.separator();
+                    ui.label(theme::section_icon_title(
+                        icons::SLIDERS,
+                        &format!("Offline Character Sheets — {}", lobby.campaign_name),
+                    ));
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    draw_status_and_discard(ui, &mut discard_clicked);
+                });
+            }
             ui.add_space(8.0);
 
             let selected_label = if actor.dirty {
@@ -5084,6 +5909,11 @@ impl AtelierApp {
             Close,
             Create,
             Duplicate(String),
+            ExportToOtherVault {
+                id: String,
+                target_profile_id: String,
+                target_label: String,
+            },
             Delete { id: String, name: String },
             UpdateSheet {
                 id: String,
@@ -5106,14 +5936,30 @@ impl AtelierApp {
                 lobby_id: String,
                 actor_id: i64,
             },
-            OpenCompendium(Option<String>),
-            OpenManager,
         }
 
+        let is_gm_vault = self.launcher_role == Some(LauncherRole::Gm);
         let active_profile = self.user_profiles.active().clone();
+        let profiles: Vec<UserProfile> = self.user_profiles.list().to_vec();
+        let current_profile_id = if is_gm_vault {
+            String::from(GM_VAULT_PROFILE_ID)
+        } else {
+            active_profile.id.clone()
+        };
+        let selected_transfer_profile = self
+            .vault_transfer_profile_id
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|p| p.id == id))
+            .unwrap_or(&active_profile)
+            .clone();
+        if self.vault_transfer_profile_id.as_deref() != Some(selected_transfer_profile.id.as_str())
+        {
+            self.vault_transfer_profile_id = Some(selected_transfer_profile.id.clone());
+        }
+
         let chars: Vec<LocalCharacter> = self
             .character_vault
-            .list_for_profile(&active_profile.id)
+            .list_for_profile(&current_profile_id)
             .into_iter()
             .cloned()
             .collect();
@@ -5147,58 +5993,119 @@ impl AtelierApp {
         }
 
         let mut action: Option<VaultAction> = None;
-        let selected_char_system = self
-            .local_vault_selected_id
-            .as_deref()
-            .and_then(|id| filtered_chars.iter().find(|c| c.id == id))
-            .map(|c| c.system_id.clone())
-            .or_else(|| {
-                (!self.local_vault_system_filter.is_empty())
-                    .then(|| self.local_vault_system_filter.clone())
-            });
+
+        let vault_title = if is_gm_vault {
+            "GM Character Vault"
+        } else {
+            "Local Characters"
+        };
+        let back_tooltip = if is_gm_vault {
+            "Return to GM menu"
+        } else {
+            "Return to Player menu"
+        };
+        let import_btn_label = if is_gm_vault {
+            "Import from Player Vault"
+        } else {
+            "Import from GM Vault"
+        };
 
         theme::show_full_width_card(ui, |ui| {
-            ui.horizontal(|ui| {
+            let draw_new_character = |ui: &mut egui::Ui, creating: &mut bool, importing: &mut bool, sys_id: &mut Option<String>, pack_sel: &mut PackSelection| {
                 if ui
-                    .button(theme::icon_text(icons::CARET_LEFT, "Back"))
-                    .on_hover_text("Return to Player menu")
+                    .add(theme::primary_button(icons::PLUS, "New Character"))
                     .clicked()
                 {
-                    action = Some(VaultAction::Close);
-                }
-                ui.separator();
-                ui.label(theme::section_icon_title(icons::USERS, "Local Characters"));
-                ui.label(theme::muted(format!("({})", active_profile.display_name)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(theme::primary_button(icons::PLUS, "New Character"))
-                        .clicked()
-                    {
-                        self.local_vault_creating = !self.local_vault_creating;
-                        if self.local_vault_creating && !self.local_vault_system_filter.is_empty() {
-                            self.vault_new_system_id =
-                                Some(self.local_vault_system_filter.clone());
-                            self.vault_new_pack_selection =
-                                default_pack_selection(&self.local_vault_system_filter)
-                                    .unwrap_or_default();
+                    *creating = !*creating;
+                    if *creating {
+                        *importing = false;
+                        if !self.local_vault_system_filter.is_empty() {
+                            *sys_id = Some(self.local_vault_system_filter.clone());
+                            *pack_sel = default_pack_selection(&self.local_vault_system_filter)
+                                .unwrap_or_default();
                         }
                     }
+                }
+            };
+            let draw_import_toggle =
+                |ui: &mut egui::Ui, importing: &mut bool, creating: &mut bool, search: &mut String| {
                     if ui
-                        .button(theme::icon_text(icons::SPARKLE, "Compendium"))
-                        .on_hover_text("Browse local compendium packs for the active character")
+                        .add(theme::secondary_accent_button(
+                            icons::FOLDER_OPEN,
+                            import_btn_label,
+                        ))
+                        .on_hover_text("Copy a character from the other vault into this vault")
                         .clicked()
                     {
-                        action = Some(VaultAction::OpenCompendium(selected_char_system.clone()));
+                        *importing = !*importing;
+                        if *importing {
+                            *creating = false;
+                            search.clear();
+                        }
                     }
+                };
+            if ui.available_width() >= 560.0 {
+                ui.horizontal(|ui| {
                     if ui
-                        .button(theme::icon_text(icons::FOLDER_OPEN, "Packs"))
-                        .on_hover_text("Manage installed local compendium packs")
+                        .button(theme::icon_text(icons::CARET_LEFT, "Back"))
+                        .on_hover_text(back_tooltip)
                         .clicked()
                     {
-                        action = Some(VaultAction::OpenManager);
+                        action = Some(VaultAction::Close);
+                    }
+                    ui.separator();
+                    ui.label(theme::section_icon_title(icons::USERS, vault_title));
+                    if !is_gm_vault {
+                        ui.label(theme::muted(format!("({})", active_profile.display_name)));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_new_character(
+                            ui,
+                            &mut self.local_vault_creating,
+                            &mut self.local_vault_importing,
+                            &mut self.vault_new_system_id,
+                            &mut self.vault_new_pack_selection,
+                        );
+                        draw_import_toggle(
+                            ui,
+                            &mut self.local_vault_importing,
+                            &mut self.local_vault_creating,
+                            &mut self.vault_import_search,
+                        );
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(theme::icon_text(icons::CARET_LEFT, "Back"))
+                        .on_hover_text(back_tooltip)
+                        .clicked()
+                    {
+                        action = Some(VaultAction::Close);
+                    }
+                    ui.separator();
+                    ui.label(theme::section_icon_title(icons::USERS, vault_title));
+                    if !is_gm_vault {
+                        ui.label(theme::muted(format!("({})", active_profile.display_name)));
                     }
                 });
-            });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    draw_new_character(
+                        ui,
+                        &mut self.local_vault_creating,
+                        &mut self.local_vault_importing,
+                        &mut self.vault_new_system_id,
+                        &mut self.vault_new_pack_selection,
+                    );
+                    draw_import_toggle(
+                        ui,
+                        &mut self.local_vault_importing,
+                        &mut self.local_vault_creating,
+                        &mut self.vault_import_search,
+                    );
+                });
+            }
             if !chars.is_empty() {
                 ui.add_space(8.0);
                 egui::ScrollArea::horizontal()
@@ -5229,6 +6136,7 @@ impl AtelierApp {
                                 );
                             }
                             if self.local_vault_system_filter != prev_filter {
+                                self.local_vault_editing = false;
                                 self.local_vault_selected_id = chars
                                     .iter()
                                     .find(|c| {
@@ -5341,9 +6249,11 @@ impl AtelierApp {
         ui.add_space(12.0);
         if chars.is_empty() {
             theme::show_full_width_card(ui, |ui| {
-                ui.label(theme::muted(
-                    "No standalone characters saved for this profile yet. Click 'New Character' above to build one offline.",
-                ));
+                ui.label(theme::muted(if is_gm_vault {
+                    "No characters saved in GM Vault yet. Click 'New Character' or 'Import from Player Vault' above."
+                } else {
+                    "No standalone characters saved for this profile yet. Click 'New Character' above to build one offline."
+                }));
             });
         } else if filtered_chars.is_empty() {
             let sys_name = system_display_name(&self.local_vault_system_filter);
@@ -5361,6 +6271,7 @@ impl AtelierApp {
                             .clicked()
                         {
                             self.local_vault_creating = true;
+                            self.local_vault_importing = false;
                             self.vault_new_system_id =
                                 Some(self.local_vault_system_filter.clone());
                             self.vault_new_pack_selection =
@@ -5369,6 +6280,163 @@ impl AtelierApp {
                         }
                     });
                 });
+            });
+        } else if !self.local_vault_editing {
+            theme::show_full_width_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Search"));
+                    let clear_reserve = if self.local_vault_search.is_empty() {
+                        0.0
+                    } else {
+                        58.0
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.local_vault_search)
+                            .hint_text("Search by name, system, class, race/species, level...")
+                            .desired_width((ui.available_width() - clear_reserve).max(120.0)),
+                    );
+                    if !self.local_vault_search.is_empty()
+                        && ui.add(theme::small_button("Clear")).clicked()
+                    {
+                        self.local_vault_search.clear();
+                    }
+                });
+                ui.add_space(8.0);
+
+                let matching: Vec<(&LocalCharacter, String, String)> = filtered_chars
+                    .iter()
+                    .filter_map(|c| {
+                        let summary = vault_character_summary(c);
+                        vault_character_matches_search(c, &summary, &self.local_vault_search)
+                            .then(|| (c, vault_character_system_badge(c), summary))
+                    })
+                    .collect();
+
+                if matching.is_empty() {
+                    ui.label(theme::muted("No characters match your search."));
+                } else {
+                    for (c, sys_badge, summary) in matching {
+                        theme::show_full_width_subcard(ui, |ui| {
+                            let wide = ui.available_width() >= 520.0;
+                            let draw_info = |ui: &mut egui::Ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&c.name);
+                                    ui.label(theme::muted(&sys_badge));
+                                });
+                                if !summary.is_empty() {
+                                    ui.add(egui::Label::new(theme::muted(&summary)).wrap());
+                                }
+                            };
+                            if wide {
+                                if summary.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(&c.name);
+                                        ui.label(theme::muted(&sys_badge));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::danger_button(
+                                                        icons::TRASH,
+                                                        "Delete",
+                                                    ))
+                                                    .on_hover_text("Delete character from vault")
+                                                    .clicked()
+                                                {
+                                                    action = Some(VaultAction::Delete {
+                                                        id: c.id.clone(),
+                                                        name: c.name.clone(),
+                                                    });
+                                                }
+                                                if ui
+                                                    .add(theme::primary_button(
+                                                        icons::SLIDERS,
+                                                        "Edit",
+                                                    ))
+                                                    .on_hover_text("Edit character sheet")
+                                                    .clicked()
+                                                {
+                                                    self.local_vault_selected_id =
+                                                        Some(c.id.clone());
+                                                    self.local_vault_editing = true;
+                                                    self.local_vault_creating = false;
+                                                }
+                                            },
+                                        );
+                                    });
+                                } else {
+                                    let info_w = (ui.available_width() - 180.0).max(140.0);
+                                    let min_row_h = ui.spacing().interact_size.y;
+                                    ui.horizontal_top(|ui| {
+                                        let info_resp = ui.allocate_ui_with_layout(
+                                            egui::vec2(info_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            draw_info,
+                                        );
+                                        let row_h = info_resp.response.rect.height().max(min_row_h);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(ui.available_width(), row_h),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::danger_button(
+                                                        icons::TRASH,
+                                                        "Delete",
+                                                    ))
+                                                    .on_hover_text("Delete character from vault")
+                                                    .clicked()
+                                                {
+                                                    action = Some(VaultAction::Delete {
+                                                        id: c.id.clone(),
+                                                        name: c.name.clone(),
+                                                    });
+                                                }
+                                                if ui
+                                                    .add(theme::primary_button(
+                                                        icons::SLIDERS,
+                                                        "Edit",
+                                                    ))
+                                                    .on_hover_text("Edit character sheet")
+                                                    .clicked()
+                                                {
+                                                    self.local_vault_selected_id =
+                                                        Some(c.id.clone());
+                                                    self.local_vault_editing = true;
+                                                    self.local_vault_creating = false;
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            } else {
+                                draw_info(ui);
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(theme::primary_button(icons::SLIDERS, "Edit"))
+                                        .on_hover_text("Edit character sheet")
+                                        .clicked()
+                                    {
+                                        self.local_vault_selected_id = Some(c.id.clone());
+                                        self.local_vault_editing = true;
+                                        self.local_vault_creating = false;
+                                    }
+                                    if ui
+                                        .add(theme::danger_button(icons::TRASH, "Delete"))
+                                        .on_hover_text("Delete character from vault")
+                                        .clicked()
+                                    {
+                                        action = Some(VaultAction::Delete {
+                                            id: c.id.clone(),
+                                            name: c.name.clone(),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
             });
         } else {
             let selected_id = self
@@ -5381,67 +6449,117 @@ impl AtelierApp {
                 .cloned()
             {
                 theme::show_full_width_card(ui, |ui| {
-                    let selector_label = format_vault_char_label(&selected);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted("Character"));
-                        egui::ComboBox::from_id_salt((
-                            "vault_char_selector",
-                            &active_profile.id,
-                            &self.local_vault_system_filter,
-                        ))
-                        .selected_text(selector_label)
-                        .truncate()
-                        .width((ui.available_width() - 180.0).max(160.0))
-                        .show_ui(ui, |ui| {
-                            for c in &filtered_chars {
-                                let selected_row = c.id == selected.id;
-                                if ui
-                                    .selectable_label(selected_row, format_vault_char_label(c))
-                                    .clicked()
-                                {
-                                    self.local_vault_selected_id = Some(c.id.clone());
-                                }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(theme::icon_text(icons::CARET_LEFT, "Back to List"))
+                            .on_hover_text("Return to character list")
+                            .clicked()
+                        {
+                            self.local_vault_editing = false;
+                        }
+                        ui.separator();
+                        if ui
+                            .button(theme::icon_text(icons::COPY, "Duplicate"))
+                            .clicked()
+                        {
+                            action = Some(VaultAction::Duplicate(selected.id.clone()));
+                        }
+                        if is_gm_vault {
+                            if profiles.len() > 1 {
+                                egui::ComboBox::from_id_salt("vault_export_profile_picker")
+                                    .selected_text(&selected_transfer_profile.display_name)
+                                    .width(140.0)
+                                    .show_ui(ui, |ui| {
+                                        for p in &profiles {
+                                            ui.selectable_value(
+                                                &mut self.vault_transfer_profile_id,
+                                                Some(p.id.clone()),
+                                                &p.display_name,
+                                            );
+                                        }
+                                    });
                             }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add(theme::danger_button(icons::TRASH, "Delete"))
-                                .on_hover_text("Delete local character from vault")
+                                .button(theme::icon_text(
+                                    icons::SIGN_OUT,
+                                    "Export to Player Vault",
+                                ))
+                                .on_hover_text(format!(
+                                    "Copy character to {}'s vault",
+                                    selected_transfer_profile.display_name
+                                ))
                                 .clicked()
                             {
-                                action = Some(VaultAction::Delete {
+                                action = Some(VaultAction::ExportToOtherVault {
                                     id: selected.id.clone(),
-                                    name: selected.name.clone(),
+                                    target_profile_id: selected_transfer_profile.id.clone(),
+                                    target_label: format!(
+                                        "Player Vault ({})",
+                                        selected_transfer_profile.display_name
+                                    ),
                                 });
                             }
-                            if ui
-                                .button(theme::icon_text(icons::COPY, "Duplicate"))
-                                .clicked()
-                            {
-                                action = Some(VaultAction::Duplicate(selected.id.clone()));
-                            }
-                        });
+                        } else if ui
+                            .button(theme::icon_text(icons::SIGN_OUT, "Export to GM Vault"))
+                            .on_hover_text("Copy character to the GM Vault")
+                            .clicked()
+                        {
+                            action = Some(VaultAction::ExportToOtherVault {
+                                id: selected.id.clone(),
+                                target_profile_id: String::from(GM_VAULT_PROFILE_ID),
+                                target_label: String::from("GM Vault"),
+                            });
+                        }
+                        if ui
+                            .add(theme::danger_button(icons::TRASH, "Delete"))
+                            .on_hover_text("Delete local character from vault")
+                            .clicked()
+                        {
+                            action = Some(VaultAction::Delete {
+                                id: selected.id.clone(),
+                                name: selected.name.clone(),
+                            });
+                        }
                     });
 
                     ui.add_space(8.0);
                     let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted("Name"));
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut selected.name)
-                                    .desired_width((ui.available_width() - 160.0).max(120.0)),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        let sys_badge = match selected.edition.as_deref() {
-                            Some(ed) => format!("{} · {ed}", system_display_name(&selected.system_id)),
-                            None => system_display_name(&selected.system_id),
-                        };
-                        ui.label(theme::muted(format!("{sys_badge} · rev {}", selected.local_rev)));
-                    });
+                    let sys_badge = vault_character_system_badge(&selected);
+                    if ui.available_width() >= 460.0 {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Name"));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut selected.name)
+                                        .desired_width((ui.available_width() - 180.0).max(120.0)),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label(theme::muted(format!(
+                                "{sys_badge} · rev {}",
+                                selected.local_rev
+                            )));
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Name"));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut selected.name)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.label(theme::muted(format!(
+                            "{sys_badge} · rev {}",
+                            selected.local_rev
+                        )));
+                    }
 
                     if !selected.links.is_empty() {
                         ui.add_space(6.0);
@@ -5550,6 +6668,10 @@ impl AtelierApp {
             Some(VaultAction::Close) => {
                 self.local_vault_view_open = false;
                 self.local_vault_creating = false;
+                self.local_vault_importing = false;
+                self.local_vault_editing = false;
+                self.local_vault_search.clear();
+                self.vault_import_search.clear();
             }
             Some(VaultAction::Create) => {
                 self.create_vault_character();
@@ -5558,9 +6680,27 @@ impl AtelierApp {
                 match self.character_vault.duplicate(&id, current_unix_seconds()) {
                     Ok(copy) => {
                         self.local_vault_selected_id = Some(copy.id.clone());
+                        self.local_vault_editing = true;
                         self.status_message = format!("Duplicated character as '{}'.", copy.name);
                     }
                     Err(err) => self.status_message = format!("Duplicate error: {err}"),
+                }
+            }
+            Some(VaultAction::ExportToOtherVault {
+                id,
+                target_profile_id,
+                target_label,
+            }) => {
+                match self.character_vault.copy_to_profile(
+                    &id,
+                    &target_profile_id,
+                    current_unix_seconds(),
+                ) {
+                    Ok(copy) => {
+                        self.status_message =
+                            format!("Exported '{}' to {target_label}.", copy.name);
+                    }
+                    Err(err) => self.status_message = format!("Export error: {err}"),
                 }
             }
             Some(VaultAction::Delete { id, name }) => {
@@ -5618,13 +6758,290 @@ impl AtelierApp {
                     current_unix_seconds(),
                 );
             }
-            Some(VaultAction::OpenCompendium(sys)) => {
-                self.open_compendium_browser(sys);
-            }
-            Some(VaultAction::OpenManager) => {
-                self.open_compendium_manager();
-            }
             None => {}
+        }
+    }
+
+    fn render_vault_import_modal(&mut self, ctx: &egui::Context) {
+        let is_gm_vault = self.launcher_role == Some(LauncherRole::Gm);
+        let active_profile = self.user_profiles.active().clone();
+        let profiles: Vec<UserProfile> = self.user_profiles.list().to_vec();
+        let current_profile_id = if is_gm_vault {
+            String::from(GM_VAULT_PROFILE_ID)
+        } else {
+            active_profile.id.clone()
+        };
+        let vault_title = if is_gm_vault {
+            "GM Character Vault"
+        } else {
+            "Local Characters"
+        };
+        let selected_transfer_profile = self
+            .vault_transfer_profile_id
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|p| p.id == id))
+            .unwrap_or(&active_profile)
+            .clone();
+        let source_profile_id = if is_gm_vault {
+            selected_transfer_profile.id.as_str()
+        } else {
+            GM_VAULT_PROFILE_ID
+        };
+        let source_label = if is_gm_vault {
+            format!("Player Vault ({})", selected_transfer_profile.display_name)
+        } else {
+            String::from("GM Vault")
+        };
+        let source_chars: Vec<LocalCharacter> = self
+            .character_vault
+            .list_for_profile(source_profile_id)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        let mut open = self.local_vault_importing;
+        let mut import_src_id: Option<String> = None;
+
+        let screen_rect = ctx.content_rect();
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let modal_w = (screen_rect.width() - 64.0).clamp(360.0, 720.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(320.0, 580.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
+
+        egui::Area::new(egui::Id::new("vault_import_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::FOLDER_OPEN,
+                                &format!("Import from {source_label}"),
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close import dialog (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        if is_gm_vault && profiles.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.label("Player Profile");
+                                egui::ComboBox::from_id_salt("vault_import_modal_profile_picker")
+                                    .selected_text(&selected_transfer_profile.display_name)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for p in &profiles {
+                                            ui.selectable_value(
+                                                &mut self.vault_transfer_profile_id,
+                                                Some(p.id.clone()),
+                                                &p.display_name,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_space(6.0);
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Search"));
+                            let clear_reserve = if self.vault_import_search.is_empty() {
+                                0.0
+                            } else {
+                                58.0
+                            };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vault_import_search)
+                                    .hint_text(
+                                        "Search by name, system, class, race/species, level...",
+                                    )
+                                    .desired_width((ui.available_width() - clear_reserve).max(120.0)),
+                            );
+                            if !self.vault_import_search.is_empty()
+                                && ui.add(theme::small_button("Clear")).clicked()
+                            {
+                                self.vault_import_search.clear();
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        let scroll_h = ui.available_height().max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("vault_import_modal_scroll")
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if source_chars.is_empty() {
+                                    ui.label(theme::muted(format!(
+                                        "No characters in {source_label} yet."
+                                    )));
+                                    return;
+                                }
+                                let matching: Vec<(&LocalCharacter, String, String)> = source_chars
+                                    .iter()
+                                    .filter_map(|c| {
+                                        let summary = vault_character_summary(c);
+                                        vault_character_matches_search(
+                                            c,
+                                            &summary,
+                                            &self.vault_import_search,
+                                        )
+                                        .then(|| (c, vault_character_system_badge(c), summary))
+                                    })
+                                    .collect();
+                                if matching.is_empty() {
+                                    ui.label(theme::muted("No characters match your search."));
+                                    return;
+                                }
+                                for (c, sys_badge, summary) in matching {
+                                    theme::show_full_width_subcard(ui, |ui| {
+                                        let wide = ui.available_width() >= 420.0;
+                                        let draw_info = |ui: &mut egui::Ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.strong(&c.name);
+                                                ui.label(theme::muted(&sys_badge));
+                                            });
+                                            if !summary.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(theme::muted(&summary))
+                                                        .wrap(),
+                                                );
+                                            }
+                                        };
+                                        if wide {
+                                            if summary.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    ui.strong(&c.name);
+                                                    ui.label(theme::muted(&sys_badge));
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .add(theme::primary_button(
+                                                                    icons::PLUS,
+                                                                    "Import",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                import_src_id = Some(c.id.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            } else {
+                                                let info_w =
+                                                    (ui.available_width() - 120.0).max(120.0);
+                                                let min_row_h = ui.spacing().interact_size.y;
+                                                ui.horizontal_top(|ui| {
+                                                    let info_resp = ui.allocate_ui_with_layout(
+                                                        egui::vec2(info_w, 0.0),
+                                                        egui::Layout::top_down(egui::Align::Min),
+                                                        draw_info,
+                                                    );
+                                                    let row_h = info_resp
+                                                        .response
+                                                        .rect
+                                                        .height()
+                                                        .max(min_row_h);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(ui.available_width(), row_h),
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .add(theme::primary_button(
+                                                                    icons::PLUS,
+                                                                    "Import",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                import_src_id = Some(c.id.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        } else {
+                                            draw_info(ui);
+                                            ui.add_space(6.0);
+                                            if ui
+                                                .add(theme::primary_button(icons::PLUS, "Import"))
+                                                .clicked()
+                                            {
+                                                import_src_id = Some(c.id.clone());
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+                });
+            });
+
+        self.local_vault_importing = open;
+        if let Some(src_id) = import_src_id {
+            match self.character_vault.copy_to_profile(
+                &src_id,
+                &current_profile_id,
+                current_unix_seconds(),
+            ) {
+                Ok(copy) => {
+                    let copied_id = copy.id.clone();
+                    let copied_name = copy.name.clone();
+                    let copied_sys = copy.system_id.clone();
+                    self.local_vault_selected_id = Some(copied_id);
+                    if !self.local_vault_system_filter.is_empty()
+                        && !self
+                            .local_vault_system_filter
+                            .eq_ignore_ascii_case(&copied_sys)
+                    {
+                        self.local_vault_system_filter = copied_sys;
+                    }
+                    self.local_vault_importing = false;
+                    self.local_vault_editing = false;
+                    self.vault_import_search.clear();
+                    self.status_message = format!("Imported '{copied_name}' into {vault_title}.");
+                }
+                Err(err) => self.status_message = format!("Import error: {err}"),
+            }
         }
     }
 
@@ -5638,20 +7055,60 @@ impl AtelierApp {
         let mut open_edit = false;
 
         theme::show_full_width_subcard(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::section_icon_title(icons::USERS, "Active Profile"));
-                ui.separator();
-                ui.label(egui::RichText::new("●").size(12.0).color(active_color));
-                ui.strong(&active.display_name);
+            let draw_switcher = |ui: &mut egui::Ui, combo_w: f32, switch_to_id: &mut Option<String>| {
+                egui::ComboBox::from_id_salt("active_profile_switcher")
+                    .selected_text(&active.display_name)
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        for profile in &profiles {
+                            let swatch = canvas::parse_hex_color(&profile.accent_color);
+                            let selected = profile.id == active.id;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("●").size(10.0).color(swatch));
+                                if ui.selectable_label(selected, &profile.display_name).clicked() {
+                                    *switch_to_id = Some(profile.id.clone());
+                                }
+                            });
+                        }
+                    });
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(theme::icon_text(icons::PLUS, "New"))
-                        .on_hover_text("Create a new profile")
-                        .clicked()
-                    {
-                        open_new = true;
-                    }
+            if ui.available_width() >= 580.0 {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_icon_title(icons::USERS, "Active Profile"));
+                    ui.separator();
+                    ui.label(egui::RichText::new("●").size(12.0).color(active_color));
+                    ui.strong(&active.display_name);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(theme::icon_text(icons::PLUS, "New"))
+                            .on_hover_text("Create a new profile")
+                            .clicked()
+                        {
+                            open_new = true;
+                        }
+                        if ui
+                            .button(theme::icon_text(icons::SLIDERS, "Manage"))
+                            .on_hover_text("Edit, switch, or remove profiles")
+                            .clicked()
+                        {
+                            open_edit = true;
+                        }
+                        draw_switcher(ui, 150.0, &mut switch_to_id);
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::section_icon_title(icons::USERS, "Active Profile"));
+                    ui.separator();
+                    ui.label(egui::RichText::new("●").size(12.0).color(active_color));
+                    ui.strong(&active.display_name);
+                });
+                ui.add_space(6.0);
+                let combo_w = (ui.available_width() * 0.45).clamp(110.0, 160.0);
+                ui.horizontal_wrapped(|ui| {
+                    draw_switcher(ui, combo_w, &mut switch_to_id);
                     if ui
                         .button(theme::icon_text(icons::SLIDERS, "Manage"))
                         .on_hover_text("Edit, switch, or remove profiles")
@@ -5659,23 +7116,15 @@ impl AtelierApp {
                     {
                         open_edit = true;
                     }
-                    egui::ComboBox::from_id_salt("active_profile_switcher")
-                        .selected_text(&active.display_name)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for profile in &profiles {
-                                let swatch = canvas::parse_hex_color(&profile.accent_color);
-                                let selected = profile.id == active.id;
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("●").size(10.0).color(swatch));
-                                    if ui.selectable_label(selected, &profile.display_name).clicked() {
-                                        switch_to_id = Some(profile.id.clone());
-                                    }
-                                });
-                            }
-                        });
+                    if ui
+                        .button(theme::icon_text(icons::PLUS, "New"))
+                        .on_hover_text("Create a new profile")
+                        .clicked()
+                    {
+                        open_new = true;
+                    }
                 });
-            });
+            }
         });
 
         if let Some(id) = switch_to_id {
@@ -6312,8 +7761,8 @@ impl AtelierApp {
             })
             .map(|a| a.name);
         let writable_vault_char_name = if !has_campaign && self.local_vault_view_open {
-            let profile_id = self.user_profiles.active().id.as_str();
-            let list = self.character_vault.list_for_profile(profile_id);
+            let profile_id = self.active_vault_profile_id();
+            let list = self.character_vault.list_for_profile(&profile_id);
             self.local_vault_selected_id
                 .as_deref()
                 .and_then(|id| list.iter().find(|c| c.id == id).copied())
@@ -6497,7 +7946,13 @@ impl AtelierApp {
                         ui.add_space(6.0);
 
                         let body_h = ui.available_height().max(160.0);
-                        let preview_max_h = (body_h - 110.0).max(120.0);
+                        let two_col = ui.available_width() >= 580.0;
+                        let list_h = if two_col { body_h } else { (body_h * 0.45).max(100.0) };
+                        let preview_max_h = if two_col {
+                            (body_h - 110.0).max(120.0)
+                        } else {
+                            (body_h * 0.55 - 80.0).max(100.0)
+                        };
 
                         if self.compendium_view_campaign_snapshots {
                             let tokens: Vec<String> = self
@@ -6522,12 +7977,13 @@ impl AtelierApp {
                                     tokens.iter().all(|t| hay.contains(t.as_str()))
                                 })
                                 .collect();
-                            ui.columns(2, |cols| {
+
+                            let draw_snapshot_list = |ui: &mut egui::Ui, selected_key: &mut Option<String>| {
                                 egui::ScrollArea::vertical()
                                     .id_salt("compendium_snapshot_list")
-                                    .max_height(body_h)
+                                    .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show(&mut cols[0], |ui| {
+                                    .show(ui, |ui| {
                                         if filtered.is_empty() {
                                             ui.label(theme::muted(
                                                 "No campaign snapshots match filter.",
@@ -6535,7 +7991,7 @@ impl AtelierApp {
                                             return;
                                         }
                                         for snap in &filtered {
-                                            let selected = self.compendium_selected_key.as_deref()
+                                            let selected = selected_key.as_deref()
                                                 == Some(snap.id.as_str());
                                             if ui
                                                 .selectable_label(
@@ -6544,29 +8000,29 @@ impl AtelierApp {
                                                 )
                                                 .clicked()
                                             {
-                                                self.compendium_selected_key =
-                                                    Some(snap.id.clone());
+                                                *selected_key = Some(snap.id.clone());
                                             }
                                         }
                                     });
-                                let active = self
-                                    .compendium_selected_key
+                            };
+                            let draw_snapshot_preview = |ui: &mut egui::Ui, selected_key: &mut Option<String>, add_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
+                                let active = selected_key
                                     .as_deref()
                                     .and_then(|k| filtered.iter().find(|s| s.id == k).copied())
                                     .or_else(|| filtered.first().copied());
                                 if let Some(snap) = active {
-                                    self.compendium_selected_key = Some(snap.id.clone());
+                                    *selected_key = Some(snap.id.clone());
                                     if let Ok(entry) = snap.parse_entry() {
                                         render_compendium_entry_preview(
-                                            &mut cols[1],
+                                            ui,
                                             &entry,
                                             &snap.source_pack_id,
                                             None,
                                             None,
                                             preview_max_h,
                                         );
-                                        cols[1].add_space(8.0);
-                                        cols[1].horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
                                             if let Some(char_name) = &writable_actor_name {
                                                 if ui
                                                     .add(theme::primary_button(
@@ -6578,7 +8034,7 @@ impl AtelierApp {
                                                     ))
                                                     .clicked()
                                                 {
-                                                    add_character_target = Some((
+                                                    *add_target = Some((
                                                         snap.source_pack_id.clone(),
                                                         entry.clone(),
                                                     ));
@@ -6592,16 +8048,39 @@ impl AtelierApp {
                                                     ))
                                                     .clicked()
                                             {
-                                                remove_snapshot_id = Some(snap.id.clone());
+                                                *remove_id = Some(snap.id.clone());
                                             }
                                         });
                                     }
                                 } else {
-                                    cols[1].label(theme::muted(
+                                    ui.label(theme::muted(
                                         "Select a snapshot to inspect details.",
                                     ));
                                 }
-                            });
+                            };
+
+                            if two_col {
+                                ui.columns(2, |cols| {
+                                    draw_snapshot_list(&mut cols[0], &mut self.compendium_selected_key);
+                                    draw_snapshot_preview(
+                                        &mut cols[1],
+                                        &mut self.compendium_selected_key,
+                                        &mut add_character_target,
+                                        &mut remove_snapshot_id,
+                                    );
+                                });
+                            } else {
+                                draw_snapshot_list(ui, &mut self.compendium_selected_key);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                draw_snapshot_preview(
+                                    ui,
+                                    &mut self.compendium_selected_key,
+                                    &mut add_character_target,
+                                    &mut remove_snapshot_id,
+                                );
+                            }
                         } else {
                             let query_cat = (!self.compendium_category_filter.is_empty())
                                 .then_some(self.compendium_category_filter.as_str());
@@ -6617,12 +8096,12 @@ impl AtelierApp {
                                 .cloned()
                                 .collect();
 
-                            ui.columns(2, |cols| {
+                            let draw_entry_list = |ui: &mut egui::Ui, selected_key: &mut Option<String>| {
                                 egui::ScrollArea::vertical()
                                     .id_salt("compendium_entry_list")
-                                    .max_height(body_h)
+                                    .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show(&mut cols[0], |ui| {
+                                    .show(ui, |ui| {
                                         if results.is_empty() {
                                             let hint = if self.compendium_registry.total_packs() == 0
                                             {
@@ -6647,8 +8126,7 @@ impl AtelierApp {
                                             |ui: &mut egui::Ui, item: &IndexedCompendiumEntry| {
                                                 let key = item.composite_key();
                                                 let selected =
-                                                    self.compendium_selected_key.as_deref()
-                                                        == Some(key.as_str());
+                                                    selected_key.as_deref() == Some(key.as_str());
                                                 if ui
                                                     .selectable_label(
                                                         selected,
@@ -6659,7 +8137,7 @@ impl AtelierApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.compendium_selected_key = Some(key);
+                                                    *selected_key = Some(key);
                                                 }
                                             };
 
@@ -6708,17 +8186,17 @@ impl AtelierApp {
                                             }
                                         }
                                     });
-
-                                let selected_item = self
-                                    .compendium_selected_key
+                            };
+                            let draw_entry_preview = |ui: &mut egui::Ui, selected_key: &mut Option<String>, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>| {
+                                let selected_item = selected_key
                                     .as_deref()
                                     .and_then(|k| results.iter().find(|r| r.composite_key() == k))
                                     .or_else(|| results.first());
 
                                 if let Some(item) = selected_item {
-                                    self.compendium_selected_key = Some(item.composite_key());
+                                    *selected_key = Some(item.composite_key());
                                     render_compendium_entry_preview(
-                                        &mut cols[1],
+                                        ui,
                                         &item.entry,
                                         &item.pack_name,
                                         item.edition.as_deref(),
@@ -6726,8 +8204,8 @@ impl AtelierApp {
                                         preview_max_h,
                                     );
                                     if has_campaign || writable_vault_char_name.is_some() {
-                                        cols[1].add_space(8.0);
-                                        cols[1].horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
                                             if has_campaign
                                                 && ui
                                                     .add(theme::secondary_accent_button(
@@ -6736,7 +8214,7 @@ impl AtelierApp {
                                                     ))
                                                     .clicked()
                                             {
-                                                add_campaign_target = Some((
+                                                *add_campaign = Some((
                                                     item.pack_id.clone(),
                                                     item.entry.clone(),
                                                 ));
@@ -6755,7 +8233,7 @@ impl AtelierApp {
                                                     ))
                                                     .clicked()
                                                 {
-                                                    add_character_target = Some((
+                                                    *add_char = Some((
                                                         item.pack_id.clone(),
                                                         item.entry.clone(),
                                                     ));
@@ -6764,11 +8242,34 @@ impl AtelierApp {
                                         });
                                     }
                                 } else {
-                                    cols[1].label(theme::muted(
+                                    ui.label(theme::muted(
                                         "Select an entry to inspect details.",
                                     ));
                                 }
-                            });
+                            };
+
+                            if two_col {
+                                ui.columns(2, |cols| {
+                                    draw_entry_list(&mut cols[0], &mut self.compendium_selected_key);
+                                    draw_entry_preview(
+                                        &mut cols[1],
+                                        &mut self.compendium_selected_key,
+                                        &mut add_campaign_target,
+                                        &mut add_character_target,
+                                    );
+                                });
+                            } else {
+                                draw_entry_list(ui, &mut self.compendium_selected_key);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                draw_entry_preview(
+                                    ui,
+                                    &mut self.compendium_selected_key,
+                                    &mut add_campaign_target,
+                                    &mut add_character_target,
+                                );
+                            }
                         }
                     });
                 });
@@ -6973,7 +8474,23 @@ impl AtelierApp {
                             self.pending_return_to_launcher = true;
                             ctx.request_repaint();
                         }
-                        if self.is_decoding_map_texture() {
+                        if let Some(pending) = &self.pending_map_import {
+                            let label = format!(
+                                "Processing '{}' ({})",
+                                pending.display_name,
+                                pending.current_stage().label()
+                            );
+                            ui.separator();
+                            ui.add(egui::Spinner::new());
+                            ui.label(theme::muted(label));
+                            if ui
+                                .add(theme::small_button("Cancel"))
+                                .on_hover_text("Cancel background map import")
+                                .clicked()
+                            {
+                                self.cancel_map_import();
+                            }
+                        } else if self.is_decoding_map_texture() {
                             ui.separator();
                             ui.add(egui::Spinner::new());
                             ui.label(theme::muted("Loading map..."));
@@ -7407,9 +8924,22 @@ impl AtelierApp {
         let mut open = self.maps_popup_open;
         let mut browse_requested = false;
         let mut add_requested = false;
+        let mut cancel_import_requested = false;
+        let mut clear_import_error = false;
         let mut display_scene_id: Option<i64> = None;
         let mut rename_request: Option<(i64, String)> = None;
         let mut delete_scene_id: Option<i64> = None;
+
+        let pending_import_view: Option<(String, MapKind, Option<i64>, &'static str)> =
+            self.pending_map_import.as_ref().map(|p| {
+                (
+                    p.display_name.clone(),
+                    p.map_kind,
+                    p.replace_scene_id,
+                    p.current_stage().label(),
+                )
+            });
+        let import_error = self.map_import_error.clone();
 
         let screen_rect = ctx.content_rect();
         if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -7491,9 +9021,14 @@ impl AtelierApp {
                                         .desired_width(ui.available_width()),
                                 );
                             });
+                            let importing = pending_import_view.is_some();
                             theme::action_row(ui, |ui| {
+                                let add_label = if importing { "Importing..." } else { "Add Map" };
                                 if ui
-                                    .add(theme::primary_button(icons::IMAGE, "Add Map"))
+                                    .add_enabled(
+                                        !importing,
+                                        theme::primary_button(icons::IMAGE, add_label),
+                                    )
                                     .clicked()
                                 {
                                     add_requested = true;
@@ -7502,7 +9037,7 @@ impl AtelierApp {
                                 let browse_label = if browsing { "Browsing..." } else { "Browse..." };
                                 if ui
                                     .add_enabled(
-                                        !browsing,
+                                        !browsing && !importing,
                                         theme::secondary_accent_button(
                                             icons::FOLDER_OPEN,
                                             browse_label,
@@ -7518,12 +9053,27 @@ impl AtelierApp {
                                         .hint_text("Map image path or drop image onto window")
                                         .desired_width(ui.available_width()),
                                 );
-                                if resp.lost_focus()
+                                if !importing
+                                    && resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     add_requested = true;
                                 }
                             });
+                            if let Some(err) = &import_error {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(err).color(theme::STATUS_DANGER));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(theme::small_button("Dismiss")).clicked() {
+                                                clear_import_error = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
                             ui.label(theme::muted(
                                 "World Maps stay gridless (continents, states, towns). Zone Maps carry a combat grid.",
                             ));
@@ -7550,15 +9100,95 @@ impl AtelierApp {
                                 ] {
                                     let group: Vec<&MapPopupEntry> =
                                         entries.iter().filter(|e| e.map_kind == kind).collect();
+                                    let pending_add = pending_import_view
+                                        .as_ref()
+                                        .filter(|(_, k, replace_id, _)| {
+                                            *k == kind && replace_id.is_none()
+                                        });
+                                    let count_label = if pending_add.is_some() {
+                                        format!("{heading} ({} + 1 processing)", group.len())
+                                    } else {
+                                        format!("{heading} ({})", group.len())
+                                    };
                                     ui.label(theme::section_icon_title(
                                         icons::MAP_TRIFOLD,
-                                        &format!("{heading} ({})", group.len()),
+                                        &count_label,
                                     ));
                                     ui.add_space(4.0);
-                                    if group.is_empty() {
+                                    if let Some((name, map_kind, _, stage_label)) = pending_add {
+                                        theme::show_full_width_subcard(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let thumb_size = egui::vec2(72.0, 48.0);
+                                                let (thumb_rect, _) = ui.allocate_exact_size(
+                                                    thumb_size,
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    thumb_rect,
+                                                    egui::CornerRadius::same(
+                                                        theme::RADIUS_CONTROL,
+                                                    ),
+                                                    theme::BG_INPUT,
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    thumb_rect,
+                                                    egui::CornerRadius::same(
+                                                        theme::RADIUS_CONTROL,
+                                                    ),
+                                                    egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme::ACCENT_BRASS,
+                                                    ),
+                                                    egui::StrokeKind::Middle,
+                                                );
+                                                ui.place(
+                                                    thumb_rect,
+                                                    egui::Spinner::new().size(20.0),
+                                                );
+
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(name)
+                                                            .strong()
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                    ui.label(theme::muted(format!(
+                                                        "{} • {}",
+                                                        map_kind.label(),
+                                                        stage_label
+                                                    )));
+                                                });
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(theme::small_button("Cancel"))
+                                                            .on_hover_text(
+                                                                "Cancel background map import",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            cancel_import_requested = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                    if group.is_empty() && pending_add.is_none() {
                                         ui.label(theme::muted(empty_msg));
                                     } else {
                                         for entry in group {
+                                            let pending_replace_stage = pending_import_view
+                                                .as_ref()
+                                                .filter(|(_, _, replace_id, _)| {
+                                                    *replace_id == Some(entry.id)
+                                                })
+                                                .map(|(_, _, _, s)| *s);
                                             theme::show_full_width_subcard(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     let thumb_size = egui::vec2(72.0, 48.0);
@@ -7566,7 +9196,9 @@ impl AtelierApp {
                                                         thumb_size,
                                                         egui::Sense::hover(),
                                                     );
-                                                    let border_color = if entry.is_active {
+                                                    let border_color = if entry.is_active
+                                                        || pending_replace_stage.is_some()
+                                                    {
                                                         theme::ACCENT_BRASS
                                                     } else {
                                                         theme::BORDER_SUBTLE
@@ -7582,7 +9214,12 @@ impl AtelierApp {
                                                         egui::Stroke::new(1.0_f32, border_color),
                                                         egui::StrokeKind::Middle,
                                                     );
-                                                    if let Some(cached) = entry
+                                                    if pending_replace_stage.is_some() {
+                                                        ui.place(
+                                                            thumb_rect,
+                                                            egui::Spinner::new().size(20.0),
+                                                        );
+                                                    } else if let Some(cached) = entry
                                                         .map_asset_hash
                                                         .as_deref()
                                                         .and_then(|h| {
@@ -7666,12 +9303,21 @@ impl AtelierApp {
                                                         } else {
                                                             "tokens"
                                                         };
-                                                        ui.label(theme::muted(format!(
-                                                            "{} • {} • {} {tok_word}",
-                                                            entry.map_kind.label(),
-                                                            grid_summary,
-                                                            entry.token_count
-                                                        )));
+                                                        let subtitle = match pending_replace_stage {
+                                                            Some(stage_label) => format!(
+                                                                "{} • {} • {} {tok_word} • Processing: {stage_label}",
+                                                                entry.map_kind.label(),
+                                                                grid_summary,
+                                                                entry.token_count
+                                                            ),
+                                                            None => format!(
+                                                                "{} • {} • {} {tok_word}",
+                                                                entry.map_kind.label(),
+                                                                grid_summary,
+                                                                entry.token_count
+                                                            ),
+                                                        };
+                                                        ui.label(theme::muted(subtitle));
                                                     });
 
                                                     ui.with_layout(
@@ -7713,6 +9359,18 @@ impl AtelierApp {
                                                             {
                                                                 display_scene_id = Some(entry.id);
                                                             }
+                                                            if pending_replace_stage.is_some()
+                                                                && ui
+                                                                    .add(theme::small_button(
+                                                                        "Cancel",
+                                                                    ))
+                                                                    .on_hover_text(
+                                                                        "Cancel background map import",
+                                                                    )
+                                                                    .clicked()
+                                                            {
+                                                                cancel_import_requested = true;
+                                                            }
                                                         },
                                                     );
                                                 });
@@ -7728,14 +9386,23 @@ impl AtelierApp {
             });
 
         self.maps_popup_open = open;
+        if cancel_import_requested {
+            self.cancel_map_import();
+        }
+        if clear_import_error {
+            self.map_import_error = None;
+        }
         if browse_requested {
             self.open_map_file_picker();
         }
         if add_requested {
-            let path = self.map_path_input.trim().to_string();
+            let path = self.map_path_input.trim().trim_matches('"').to_string();
             if path.is_empty() {
-                self.status_message =
-                    String::from("Enter a map image path or drop an image file onto the window.");
+                let msg = String::from(
+                    "Enter a map image path or drop an image file onto the window.",
+                );
+                self.map_import_error = Some(msg.clone());
+                self.status_message = msg;
             } else {
                 self.add_map_from_path(Path::new(&path), self.new_map_kind_input);
             }
@@ -8480,7 +10147,7 @@ impl AtelierApp {
         }
 
         let lobby_id_opt = self.current_campaign_lobby_id();
-        let active_profile_id = self.user_profiles.active().id.clone();
+        let active_profile_id = self.active_vault_profile_id();
         let local_peer_id = self.local_peer_id();
         let vault_chars: Vec<LocalCharacter> = self
             .character_vault
@@ -10217,8 +11884,21 @@ fn render_aligned_row_run(
 
 fn aligned_derived_slot_width(field: &atelier_core::system_pack::PackField) -> f32 {
     match &field.kind {
-        FieldKind::Int { .. } => 34.0,
-        _ => 24.0,
+        FieldKind::Int { .. } => 42.0,
+        _ => 30.0,
+    }
+}
+
+fn fixed_int_control_width(field: &atelier_core::system_pack::PackField) -> f32 {
+    match &field.kind {
+        FieldKind::Int { min, max, .. } => {
+            if *min >= 0 && *max <= 99 {
+                44.0
+            } else {
+                52.0
+            }
+        }
+        _ => 44.0,
     }
 }
 
@@ -10370,11 +12050,6 @@ fn estimate_pack_field_row_width(
     derived: &HashMap<String, DerivedValue>,
     is_grouped: bool,
 ) -> f32 {
-    let drag_w = if is_grouped {
-        24.0
-    } else {
-        ui.spacing().interact_size.x
-    };
     let checkbox_w = ui.spacing().icon_width + 6.0;
     let spacing = 4.0_f32;
     let mut total = 0.0_f32;
@@ -10400,6 +12075,11 @@ fn estimate_pack_field_row_width(
             total += measure_text_width(ui, "Prof", 12.0, false);
             items += 1;
         }
+        let drag_w = if is_grouped {
+            fixed_int_control_width(field)
+        } else {
+            ui.spacing().interact_size.x
+        };
         let control_w = match &field.kind {
             FieldKind::Int { max, .. } => {
                 if field.pips {
@@ -10517,16 +12197,31 @@ fn render_pack_field_control(
                         *actor_changed = true;
                     }
                 }
-            } else if can_edit {
-                if ui
-                    .add(egui::DragValue::new(&mut val).range(*min..=*max))
-                    .changed()
-                {
-                    sheet.insert(field.id.clone(), serde_json::Value::from(val));
-                    *actor_changed = true;
-                }
             } else {
-                ui.label(theme::mono(val.to_string()));
+                let fixed_w = is_grouped.then(|| fixed_int_control_width(field));
+                if can_edit {
+                    let prev_interact_x = ui.spacing().interact_size.x;
+                    if let Some(w) = fixed_w {
+                        ui.spacing_mut().interact_size.x = w;
+                    }
+                    let resp = ui.add(egui::DragValue::new(&mut val).range(*min..=*max));
+                    ui.spacing_mut().interact_size.x = prev_interact_x;
+                    if resp.changed() {
+                        sheet.insert(field.id.clone(), serde_json::Value::from(val));
+                        *actor_changed = true;
+                    }
+                } else if let Some(w) = fixed_w {
+                    let row_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, row_h),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.label(theme::mono(val.to_string()));
+                        },
+                    );
+                } else {
+                    ui.label(theme::mono(val.to_string()));
+                }
             }
         }
         FieldKind::Bool { default } => {
@@ -11560,12 +13255,123 @@ fn stable_vault_widget_id(local_id: &str) -> i64 {
     hash as i64
 }
 
-fn format_vault_char_label(ch: &LocalCharacter) -> String {
+fn vault_character_system_badge(ch: &LocalCharacter) -> String {
     let sys = system_display_name(&ch.system_id);
-    let badge = match ch.edition.as_deref() {
+    match ch.edition.as_deref() {
         Some(ed) => format!("{sys} · {ed}"),
         None => sys,
+    }
+}
+
+fn vault_character_summary(ch: &LocalCharacter) -> String {
+    let sheet: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&ch.sheet_json).unwrap_or_default();
+    let get_str = |key: &str| -> Option<String> {
+        sheet
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
+    let get_int = |key: &str| -> Option<i64> { sheet.get(key).and_then(|v| v.as_i64()) };
+
+    let mut parts: Vec<String> = Vec::new();
+    match ch.system_id.to_ascii_lowercase().as_str() {
+        "dnd5e" => {
+            if let Some(lvl) = get_int("level") {
+                parts.push(format!("Lvl {lvl}"));
+            }
+            if let Some(sp) = get_str("species").or_else(|| get_str("race")) {
+                parts.push(sp);
+            }
+            if let Some(cls) = get_str("class_name") {
+                parts.push(cls);
+            }
+            if let Some(bg) = get_str("background") {
+                parts.push(bg);
+            }
+            match (get_int("hp"), get_int("max_hp")) {
+                (Some(hp), Some(max)) => parts.push(format!("HP {hp}/{max}")),
+                (Some(hp), None) => parts.push(format!("HP {hp}")),
+                _ => {}
+            }
+            if let Some(ac) = get_int("ac") {
+                parts.push(format!("AC {ac}"));
+            }
+        }
+        "pathfinder" => {
+            if let Some(lvl) = get_int("level") {
+                parts.push(format!("Lvl {lvl}"));
+            }
+            if let Some(ab) = get_str("ancestry_background") {
+                parts.push(ab);
+            }
+            if let Some(cls) = get_str("class_name") {
+                parts.push(cls);
+            }
+            if let Some(key) = get_str("key_attribute") {
+                parts.push(format!("Key {}", key.to_ascii_uppercase()));
+            }
+            match (get_int("hp"), get_int("max_hp")) {
+                (Some(hp), Some(max)) => parts.push(format!("HP {hp}/{max}")),
+                (Some(hp), None) => parts.push(format!("HP {hp}")),
+                _ => {}
+            }
+        }
+        "cortex" => {
+            for (idx, key) in ["dist_1_name", "dist_2_name", "dist_3_name"]
+                .into_iter()
+                .enumerate()
+            {
+                let default_label = format!("Distinction {}", idx + 1);
+                if let Some(val) = get_str(key).filter(|s| s != &default_label) {
+                    parts.push(val);
+                }
+            }
+            if let Some(pp) = get_int("plot_points") {
+                parts.push(format!("PP {pp}"));
+            }
+        }
+        _ => {
+            if let Some(lvl) = get_int("level") {
+                parts.push(format!("Lvl {lvl}"));
+            }
+            if let Some(sp) = get_str("species").or_else(|| get_str("race")) {
+                parts.push(sp);
+            }
+            if let Some(cls) = get_str("class_name") {
+                parts.push(cls);
+            }
+        }
+    }
+
+    if !ch.links.is_empty() {
+        parts.push(format!("{} linked", ch.links.len()));
+    }
+    parts.join(" · ")
+}
+
+fn vault_character_matches_search(ch: &LocalCharacter, summary: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let badge = vault_character_system_badge(ch);
+    let hay = format!(
+        "{} {} {} {}",
+        ch.name.to_ascii_lowercase(),
+        ch.system_id.to_ascii_lowercase(),
+        badge.to_ascii_lowercase(),
+        summary.to_ascii_lowercase()
+    );
+    trimmed
+        .split_whitespace()
+        .all(|tok| hay.contains(&tok.to_ascii_lowercase()))
+}
+
+fn format_vault_char_label(ch: &LocalCharacter) -> String {
+    let badge = vault_character_system_badge(ch);
     if ch.links.is_empty() {
         format!("{} ({badge})", ch.name)
     } else {
@@ -12096,6 +13902,7 @@ mod tests {
         img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .unwrap();
         app.import_map_bytes(&png_bytes, "test.png");
+        app.wait_for_map_import();
 
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -13997,7 +15804,7 @@ mod tests {
             .unwrap();
 
         let store_a = CampaignStore::create(&path_a, "Alpha Keep", "dnd5e").unwrap();
-        let prepared = prepare_map_image(&png_bytes).unwrap();
+        let prepared = atelier_core::assets::prepare_map_image(&png_bytes).unwrap();
         let map_hash = store_a.store_asset(&prepared).unwrap();
         let mut snap_a = store_a.load_snapshot().unwrap();
         snap_a.scenes[0].map_asset_hash = Some(map_hash.clone());
@@ -14147,6 +15954,7 @@ mod tests {
         app.new_map_kind_input = MapKind::World;
         app.new_map_name_input = String::from("Overworld Atlas");
         app.add_map_from_path(&world_file, MapKind::World);
+        app.wait_for_map_import();
         let world_id = app.snapshot.as_ref().unwrap().active_scene().unwrap().id;
         let world_hash = app
             .snapshot
@@ -14169,6 +15977,7 @@ mod tests {
         app.new_map_kind_input = MapKind::Zone;
         app.new_map_name_input = String::from("Ambush Clearing");
         app.add_map_from_path(&zone_file, MapKind::Zone);
+        app.wait_for_map_import();
         let zone_id = app.snapshot.as_ref().unwrap().active_scene().unwrap().id;
         let zone_hash = app
             .snapshot
@@ -14347,8 +16156,10 @@ mod tests {
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         app.add_map_bytes(&png, "world.png", MapKind::World, Some("World Atlas"));
+        app.wait_for_map_import();
         let world_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
         app.add_map_bytes(&png, "arena.png", MapKind::Zone, Some("Stone Keep"));
+        app.wait_for_map_import();
         let zone_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
 
         let ctx = egui::Context::default();
@@ -14832,7 +16643,7 @@ mod tests {
                 "Status",
             ],
         );
-        assert_same_col("Abilities + Jack of All Trades", &["STR", "CON", "WIS", "Jack of All Trades"]);
+        assert_same_col("Abilities + Jack of All Trades", &["STR", "DEX", "CON", "Jack of All Trades"]);
         assert_same_col("Saving Throws", &["Saves Misc Bonus"]);
         assert_same_col("Combat", &["Melee", "Melee Dmg", "Ranged", "Ranged Dmg"]);
         assert_same_col("Spellcasting", &["Spell", "Concentrating"]);
@@ -14843,13 +16654,127 @@ mod tests {
 
         let str_rect = find_first("STR");
         let dex_rect = find_first("DEX");
+        let con_rect = find_first("CON");
         let int_rect = find_first("INT");
+        let wis_rect = find_first("WIS");
         let cha_rect = find_first("CHA");
         assert!(
-            (dex_rect.left() - int_rect.left()).abs() <= 1.5
-                && (dex_rect.left() - cha_rect.left()).abs() <= 1.5,
-            "Right ability labels must align vertically: {dex_rect:?}, {int_rect:?}, {cha_rect:?}"
+            str_rect.top() < dex_rect.top() && dex_rect.top() < con_rect.top(),
+            "Column 1 abilities must order STR -> DEX -> CON: {str_rect:?}, {dex_rect:?}, {con_rect:?}"
         );
+        assert!(
+            int_rect.top() < wis_rect.top() && wis_rect.top() < cha_rect.top(),
+            "Column 2 abilities must order INT -> WIS -> CHA: {int_rect:?}, {wis_rect:?}, {cha_rect:?}"
+        );
+        assert!(
+            (int_rect.left() - wis_rect.left()).abs() <= 1.5
+                && (int_rect.left() - cha_rect.left()).abs() <= 1.5,
+            "Right ability labels must align vertically: {int_rect:?}, {wis_rect:?}, {cha_rect:?}"
+        );
+
+        // Mixed 1-digit and 2-digit scores (6..30, mods -2..+10) must stay identically aligned.
+        if let Some(abil_sec) = pack.manifest.sections.iter().find(|s| s.id == "abilities") {
+            let mut mixed_sheet = pack.default_sheet();
+            for (k, v) in [("str", 6), ("dex", 18), ("con", 9), ("int", 8), ("wis", 20), ("cha", 30)] {
+                mixed_sheet.insert(String::from(k), serde_json::Value::from(v));
+            }
+            let mixed_derived = pack.evaluate_derived_values(&mixed_sheet).unwrap();
+            let mixed_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut mixed_changed = false;
+            let _ = ctx.run_ui(mixed_input.clone(), |ui| {
+                egui::Panel::right("mixed_abil_warmup")
+                    .exact_size(340.0)
+                    .show_inside(ui, |ui| {
+                        render_section_fields(
+                            ui,
+                            "mixed_abil",
+                            1,
+                            &abil_sec.fields,
+                            &mixed_derived,
+                            &mut mixed_sheet,
+                            true,
+                            &mut mixed_changed,
+                            &mut None,
+                        );
+                    });
+            });
+            let mixed_out = ctx.run_ui(mixed_input, |ui| {
+                egui::Panel::right("mixed_abil_warmup")
+                    .exact_size(340.0)
+                    .show_inside(ui, |ui| {
+                        render_section_fields(
+                            ui,
+                            "mixed_abil",
+                            1,
+                            &abil_sec.fields,
+                            &mixed_derived,
+                            &mut mixed_sheet,
+                            true,
+                            &mut mixed_changed,
+                            &mut None,
+                        );
+                    });
+            });
+            let mixed_rects = collect_shape_text_rects(&mixed_out.shapes);
+            let mfind = |lbl: &str| {
+                mixed_rects
+                    .iter()
+                    .find(|(t, _)| t == lbl)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("missing mixed ability '{lbl}' in {mixed_rects:?}"))
+            };
+            let m_str = mfind("STR");
+            let m_dex = mfind("DEX");
+            let m_con = mfind("CON");
+            let m_int = mfind("INT");
+            let m_wis = mfind("WIS");
+            let m_cha = mfind("CHA");
+            assert!(
+                (m_str.left() - m_dex.left()).abs() <= 1.5
+                    && (m_str.left() - m_con.left()).abs() <= 1.5,
+                "Column 1 labels drifted with mixed digits: {m_str:?}, {m_dex:?}, {m_con:?}"
+            );
+            assert!(
+                (m_int.left() - m_wis.left()).abs() <= 1.5
+                    && (m_int.left() - m_cha.left()).abs() <= 1.5,
+                "Column 2 labels drifted with mixed digits: {m_int:?}, {m_wis:?}, {m_cha:?}"
+            );
+            let mfind_mod_on_row = |lbl: &str, row_rect: egui::Rect| {
+                mixed_rects
+                    .iter()
+                    .find(|(t, r)| {
+                        t == lbl
+                            && (r.center().y - row_rect.center().y).abs() < 4.0
+                            && r.left() > row_rect.right()
+                    })
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| {
+                        panic!("missing mixed modifier '{lbl}' for {row_rect:?} in {mixed_rects:?}")
+                    })
+            };
+            let mod_str = mfind_mod_on_row("(-2)", m_str);
+            let mod_dex = mfind_mod_on_row("(+4)", m_dex);
+            let mod_con = mfind_mod_on_row("(-1)", m_con);
+            assert!(
+                (mod_str.left() - mod_dex.left()).abs() <= 1.5
+                    && (mod_str.left() - mod_con.left()).abs() <= 1.5,
+                "Column 1 modifier slots drifted between 1-digit and 2-digit values: {mod_str:?}, {mod_dex:?}, {mod_con:?}"
+            );
+            let mod_int = mfind_mod_on_row("(-1)", m_int);
+            let mod_wis = mfind_mod_on_row("(+5)", m_wis);
+            let mod_cha = mfind_mod_on_row("(+10)", m_cha);
+            assert!(
+                (mod_int.left() - mod_wis.left()).abs() <= 1.5
+                    && (mod_int.left() - mod_cha.left()).abs() <= 1.5,
+                "Column 2 modifier slots drifted between 1-digit and 2-digit values: {mod_int:?}, {mod_wis:?}, {mod_cha:?}"
+            );
+        }
         let str_mod_rect = text_rects
             .iter()
             .find_map(|(t, r)| {
@@ -15333,7 +17258,7 @@ mod tests {
             character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
             ..Default::default()
         };
-        let profile_id = app.user_profiles.active().id.clone();
+        let profile_id = String::from(GM_VAULT_PROFILE_ID);
 
         let aria = app
             .character_vault
@@ -16340,5 +18265,670 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn async_map_import_decodes_off_thread_uploads_once_and_respects_cancel() {
+        let dir = std::env::temp_dir().join(format!("atelier_async_map_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("async_map.sqlite");
+
+        let img_a = image::RgbaImage::from_pixel(160, 90, image::Rgba([30, 140, 110, 255]));
+        let mut png_a = Vec::new();
+        img_a
+            .write_to(&mut std::io::Cursor::new(&mut png_a), image::ImageFormat::Png)
+            .unwrap();
+        let map_a_path = dir.join("river_crossing.png");
+        fs::write(&map_a_path, &png_a).unwrap();
+
+        let img_b = image::RgbaImage::from_pixel(64, 64, image::Rgba([140, 50, 40, 255]));
+        let mut png_b = Vec::new();
+        img_b
+            .write_to(&mut std::io::Cursor::new(&mut png_b), image::ImageFormat::Png)
+            .unwrap();
+
+        let mut app = AtelierApp {
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_name_input: String::from("Async Maps"),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        assert_eq!(app.snapshot.as_ref().unwrap().scenes.len(), 1);
+
+        // Start async map import from path: pending state is active before poll completes.
+        app.add_map_from_path(&map_a_path, MapKind::Zone);
+        assert!(app.is_importing_map());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_importing_map() && std::time::Instant::now() < deadline {
+            app.poll_async_loads();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.is_importing_map(), "async map import timed out");
+        assert!(!app.is_decoding_map_texture());
+
+        let snap = app.snapshot.as_ref().unwrap();
+        assert_eq!(snap.scenes.len(), 2);
+        let active_scene = snap.active_scene().unwrap();
+        assert_eq!(active_scene.name, "river_crossing");
+        let hash = active_scene.map_asset_hash.clone().unwrap();
+        assert!(app.store.as_ref().unwrap().load_asset(&hash).unwrap().is_some());
+        assert!(app.ready_decoded_map.is_some());
+
+        // Single-decode pipeline populates GPU textures on render_ui without spawning pending_map_decode.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
+        assert!(!app.is_decoding_map_texture());
+        assert_eq!(
+            app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
+            Some(hash.as_str())
+        );
+        assert!(app.canvas.map_thumbnails.contains_key(&hash));
+
+        // Cancelling an in-flight import bumps generation so stale worker results are ignored.
+        app.add_map_bytes(&png_b, "cancelled.png", MapKind::World, Some("Cancelled"));
+        assert!(app.is_importing_map());
+        app.cancel_map_import();
+        assert!(!app.is_importing_map());
+        assert_eq!(app.status_message, "Map import cancelled.");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.poll_async_loads();
+        assert_eq!(app.snapshot.as_ref().unwrap().scenes.len(), 2);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn role_header_places_change_role_top_left_and_compendium_actions_right() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        for (role, role_label) in [
+            (LauncherRole::Gm, "Role: Game Master"),
+            (LauncherRole::Player, "Role: Player / Co-GM"),
+        ] {
+            for size in [egui::vec2(1280.0, 800.0), egui::vec2(420.0, 700.0)] {
+                let mut app = AtelierApp {
+                    launcher_role: Some(role),
+                    ..Default::default()
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+                let out = ctx.run_ui(input, |ui| app.render_ui(ui));
+                let rects = collect_shape_text_rects(&out.shapes);
+
+                let change_rect = rects
+                    .iter()
+                    .find(|(t, _)| t.contains("Change Role"))
+                    .map(|(_, r)| *r)
+                    .expect("missing Change Role");
+                let role_rect = rects
+                    .iter()
+                    .find(|(t, _)| t == role_label)
+                    .map(|(_, r)| *r)
+                    .expect("missing Role label");
+                let comp_rect = rects
+                    .iter()
+                    .find(|(t, _)| t.contains("Compendiums"))
+                    .map(|(_, r)| *r)
+                    .expect("missing Compendiums button");
+                let browser_rect = rects
+                    .iter()
+                    .find(|(t, _)| t.contains("Browser"))
+                    .map(|(_, r)| *r)
+                    .expect("missing Browser button");
+
+                assert!(
+                    change_rect.center().x < role_rect.center().x,
+                    "Change Role ({change_rect:?}) should be to the left of {role_label} ({role_rect:?}) at {size:?}"
+                );
+                assert!(
+                    comp_rect.max.x <= size.x + 1.0 && browser_rect.max.x <= size.x + 1.0,
+                    "header buttons should stay within viewport {size:?}"
+                );
+                if size.x >= 560.0 {
+                    assert!(
+                        role_rect.max.x < comp_rect.min.x && comp_rect.max.x < browser_rect.min.x,
+                        "wide header should keep Compendiums/Browser right-aligned: role={role_rect:?}, comp={comp_rect:?}, browser={browser_rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_menus_adapt_across_narrow_standard_and_wide_viewports() {
+        let dir = std::env::temp_dir().join(format!("atelier_responsive_ui_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let camp_path = dir.join("campaign.sqlite");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        let mut app = AtelierApp::default();
+        app.saved_campaigns
+            .upsert(String::from("West Marches"), &camp_path, 1)
+            .unwrap();
+        let _ = app
+            .saved_lobbies
+            .upsert("atelier1:demo_lobby_0001", "Citadel", "Aria", 10);
+
+        // Role selector stacks vertically on narrow screens and aligns side-by-side on wider viewports.
+        for size in [
+            egui::vec2(420.0, 700.0),
+            egui::vec2(1024.0, 768.0),
+            egui::vec2(1920.0, 1080.0),
+        ] {
+            app.launcher_role = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+            let out = ctx.run_ui(input, |ui| app.render_ui(ui));
+            let rects = collect_shape_text_rects(&out.shapes);
+            let gm_title = rects
+                .iter()
+                .find(|(t, _)| t.ends_with(" Game Master"))
+                .map(|(_, r)| *r)
+                .expect("missing Game Master card");
+            let player_title = rects
+                .iter()
+                .find(|(t, _)| t.ends_with(" Player / Co-GM"))
+                .map(|(_, r)| *r)
+                .expect("missing Player card");
+
+            if size.x < 640.0 {
+                assert!(
+                    player_title.min.y > gm_title.max.y,
+                    "narrow role cards should stack vertically at {size:?}: gm={gm_title:?}, player={player_title:?}"
+                );
+                assert!(
+                    gm_title.max.x <= size.x && player_title.max.x <= size.x,
+                    "narrow role cards exceeded viewport width at {size:?}"
+                );
+            } else {
+                assert!(
+                    player_title.min.x > gm_title.max.x,
+                    "wide role cards should sit side-by-side at {size:?}: gm={gm_title:?}, player={player_title:?}"
+                );
+            }
+
+            if size.x >= 1920.0 {
+                let wide_card = out.shapes.iter().any(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) => r.rect.width() > 900.0,
+                    _ => false,
+                });
+                assert!(
+                    wide_card,
+                    "launcher content should expand wider than legacy 820px cap at 1920x1080"
+                );
+            }
+
+            // Smoke render both role menus across all 3 sizes to ensure zero panics/overflows.
+            for role in [LauncherRole::Gm, LauncherRole::Player] {
+                app.launcher_role = Some(role);
+                let role_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(role_input, |ui| app.render_ui(ui));
+            }
+        }
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gm_and_player_vaults_are_separate_support_cross_transfer_and_selector_never_overlaps_duplicate()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier_gm_player_vault_sep_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("vault.json");
+
+        let mut app = AtelierApp {
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        let player_id = app.user_profiles.active().id.clone();
+
+        let gm_char = app
+            .character_vault
+            .create(
+                GM_VAULT_PROFILE_ID,
+                "Archmage Vane",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                10,
+            )
+            .unwrap()
+            .clone();
+        let mut gm_sheet = atelier_core::character_vault::patch_sheet_value(
+            &gm_char.sheet_json,
+            "level",
+            serde_json::json!(7),
+        )
+        .unwrap();
+        gm_sheet = atelier_core::character_vault::patch_sheet_value(
+            &gm_sheet,
+            "class_name",
+            serde_json::json!("Wizard"),
+        )
+        .unwrap();
+        gm_sheet = atelier_core::character_vault::patch_sheet_value(
+            &gm_sheet,
+            "race",
+            serde_json::json!("High Elf"),
+        )
+        .unwrap();
+        app.character_vault
+            .update_sheet(&gm_char.id, "Archmage Vane", &gm_sheet, 15)
+            .unwrap();
+
+        let player_char = app
+            .character_vault
+            .create(
+                &player_id,
+                "Kaelen the Bold",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                20,
+            )
+            .unwrap()
+            .clone();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        // 1. GM Vault renders searchable list showing name, system, and sheet metadata + Edit/Delete.
+        app.launcher_role = Some(LauncherRole::Gm);
+        app.local_vault_view_open = true;
+        app.local_vault_editing = false;
+        for size in [egui::vec2(420.0, 700.0), egui::vec2(1280.0, 800.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+            let list_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+            let list_texts = collect_rendered_texts(&list_out);
+            assert!(list_texts.iter().any(|t| t.contains("GM Character Vault")));
+            assert!(list_texts.iter().any(|t| t.contains("Archmage Vane")));
+            assert!(list_texts.iter().any(|t| t.contains("D&D 5e · 2014")));
+            assert!(
+                list_texts
+                    .iter()
+                    .any(|t| t.contains("Lvl 7") && t.contains("High Elf") && t.contains("Wizard")),
+                "expected summary with Lvl 7 / High Elf / Wizard in {list_texts:?}"
+            );
+            assert!(!list_texts.iter().any(|t| t.contains("Kaelen the Bold")));
+            assert!(list_texts.iter().any(|t| t.ends_with(" Edit")));
+            assert!(list_texts.iter().any(|t| t.ends_with(" Delete")));
+
+            let rects = collect_shape_text_rects(&list_out.shapes);
+            let edit_rect = rects
+                .iter()
+                .find(|(t, _)| t.ends_with(" Edit"))
+                .map(|(_, r)| *r)
+                .expect("missing Edit button");
+            let del_rect = rects
+                .iter()
+                .find(|(t, _)| t.ends_with(" Delete"))
+                .map(|(_, r)| *r)
+                .expect("missing Delete button");
+            assert!(
+                !edit_rect.intersects(del_rect),
+                "Edit and Delete overlapped at {size:?}: {edit_rect:?} vs {del_rect:?}"
+            );
+        }
+
+        // Search filter hides unmatched characters cleanly.
+        app.local_vault_search = String::from("Rogue");
+        let search_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(search_input.clone(), |ui| app.render_ui(ui));
+        let empty_out = ctx.run_ui(search_input.clone(), |ui| app.render_ui(ui));
+        assert!(
+            collect_rendered_texts(&empty_out)
+                .iter()
+                .any(|t| t == "No characters match your search.")
+        );
+        app.local_vault_search.clear();
+
+        // 2. Edit view shows Back to List, Duplicate, Export to Player Vault, and Delete without overlap.
+        app.local_vault_editing = true;
+        let _ = ctx.run_ui(search_input.clone(), |ui| app.render_ui(ui));
+        let edit_out = ctx.run_ui(search_input.clone(), |ui| app.render_ui(ui));
+        let edit_texts = collect_rendered_texts(&edit_out);
+        assert!(edit_texts.iter().any(|t| t.contains("Back to List")));
+        assert!(edit_texts.iter().any(|t| t.contains("Duplicate")));
+        assert!(edit_texts.iter().any(|t| t.contains("Export to Player Vault")));
+        app.local_vault_editing = false;
+
+        // 3. Cross-vault Import modal renders full-screen darkened overlay listing the other vault's characters.
+        app.local_vault_importing = true;
+        let _ = ctx.run_ui(search_input.clone(), |ui| app.render_ui(ui));
+        let modal_out = ctx.run_ui(search_input, |ui| app.render_ui(ui));
+        let overlay_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("vault_import_modal_overlay")))
+            .expect("full-screen vault import overlay rect");
+        assert_eq!(overlay_rect.size(), egui::vec2(1280.0, 800.0));
+        let modal_texts = collect_rendered_texts(&modal_out);
+        assert!(modal_texts.iter().any(|t| t.contains("Import from Player Vault")));
+        assert!(modal_texts.iter().any(|t| t.contains("Kaelen the Bold")));
+        assert!(modal_texts.iter().any(|t| t.ends_with(" Import")));
+        app.local_vault_importing = false;
+
+        // 4. Player Vault renders only Player characters + Export to GM Vault.
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        let p_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(p_input.clone(), |ui| app.render_ui(ui));
+        let p_out = ctx.run_ui(p_input, |ui| app.render_ui(ui));
+        let p_texts = collect_rendered_texts(&p_out);
+        assert!(p_texts.iter().any(|t| t.contains("Kaelen the Bold")));
+        assert!(!p_texts.iter().any(|t| t.contains("Archmage Vane")));
+
+        // 5. Cross-vault copy GM -> Player and Player -> GM produces independent copies.
+        let exported = app
+            .character_vault
+            .copy_to_profile(&gm_char.id, &player_id, 30)
+            .unwrap()
+            .clone();
+        assert_ne!(exported.id, gm_char.id);
+        assert_eq!(app.character_vault.list_for_profile(&player_id).len(), 2);
+
+        let imported = app
+            .character_vault
+            .copy_to_profile(&player_char.id, GM_VAULT_PROFILE_ID, 40)
+            .unwrap()
+            .clone();
+        assert_ne!(imported.id, player_char.id);
+        assert_eq!(app.character_vault.list_for_profile(GM_VAULT_PROFILE_ID).len(), 2);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_popup_shows_async_processing_entry_and_surfaces_import_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_test_maps_popup_async_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_name_input: String::from("Async Map Popup"),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.maps_popup_open = true;
+        let active_scene_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. In-flight AddScene renders a processing card inside World Maps without empty-state copy.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.map_import_gen += 1;
+        let gen = app.map_import_gen;
+        app.pending_map_import = Some(PendingMapImport {
+            gen,
+            display_name: String::from("Huge Continent"),
+            map_kind: MapKind::World,
+            replace_scene_id: None,
+            stage: Arc::new(std::sync::atomic::AtomicU8::new(
+                MapImportStage::Resizing as u8,
+            )),
+            rx,
+        });
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let add_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let add_texts = collect_rendered_texts(&add_out);
+        assert!(add_texts.iter().any(|t| t == "Huge Continent"));
+        assert!(add_texts.iter().any(|t| t.contains("World Map • Resizing map...")));
+        assert!(add_texts.iter().any(|t| t == "Cancel"));
+        assert!(!add_texts.iter().any(|t| t == "No World Maps added yet."));
+
+        // 2. Worker failure clears pending entry and renders the error banner inside the maps popup.
+        tx.send(MapImportMessage {
+            gen,
+            source_label: String::from("huge.png"),
+            target: MapImportTarget::AddScene {
+                map_kind: MapKind::World,
+                custom_name: Some(String::from("Huge Continent")),
+            },
+            outcome: Err(String::from("Map import error: Memory limit exceeded")),
+        })
+        .unwrap();
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let err_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let err_texts = collect_rendered_texts(&err_out);
+        assert!(
+            err_texts
+                .iter()
+                .any(|t| t == "Map import error: Memory limit exceeded")
+        );
+        assert!(err_texts.iter().any(|t| t == "Dismiss"));
+
+        // 3. In-flight ReplaceActiveScene annotates the target scene card with its live stage.
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        app.map_import_gen += 1;
+        app.pending_map_import = Some(PendingMapImport {
+            gen: app.map_import_gen,
+            display_name: app.snapshot.as_ref().unwrap().scenes[0].name.clone(),
+            map_kind: app.snapshot.as_ref().unwrap().scenes[0].map_kind,
+            replace_scene_id: Some(active_scene_id),
+            stage: Arc::new(std::sync::atomic::AtomicU8::new(
+                MapImportStage::Encoding as u8,
+            )),
+            rx: rx2,
+        });
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let replace_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let replace_texts = collect_rendered_texts(&replace_out);
+        assert!(
+            replace_texts
+                .iter()
+                .any(|t| t.contains("Processing: Encoding map..."))
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_player_restores_scene_camera_on_join_and_scene_switch() {
+        let mut app = AtelierApp::default();
+        let scene1 = SceneRecord {
+            id: 1,
+            name: String::from("Citadel"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+            camera_center_x: Some(640.0),
+            camera_center_y: Some(420.0),
+            camera_zoom: Some(1.75),
+        };
+        let scene2 = SceneRecord {
+            id: 2,
+            name: String::from("Wilderness"),
+            map_kind: MapKind::World,
+            grid_kind: GridKind::None,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("mi"),
+            map_asset_hash: None,
+            camera_center_x: Some(120.0),
+            camera_center_y: Some(90.0),
+            camera_zoom: Some(0.6),
+        };
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Remote Table"),
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                created_at: 1,
+            },
+            active_scene_id: Some(1),
+            scenes: vec![scene1, scene2.clone()],
+            tokens: vec![],
+            actors: vec![],
+            log_entries: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+
+        // 1. Joining via ClientConnected restores active scene camera position and zoom.
+        app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(snap),
+            peers: vec![],
+            active_asset: None,
+        });
+        assert!((app.canvas.camera.center.x - 640.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 420.0).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 1.75).abs() < 1e-3);
+
+        // 2. Receiving SceneUpdated for another scene restores that scene's saved camera.
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::SceneUpdated {
+            scene: scene2.clone(),
+            active_asset: None,
+        }));
+        assert!((app.canvas.camera.center.x - 120.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 90.0).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 0.6).abs() < 1e-3);
+
+        // 3. Same-scene metadata update preserves player's current pan/zoom.
+        app.canvas.camera.center = egui::vec2(500.0, 500.0);
+        app.canvas.camera.zoom = 1.25;
+        let mut renamed_scene2 = scene2;
+        renamed_scene2.name = String::from("Wilderness North");
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::SceneUpdated {
+            scene: renamed_scene2,
+            active_asset: None,
+        }));
+        assert!((app.canvas.camera.center.x - 500.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 500.0).abs() < 1e-3);
+        assert!((app.canvas.camera.zoom - 1.25).abs() < 1e-3);
+
+        // 4. Joining scene without saved camera centers automatically once AssetReady texture uploads.
+        let img = image::RgbaImage::from_pixel(240, 160, image::Rgba([30, 80, 120, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let prepared = atelier_core::assets::prepare_map_image(&png).unwrap();
+        let hash = prepared.hash.clone();
+        let snap_no_cam = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Uncentered Map"),
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                created_at: 1,
+            },
+            active_scene_id: Some(3),
+            scenes: vec![SceneRecord {
+                id: 3,
+                name: String::from("Vault"),
+                map_kind: MapKind::Zone,
+                grid_kind: GridKind::Square,
+                grid_size: 64.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: Some(hash.clone()),
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
+            }],
+            tokens: vec![],
+            actors: vec![],
+            log_entries: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+        app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(snap_no_cam),
+            peers: vec![],
+            active_asset: None,
+        });
+        assert_eq!(app.pending_camera_center_scene_id, Some(3));
+        app.handle_net_event(NetEvent::AssetReady {
+            hash,
+            bytes: prepared.data,
+        });
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.canvas.map_texture.is_none() && std::time::Instant::now() < deadline {
+            let _ = ctx.run_ui(input.clone(), |ui| app.sync_active_map_texture(ui.ctx()));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.canvas.map_texture.is_some());
+        assert_eq!(app.pending_camera_center_scene_id, None);
+        assert!((app.canvas.camera.center.x - 120.0).abs() < 1e-3);
+        assert!((app.canvas.camera.center.y - 80.0).abs() < 1e-3);
     }
 }

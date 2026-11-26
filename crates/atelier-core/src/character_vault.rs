@@ -15,6 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+/// Reserved vault profile scope storing the Game Master's standalone character vault separately from Player profiles.
+pub const GM_VAULT_PROFILE_ID: &str = "__gm__";
+
 #[derive(Debug, Error)]
 pub enum CharacterVaultError {
     #[error("character vault io error: {0}")]
@@ -270,7 +273,46 @@ impl CharacterVaultStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(CharacterVaultError::Io(err)),
         };
-        Ok(Self { path, characters })
+        let mut store = Self { path, characters };
+        if store.refresh_builtin_dnd5e_characters() {
+            store.save()?;
+        }
+        Ok(store)
+    }
+
+    fn refresh_builtin_dnd5e_characters(&mut self) -> bool {
+        let mut changed = false;
+        for ch in &mut self.characters {
+            if !ch.system_id.eq_ignore_ascii_case(DEFAULT_SYSTEM_ID) {
+                continue;
+            }
+            let mut selection = if ch.setup_selection.is_empty() {
+                let Ok(def) = crate::system_pack::default_pack_selection(DEFAULT_SYSTEM_ID) else {
+                    continue;
+                };
+                def
+            } else {
+                ch.setup_selection.clone()
+            };
+            if let Some(ed) = ch
+                .edition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                selection.insert(String::from("edition"), vec![ed.to_string()]);
+            }
+            let Ok((_, latest_manifest, latest_script)) = assemble_pack(DEFAULT_SYSTEM_ID, &selection)
+            else {
+                continue;
+            };
+            if ch.manifest_json != latest_manifest || ch.script_src != latest_script {
+                ch.manifest_json = latest_manifest;
+                ch.script_src = latest_script;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn list_for_profile(&self, profile_id: &str) -> Vec<&LocalCharacter> {
@@ -449,6 +491,34 @@ impl CharacterVaultStore {
         self.characters.push(copy);
         self.save()?;
         Ok(self.characters.last().expect("just pushed duplicate"))
+    }
+
+    /// Copies a character into another vault scope (e.g., GM Vault <-> Player profile vault)
+    /// with a new ID, fresh local revision, and empty campaign links.
+    pub fn copy_to_profile(
+        &mut self,
+        id: &str,
+        target_profile_id: &str,
+        now: u64,
+    ) -> Result<&LocalCharacter, CharacterVaultError> {
+        let orig = self
+            .characters
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| CharacterVaultError::NotFound(id.to_string()))?
+            .clone();
+        let copy = LocalCharacter {
+            id: generate_hex_id(),
+            profile_id: target_profile_id.to_string(),
+            links: Vec::new(),
+            local_rev: 1,
+            created_at: now,
+            updated_at: now,
+            ..orig
+        };
+        self.characters.push(copy);
+        self.save()?;
+        Ok(self.characters.last().expect("just pushed cross-vault copy"))
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, CharacterVaultError> {
@@ -823,6 +893,66 @@ mod tests {
         assert!(store.unlink(&aria.id, "lobby_sync", 42, 140).unwrap());
         assert_eq!(store.get(&aria.id).unwrap().sync_status("lobby_sync", 42, 5), None);
         assert!(store.find_by_link("prof_a", "lobby_sync", 42).is_none());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn gm_and_player_vaults_stay_isolated_and_copy_to_profile_transfers_cleanly() {
+        let path = temp_vault_path();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        let mut store = CharacterVaultStore::open(&path).unwrap();
+        let sel = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let gm_char = store
+            .create(GM_VAULT_PROFILE_ID, "Count Strahd", DEFAULT_SYSTEM_ID, sel.clone(), 10)
+            .unwrap()
+            .clone();
+        let player_char = store
+            .create("player_1", "Ser Lyra", DEFAULT_SYSTEM_ID, sel, 20)
+            .unwrap()
+            .clone();
+
+        assert_eq!(store.list_for_profile(GM_VAULT_PROFILE_ID).len(), 1);
+        assert_eq!(store.list_for_profile(GM_VAULT_PROFILE_ID)[0].id, gm_char.id);
+        assert_eq!(store.list_for_profile("player_1").len(), 1);
+        assert_eq!(store.list_for_profile("player_1")[0].id, player_char.id);
+
+        // Bind gm_char so we also verify cross-vault copy strips campaign links.
+        store
+            .bind_link(
+                &gm_char.id,
+                "lobby_1",
+                "Barovia",
+                DEFAULT_SYSTEM_ID,
+                gm_char.edition.as_deref(),
+                1,
+                1,
+                "Count Strahd",
+                &gm_char.sheet_json,
+                25,
+            )
+            .unwrap();
+
+        let copied_to_player = store
+            .copy_to_profile(&gm_char.id, "player_1", 30)
+            .unwrap()
+            .clone();
+        assert_ne!(copied_to_player.id, gm_char.id);
+        assert_eq!(copied_to_player.profile_id, "player_1");
+        assert_eq!(copied_to_player.name, "Count Strahd");
+        assert!(copied_to_player.links.is_empty());
+        assert_eq!(copied_to_player.local_rev, 1);
+        assert_eq!(store.list_for_profile("player_1").len(), 2);
+
+        let copied_to_gm = store
+            .copy_to_profile(&player_char.id, GM_VAULT_PROFILE_ID, 40)
+            .unwrap()
+            .clone();
+        assert_ne!(copied_to_gm.id, player_char.id);
+        assert_eq!(copied_to_gm.profile_id, GM_VAULT_PROFILE_ID);
+        assert_eq!(copied_to_gm.name, "Ser Lyra");
+        assert_eq!(store.list_for_profile(GM_VAULT_PROFILE_ID).len(), 2);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
