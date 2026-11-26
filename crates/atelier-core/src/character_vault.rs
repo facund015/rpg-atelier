@@ -379,6 +379,32 @@ impl CharacterVaultStore {
         Ok(self.characters.last().expect("just pushed character"))
     }
 
+    /// Persists a pre-built character (such as an imported sheet) into the active profile vault.
+    pub fn insert_character(
+        &mut self,
+        mut character: LocalCharacter,
+        profile_id: &str,
+        now: u64,
+    ) -> Result<&LocalCharacter, CharacterVaultError> {
+        character.name = validate_name(&character.name)?;
+        let clean_system = character.system_id.trim().to_string();
+        if clean_system.is_empty() {
+            return Err(CharacterVaultError::Pack(PackError::UnknownSystem(
+                String::new(),
+            )));
+        }
+        character.system_id = clean_system;
+        character.id = generate_hex_id();
+        character.profile_id = profile_id.to_string();
+        character.local_rev = 1;
+        character.links.clear();
+        character.created_at = now;
+        character.updated_at = now;
+        self.characters.push(character);
+        self.save()?;
+        Ok(self.characters.last().expect("just pushed character"))
+    }
+
     pub fn update_sheet(
         &mut self,
         id: &str,
