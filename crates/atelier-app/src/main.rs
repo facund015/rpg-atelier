@@ -19,6 +19,9 @@ use atelier_core::compendium::{
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
+use atelier_core::importers::dndbeyond::{
+    normalize_dndbeyond_target, parse_dndbeyond_json, set_imported_character_edition, ImportResult,
+};
 use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
 };
@@ -28,6 +31,9 @@ use atelier_core::system_pack::{
     PackSetupSpec, SystemPack, TraitListItem, DEFAULT_SYSTEM_ID,
 };
 use atelier_net::cache::LruDiskCache;
+use atelier_net::dndbeyond::{
+    spawn_public_dndbeyond_fetch, DndBeyondFetchMessage, DndBeyondFetchTask,
+};
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
 use atelier_net::protocol::{
     parse_lobby_target, peer_id_for_secret_key, ClientRequest, PeerInfo, ServerBroadcast,
@@ -210,6 +216,16 @@ struct PendingCompendiumLoad {
     rx: std::sync::mpsc::Receiver<CompendiumLoadMessage>,
 }
 
+#[derive(Debug, Clone)]
+struct DndBeyondReviewDraft {
+    name: String,
+    edition: String,
+    detected_edition: String,
+    character: LocalCharacter,
+    warnings: Vec<String>,
+    source_label: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompendiumPickKind {
     Folder,
@@ -356,6 +372,13 @@ struct AtelierApp {
     vault_link_picker_id: Option<String>,
     pending_vault_create_link: Option<(String, String)>,
     pending_vault_pushes: HashMap<(String, i64), String>,
+    dndbeyond_modal_open: bool,
+    dndbeyond_url_input: String,
+    dndbeyond_error: Option<String>,
+    dndbeyond_fetch_gen: u64,
+    pending_dndbeyond_fetch: Option<DndBeyondFetchTask>,
+    pending_dndbeyond_file_pick: Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    dndbeyond_review: Option<DndBeyondReviewDraft>,
     compendiums_dir: PathBuf,
     compendium_registry: CompendiumRegistry,
     compendium_load_gen: u64,
@@ -538,6 +561,13 @@ impl AtelierApp {
             vault_link_picker_id: None,
             pending_vault_create_link: None,
             pending_vault_pushes: HashMap::new(),
+            dndbeyond_modal_open: false,
+            dndbeyond_url_input: String::new(),
+            dndbeyond_error: None,
+            dndbeyond_fetch_gen: 0,
+            pending_dndbeyond_fetch: None,
+            pending_dndbeyond_file_pick: None,
+            dndbeyond_review: None,
             compendiums_dir,
             compendium_registry: CompendiumRegistry::default(),
             compendium_load_gen: 0,
@@ -620,6 +650,7 @@ impl AtelierApp {
         self.local_vault_editing = false;
         self.local_vault_search.clear();
         self.vault_import_search.clear();
+        self.close_dndbeyond_import_modal();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -737,6 +768,7 @@ impl AtelierApp {
         self.local_vault_editing = false;
         self.local_vault_search.clear();
         self.vault_import_search.clear();
+        self.close_dndbeyond_import_modal();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -912,6 +944,204 @@ impl AtelierApp {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(pending) = self.pending_dndbeyond_fetch.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    self.pending_dndbeyond_fetch = None;
+                    self.apply_dndbeyond_fetch_message(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.dndbeyond_fetch_gen {
+                        self.pending_dndbeyond_fetch = None;
+                        self.dndbeyond_error =
+                            Some(String::from("D&D Beyond fetch stopped unexpectedly."));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.pending_dndbeyond_file_pick.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.pending_dndbeyond_file_pick = None;
+                    self.import_dndbeyond_json_path(&path);
+                }
+                Ok(Ok(None)) => {
+                    self.pending_dndbeyond_file_pick = None;
+                }
+                Ok(Err(err)) => {
+                    self.pending_dndbeyond_file_pick = None;
+                    self.dndbeyond_error = Some(format!("File picker error: {err}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_dndbeyond_file_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn open_dndbeyond_import_modal(&mut self) {
+        self.cancel_dndbeyond_fetch();
+        self.local_vault_importing = false;
+        self.local_vault_creating = false;
+        self.dndbeyond_modal_open = true;
+        self.dndbeyond_error = None;
+        self.dndbeyond_review = None;
+        self.pending_dndbeyond_file_pick = None;
+    }
+
+    fn close_dndbeyond_import_modal(&mut self) {
+        self.cancel_dndbeyond_fetch();
+        self.dndbeyond_modal_open = false;
+        self.dndbeyond_error = None;
+        self.dndbeyond_review = None;
+        self.pending_dndbeyond_file_pick = None;
+    }
+
+    fn cancel_dndbeyond_fetch(&mut self) {
+        self.dndbeyond_fetch_gen += 1;
+        if let Some(mut task) = self.pending_dndbeyond_fetch.take() {
+            task.cancel();
+        }
+    }
+
+    fn start_dndbeyond_public_fetch(&mut self) {
+        if let Err(err) = normalize_dndbeyond_target(&self.dndbeyond_url_input) {
+            self.dndbeyond_error = Some(err.to_string());
+            return;
+        }
+        self.cancel_dndbeyond_fetch();
+        self.dndbeyond_error = None;
+        self.dndbeyond_review = None;
+        self.dndbeyond_fetch_gen += 1;
+        let gen = self.dndbeyond_fetch_gen;
+        let input = self.dndbeyond_url_input.trim().to_string();
+        let repaint = Arc::clone(&self.repaint);
+        self.pending_dndbeyond_fetch = Some(spawn_public_dndbeyond_fetch(gen, input, repaint));
+    }
+
+    fn apply_dndbeyond_fetch_message(&mut self, msg: DndBeyondFetchMessage) {
+        if msg.gen != self.dndbeyond_fetch_gen {
+            return;
+        }
+        match msg.outcome {
+            Ok(imported) => {
+                self.set_dndbeyond_review(imported, "Public D&D Beyond URL");
+            }
+            Err(err) => {
+                self.dndbeyond_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn start_dndbeyond_json_file_pick(&mut self) {
+        if self.pending_dndbeyond_file_pick.is_some() {
+            return;
+        }
+        self.dndbeyond_error = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let result = pick_json_file_native();
+            let _ = tx.send(result);
+            (repaint)();
+        });
+        self.pending_dndbeyond_file_pick = Some(rx);
+    }
+
+    fn import_dndbeyond_json_path(&mut self, path: &Path) -> bool {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local .json");
+        match std::fs::read(path) {
+            Ok(bytes) => self.import_dndbeyond_json_bytes(&bytes, label),
+            Err(err) => {
+                self.dndbeyond_error =
+                    Some(format!("Could not read '{}': {err}", path.display()));
+                false
+            }
+        }
+    }
+
+    fn import_dndbeyond_json_bytes(&mut self, bytes: &[u8], source_label: &str) -> bool {
+        self.cancel_dndbeyond_fetch();
+        match parse_dndbeyond_json(bytes) {
+            Ok(imported) => {
+                self.set_dndbeyond_review(imported, source_label);
+                true
+            }
+            Err(err) => {
+                self.dndbeyond_error = Some(err.to_string());
+                self.dndbeyond_review = None;
+                false
+            }
+        }
+    }
+
+    fn set_dndbeyond_review(&mut self, imported: ImportResult, source_label: &str) {
+        self.dndbeyond_error = None;
+        self.dndbeyond_review = Some(DndBeyondReviewDraft {
+            name: imported.character.name.clone(),
+            edition: imported.detected_edition.clone(),
+            detected_edition: imported.detected_edition,
+            character: imported.character,
+            warnings: imported.warnings,
+            source_label: source_label.to_string(),
+        });
+    }
+
+    fn save_dndbeyond_review_to_vault(&mut self) -> bool {
+        let Some(mut draft) = self.dndbeyond_review.clone() else {
+            return false;
+        };
+        if draft.name.trim().is_empty() {
+            self.dndbeyond_error = Some(String::from("Character name must not be blank."));
+            return false;
+        }
+        draft.character.name = draft.name.trim().to_string();
+        if draft.character.edition.as_deref() != Some(draft.edition.as_str()) {
+            if let Err(err) =
+                set_imported_character_edition(&mut draft.character, &draft.edition)
+            {
+                self.dndbeyond_error = Some(err.to_string());
+                return false;
+            }
+        }
+        let profile_id = self.active_vault_profile_id();
+        match self.character_vault.insert_character(
+            draft.character,
+            &profile_id,
+            current_unix_seconds(),
+        ) {
+            Ok(saved) => {
+                let saved_id = saved.id.clone();
+                let saved_name = saved.name.clone();
+                self.local_vault_selected_id = Some(saved_id);
+                if !self.local_vault_system_filter.is_empty()
+                    && !self
+                        .local_vault_system_filter
+                        .eq_ignore_ascii_case(DEFAULT_SYSTEM_ID)
+                {
+                    self.local_vault_system_filter = String::from(DEFAULT_SYSTEM_ID);
+                }
+                self.local_vault_creating = false;
+                self.local_vault_importing = false;
+                self.close_dndbeyond_import_modal();
+                let vault_label = if self.is_gm_vault_context() {
+                    "GM Character Vault"
+                } else {
+                    "Local Characters vault"
+                };
+                self.status_message = format!("Imported '{saved_name}' into {vault_label}.");
+                true
+            }
+            Err(err) => {
+                self.dndbeyond_error = Some(err.to_string());
+                false
             }
         }
     }
@@ -1235,6 +1465,7 @@ impl AtelierApp {
         self.local_vault_editing = false;
         self.local_vault_search.clear();
         self.vault_import_search.clear();
+        self.close_dndbeyond_import_modal();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -4553,6 +4784,16 @@ impl AtelierApp {
             }
             return;
         }
+        if self.dndbeyond_modal_open {
+            if let Some(file) = dropped.into_iter().next() {
+                if let Some(bytes) = file.bytes {
+                    self.import_dndbeyond_json_bytes(&bytes, &file.name);
+                } else if let Some(path) = file.path {
+                    self.import_dndbeyond_json_path(&path);
+                }
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -4620,6 +4861,9 @@ impl AtelierApp {
             }
             if self.local_vault_view_open && self.local_vault_importing {
                 self.render_vault_import_modal(&ctx);
+            }
+            if self.dndbeyond_modal_open && self.local_vault_view_open {
+                self.render_dndbeyond_import_modal(&ctx);
             }
             self.render_compendium_modals(&ctx);
             self.render_delete_confirm_modal(&ctx);
@@ -4694,6 +4938,7 @@ impl AtelierApp {
             self.local_vault_selected_id = None;
             self.local_vault_search.clear();
             self.vault_import_search.clear();
+            self.close_dndbeyond_import_modal();
         }
         self.launcher_role = Some(role);
         if role != LauncherRole::Player {
@@ -4719,6 +4964,7 @@ impl AtelierApp {
         self.local_vault_editing = false;
         self.local_vault_search.clear();
         self.vault_import_search.clear();
+        self.close_dndbeyond_import_modal();
     }
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
@@ -5936,6 +6182,7 @@ impl AtelierApp {
                 lobby_id: String,
                 actor_id: i64,
             },
+            OpenDndBeyondImport,
         }
 
         let is_gm_vault = self.launcher_role == Some(LauncherRole::Gm);
@@ -6027,6 +6274,20 @@ impl AtelierApp {
                     }
                 }
             };
+            let draw_ddb_import = |ui: &mut egui::Ui, action: &mut Option<VaultAction>| {
+                if ui
+                    .add(theme::secondary_accent_button(
+                        icons::DOWNLOAD,
+                        "Import from D&D Beyond",
+                    ))
+                    .on_hover_text(
+                        "Import a public D&D Beyond character URL/ID or local .json export",
+                    )
+                    .clicked()
+                {
+                    *action = Some(VaultAction::OpenDndBeyondImport);
+                }
+            };
             let draw_import_toggle =
                 |ui: &mut egui::Ui, importing: &mut bool, creating: &mut bool, search: &mut String| {
                     if ui
@@ -6044,7 +6305,7 @@ impl AtelierApp {
                         }
                     }
                 };
-            if ui.available_width() >= 560.0 {
+            if ui.available_width() >= 780.0 {
                 ui.horizontal(|ui| {
                     if ui
                         .button(theme::icon_text(icons::CARET_LEFT, "Back"))
@@ -6066,6 +6327,7 @@ impl AtelierApp {
                             &mut self.vault_new_system_id,
                             &mut self.vault_new_pack_selection,
                         );
+                        draw_ddb_import(ui, &mut action);
                         draw_import_toggle(
                             ui,
                             &mut self.local_vault_importing,
@@ -6098,6 +6360,7 @@ impl AtelierApp {
                         &mut self.vault_new_system_id,
                         &mut self.vault_new_pack_selection,
                     );
+                    draw_ddb_import(ui, &mut action);
                     draw_import_toggle(
                         ui,
                         &mut self.local_vault_importing,
@@ -6758,6 +7021,9 @@ impl AtelierApp {
                     current_unix_seconds(),
                 );
             }
+            Some(VaultAction::OpenDndBeyondImport) => {
+                self.open_dndbeyond_import_modal();
+            }
             None => {}
         }
     }
@@ -7042,6 +7308,305 @@ impl AtelierApp {
                 }
                 Err(err) => self.status_message = format!("Import error: {err}"),
             }
+        }
+    }
+
+    fn render_dndbeyond_import_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.dndbeyond_modal_open;
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+
+        let is_fetching = self.pending_dndbeyond_fetch.is_some();
+        let is_picking = self.pending_dndbeyond_file_pick.is_some();
+
+        let mut fetch_clicked = false;
+        let mut cancel_fetch_clicked = false;
+        let mut load_file_clicked = false;
+        let mut save_clicked = false;
+        let mut back_clicked = false;
+        let mut switch_edition: Option<String> = None;
+
+        let screen_rect = ctx.content_rect();
+        let modal_w = (screen_rect.width() - 64.0).clamp(400.0, 640.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(320.0, 560.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
+
+        egui::Area::new(egui::Id::new("dndbeyond_import_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::DOWNLOAD,
+                                "Import from D&D Beyond",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close importer (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        if let Some(err) = self.dndbeyond_error.as_deref() {
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err).color(theme::STATUS_DANGER),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(8.0);
+                        }
+
+                        if self.dndbeyond_review.is_none() {
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.label(theme::section_title("Public Character URL or ID"));
+                                ui.add_space(4.0);
+                                ui.label(theme::muted(
+                                    "Paste a public dndbeyond.com character URL or numeric ID (no cookies or login required).",
+                                ));
+                                ui.add_space(6.0);
+                                let enter_submitted = ui
+                                    .add_enabled(
+                                        !is_fetching,
+                                        egui::TextEdit::singleline(&mut self.dndbeyond_url_input)
+                                            .hint_text("https://www.dndbeyond.com/characters/12345678 or 12345678")
+                                            .desired_width(ui.available_width()),
+                                    )
+                                    .lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if enter_submitted && !is_fetching {
+                                    fetch_clicked = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !is_fetching
+                                                && !self.dndbeyond_url_input.trim().is_empty(),
+                                            theme::primary_button(
+                                                icons::DOWNLOAD,
+                                                "Fetch Public Character",
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        fetch_clicked = true;
+                                    }
+                                    if is_fetching {
+                                        ui.add(egui::Spinner::new());
+                                        ui.label(theme::muted("Fetching from D&D Beyond..."));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::danger_button(
+                                                        icons::X,
+                                                        "Cancel",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    cancel_fetch_clicked = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.label(theme::section_title("Local Character JSON File"));
+                                ui.add_space(4.0);
+                                ui.label(theme::muted(
+                                    "Works completely offline, or drop a saved character .json file onto this window.",
+                                ));
+                                ui.add_space(6.0);
+                                let pick_label = if is_picking {
+                                    "Selecting..."
+                                } else {
+                                    "Load Local JSON..."
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !is_fetching && !is_picking,
+                                        theme::secondary_accent_button(
+                                            icons::FOLDER_OPEN,
+                                            pick_label,
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    load_file_clicked = true;
+                                }
+                            });
+                        } else {
+                            let scroll_h = (ui.available_height() - 40.0).max(120.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("dndbeyond_review_scroll")
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let Some(draft) = self.dndbeyond_review.as_mut() else {
+                                        return;
+                                    };
+                                    ui.label(theme::muted(format!(
+                                        "Source: {}",
+                                        draft.source_label
+                                    )));
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::muted("Name"));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.name)
+                                                .desired_width(ui.available_width()),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(theme::muted("Edition"));
+                                        let prev_ed = draft.edition.clone();
+                                        ui.selectable_value(
+                                            &mut draft.edition,
+                                            String::from("2014"),
+                                            "D&D 5e (2014)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut draft.edition,
+                                            String::from("2024"),
+                                            "D&D 5.5e (2024)",
+                                        );
+                                        if draft.edition != prev_ed {
+                                            switch_edition = Some(draft.edition.clone());
+                                        }
+                                        let det_label = if draft.detected_edition == "2024" {
+                                            "Detected: D&D 5.5e (2024)"
+                                        } else {
+                                            "Detected: D&D 5e (2014)"
+                                        };
+                                        ui.label(theme::muted(det_label));
+                                    });
+                                    ui.add_space(8.0);
+
+                                    theme::show_full_width_subcard(ui, |ui| {
+                                        ui.label(theme::section_title("Core Stat Preview"));
+                                        ui.add_space(4.0);
+                                        render_dndbeyond_stat_preview(ui, &draft.character);
+                                    });
+                                    ui.add_space(8.0);
+
+                                    let warn_title = format!(
+                                        "Import Warnings ({})",
+                                        draft.warnings.len()
+                                    );
+                                    egui::CollapsingHeader::new(warn_title)
+                                        .default_open(!draft.warnings.is_empty())
+                                        .show(ui, |ui| {
+                                            if draft.warnings.is_empty() {
+                                                ui.label(theme::muted("No import warnings."));
+                                            } else {
+                                                for warning in &draft.warnings {
+                                                    ui.add(
+                                                        egui::Label::new(theme::muted(format!(
+                                                            "• {warning}"
+                                                        )))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(theme::primary_button(icons::CHECK, "Save to Vault"))
+                                    .clicked()
+                                {
+                                    save_clicked = true;
+                                }
+                                if ui.button("Back").clicked() {
+                                    back_clicked = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Cancel").clicked() {
+                                            open = false;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                });
+            });
+
+        if !open {
+            self.close_dndbeyond_import_modal();
+            return;
+        }
+        if cancel_fetch_clicked {
+            self.cancel_dndbeyond_fetch();
+        }
+        if fetch_clicked {
+            self.start_dndbeyond_public_fetch();
+        }
+        if load_file_clicked {
+            self.start_dndbeyond_json_file_pick();
+        }
+        if let Some(new_ed) = switch_edition {
+            if let Some(draft) = self.dndbeyond_review.as_mut() {
+                if let Err(err) = set_imported_character_edition(&mut draft.character, &new_ed) {
+                    self.dndbeyond_error = Some(err.to_string());
+                } else {
+                    self.dndbeyond_error = None;
+                }
+            }
+        }
+        if back_clicked {
+            self.dndbeyond_review = None;
+            self.dndbeyond_error = None;
+        }
+        if save_clicked {
+            self.save_dndbeyond_review_to_vault();
         }
     }
 
@@ -13213,6 +13778,219 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
+    let script = r#"POSIX path of (choose file of type {"json", "public.json"} with prompt "Select D&D Beyond Character JSON")"#;
+    let output = std::process::Command::new("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("failed to launch Finder file picker: {e}"))?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+        Ok(None)
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
+    let ps_script = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+        "$d.Title = 'Select D&D Beyond Character JSON'; ",
+        "$d.Filter = 'JSON Files|*.json|All Files|*.*'; ",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+        "Write-Output $d.FileName ",
+        "}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", ps_script])
+        .output()
+        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(target_os = "linux")]
+fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
+    if let Ok(output) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Select D&D Beyond Character JSON",
+            "--file-filter=JSON Files | *.json *.JSON",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*.json | JSON Files"])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+    Err(String::from(
+        "no supported native file picker found (install zenity or kdialog)",
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
+    Err(String::from(
+        "native file picker is not supported on this OS; drop a .json file onto the importer",
+    ))
+}
+
+fn render_dndbeyond_stat_preview(ui: &mut egui::Ui, character: &LocalCharacter) {
+    let sheet: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&character.sheet_json).unwrap_or_default();
+    let get_i = |k: &str, d: i64| sheet.get(k).and_then(|v| v.as_i64()).unwrap_or(d);
+    let get_s = |k: &str| {
+        sheet
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("—")
+    };
+
+    let level = get_i("level", 1);
+    let prof = 2 + ((level.max(1) - 1) / 4);
+    let hp = get_i("hp", 10);
+    let max_hp = get_i("max_hp", 10);
+    let base_ac = get_i("ac", 10);
+    let shield = sheet
+        .get("shield_equipped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let shield_bonus = if shield {
+        get_i("shield_bonus", 2)
+    } else {
+        0
+    };
+    let effective_ac = base_ac + shield_bonus;
+    let speed = get_i("speed", 30);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("Level {level}"));
+        ui.label(theme::muted(format!("Class: {}", get_s("class_name"))));
+        let lineage = if character.edition.as_deref() == Some("2024") {
+            format!("Species: {}", get_s("species"))
+        } else {
+            format!("Race: {}", get_s("race"))
+        };
+        ui.label(theme::muted(lineage));
+        ui.label(theme::muted(format!(
+            "Background: {}",
+            get_s("background")
+        )));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::mono(format!("HP {hp}/{max_hp}")));
+        ui.label(theme::mono(format!("AC {effective_ac}")));
+        ui.label(theme::mono(format!("Speed {speed} ft")));
+        ui.label(theme::mono(format!("Prof +{prof}")));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (key, label) in [
+            ("str", "STR"),
+            ("dex", "DEX"),
+            ("con", "CON"),
+            ("int", "INT"),
+            ("wis", "WIS"),
+            ("cha", "CHA"),
+        ] {
+            let score = get_i(key, 10);
+            let m = (score - 10).div_euclid(2);
+            let sign = if m >= 0 { "+" } else { "" };
+            ui.label(theme::mono(format!("{label} {score} ({sign}{m})")));
+        }
+    });
+
+    let saves: Vec<&str> = [
+        ("prof_save_str", "STR"),
+        ("prof_save_dex", "DEX"),
+        ("prof_save_con", "CON"),
+        ("prof_save_int", "INT"),
+        ("prof_save_wis", "WIS"),
+        ("prof_save_cha", "CHA"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| sheet.get(*k).and_then(|v| v.as_bool()) == Some(true))
+    .map(|(_, label)| label)
+    .collect();
+
+    let skills: Vec<String> = [
+        ("prof_acrobatics", "exp_acrobatics", "Acrobatics"),
+        ("prof_animal_handling", "exp_animal_handling", "Animal Handling"),
+        ("prof_arcana", "exp_arcana", "Arcana"),
+        ("prof_athletics", "exp_athletics", "Athletics"),
+        ("prof_deception", "exp_deception", "Deception"),
+        ("prof_history", "exp_history", "History"),
+        ("prof_insight", "exp_insight", "Insight"),
+        ("prof_intimidation", "exp_intimidation", "Intimidation"),
+        ("prof_investigation", "exp_investigation", "Investigation"),
+        ("prof_medicine", "exp_medicine", "Medicine"),
+        ("prof_nature", "exp_nature", "Nature"),
+        ("prof_perception", "exp_perception", "Perception"),
+        ("prof_performance", "exp_performance", "Performance"),
+        ("prof_persuasion", "exp_persuasion", "Persuasion"),
+        ("prof_religion", "exp_religion", "Religion"),
+        ("prof_sleight_of_hand", "exp_sleight_of_hand", "Sleight of Hand"),
+        ("prof_stealth", "exp_stealth", "Stealth"),
+        ("prof_survival", "exp_survival", "Survival"),
+    ]
+    .into_iter()
+    .filter_map(|(pk, ek, label)| {
+        let exp = sheet.get(ek).and_then(|v| v.as_bool()) == Some(true);
+        let prof = sheet.get(pk).and_then(|v| v.as_bool()) == Some(true);
+        if exp {
+            Some(format!("{label} (Exp)"))
+        } else if prof {
+            Some(label.to_string())
+        } else {
+            None
+        }
+    })
+    .collect();
+
+    ui.add_space(4.0);
+    let saves_line = if saves.is_empty() {
+        String::from("Saves: —")
+    } else {
+        format!("Saves: {}", saves.join(", "))
+    };
+    ui.add(egui::Label::new(theme::muted(saves_line)).wrap());
+    let skills_line = if skills.is_empty() {
+        String::from("Skills: —")
+    } else {
+        format!("Skills: {}", skills.join(", "))
+    };
+    ui.add(egui::Label::new(theme::muted(skills_line)).wrap());
+}
+
 fn collect_compendium_system_tabs<'a>(
     extra_ids: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
@@ -18682,6 +19460,113 @@ mod tests {
     }
 
     #[test]
+    fn dndbeyond_import_modal_reviews_switches_edition_and_saves_to_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_import_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.open_dndbeyond_import_modal();
+        assert!(app.dndbeyond_modal_open);
+
+        let payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "name": "Rowan",
+                "baseHitPoints": 18,
+                "preferences": { "use2024Rules": true },
+                "species": { "fullName": "Highfolk" },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10, "isLegacy": false } }],
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 14 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 12 },
+                    { "id": 6, "value": 9 }
+                ],
+                "modifiers": {
+                    "class": [
+                        { "type": "proficiency", "subType": "athletics", "isGranted": false },
+                        { "type": "advantage", "subType": "perception" }
+                    ]
+                }
+            }
+        });
+        assert!(app.import_dndbeyond_json_bytes(
+            payload.to_string().as_bytes(),
+            "rowan.json"
+        ));
+        assert!(app.dndbeyond_review.is_some());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let texts = collect_rendered_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains("Import from D&D Beyond")),
+            "missing modal title in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Detected: D&D 5.5e (2024)"),
+            "missing detected edition in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Level 3"),
+            "missing stat preview in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Skills: Athletics")),
+            "missing mapped skills preview in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("advantage: perception")),
+            "missing warning summary in {texts:?}"
+        );
+
+        app.dndbeyond_review.as_mut().unwrap().edition = String::from("2014");
+        assert!(app.save_dndbeyond_review_to_vault());
+        assert!(!app.dndbeyond_modal_open);
+
+        let profile_id = app.user_profiles.active().id.clone();
+        let saved = app.character_vault.list_for_profile(&profile_id);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Rowan");
+        assert_eq!(saved[0].edition.as_deref(), Some("2014"));
+        let saved_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&saved[0].sheet_json).unwrap();
+        assert_eq!(
+            saved_sheet.get("prof_athletics").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            app.local_vault_selected_id.as_deref(),
+            Some(saved[0].id.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn maps_popup_shows_async_processing_entry_and_surfaces_import_errors() {
         let dir = std::env::temp_dir().join(format!(
             "rpg_atelier_test_maps_popup_async_{}",
@@ -18930,5 +19815,46 @@ mod tests {
         assert_eq!(app.pending_camera_center_scene_id, None);
         assert!((app.canvas.camera.center.x - 120.0).abs() < 1e-3);
         assert!((app.canvas.camera.center.y - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dndbeyond_import_cancel_ignores_late_fetch_and_rejects_bad_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_cancel_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.open_dndbeyond_import_modal();
+
+        // Reject broken local JSON without creating a partial character.
+        assert!(!app.import_dndbeyond_json_bytes(b"{not-valid-json", "broken.json"));
+        assert!(app.dndbeyond_error.is_some());
+        assert!(app.dndbeyond_review.is_none());
+        let profile_id = app.user_profiles.active().id.clone();
+        assert!(app.character_vault.list_for_profile(&profile_id).is_empty());
+
+        // Stale fetch message from an older generation is ignored after cancel.
+        let gen_before = app.dndbeyond_fetch_gen;
+        app.cancel_dndbeyond_fetch();
+        assert!(app.dndbeyond_fetch_gen > gen_before);
+        let parsed = parse_dndbeyond_json(br#"{"name":"Late","stats":[{"id":1,"value":12}]}"#)
+            .unwrap();
+        app.apply_dndbeyond_fetch_message(DndBeyondFetchMessage {
+            gen: gen_before,
+            outcome: Ok(parsed),
+        });
+        assert!(app.dndbeyond_review.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
