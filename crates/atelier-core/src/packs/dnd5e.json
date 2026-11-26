@@ -33,6 +33,7 @@
         { "id": "initiative_bonus", "label": "=", "row": "init_line", "kind": "derived_int" },
         { "id": "surprised", "label": "Surprised", "kind": "bool", "default": false },
         { "id": "hit_dice_remaining", "label": "Hit Dice", "row": "hit_dice", "kind": "int", "min": 0, "max": 20, "default": 1 },
+        { "id": "hit_dice_max", "label": "/", "row": "hit_dice", "kind": "int", "min": 1, "max": 20, "default": 1 },
         { "id": "hit_die_size", "label": "x", "row": "hit_dice", "kind": "die", "options": [6, 8, 10, 12], "default": 8 },
         { "id": "death_save_successes", "label": "Death Saves", "row": "death_saves", "pips": true, "kind": "int", "min": 0, "max": 3, "default": 0 },
         { "id": "death_save_failures", "label": "", "row": "death_saves", "pips": true, "kind": "int", "min": 0, "max": 3, "default": 0 },
@@ -189,22 +190,6 @@
     { "id": "skill_survival", "label": "Survival", "group": "Skills" }
   ],
   "setup": {
-    "presets": [
-      {
-        "id": "5e_2014",
-        "label": "D&D 5e (2014)",
-        "selection": {
-          "edition": ["2014"]
-        }
-      },
-      {
-        "id": "55e_2024",
-        "label": "D&D 5.5e (2024)",
-        "selection": {
-          "edition": ["2024"]
-        }
-      }
-    ],
     "groups": [
       {
         "id": "edition",

@@ -105,8 +105,6 @@ enum DraftResolution {
 struct LoadedCampaignBundle {
     store: CampaignStore,
     snapshot: CampaignSnapshot,
-    decoded_map: Option<Result<canvas::DecodedMapImage, String>>,
-    decoded_thumbnails: Vec<canvas::DecodedMapImage>,
 }
 
 struct CampaignLoadMessage {
@@ -125,13 +123,24 @@ struct PendingCampaignLoad {
 struct MapDecodeMessage {
     gen: u64,
     hash: String,
-    outcome: Result<Option<canvas::DecodedMapImage>, String>,
+    outcome: Result<Option<(canvas::DecodedMapImage, canvas::DecodedMapImage)>, String>,
 }
 
 struct PendingMapDecode {
     gen: u64,
     hash: String,
     rx: std::sync::mpsc::Receiver<MapDecodeMessage>,
+}
+
+struct ThumbnailDecodeMessage {
+    gen: u64,
+    hash: String,
+    outcome: Result<canvas::DecodedMapImage, String>,
+}
+
+struct PendingThumbnailDecode {
+    pending_hashes: HashSet<String>,
+    rx: std::sync::mpsc::Receiver<ThumbnailDecodeMessage>,
 }
 
 enum MapImportSource {
@@ -302,6 +311,8 @@ struct AtelierApp {
     pending_campaign_load: Option<PendingCampaignLoad>,
     map_decode_gen: u64,
     pending_map_decode: Option<PendingMapDecode>,
+    thumbnail_decode_gen: u64,
+    pending_thumbnail_decode: Option<PendingThumbnailDecode>,
     map_import_gen: u64,
     pending_map_import: Option<PendingMapImport>,
     map_import_error: Option<String>,
@@ -397,6 +408,7 @@ struct AtelierApp {
     profile_name_input: String,
     profile_color_input: String,
     profile_id_popup: Option<String>,
+    saved_lobby_id_popup: Option<String>,
     drawer_open: bool,
     dice_log_expanded: bool,
     lobby_id_popup_open: bool,
@@ -426,11 +438,18 @@ impl AtelierApp {
     fn with_repaint(repaint: RepaintFn) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
         let net = NetBridge::new(Arc::clone(&repaint)).expect("failed to create networking runtime");
-        let saved_lobbies = SavedLobbiesStore::open(SavedLobbiesStore::default_path())
-            .unwrap_or_else(|_| {
-                SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
-                    .expect("fallback saved lobbies path")
-            });
+        let saved_lobbies_path = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_saved_lobbies_{}.json",
+                std::process::id()
+            ))
+        } else {
+            SavedLobbiesStore::default_path()
+        };
+        let saved_lobbies = SavedLobbiesStore::open(&saved_lobbies_path).unwrap_or_else(|_| {
+            SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
+                .expect("fallback saved lobbies path")
+        });
         let saved_campaigns_path = if cfg!(test) {
             std::env::temp_dir().join(format!(
                 "rpg_atelier_test_saved_campaigns_{}.json",
@@ -491,6 +510,8 @@ impl AtelierApp {
             pending_campaign_load: None,
             map_decode_gen: 0,
             pending_map_decode: None,
+            thumbnail_decode_gen: 0,
+            pending_thumbnail_decode: None,
             map_import_gen: 0,
             pending_map_import: None,
             map_import_error: None,
@@ -586,6 +607,7 @@ impl AtelierApp {
             profile_name_input: String::new(),
             profile_color_input: String::from(DEFAULT_PROFILE_COLOR),
             profile_id_popup: None,
+            saved_lobby_id_popup: None,
             drawer_open: true,
             dice_log_expanded: false,
             lobby_id_popup_open: false,
@@ -608,6 +630,8 @@ impl AtelierApp {
     fn reset_session_map_state(&mut self) {
         self.map_decode_gen += 1;
         self.pending_map_decode = None;
+        self.thumbnail_decode_gen += 1;
+        self.pending_thumbnail_decode = None;
         self.map_import_gen += 1;
         self.pending_map_import = None;
         self.map_import_error = None;
@@ -720,6 +744,21 @@ impl AtelierApp {
         self.pending_map_decode.is_some()
     }
 
+    fn is_decoding_thumbnail(&self, hash: &str) -> bool {
+        self.pending_map_decode
+            .as_ref()
+            .is_some_and(|p| p.hash == hash)
+            || self
+                .pending_thumbnail_decode
+                .as_ref()
+                .is_some_and(|p| p.pending_hashes.contains(hash))
+    }
+
+    #[cfg(test)]
+    fn is_decoding_map_thumbnails(&self) -> bool {
+        self.pending_thumbnail_decode.is_some()
+    }
+
     #[cfg(test)]
     fn is_importing_map(&self) -> bool {
         self.pending_map_import.is_some()
@@ -812,7 +851,14 @@ impl AtelierApp {
                     &msg.path,
                     current_unix_seconds(),
                 );
-                let map_hash = snap.active_scene().and_then(|s| s.map_asset_hash.clone());
+                let active_map_hash = snap.active_scene().and_then(|s| s.map_asset_hash.clone());
+                let other_hashes: Vec<String> = snap
+                    .scenes
+                    .iter()
+                    .filter_map(|s| s.map_asset_hash.as_ref())
+                    .filter(|h| active_map_hash.as_deref() != Some(h.as_str()))
+                    .cloned()
+                    .collect();
                 self.status_message = format!(
                     "Opened campaign '{}' ({} tokens, {} log entries)",
                     snap.metadata.name,
@@ -828,17 +874,8 @@ impl AtelierApp {
                 self.canvas = CanvasState::default();
                 self.reset_session_map_state();
                 self.auto_sync_linked_vault_characters_on_local_open();
-                self.ready_decoded_thumbnails = bundle.decoded_thumbnails;
-                if let Some(res) = bundle.decoded_map {
-                    match res {
-                        Ok(decoded) => self.ready_decoded_map = Some(decoded),
-                        Err(err) => {
-                            self.failed_map_hash = map_hash;
-                            self.status_message = format!("Texture decode error: {err}");
-                        }
-                    }
-                }
                 self.restore_active_scene_camera();
+                self.queue_missing_map_thumbnails(other_hashes);
             }
             Err(err) => self.status_message = err,
         }
@@ -1303,12 +1340,20 @@ impl AtelierApp {
         let profile = self.user_profiles.active().clone();
         self.pending_join_id = Some(self.ticket_input.trim().to_string());
         self.status_message = format!("Connecting as '{}'...", profile.display_name);
+        let cache_dir = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_assets_{}",
+                std::process::id()
+            ))
+        } else {
+            LruDiskCache::default_cache_dir()
+        };
         self.net.join_lobby(
             profile.display_name,
             profile.accent_color,
             profile.secret_key,
             self.ticket_input.clone(),
-            LruDiskCache::default_cache_dir(),
+            cache_dir,
         );
         self.process_net_events();
     }
@@ -3781,27 +3826,137 @@ impl AtelierApp {
         }
     }
 
-    fn ensure_map_thumbnail(&mut self, ctx: &egui::Context, hash: &str) {
-        if self.canvas.map_thumbnails.contains_key(hash)
-            || self.failed_thumbnail_hashes.contains(hash)
-        {
+    fn queue_missing_map_thumbnails(&mut self, hashes: Vec<String>) {
+        if self.is_remote_player {
             return;
         }
-        let data = if self.is_remote_player {
-            self.remote_assets.get(hash).map(|a| a.data.clone())
-        } else {
-            self.store
-                .as_ref()
-                .and_then(|s| s.load_asset(hash).ok().flatten().map(|a| a.data))
-        };
-        let Some(bytes) = data else {
+        let Some(store_path) = self.store.as_ref().map(|s| s.path().to_path_buf()) else {
             return;
         };
-        match canvas::decode_map_thumbnail(hash, &bytes) {
-            Ok(decoded) => self.canvas.upload_decoded_thumbnail(ctx, decoded),
-            Err(_) => {
-                self.failed_thumbnail_hashes.insert(hash.to_string());
+        let mut seen_new = HashSet::new();
+        let mut new_hashes = Vec::new();
+        for hash in hashes {
+            if self.canvas.map_thumbnails.contains_key(&hash)
+                || self.failed_thumbnail_hashes.contains(&hash)
+                || self
+                    .ready_decoded_thumbnails
+                    .iter()
+                    .any(|t| t.hash == hash)
+                || self
+                    .pending_map_decode
+                    .as_ref()
+                    .is_some_and(|p| p.hash == hash)
+            {
+                continue;
             }
+            if seen_new.insert(hash.clone()) {
+                new_hashes.push(hash);
+            }
+        }
+        if new_hashes.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.pending_thumbnail_decode.as_ref() {
+            if new_hashes
+                .iter()
+                .all(|h| pending.pending_hashes.contains(h))
+            {
+                return;
+            }
+        }
+
+        let mut pending_set = HashSet::new();
+        let mut queue_hashes = Vec::new();
+        if let Some(existing) = self.pending_thumbnail_decode.take() {
+            for hash in existing.pending_hashes {
+                if pending_set.insert(hash.clone()) {
+                    queue_hashes.push(hash);
+                }
+            }
+        }
+        for hash in new_hashes {
+            if pending_set.insert(hash.clone()) {
+                queue_hashes.push(hash);
+            }
+        }
+
+        self.thumbnail_decode_gen += 1;
+        let gen = self.thumbnail_decode_gen;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let bg_store = match CampaignStore::open(&store_path) {
+                Ok(store) => store,
+                Err(err) => {
+                    let message = format!("Asset load error: {err}");
+                    for hash in queue_hashes {
+                        if tx
+                            .send(ThumbnailDecodeMessage {
+                                gen,
+                                hash,
+                                outcome: Err(message.clone()),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    (repaint)();
+                    return;
+                }
+            };
+            for hash in queue_hashes {
+                let outcome = match bg_store.load_asset(&hash) {
+                    Ok(Some(asset)) => canvas::decode_map_thumbnail(&asset.hash, &asset.data),
+                    Ok(None) => Err(String::from("Asset not found")),
+                    Err(err) => Err(format!("Asset load error: {err}")),
+                };
+                if tx
+                    .send(ThumbnailDecodeMessage { gen, hash, outcome })
+                    .is_err()
+                {
+                    return;
+                }
+                (repaint)();
+            }
+        });
+        self.pending_thumbnail_decode = Some(PendingThumbnailDecode {
+            pending_hashes: pending_set,
+            rx,
+        });
+    }
+
+    fn poll_thumbnail_decodes(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.pending_thumbnail_decode.take() else {
+            return;
+        };
+        let mut disconnected = false;
+        loop {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    if msg.gen != self.thumbnail_decode_gen {
+                        continue;
+                    }
+                    pending.pending_hashes.remove(&msg.hash);
+                    match msg.outcome {
+                        Ok(decoded) => {
+                            self.failed_thumbnail_hashes.remove(&decoded.hash);
+                            self.canvas.upload_decoded_thumbnail(ctx, decoded);
+                        }
+                        Err(_) => {
+                            self.failed_thumbnail_hashes.insert(msg.hash);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if !disconnected && !pending.pending_hashes.is_empty() {
+            self.pending_thumbnail_decode = Some(pending);
         }
     }
 
@@ -3926,6 +4081,35 @@ impl AtelierApp {
             }
             NetEvent::PeerListUpdated { peers } => {
                 self.peers = peers;
+                if !self.is_remote_player {
+                    if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                        let mut changed = false;
+                        for peer in self.peers.iter().filter(|p| !p.is_gm) {
+                            let nick = peer.nickname.trim();
+                            if nick.is_empty() {
+                                continue;
+                            }
+                            let needs_sync = snap.actors.iter().any(|a| {
+                                a.owner_peer_id.as_deref() == Some(peer.id.as_str())
+                                    && a.owner_name.as_deref() != Some(nick)
+                            });
+                            if needs_sync {
+                                let _ = store.sync_owner_name_for_peer(&peer.id, nick);
+                                for actor in &mut snap.actors {
+                                    if actor.owner_peer_id.as_deref() == Some(peer.id.as_str())
+                                        && actor.owner_name.as_deref() != Some(nick)
+                                    {
+                                        actor.owner_name = Some(nick.to_string());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed && self.net.is_hosting() {
+                            self.net.send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        }
+                    }
+                }
             }
             NetEvent::RemoteMoveToken {
                 token_id, x, y, ..
@@ -4007,9 +4191,17 @@ impl AtelierApp {
                     default_sheet_json
                 };
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Ok(mut actor) =
-                        store.create_actor(&name, Some(&peer_id), &clean_sheet_json)
-                    {
+                    let owner_name = self
+                        .peers
+                        .iter()
+                        .find(|p| p.id == peer_id)
+                        .map(|p| p.nickname.clone());
+                    if let Ok(mut actor) = store.create_actor_with_owner(
+                        &name,
+                        Some(&peer_id),
+                        owner_name.as_deref(),
+                        &clean_sheet_json,
+                    ) {
                         if from_vault {
                             if let Ok(Some(marked)) = store.set_actor_vault_linked(actor.id, true)
                             {
@@ -4111,6 +4303,9 @@ impl AtelierApp {
                     let mut req = existing.clone();
                     if !draft_name.trim().is_empty() {
                         req.name = draft_name.trim().to_string();
+                    }
+                    if !nickname.trim().is_empty() {
+                        req.owner_name = Some(nickname.trim().to_string());
                     }
                     req.sheet_json = clean_draft_sheet;
                     self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
@@ -4623,10 +4818,12 @@ impl AtelierApp {
                         .and_then(|sc| sc.map_asset_hash.as_deref());
                     if msg.gen == self.map_decode_gen && expected_hash == Some(msg.hash.as_str()) {
                         match msg.outcome {
-                            Ok(Some(decoded)) => {
+                            Ok(Some((decoded, thumb))) => {
                                 let decoded_size = decoded.size;
                                 self.failed_map_hash = None;
+                                self.failed_thumbnail_hashes.remove(&thumb.hash);
                                 self.canvas.upload_decoded_map(ctx, decoded);
+                                self.canvas.upload_decoded_thumbnail(ctx, thumb);
                                 self.complete_pending_camera_center(decoded_size);
                             }
                             Ok(None) => {
@@ -4649,10 +4846,13 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_thumbnail_decodes(ctx);
 
         let Some(snap) = &self.snapshot else {
             self.canvas.map_texture = None;
             self.pending_map_decode = None;
+            self.thumbnail_decode_gen += 1;
+            self.pending_thumbnail_decode = None;
             self.ready_decoded_map = None;
             self.ready_decoded_thumbnails.clear();
             self.failed_map_hash = None;
@@ -4723,7 +4923,8 @@ impl AtelierApp {
             let repaint = Arc::clone(&self.repaint);
             let worker_hash = hash_owned.clone();
             std::thread::spawn(move || {
-                let outcome = canvas::decode_map_image(&worker_hash, &bytes).map(Some);
+                let outcome =
+                    canvas::decode_map_image_and_thumbnail(&worker_hash, &bytes).map(Some);
                 let _ = tx.send(MapDecodeMessage {
                     gen,
                     hash: worker_hash,
@@ -4750,7 +4951,8 @@ impl AtelierApp {
                 let outcome = match CampaignStore::open(&store_path) {
                     Ok(bg_store) => match bg_store.load_asset(&worker_hash) {
                         Ok(Some(asset)) => {
-                            canvas::decode_map_image(&worker_hash, &asset.data).map(Some)
+                            canvas::decode_map_image_and_thumbnail(&worker_hash, &asset.data)
+                                .map(Some)
                         }
                         Ok(None) => Ok(None),
                         Err(err) => Err(format!("Asset load error: {err}")),
@@ -4824,6 +5026,7 @@ impl eframe::App for AtelierApp {
 
     fn on_exit(&mut self) {
         self.flush_active_scene_camera();
+        self.net.shutdown();
     }
 }
 
@@ -4832,11 +5035,6 @@ impl AtelierApp {
         let ctx = ui.ctx().clone();
         self.process_net_events();
         self.poll_async_loads();
-
-        if self.snapshot.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_return_to_launcher = true;
-        }
 
         // Apply session teardown before painting the canvas so TextureHandle drops never race wgpu submission.
         if std::mem::take(&mut self.pending_return_to_launcher) {
@@ -4944,6 +5142,7 @@ impl AtelierApp {
         if role != LauncherRole::Player {
             self.profile_modal_open = false;
             self.profile_id_popup = None;
+            self.saved_lobby_id_popup = None;
             self.offline_draft_lobby_id = None;
             self.offline_selected_actor_id = None;
         }
@@ -4956,6 +5155,7 @@ impl AtelierApp {
         self.launcher_role = None;
         self.profile_modal_open = false;
         self.profile_id_popup = None;
+        self.saved_lobby_id_popup = None;
         self.offline_draft_lobby_id = None;
         self.offline_selected_actor_id = None;
         self.local_vault_view_open = false;
@@ -5341,10 +5541,17 @@ impl AtelierApp {
             ui.add_space(10.0);
             let has_system = self.campaign_system_id.is_some();
             let can_create = has_system && setup_error.is_none() && !is_loading;
-            let create_resp = ui.add_enabled(
-                can_create,
-                theme::primary_button(icons::PLUS, "Create Campaign"),
-            );
+            let create_resp = ui
+                .with_layout(
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| {
+                        ui.add_enabled(
+                            can_create,
+                            theme::primary_button(icons::PLUS, "Create Campaign"),
+                        )
+                    },
+                )
+                .inner;
             if !has_system {
                 create_resp
                     .on_hover_text("Select a system pack above before creating a campaign.");
@@ -5747,12 +5954,14 @@ impl AtelierApp {
 
     fn render_player_launcher(&mut self, ui: &mut egui::Ui) {
         if self.local_vault_view_open {
+            self.saved_lobby_id_popup = None;
             self.render_local_character_vault(ui);
             return;
         }
         if let Some(lobby_id) = &self.offline_draft_lobby_id {
             let local_id = self.local_peer_id();
             if !self.saved_lobbies.actors_for_peer(lobby_id, &local_id).is_empty() {
+                self.saved_lobby_id_popup = None;
                 self.render_offline_draft_editor(ui);
                 return;
             }
@@ -5777,7 +5986,9 @@ impl AtelierApp {
             self.render_join_p2p_card(ui, is_joining);
         }
 
-        if !self.saved_lobbies.list().is_empty() {
+        if self.saved_lobbies.list().is_empty() {
+            self.saved_lobby_id_popup = None;
+        } else {
             ui.add_space(16.0);
             theme::show_full_width_card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -5792,118 +6003,164 @@ impl AtelierApp {
                 let mut join_target: Option<SavedLobby> = None;
                 let mut open_offline_id: Option<String> = None;
                 let mut remove_target: Option<(String, String)> = None;
+                let mut copy_clicked_id: Option<String> = None;
+                let mut id_popup_anchor: Option<(String, egui::Rect, bool)> = None;
+                let active_popup_id = self.saved_lobby_id_popup.clone();
                 let local_id = self.local_peer_id();
                 let lobbies: Vec<SavedLobby> = self.saved_lobbies.list().to_vec();
 
                 let mut draw_lobby_subcard = |ui: &mut egui::Ui, lobby: &SavedLobby| {
-                    let cached_count = lobby
-                        .cached_actors
-                        .iter()
-                        .filter(|c| c.owner_peer_id == local_id)
-                        .count();
-                    let has_dirty = lobby
-                        .cached_actors
-                        .iter()
-                        .any(|c| c.owner_peer_id == local_id && c.dirty);
+                    ui.push_id(&lobby.lobby_id, |ui| {
+                        let cached_count = lobby
+                            .cached_actors
+                            .iter()
+                            .filter(|c| c.owner_peer_id == local_id)
+                            .count();
+                        let has_dirty = lobby
+                            .cached_actors
+                            .iter()
+                            .any(|c| c.owner_peer_id == local_id && c.dirty);
 
-                    theme::show_full_width_subcard(ui, |ui| {
-                        let wide_row = ui.available_width() >= 620.0;
-                        if wide_row {
-                            ui.horizontal(|ui| {
-                                ui.strong(&lobby.campaign_name);
-                                ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
-                                    .on_hover_text(&lobby.lobby_id);
-                                if !lobby.last_nickname.is_empty() {
-                                    ui.label(theme::muted(format!("as {}", lobby.last_nickname)));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(theme::danger_button(icons::TRASH, "Remove"))
-                                            .clicked()
-                                        {
-                                            remove_target = Some((
-                                                lobby.lobby_id.clone(),
-                                                lobby.campaign_name.clone(),
-                                            ));
-                                        }
-                                        if cached_count > 0 {
-                                            let draft_label = if has_dirty {
-                                                "Offline Sheet ●"
-                                            } else {
-                                                "Offline Sheet"
-                                            };
+                        theme::show_full_width_subcard(ui, |ui| {
+                            let wide_row = ui.available_width() >= 620.0;
+                            if wide_row {
+                                ui.horizontal(|ui| {
+                                    ui.strong(&lobby.campaign_name);
+                                    if !lobby.last_nickname.is_empty() {
+                                        ui.label(theme::muted(format!(
+                                            "as {}",
+                                            lobby.last_nickname
+                                        )));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
                                             if ui
-                                                .button(theme::icon_text(
-                                                    icons::SLIDERS,
-                                                    draft_label,
-                                                ))
-                                                .on_hover_text(
-                                                    "Edit owned character sheet(s) offline",
+                                                .add(theme::danger_button(icons::TRASH, "Remove"))
+                                                .clicked()
+                                            {
+                                                remove_target = Some((
+                                                    lobby.lobby_id.clone(),
+                                                    lobby.campaign_name.clone(),
+                                                ));
+                                            }
+                                            let copy_resp = ui.button(theme::icon_text(
+                                                icons::COPY,
+                                                "Copy ID",
+                                            ));
+                                            if copy_resp.clicked() {
+                                                copy_clicked_id = Some(lobby.lobby_id.clone());
+                                            }
+                                            let hovered = copy_resp.hovered();
+                                            if hovered
+                                                || (id_popup_anchor.is_none()
+                                                    && active_popup_id.as_deref()
+                                                        == Some(lobby.lobby_id.as_str()))
+                                            {
+                                                id_popup_anchor = Some((
+                                                    lobby.lobby_id.clone(),
+                                                    copy_resp.rect,
+                                                    hovered,
+                                                ));
+                                            }
+                                            if cached_count > 0 {
+                                                let draft_label = if has_dirty {
+                                                    "Offline Sheet ●"
+                                                } else {
+                                                    "Offline Sheet"
+                                                };
+                                                if ui
+                                                    .button(theme::icon_text(
+                                                        icons::SLIDERS,
+                                                        draft_label,
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Edit owned character sheet(s) offline",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_offline_id = Some(lobby.lobby_id.clone());
+                                                }
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !is_joining,
+                                                    theme::secondary_accent_button(
+                                                        icons::PLAY,
+                                                        "Join",
+                                                    ),
                                                 )
                                                 .clicked()
                                             {
-                                                open_offline_id = Some(lobby.lobby_id.clone());
+                                                join_target = Some(lobby.clone());
                                             }
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !is_joining,
-                                                theme::secondary_accent_button(icons::PLAY, "Join"),
-                                            )
-                                            .clicked()
-                                        {
-                                            join_target = Some(lobby.clone());
-                                        }
-                                    },
-                                );
-                            });
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(&lobby.campaign_name);
-                                ui.label(theme::mono(shorten_lobby_id(&lobby.lobby_id)))
-                                    .on_hover_text(&lobby.lobby_id);
-                                if !lobby.last_nickname.is_empty() {
-                                    ui.label(theme::muted(format!("as {}", lobby.last_nickname)));
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !is_joining,
-                                        theme::secondary_accent_button(icons::PLAY, "Join"),
-                                    )
-                                    .clicked()
-                                {
-                                    join_target = Some(lobby.clone());
-                                }
-                                if cached_count > 0 {
-                                    let draft_label = if has_dirty {
-                                        "Offline Sheet ●"
-                                    } else {
-                                        "Offline Sheet"
-                                    };
+                                        },
+                                    );
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&lobby.campaign_name);
+                                    if !lobby.last_nickname.is_empty() {
+                                        ui.label(theme::muted(format!(
+                                            "as {}",
+                                            lobby.last_nickname
+                                        )));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .button(theme::icon_text(icons::SLIDERS, draft_label))
-                                        .on_hover_text("Edit owned character sheet(s) offline")
+                                        .add_enabled(
+                                            !is_joining,
+                                            theme::secondary_accent_button(icons::PLAY, "Join"),
+                                        )
                                         .clicked()
                                     {
-                                        open_offline_id = Some(lobby.lobby_id.clone());
+                                        join_target = Some(lobby.clone());
                                     }
-                                }
-                                if ui
-                                    .add(theme::danger_button(icons::TRASH, "Remove"))
-                                    .clicked()
-                                {
-                                    remove_target = Some((
-                                        lobby.lobby_id.clone(),
-                                        lobby.campaign_name.clone(),
-                                    ));
-                                }
-                            });
-                        }
+                                    if cached_count > 0 {
+                                        let draft_label = if has_dirty {
+                                            "Offline Sheet ●"
+                                        } else {
+                                            "Offline Sheet"
+                                        };
+                                        if ui
+                                            .button(theme::icon_text(icons::SLIDERS, draft_label))
+                                            .on_hover_text("Edit owned character sheet(s) offline")
+                                            .clicked()
+                                        {
+                                            open_offline_id = Some(lobby.lobby_id.clone());
+                                        }
+                                    }
+                                    let copy_resp =
+                                        ui.button(theme::icon_text(icons::COPY, "Copy ID"));
+                                    if copy_resp.clicked() {
+                                        copy_clicked_id = Some(lobby.lobby_id.clone());
+                                    }
+                                    let hovered = copy_resp.hovered();
+                                    if hovered
+                                        || (id_popup_anchor.is_none()
+                                            && active_popup_id.as_deref()
+                                                == Some(lobby.lobby_id.as_str()))
+                                    {
+                                        id_popup_anchor = Some((
+                                            lobby.lobby_id.clone(),
+                                            copy_resp.rect,
+                                            hovered,
+                                        ));
+                                    }
+                                    if ui
+                                        .add(theme::danger_button(icons::TRASH, "Remove"))
+                                        .clicked()
+                                    {
+                                        remove_target = Some((
+                                            lobby.lobby_id.clone(),
+                                            lobby.campaign_name.clone(),
+                                        ));
+                                    }
+                                });
+                            }
+                        });
                     });
                 };
 
@@ -5922,6 +6179,36 @@ impl AtelierApp {
                         draw_lobby_subcard(ui, lobby);
                         ui.add_space(4.0);
                     }
+                }
+
+                if let Some(lobby_id) = copy_clicked_id {
+                    ui.ctx().copy_text(lobby_id);
+                    self.status_message = String::from("Lobby ID copied.");
+                }
+                if self.pending_delete.is_none() && !self.profile_modal_open {
+                    if let Some((lobby_id, btn_rect, hovered)) = id_popup_anchor {
+                        if hovered {
+                            self.saved_lobby_id_popup = Some(lobby_id.clone());
+                        }
+                        if self.saved_lobby_id_popup.as_deref() == Some(lobby_id.as_str()) {
+                            let keep_open = render_copy_id_popup(
+                                ui.ctx(),
+                                "saved_lobby_id_hover_popup",
+                                ui.ctx().content_rect(),
+                                btn_rect,
+                                hovered,
+                                "Lobby ID (select & copy manually)",
+                                &lobby_id,
+                            );
+                            if !keep_open {
+                                self.saved_lobby_id_popup = None;
+                            }
+                        }
+                    } else {
+                        self.saved_lobby_id_popup = None;
+                    }
+                } else {
+                    self.saved_lobby_id_popup = None;
                 }
 
                 if let Some(lobby) = join_target {
@@ -9477,9 +9764,7 @@ impl AtelierApp {
             .iter()
             .filter_map(|e| e.map_asset_hash.clone())
             .collect();
-        for hash in &hashes {
-            self.ensure_map_thumbnail(ctx, hash);
-        }
+        self.queue_missing_map_thumbnails(hashes);
         for entry in &entries {
             self.map_rename_drafts
                 .entry(entry.id)
@@ -9779,7 +10064,13 @@ impl AtelierApp {
                                                         egui::Stroke::new(1.0_f32, border_color),
                                                         egui::StrokeKind::Middle,
                                                     );
-                                                    if pending_replace_stage.is_some() {
+                                                    let thumb_loading = entry
+                                                        .map_asset_hash
+                                                        .as_deref()
+                                                        .is_some_and(|h| self.is_decoding_thumbnail(h));
+                                                    if pending_replace_stage.is_some()
+                                                        || thumb_loading
+                                                    {
                                                         ui.place(
                                                             thumb_rect,
                                                             egui::Spinner::new().size(20.0),
@@ -10700,11 +10991,6 @@ impl AtelierApp {
             },
         }
 
-        let pack_name = self
-            .active_pack
-            .as_ref()
-            .map(|p| p.manifest.name.clone())
-            .unwrap_or_else(|| String::from("System Pack"));
         let actors = self.visible_actors();
         if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
             self.render_draft_conflicts_card(ui);
@@ -10726,6 +11012,16 @@ impl AtelierApp {
             .map(|s| s.metadata.system_id.clone())
             .unwrap_or_else(|| String::from(DEFAULT_SYSTEM_ID));
         let campaign_edition = self.current_campaign_edition();
+        let pack_name = if campaign_system_id == DEFAULT_SYSTEM_ID
+            && campaign_edition.as_deref() == Some("2024")
+        {
+            String::from("D&D 5.5e")
+        } else {
+            self.active_pack
+                .as_ref()
+                .map(|p| p.manifest.name.clone())
+                .unwrap_or_else(|| String::from("System Pack"))
+        };
         let compatible_vault_chars: Vec<&LocalCharacter> = vault_chars
             .iter()
             .filter(|c| {
@@ -10985,8 +11281,16 @@ impl AtelierApp {
                                 .peers
                                 .iter()
                                 .find(|p| p.id == oid)
-                                .map(|p| format!("{} ({})", p.nickname, shorten_lobby_id(oid)))
-                                .unwrap_or_else(|| shorten_lobby_id(oid)),
+                                .map(|p| p.nickname.clone())
+                                .or_else(|| {
+                                    updated_actor
+                                        .owner_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| String::from("Unknown Player")),
                         };
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
@@ -11009,6 +11313,7 @@ impl AtelierApp {
                                         )
                                         .changed()
                                     {
+                                        updated_actor.owner_name = None;
                                         updated_actor.vault_linked = false;
                                         actor_changed = true;
                                     }
@@ -11020,23 +11325,21 @@ impl AtelierApp {
                                         )
                                         .changed()
                                     {
+                                        updated_actor.owner_name = None;
                                         updated_actor.vault_linked = false;
                                         actor_changed = true;
                                     }
                                     for peer in self.peers.iter().filter(|p| !p.is_gm) {
-                                        let label = format!(
-                                            "{} ({})",
-                                            peer.nickname,
-                                            shorten_lobby_id(&peer.id)
-                                        );
                                         if ui
                                             .selectable_value(
                                                 &mut updated_actor.owner_peer_id,
                                                 Some(peer.id.clone()),
-                                                label,
+                                                &peer.nickname,
                                             )
                                             .changed()
                                         {
+                                            updated_actor.owner_name =
+                                                Some(peer.nickname.clone());
                                             updated_actor.vault_linked = false;
                                             actor_changed = true;
                                         }
@@ -12495,7 +12798,20 @@ fn render_pack_field_row(
         let row_h = ui.spacing().interact_size.y;
         for (idx, field) in row_fields.iter().enumerate() {
             if idx > 0 {
-                ui.add_space(if is_grouped { 2.0 } else { 4.0 });
+                if row_fields[idx - 1].pips && field.pips && field.label.is_empty() {
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                    let x = sep_rect.center().x.floor() + 0.5;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, sep_rect.top() + 1.0),
+                            egui::pos2(x, sep_rect.bottom() - 1.0),
+                        ],
+                        egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                    );
+                } else {
+                    ui.add_space(if is_grouped { 2.0 } else { 4.0 });
+                }
             }
             if !field.label.is_empty() {
                 if let Some(col_w) = col_label_widths.and_then(|w| w.get(idx).copied()) {
@@ -12621,7 +12937,11 @@ fn estimate_pack_field_row_width(
 
     for (idx, field) in row_fields.iter().enumerate() {
         if idx > 0 {
-            total += 4.0;
+            total += if row_fields[idx - 1].pips && field.pips && field.label.is_empty() {
+                8.0 + spacing
+            } else {
+                4.0
+            };
         }
         let mut items = 0usize;
         if !field.label.is_empty() {
@@ -13259,11 +13579,28 @@ fn render_copy_id_popup(
     heading: &str,
     value: &str,
 ) -> bool {
-    let popup_pos = egui::pos2(anchor_rect.right(), anchor_rect.bottom() + 6.0);
+    let id = egui::Id::new(id_salt);
+    let est_h = ctx
+        .memory(|m| m.area_rect(id))
+        .map(|r| r.height())
+        .unwrap_or(72.0);
+    let place_above = anchor_rect.bottom() + 6.0 + est_h > constrain_rect.bottom()
+        && anchor_rect.top() - 6.0 - est_h >= constrain_rect.top();
+    let (pivot, popup_pos) = if place_above {
+        (
+            egui::Align2::RIGHT_BOTTOM,
+            egui::pos2(anchor_rect.right(), anchor_rect.top() - 6.0),
+        )
+    } else {
+        (
+            egui::Align2::RIGHT_TOP,
+            egui::pos2(anchor_rect.right(), anchor_rect.bottom() + 6.0),
+        )
+    };
     let mut popup_focused = false;
-    let area_resp = egui::Area::new(egui::Id::new(id_salt))
+    let area_resp = egui::Area::new(id)
         .order(egui::Order::Tooltip)
-        .pivot(egui::Align2::RIGHT_TOP)
+        .pivot(pivot)
         .fixed_pos(popup_pos)
         .constrain_to(constrain_rect)
         .show(ctx, |ui| {
@@ -13562,9 +13899,9 @@ fn scene_image_dimensions(
     if let Some(cached) = canvas.map_texture.as_ref().filter(|t| t.hash == h) {
         return Some(cached.size);
     }
-    if let Some(asset) = store.and_then(|s| s.load_asset(h).ok().flatten()) {
-        if asset.width > 0 && asset.height > 0 {
-            return Some([asset.width, asset.height]);
+    if let Some([w, h]) = store.and_then(|s| s.load_asset_dimensions(h).ok().flatten()) {
+        if w > 0 && h > 0 {
+            return Some([w, h]);
         }
     }
     canvas.map_thumbnails.get(h).map(|t| t.size)
@@ -13582,35 +13919,7 @@ fn load_campaign_bundle_blocking(path: &Path) -> Result<LoadedCampaignBundle, St
     let snapshot = store
         .load_snapshot()
         .map_err(|err| format!("Load error: {err}"))?;
-    let decoded_map = snapshot
-        .active_scene()
-        .and_then(|s| s.map_asset_hash.as_deref())
-        .and_then(|hash| match store.load_asset(hash) {
-            Ok(Some(asset)) => Some(canvas::decode_map_image(&asset.hash, &asset.data)),
-            Ok(None) => None,
-            Err(err) => Some(Err(format!("Asset load error: {err}"))),
-        });
-    let mut seen_hashes = HashSet::new();
-    let mut decoded_thumbnails = Vec::new();
-    for scene in &snapshot.scenes {
-        let Some(hash) = scene.map_asset_hash.as_deref() else {
-            continue;
-        };
-        if !seen_hashes.insert(hash.to_string()) {
-            continue;
-        }
-        if let Ok(Some(asset)) = store.load_asset(hash) {
-            if let Ok(thumb) = canvas::decode_map_thumbnail(&asset.hash, &asset.data) {
-                decoded_thumbnails.push(thumb);
-            }
-        }
-    }
-    Ok(LoadedCampaignBundle {
-        store,
-        snapshot,
-        decoded_map,
-        decoded_thumbnails,
-    })
+    Ok(LoadedCampaignBundle { store, snapshot })
 }
 
 fn shorten_map_name(name: &str, max_chars: usize) -> String {
@@ -13623,6 +13932,7 @@ fn shorten_map_name(name: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+#[cfg(test)]
 fn shorten_lobby_id(id: &str) -> String {
     let head = 12;
     let tail = 8;
@@ -14626,7 +14936,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut input = egui::RawInput {
+        let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
@@ -14638,7 +14948,7 @@ mod tests {
         app.create_campaign();
         let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
 
-        // Requesting window close while a campaign is open cancels exit and returns to Launcher.
+        // Requesting window close while a campaign is open is not cancelled and lets the app exit directly.
         let mut close_input = input.clone();
         close_input
             .viewports
@@ -14647,12 +14957,14 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
         let out = ctx.run_ui(close_input, |ui| app.render_ui(ui));
-        assert!(app.snapshot.is_none());
+        assert!(app.snapshot.is_some());
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
 
-        input.events.clear();
+        // Returning via Main Menu / Leave closes the campaign and transitions cleanly to Launcher.
+        app.pending_return_to_launcher = true;
         let out_idle = ctx.run_ui(input, |ui| app.render_ui(ui));
+        assert!(app.snapshot.is_none());
         assert!(out_idle.viewport_output[&egui::ViewportId::ROOT].commands.is_empty());
 
         let _ = fs::remove_file(&path);
@@ -16632,8 +16944,6 @@ mod tests {
             outcome: Ok(LoadedCampaignBundle {
                 store: stale_store,
                 snapshot: stale_snap,
-                decoded_map: None,
-                decoded_thumbnails: Vec::new(),
             }),
         });
         assert!(app.snapshot.is_none());
@@ -16644,16 +16954,30 @@ mod tests {
             "Beta Bastion"
         );
 
-        // 3. Reopening Campaign A loads both snapshot and decoded battlemap asynchronously onto the GPU texture cache.
+        // 3. Reopening Campaign A enters the workspace immediately while the active battlemap decodes asynchronously.
         app.close_campaign();
         app.open_campaign_at(&path_a);
         app.wait_for_campaign_load();
+        assert!(!app.is_loading_campaign());
         assert_eq!(app.snapshot.as_ref().unwrap().metadata.name, "Alpha Keep");
+        assert!(app.canvas.map_texture.is_none());
+
         let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert!(app.is_decoding_map_texture());
+
+        for _ in 0..50 {
+            if !app.is_decoding_map_texture() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        }
+        assert!(!app.is_decoding_map_texture());
         assert_eq!(
             app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
             Some(map_hash.as_str())
         );
+        assert!(app.canvas.map_thumbnails.contains_key(&map_hash));
 
         // 4. Direct background map decode path handles cached texture invalidation cleanly (without blocking UI).
         app.canvas.map_texture = None;
@@ -16905,8 +17229,21 @@ mod tests {
         assert_eq!(reopened_snap.tokens.len(), 1);
         assert_eq!(reopened_snap.tokens[0].scene_id, zone_id);
 
-        // On reopen, compressed thumbnails are pre-decoded off the UI thread and upload on render_ui.
-        let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
+        // On reopen, active battlemap and non-active thumbnails decode asynchronously and upload on render_ui.
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        for _ in 0..50 {
+            if !app.is_decoding_map_texture() && !app.is_decoding_map_thumbnails() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        }
+        assert!(!app.is_decoding_map_texture());
+        assert!(!app.is_decoding_map_thumbnails());
+        assert_eq!(
+            app.canvas.map_texture.as_ref().map(|t| t.hash.as_str()),
+            Some(world_hash.as_str())
+        );
         assert!(app.canvas.map_thumbnails.contains_key(&world_hash));
         assert!(app.canvas.map_thumbnails.contains_key(&zone_hash));
 
@@ -17062,13 +17399,44 @@ mod tests {
             .collect();
         assert!(launcher_texts.iter().any(|t| t == "D&D 5e"));
         assert!(launcher_texts.iter().any(|t| t == "System Modules"));
+        let mut flat_shapes: Vec<&egui::epaint::Shape> = launcher_out
+            .shapes
+            .iter()
+            .map(|c| &c.shape)
+            .collect();
+        let mut create_text_rect: Option<egui::Rect> = None;
+        let mut brass_rects: Vec<egui::Rect> = Vec::new();
+        while let Some(shape) = flat_shapes.pop() {
+            match shape {
+                egui::epaint::Shape::Vec(inner) => {
+                    flat_shapes.extend(inner.iter());
+                }
+                egui::epaint::Shape::Text(t) if t.galley.text().contains("Create Campaign") => {
+                    create_text_rect = Some(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+                egui::epaint::Shape::Rect(r) if r.fill == theme::ACCENT_BRASS => {
+                    brass_rects.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        let text_rect = create_text_rect.expect("Create Campaign text rect");
+        let btn_rect = brass_rects
+            .into_iter()
+            .find(|r| r.contains(text_rect.center()))
+            .expect("enclosing Create Campaign button rect");
+        assert!(
+            (text_rect.center().x - btn_rect.center().x).abs() < 2.0,
+            "expected centered Create Campaign label: text={text_rect:?} btn={btn_rect:?}"
+        );
         assert_eq!(
             app.campaign_pack_selection.get("edition"),
             Some(&vec![String::from("2014")])
         );
 
         let setup = builtin_pack_setup("dnd5e").unwrap().expect("dnd5e setup");
-        let setup_out = ctx.run_ui(input, |ui| {
+        assert!(setup.presets.is_empty());
+        let setup_out = ctx.run_ui(input.clone(), |ui| {
             egui::CentralPanel::default().show_inside(ui, |ui| {
                 render_pack_setup_ui(ui, &setup, &mut app.campaign_pack_selection);
             });
@@ -17081,16 +17449,28 @@ mod tests {
                 _ => None,
             })
             .collect();
+        assert!(!setup_texts.iter().any(|t| t == "Presets"));
+        assert!(setup_texts.iter().any(|t| t == "Rules Edition"));
         assert!(setup_texts.iter().any(|t| t == "D&D 5e (2014)"));
-        assert!(setup_texts.iter().any(|t| t == "D&D 5.5e (2024)"));
 
-        // Selecting D&D 5.5e (2024) preset persists edition = "2024" and compiles 2024 fields.
-        let preset_2024 = setup
-            .presets
+        // Selecting D&D 5.5e (2024) option persists edition = "2024" and compiles 2024 fields.
+        app.campaign_pack_selection =
+            HashMap::from([(String::from("edition"), vec![String::from("2024")])]);
+        let setup_2024_out = ctx.run_ui(input.clone(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_pack_setup_ui(ui, &setup, &mut app.campaign_pack_selection);
+            });
+        });
+        let setup_2024_texts: Vec<String> = setup_2024_out
+            .shapes
             .iter()
-            .find(|p| p.id == "55e_2024")
-            .expect("55e_2024 preset");
-        app.campaign_pack_selection = preset_2024.selection.clone();
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(!setup_2024_texts.iter().any(|t| t == "Presets"));
+        assert!(setup_2024_texts.iter().any(|t| t == "D&D 5.5e (2024)"));
         app.create_campaign();
         assert_eq!(
             app.active_pack
@@ -17111,6 +17491,22 @@ mod tests {
             derived.get("edition_label"),
             Some(&DerivedValue::Text(String::from("D&D 5.5e (2024)")))
         );
+
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Characters;
+        let drawer_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let mut drawer_texts = Vec::new();
+        let mut stack: Vec<&egui::epaint::Shape> =
+            drawer_out.shapes.iter().map(|c| &c.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::epaint::Shape::Vec(inner) => stack.extend(inner.iter()),
+                egui::epaint::Shape::Text(t) => drawer_texts.push(t.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        assert!(drawer_texts.iter().any(|t| t == "(D&D 5.5e)"));
+        assert!(!drawer_texts.iter().any(|t| t == "(D&D 5e)"));
 
         drop(app);
         let _ = fs::remove_file(&path);
@@ -17232,6 +17628,30 @@ mod tests {
         let pip_pattern: Vec<bool> = all_pips.iter().map(|p| p.1).collect();
         assert_eq!(pip_pattern, vec![false, true, true, true, false, false]);
 
+        let mut flat_shapes: Vec<&egui::epaint::Shape> =
+            out.shapes.iter().map(|c| &c.shape).collect();
+        let mut center_sep_found = false;
+        while let Some(shape) = flat_shapes.pop() {
+            match shape {
+                egui::epaint::Shape::Vec(inner) => flat_shapes.extend(inner.iter()),
+                egui::epaint::Shape::LineSegment { points, .. } => {
+                    let vertical = (points[0].x - points[1].x).abs() < 1.0
+                        && (points[1].y - points[0].y).abs() >= 8.0;
+                    let between_groups =
+                        points[0].x > all_pips[2].0.right() && points[0].x < all_pips[3].0.left();
+                    let y_mid = (points[0].y + points[1].y) * 0.5;
+                    if vertical && between_groups && (y_mid - first_y).abs() < 4.0 {
+                        center_sep_found = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            center_sep_found,
+            "expected vertical separator between success and failure death save pips"
+        );
+
         // Leftmost empty pip is the 3rd success pip (outer left).
         let click_pos = all_pips[0].0.center();
         let _ = ctx.run_ui(
@@ -17280,10 +17700,10 @@ mod tests {
         actor.sheet_json = serde_json::to_string(&sheet).unwrap();
 
         // 2. Render every grouped row across all sections (including Skills, Combat, Spellcasting, 2014 & 2024 Identity) within 310px bounds.
-        let setup = builtin_pack_setup("dnd5e").unwrap().unwrap();
-        let preset_2024 = setup.presets.iter().find(|p| p.id == "55e_2024").unwrap();
+        let selection_2024 =
+            HashMap::from([(String::from("edition"), vec![String::from("2024")])]);
         let (pack_2024, _, _) =
-            atelier_core::system_pack::assemble_pack("dnd5e", &preset_2024.selection).unwrap();
+            atelier_core::system_pack::assemble_pack("dnd5e", &selection_2024).unwrap();
         for check_pack in [pack, &pack_2024] {
             let mut s = check_pack.default_sheet();
             s.insert(String::from("exhaustion"), serde_json::Value::from(2));
@@ -19198,7 +19618,11 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
 
-        let mut app = AtelierApp::default();
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            saved_lobbies: SavedLobbiesStore::open(dir.join("saved_lobbies.json")).unwrap(),
+            ..Default::default()
+        };
         app.saved_campaigns
             .upsert(String::from("West Marches"), &camp_path, 1)
             .unwrap();
@@ -19855,6 +20279,288 @@ mod tests {
         });
         assert!(app.dndbeyond_review.is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_character_owner_displays_saved_player_name_instead_of_uuid() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_owner_name_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let alice_peer_id = String::from("0123456789abcdef0123456789abcdef");
+        let bob_peer_id = String::from("fedcba9876543210fedcba9876543210");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Owner Display"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.handle_net_event(NetEvent::PeerListUpdated {
+            peers: vec![PeerInfo {
+                id: alice_peer_id.clone(),
+                nickname: String::from("Alice"),
+                is_gm: false,
+                accent_color: String::from("#3b82f6"),
+            }],
+        });
+        app.handle_net_event(NetEvent::RemoteCreateActor {
+            peer_id: alice_peer_id.clone(),
+            name: String::from("Seraphina"),
+            sheet_json: String::from("{}"),
+            from_vault: false,
+        });
+        // Legacy character missing owner_name falls back to shortened peer ID until peer reconnects.
+        let bob_actor = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor("Garrick", Some(&bob_peer_id), "{}")
+            .unwrap();
+        app.snapshot.as_mut().unwrap().actors.push(bob_actor.clone());
+        let bob_actor_id = bob_actor.id;
+        drop(app);
+
+        let mut reopened = AtelierApp::default();
+        reopened.open_campaign_at(&db_path);
+        reopened.wait_for_campaign_load();
+        reopened.drawer_open = true;
+        reopened.drawer_tab = DrawerTab::Characters;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let collect_texts = |out: egui::FullOutput| -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                out.shapes.iter().map(|c| &c.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(inner) => stack.extend(inner.iter()),
+                    egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                    _ => {}
+                }
+            }
+            texts
+        };
+
+        // Alice's character renders "Alice" offline instead of her shortened peer UUID.
+        let alice_id = reopened.snapshot.as_ref().unwrap().actors[0].id;
+        reopened.selected_actor_id = Some(alice_id);
+        let alice_texts = collect_texts(ctx.run_ui(input.clone(), |ui| reopened.render_ui(ui)));
+        assert!(alice_texts.iter().any(|t| t == "(D&D 5e)"));
+        assert!(alice_texts.iter().any(|t| t == "Alice"));
+        assert!(!alice_texts
+            .iter()
+            .any(|t| t.contains(&shorten_lobby_id(&alice_peer_id))));
+
+        // Legacy actor without owner_name hides raw UUID and shows "Unknown Player" until Bob reconnects cleanly.
+        reopened.selected_actor_id = Some(bob_actor_id);
+        let legacy_texts = collect_texts(ctx.run_ui(input.clone(), |ui| reopened.render_ui(ui)));
+        assert!(legacy_texts.iter().any(|t| t == "Unknown Player"));
+        assert!(!legacy_texts
+            .iter()
+            .any(|t| t.contains(&shorten_lobby_id(&bob_peer_id))));
+
+        reopened.handle_net_event(NetEvent::PeerListUpdated {
+            peers: vec![PeerInfo {
+                id: bob_peer_id.clone(),
+                nickname: String::from("Bob"),
+                is_gm: false,
+                accent_color: String::from("#22c55e"),
+            }],
+        });
+        let connected_texts =
+            collect_texts(ctx.run_ui(input.clone(), |ui| reopened.render_ui(ui)));
+        assert!(connected_texts.iter().any(|t| t == "Bob"));
+        assert!(!connected_texts
+            .iter()
+            .any(|t| t.contains(&shorten_lobby_id(&bob_peer_id))));
+
+        reopened.handle_net_event(NetEvent::PeerListUpdated { peers: Vec::new() });
+        let bob_after = reopened
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == bob_actor_id)
+            .unwrap();
+        assert_eq!(bob_after.owner_name.as_deref(), Some("Bob"));
+        assert_eq!(bob_after.rev, 1);
+
+        let bob_texts = collect_texts(ctx.run_ui(input, |ui| reopened.render_ui(ui)));
+        assert!(bob_texts.iter().any(|t| t == "Bob"));
+        assert!(!bob_texts
+            .iter()
+            .any(|t| t.contains(&shorten_lobby_id(&bob_peer_id))));
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_lobby_remove_works_in_two_column_grid_and_tests_never_touch_default_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_remove_lobby_grid_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lobbies_path = dir.join("saved_lobbies.json");
+
+        let mut app = AtelierApp {
+            saved_lobbies: SavedLobbiesStore::open(&lobbies_path).unwrap(),
+            launcher_role: Some(LauncherRole::Player),
+            ..Default::default()
+        };
+        assert_ne!(
+            std::env::temp_dir().join("never_default"),
+            SavedLobbiesStore::default_path()
+        );
+
+        for (id, name, ts) in [
+            ("lobby_1", "Alpha", 40),
+            ("lobby_2", "Bravo", 30),
+            ("lobby_3", "Charlie", 20),
+            ("atelier1:demo_lobby_0001", "Citadel", 10),
+        ] {
+            app.saved_lobbies.upsert(id, name, "Aria", ts).unwrap();
+        }
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let rects = collect_shape_text_rects(&out.shapes);
+        assert!(
+            !rects.iter().any(|(t, _)| {
+                t == "atelier1:demo_lobby_0001"
+                    || t == &shorten_lobby_id("atelier1:demo_lobby_0001")
+            }),
+            "lobby UUIDs should stay hidden on saved lobby cards"
+        );
+        let citadel_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Citadel")
+            .map(|(_, r)| *r)
+            .expect("Citadel subcard header");
+        let hover = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let copy_pos = rects
+            .iter()
+            .filter(|(t, _)| t.ends_with("Copy ID"))
+            .map(|(_, r)| *r)
+            .filter(|r| r.min.x >= 600.0 && r.center().y >= citadel_rect.min.y - 10.0)
+            .min_by(|a, b| {
+                (a.center().y - citadel_rect.center().y)
+                    .abs()
+                    .total_cmp(&(b.center().y - citadel_rect.center().y).abs())
+            })
+            .expect("Citadel Copy ID button")
+            .center();
+        let _ = ctx.run_ui(hover(copy_pos), |ui| app.render_ui(ui));
+        let hover_out = ctx.run_ui(hover(copy_pos), |ui| app.render_ui(ui));
+        assert_eq!(
+            app.saved_lobby_id_popup.as_deref(),
+            Some("atelier1:demo_lobby_0001")
+        );
+        let hover_texts = collect_shape_text_rects(&hover_out.shapes);
+        assert!(hover_texts
+            .iter()
+            .any(|(t, _)| t == "Lobby ID (select & copy manually)"));
+        assert!(hover_texts
+            .iter()
+            .any(|(t, _)| t == "atelier1:demo_lobby_0001"));
+
+        let _ = ctx.run_ui(click(copy_pos), |ui| app.render_ui(ui));
+        assert_eq!(app.status_message, "Lobby ID copied.");
+
+        let _ = ctx.run_ui(hover(egui::Pos2::ZERO), |ui| app.render_ui(ui));
+        assert!(app.saved_lobby_id_popup.is_none());
+
+        let remove_pos = rects
+            .iter()
+            .filter(|(t, _)| t.ends_with("Remove"))
+            .map(|(_, r)| *r)
+            .filter(|r| r.min.x >= 600.0 && r.center().y >= citadel_rect.min.y - 10.0)
+            .min_by(|a, b| {
+                (a.center().y - citadel_rect.center().y)
+                    .abs()
+                    .total_cmp(&(b.center().y - citadel_rect.center().y).abs())
+            })
+            .expect("Citadel Remove button")
+            .center();
+
+        let _ = ctx.run_ui(click(remove_pos), |ui| app.render_ui(ui));
+        let modal_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(matches!(
+            app.pending_delete,
+            Some(PendingDeleteAction::SavedLobby { ref lobby_id, .. })
+                if lobby_id == "atelier1:demo_lobby_0001"
+        ));
+
+        let confirm_pos = collect_shape_text_rects(&modal_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.ends_with("Confirm Delete"))
+            .map(|(_, r)| r.center())
+            .expect("Confirm Delete button");
+        let _ = ctx.run_ui(click(confirm_pos), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+
+        assert!(app.pending_delete.is_none());
+        assert!(!app
+            .saved_lobbies
+            .list()
+            .iter()
+            .any(|l| l.lobby_id == "atelier1:demo_lobby_0001"));
+        let reopened = SavedLobbiesStore::open(&lobbies_path).unwrap();
+        assert!(!reopened
+            .list()
+            .iter()
+            .any(|l| l.lobby_id == "atelier1:demo_lobby_0001"));
+
+        drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
 }
