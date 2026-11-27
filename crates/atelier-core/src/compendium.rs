@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
 
 pub const COMPENDIUM_SCHEMA_VERSION: u32 = 1;
@@ -107,6 +108,23 @@ pub struct LoadedCompendiumPack {
     pub entries: Vec<CompendiumEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum EntryPayloadLocator {
+    #[default]
+    Inline,
+    FileSpan {
+        file_path: PathBuf,
+        offset: u64,
+        len: usize,
+    },
+    ZipEntry {
+        zip_path: PathBuf,
+        archive_entry: String,
+        offset: usize,
+        len: usize,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedCompendiumEntry {
     pub pack_id: String,
@@ -117,6 +135,11 @@ pub struct IndexedCompendiumEntry {
     pub source: Option<String>,
     pub entry: CompendiumEntry,
     search_blob: String,
+    payload_locator: EntryPayloadLocator,
+}
+
+fn split_edition_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl IndexedCompendiumEntry {
@@ -133,7 +156,7 @@ impl IndexedCompendiumEntry {
         if let Some(ed) = edition.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(pack_ed) = self.edition.as_deref().map(str::trim).filter(|s| !s.is_empty())
             {
-                if !pack_ed.eq_ignore_ascii_case(ed) {
+                if !split_edition_tokens(pack_ed).any(|token| token.eq_ignore_ascii_case(ed)) {
                     return false;
                 }
             }
@@ -195,8 +218,12 @@ pub struct CompendiumItemStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompendiumImportReport {
     pub imported: Vec<String>,
+    pub replaced: Vec<String>,
     pub errors: Vec<(PathBuf, String)>,
 }
+
+type EntryDedupKey = (String, String, String, String);
+type EntryPrecedence = (usize, (u64, u64, u64), Option<SystemTime>);
 
 #[derive(Debug, Default, Clone)]
 pub struct CompendiumRegistry {
@@ -216,9 +243,16 @@ impl CompendiumRegistry {
         children.sort();
 
         let mut seen_pack_ids = HashSet::new();
+        let mut seen_entry_keys: HashMap<EntryDedupKey, EntryPrecedence> = HashMap::new();
         for child_path in children {
             if child_path.is_file() || child_path.join("pack.json").is_file() {
-                scan_compendium_item(&mut registry, &mut seen_pack_ids, child_path, None);
+                scan_compendium_item(
+                    &mut registry,
+                    &mut seen_pack_ids,
+                    &mut seen_entry_keys,
+                    child_path,
+                    None,
+                );
             } else if child_path.is_dir() {
                 let bucket_name = child_path
                     .file_name()
@@ -229,6 +263,7 @@ impl CompendiumRegistry {
                     scan_compendium_item(
                         &mut registry,
                         &mut seen_pack_ids,
+                        &mut seen_entry_keys,
                         sub_path,
                         bucket_name.as_deref(),
                     );
@@ -250,6 +285,7 @@ impl CompendiumRegistry {
     pub fn from_loaded_packs(packs: Vec<LoadedCompendiumPack>) -> Result<Self, CompendiumError> {
         let mut registry = Self::default();
         let mut seen_pack_ids = HashSet::new();
+        let mut seen_entry_keys: HashMap<EntryDedupKey, EntryPrecedence> = HashMap::new();
         for pack in packs {
             if !seen_pack_ids.insert(pack.manifest.id.clone()) {
                 return Err(CompendiumError::DuplicatePackId {
@@ -257,7 +293,7 @@ impl CompendiumRegistry {
                     path: pack.origin.display().to_string(),
                 });
             }
-            registry.push_loaded_pack(pack);
+            registry.push_loaded_pack(pack, None, Vec::new(), &mut seen_entry_keys);
         }
         registry.entries.sort_by(|a, b| {
             a.entry
@@ -270,11 +306,21 @@ impl CompendiumRegistry {
         Ok(registry)
     }
 
-    fn push_loaded_pack(&mut self, pack: LoadedCompendiumPack) {
+    fn push_loaded_pack(
+        &mut self,
+        pack: LoadedCompendiumPack,
+        mtime: Option<SystemTime>,
+        locators: Vec<EntryPayloadLocator>,
+        seen_entry_keys: &mut HashMap<EntryDedupKey, EntryPrecedence>,
+    ) {
         let manifest = pack.manifest;
+        let semver = parse_semver_tuple(&manifest.version);
+        let mut loc_iter = locators.into_iter();
         for entry in pack.entries {
+            let payload_locator = loc_iter.next().unwrap_or(EntryPayloadLocator::Inline);
             let search_blob = build_search_blob(&manifest, &entry);
-            self.entries.push(IndexedCompendiumEntry {
+            let dedup_key = entry_dedup_key(&manifest, &entry);
+            let indexed = IndexedCompendiumEntry {
                 pack_id: manifest.id.clone(),
                 pack_name: manifest.name.clone(),
                 pack_version: manifest.version.clone(),
@@ -283,7 +329,19 @@ impl CompendiumRegistry {
                 source: manifest.source.clone(),
                 entry,
                 search_blob,
-            });
+                payload_locator,
+            };
+            if let Some(existing) = seen_entry_keys.get_mut(&dedup_key) {
+                if (semver, mtime) > (existing.1, existing.2) {
+                    self.entries[existing.0] = indexed;
+                    existing.1 = semver;
+                    existing.2 = mtime;
+                }
+            } else {
+                let idx = self.entries.len();
+                self.entries.push(indexed);
+                seen_entry_keys.insert(dedup_key, (idx, semver, mtime));
+            }
         }
         self.packs.push(manifest);
     }
@@ -314,7 +372,105 @@ impl CompendiumRegistry {
             .find(|item| item.pack_id == pack_id && item.entry.id == entry_id)
     }
 
-    pub fn query(&self, q: &CompendiumQuery<'_>) -> Vec<&IndexedCompendiumEntry> {
+    /// Resolves the full payload (`data` and `sheet_patch`) for the entry at `index`.
+    pub fn resolve_entry_at(&self, index: usize) -> Result<CompendiumEntry, CompendiumError> {
+        let Some(item) = self.entries.get(index) else {
+            return Err(CompendiumError::Validation {
+                path: String::from("<index>"),
+                message: format!("compendium entry index {index} out of bounds"),
+            });
+        };
+        let mut entry = match &item.payload_locator {
+            EntryPayloadLocator::Inline => item.entry.clone(),
+            EntryPayloadLocator::FileSpan {
+                file_path,
+                offset,
+                len,
+            } => {
+                let path_str = file_path.display().to_string();
+                let mut file = fs::File::open(file_path).map_err(|source| CompendiumError::Io {
+                    path: path_str.clone(),
+                    source,
+                })?;
+                file.seek(SeekFrom::Start(*offset))
+                    .map_err(|source| CompendiumError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                let mut buf = vec![0u8; *len];
+                file.read_exact(&mut buf).map_err(|source| CompendiumError::Io {
+                    path: path_str.clone(),
+                    source,
+                })?;
+                serde_json::from_slice::<CompendiumEntry>(&buf).map_err(|source| {
+                    CompendiumError::Json {
+                        path: path_str,
+                        source,
+                    }
+                })?
+            }
+            EntryPayloadLocator::ZipEntry {
+                zip_path,
+                archive_entry,
+                offset,
+                len,
+            } => {
+                let zip_display = zip_path.display().to_string();
+                let bytes = fs::read(zip_path).map_err(|source| CompendiumError::Io {
+                    path: zip_display.clone(),
+                    source,
+                })?;
+                let archive = ZipArchive::parse(&bytes, &zip_display)?;
+                let raw = archive.read_entry(archive_entry, &zip_display)?;
+                let Some(slice) = raw.get(*offset..(*offset + *len)) else {
+                    return Err(CompendiumError::InvalidArchive {
+                        path: format!("{zip_display}!/{archive_entry}"),
+                        message: String::from("indexed compendium entry span out of bounds"),
+                    });
+                };
+                serde_json::from_slice::<CompendiumEntry>(slice).map_err(|source| {
+                    CompendiumError::Json {
+                        path: format!("{zip_display}!/{archive_entry}"),
+                        source,
+                    }
+                })?
+            }
+        };
+        if entry.category.trim().is_empty() {
+            entry.category = item.entry.category.clone();
+        }
+        Ok(entry)
+    }
+
+    /// Resolves the full payload for an indexed entry by `pack_id` and `entry_id`.
+    pub fn resolve_entry(
+        &self,
+        pack_id: &str,
+        entry_id: &str,
+    ) -> Result<CompendiumEntry, CompendiumError> {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|item| item.pack_id == pack_id && item.entry.id == entry_id)
+        else {
+            return Err(CompendiumError::Validation {
+                path: format!("{pack_id}:{entry_id}"),
+                message: format!("compendium entry '{pack_id}:{entry_id}' not found"),
+            });
+        };
+        self.resolve_entry_at(idx)
+    }
+
+    /// Counts entries matching `(system_id, edition)` without allocating.
+    pub fn count_matching(&self, system_id: Option<&str>, edition: Option<&str>) -> usize {
+        self.entries
+            .iter()
+            .filter(|item| item.matches_context(system_id, edition))
+            .count()
+    }
+
+    /// Returns matching indices into `entries()` for `q` without cloning entry payloads.
+    pub fn query_indices(&self, q: &CompendiumQuery<'_>) -> Vec<usize> {
         let tokens: Vec<String> = q
             .search
             .split_whitespace()
@@ -325,15 +481,24 @@ impl CompendiumRegistry {
 
         self.entries
             .iter()
-            .filter(|item| item.matches_context(q.system_id, q.edition))
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| item.matches_context(q.system_id, q.edition))
+            .filter(|(_, item)| {
                 cat_filter.is_none_or(|cat| item.entry.category.eq_ignore_ascii_case(cat))
             })
-            .filter(|item| {
+            .filter(|(_, item)| {
                 tokens
                     .iter()
                     .all(|tok| item.search_blob.contains(tok.as_str()))
             })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn query(&self, q: &CompendiumQuery<'_>) -> Vec<&IndexedCompendiumEntry> {
+        self.query_indices(q)
+            .into_iter()
+            .map(|idx| &self.entries[idx])
             .collect()
     }
 
@@ -373,14 +538,20 @@ pub fn import_compendium_sources(
         }
         if src.is_file() {
             match copy_zip_into_dest(src, dest_root) {
-                Ok(label) => report.imported.push(label),
+                Ok((label, replaced)) => {
+                    report.imported.push(label);
+                    record_replaced_ids(&mut report.replaced, replaced);
+                }
                 Err(err) => report.errors.push((src.clone(), err.to_string())),
             }
             continue;
         }
         if src.join("pack.json").is_file() {
             match copy_pack_dir_into_dest(src, dest_root) {
-                Ok(pack_id) => report.imported.push(pack_id),
+                Ok((pack_id, replaced)) => {
+                    report.imported.push(pack_id);
+                    record_replaced_ids(&mut report.replaced, replaced);
+                }
                 Err(err) => report.errors.push((src.clone(), err.to_string())),
             }
             continue;
@@ -394,19 +565,33 @@ pub fn import_compendium_sources(
         }
         for pack_dir in pack_dirs {
             match copy_pack_dir_into_dest(&pack_dir, dest_root) {
-                Ok(pack_id) => report.imported.push(pack_id),
+                Ok((pack_id, replaced)) => {
+                    report.imported.push(pack_id);
+                    record_replaced_ids(&mut report.replaced, replaced);
+                }
                 Err(err) => report.errors.push((pack_dir, err.to_string())),
             }
         }
         for zip_path in zip_files {
             match copy_zip_into_dest(&zip_path, dest_root) {
-                Ok(label) => report.imported.push(label),
+                Ok((label, replaced)) => {
+                    report.imported.push(label);
+                    record_replaced_ids(&mut report.replaced, replaced);
+                }
                 Err(err) => report.errors.push((zip_path, err.to_string())),
             }
         }
     }
 
     report
+}
+
+fn record_replaced_ids(dest: &mut Vec<String>, ids: Vec<String>) {
+    for id in ids {
+        if !dest.contains(&id) {
+            dest.push(id);
+        }
+    }
 }
 
 /// Removes an installed pack folder or `.zip` inside `dest_root` (top-level or per-system subfolder).
@@ -473,9 +658,49 @@ fn sorted_visible_children(dir: &Path) -> Vec<PathBuf> {
     children
 }
 
+fn entry_dedup_key(manifest: &CompendiumManifest, entry: &CompendiumEntry) -> EntryDedupKey {
+    (
+        manifest.system_id.trim().to_ascii_lowercase(),
+        manifest
+            .edition
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+        entry.category.trim().to_ascii_lowercase(),
+        entry.id.trim().to_ascii_lowercase(),
+    )
+}
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn item_modified_time(path: &Path) -> Option<SystemTime> {
+    let target = if path.is_dir() {
+        let manifest = path.join("pack.json");
+        if manifest.is_file() {
+            manifest
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    fs::metadata(target).and_then(|m| m.modified()).ok()
+}
+
 fn scan_compendium_item(
     registry: &mut CompendiumRegistry,
     seen_pack_ids: &mut HashSet<String>,
+    seen_entry_keys: &mut HashMap<EntryDedupKey, EntryPrecedence>,
     item_path: PathBuf,
     fallback_system: Option<&str>,
 ) {
@@ -489,13 +714,14 @@ fn scan_compendium_item(
         is_archive: item_path.is_file(),
         ..Default::default()
     };
+    let mtime = item_modified_time(&item_path);
     let mut sys_set = BTreeSet::new();
     let mut ed_set = BTreeSet::new();
-    match load_packs_from_path(&item_path) {
+    match load_packs_for_index_from_path(&item_path) {
         Ok(loaded_packs) => {
             let mut dup_err: Option<String> = None;
             let mut accepted = Vec::with_capacity(loaded_packs.len());
-            for pack in loaded_packs {
+            for (pack, locators) in loaded_packs {
                 sys_set.insert(pack.manifest.system_id.clone());
                 if let Some(ed) = pack
                     .manifest
@@ -504,7 +730,9 @@ fn scan_compendium_item(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    ed_set.insert(ed.to_string());
+                    for token in split_edition_tokens(ed) {
+                        ed_set.insert(token.to_string());
+                    }
                 }
                 if !seen_pack_ids.insert(pack.manifest.id.clone()) {
                     dup_err = Some(format!(
@@ -513,13 +741,13 @@ fn scan_compendium_item(
                     ));
                     continue;
                 }
-                accepted.push(pack);
+                accepted.push((pack, locators));
             }
-            for pack in accepted {
+            for (pack, locators) in accepted {
                 status.pack_count += 1;
                 status.entry_count += pack.entries.len();
                 status.pack_ids.push(pack.manifest.id.clone());
-                registry.push_loaded_pack(pack);
+                registry.push_loaded_pack(pack, mtime, locators, seen_entry_keys);
             }
             status.error = dup_err;
         }
@@ -551,8 +779,141 @@ fn sanitize_system_bucket(system_id: &str) -> String {
     }
 }
 
-fn copy_zip_into_dest(src: &Path, dest_root: &Path) -> Result<String, CompendiumError> {
+fn collect_installed_items(dest_root: &Path) -> Vec<PathBuf> {
+    let mut items = Vec::new();
+    for child in sorted_visible_children(dest_root) {
+        if child.is_file() || child.join("pack.json").is_file() {
+            items.push(child);
+        } else if child.is_dir() {
+            items.extend(sorted_visible_children(&child));
+        }
+    }
+    items
+}
+
+fn write_loaded_pack_to_dir(
+    pack: &LoadedCompendiumPack,
+    dest_root: &Path,
+) -> Result<PathBuf, CompendiumError> {
+    let pack_id = &pack.manifest.id;
+    let bucket_dir = dest_root.join(sanitize_system_bucket(&pack.manifest.system_id));
+    fs::create_dir_all(&bucket_dir).map_err(|source| CompendiumError::Io {
+        path: bucket_dir.display().to_string(),
+        source,
+    })?;
+    let dest = bucket_dir.join(pack_id);
+    let staging = bucket_dir.join(format!(".tmp-unpack-{}-{}", pack_id, std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let write_res: Result<(), CompendiumError> = (|| {
+        fs::create_dir_all(&staging).map_err(|source| CompendiumError::Io {
+            path: staging.display().to_string(),
+            source,
+        })?;
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&pack.manifest).map_err(|source| CompendiumError::Json {
+                path: staging.join("pack.json").display().to_string(),
+                source,
+            })?;
+        fs::write(staging.join("pack.json"), manifest_bytes).map_err(|source| {
+            CompendiumError::Io {
+                path: staging.join("pack.json").display().to_string(),
+                source,
+            }
+        })?;
+
+        for (category_key, rel_path) in &pack.manifest.categories {
+            let clean_rel = clean_relative_json_path(rel_path, "pack.json")?;
+            let target = staging.join(&clean_rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|source| CompendiumError::Io {
+                    path: parent.display().to_string(),
+                    source,
+                })?;
+            }
+            let cat_entries: Vec<&CompendiumEntry> = pack
+                .entries
+                .iter()
+                .filter(|e| e.category.eq_ignore_ascii_case(category_key))
+                .collect();
+            let bytes =
+                serde_json::to_vec_pretty(&cat_entries).map_err(|source| CompendiumError::Json {
+                    path: target.display().to_string(),
+                    source,
+                })?;
+            fs::write(&target, bytes).map_err(|source| CompendiumError::Io {
+                path: target.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = replace_dest_from_staging(&staging, &dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
+fn remove_conflicting_installed_packs(
+    dest_root: &Path,
+    incoming_pack_ids: &HashSet<String>,
+    skip_path: Option<&Path>,
+) -> Result<Vec<String>, CompendiumError> {
+    let mut replaced = Vec::new();
+    for item in collect_installed_items(dest_root) {
+        if skip_path.is_some_and(|skip| paths_same_location(&item, skip)) {
+            continue;
+        }
+        let Ok(loaded) = load_packs_from_path(&item) else {
+            continue;
+        };
+        let mut overlapping = Vec::new();
+        let mut remaining = Vec::new();
+        for pack in loaded {
+            if incoming_pack_ids.contains(&pack.manifest.id) {
+                overlapping.push(pack.manifest.id);
+            } else {
+                remaining.push(pack);
+            }
+        }
+        if overlapping.is_empty() {
+            continue;
+        }
+        if item.is_file() {
+            for pack in &remaining {
+                write_loaded_pack_to_dir(pack, dest_root)?;
+            }
+            fs::remove_file(&item).map_err(|source| CompendiumError::Io {
+                path: item.display().to_string(),
+                source,
+            })?;
+        } else if item.is_dir() {
+            fs::remove_dir_all(&item).map_err(|source| CompendiumError::Io {
+                path: item.display().to_string(),
+                source,
+            })?;
+        }
+        if let Some(parent) = item.parent() {
+            if parent != dest_root
+                && fs::read_dir(parent)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        record_replaced_ids(&mut replaced, overlapping);
+    }
+    Ok(replaced)
+}
+
+fn copy_zip_into_dest(src: &Path, dest_root: &Path) -> Result<(String, Vec<String>), CompendiumError> {
     let packs = load_packs_from_zip(src)?;
+    let incoming_ids: HashSet<String> = packs.iter().map(|p| p.manifest.id.clone()).collect();
     let systems: BTreeSet<String> = packs
         .iter()
         .map(|p| sanitize_system_bucket(&p.manifest.system_id))
@@ -575,8 +936,28 @@ fn copy_zip_into_dest(src: &Path, dest_root: &Path) -> Result<String, Compendium
     let label = file_name.to_string_lossy().to_string();
     let dest = bucket_dir.join(file_name);
     if paths_same_location(src, &dest) {
-        return Ok(label);
+        let replaced = remove_conflicting_installed_packs(dest_root, &incoming_ids, Some(&dest))?;
+        return Ok((label, replaced));
     }
+
+    let mut replaced = Vec::new();
+    if dest.exists() {
+        if let Ok(existing_packs) = load_packs_from_path(&dest) {
+            let overlapping: Vec<String> = existing_packs
+                .iter()
+                .filter(|p| incoming_ids.contains(&p.manifest.id))
+                .map(|p| p.manifest.id.clone())
+                .collect();
+            for pack in existing_packs
+                .iter()
+                .filter(|p| !incoming_ids.contains(&p.manifest.id))
+            {
+                write_loaded_pack_to_dir(pack, dest_root)?;
+            }
+            record_replaced_ids(&mut replaced, overlapping);
+        }
+    }
+
     let staging = bucket_dir.join(format!(".tmp-import-{}-{}", std::process::id(), label));
     let _ = fs::remove_file(&staging);
     if let Err(source) = fs::copy(src, &staging) {
@@ -590,12 +971,18 @@ fn copy_zip_into_dest(src: &Path, dest_root: &Path) -> Result<String, Compendium
         let _ = fs::remove_file(&staging);
         return Err(err);
     }
-    Ok(label)
+    let removed = remove_conflicting_installed_packs(dest_root, &incoming_ids, Some(&dest))?;
+    record_replaced_ids(&mut replaced, removed);
+    Ok((label, replaced))
 }
 
-fn copy_pack_dir_into_dest(src: &Path, dest_root: &Path) -> Result<String, CompendiumError> {
+fn copy_pack_dir_into_dest(
+    src: &Path,
+    dest_root: &Path,
+) -> Result<(String, Vec<String>), CompendiumError> {
     let pack = load_pack_from_dir(src)?;
     let pack_id = pack.manifest.id;
+    let incoming_ids = HashSet::from([pack_id.clone()]);
     let bucket_dir = dest_root.join(sanitize_system_bucket(&pack.manifest.system_id));
     fs::create_dir_all(&bucket_dir).map_err(|source| CompendiumError::Io {
         path: bucket_dir.display().to_string(),
@@ -603,7 +990,8 @@ fn copy_pack_dir_into_dest(src: &Path, dest_root: &Path) -> Result<String, Compe
     })?;
     let dest = bucket_dir.join(&pack_id);
     if paths_same_location(src, &dest) {
-        return Ok(pack_id);
+        let replaced = remove_conflicting_installed_packs(dest_root, &incoming_ids, Some(&dest))?;
+        return Ok((pack_id, replaced));
     }
     if let Ok(canon_src) = fs::canonicalize(src) {
         if let Ok(canon_bucket) = fs::canonicalize(&bucket_dir) {
@@ -613,6 +1001,17 @@ fn copy_pack_dir_into_dest(src: &Path, dest_root: &Path) -> Result<String, Compe
                     message: String::from("cannot copy a directory into itself"),
                 });
             }
+        }
+    }
+    let mut replaced = Vec::new();
+    if dest.exists() {
+        if let Ok(existing_packs) = load_packs_from_path(&dest) {
+            let overlapping: Vec<String> = existing_packs
+                .iter()
+                .filter(|p| incoming_ids.contains(&p.manifest.id))
+                .map(|p| p.manifest.id.clone())
+                .collect();
+            record_replaced_ids(&mut replaced, overlapping);
         }
     }
     let staging = bucket_dir.join(format!(".tmp-import-{}-{}", pack_id, std::process::id()));
@@ -625,7 +1024,9 @@ fn copy_pack_dir_into_dest(src: &Path, dest_root: &Path) -> Result<String, Compe
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
-    Ok(pack_id)
+    let removed = remove_conflicting_installed_packs(dest_root, &incoming_ids, Some(&dest))?;
+    record_replaced_ids(&mut replaced, removed);
+    Ok((pack_id, replaced))
 }
 
 fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), CompendiumError> {
@@ -697,7 +1098,20 @@ fn paths_same_location(a: &Path, b: &Path) -> bool {
 
 /// Loads one or more validated compendium packs from a directory, source tree, or `.zip` archive.
 pub fn load_packs_from_path(path: impl AsRef<Path>) -> Result<Vec<LoadedCompendiumPack>, CompendiumError> {
-    let path = path.as_ref();
+    load_packs_from_path_inner(path.as_ref(), false)
+        .map(|items| items.into_iter().map(|(pack, _)| pack).collect())
+}
+
+fn load_packs_for_index_from_path(
+    path: &Path,
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
+    load_packs_from_path_inner(path, true)
+}
+
+fn load_packs_from_path_inner(
+    path: &Path,
+    strip_payload: bool,
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
     let meta = fs::metadata(path).map_err(|source| CompendiumError::Io {
         path: path.display().to_string(),
         source,
@@ -714,7 +1128,7 @@ pub fn load_packs_from_path(path: impl AsRef<Path>) -> Result<Vec<LoadedCompendi
                 message: String::from("compendium mount file must be a .zip archive"),
             });
         }
-        return load_packs_from_zip(path);
+        return load_packs_from_zip_inner(path, strip_payload);
     }
 
     if !meta.is_dir() {
@@ -725,7 +1139,7 @@ pub fn load_packs_from_path(path: impl AsRef<Path>) -> Result<Vec<LoadedCompendi
     }
 
     if path.join("pack.json").is_file() {
-        return Ok(vec![load_pack_from_dir(path)?]);
+        return Ok(vec![load_pack_from_dir_inner(path, strip_payload)?]);
     }
 
     let mut pack_dirs = Vec::new();
@@ -741,24 +1155,24 @@ pub fn load_packs_from_path(path: impl AsRef<Path>) -> Result<Vec<LoadedCompendi
     let mut packs = Vec::new();
     let mut seen_ids = HashSet::new();
     for dir in pack_dirs {
-        let pack = load_pack_from_dir(&dir)?;
+        let (pack, locators) = load_pack_from_dir_inner(&dir, strip_payload)?;
         if !seen_ids.insert(pack.manifest.id.clone()) {
             return Err(CompendiumError::DuplicatePackId {
                 pack_id: pack.manifest.id,
                 path: dir.display().to_string(),
             });
         }
-        packs.push(pack);
+        packs.push((pack, locators));
     }
     for zip_path in zip_files {
-        for pack in load_packs_from_zip(&zip_path)? {
+        for (pack, locators) in load_packs_from_zip_inner(&zip_path, strip_payload)? {
             if !seen_ids.insert(pack.manifest.id.clone()) {
                 return Err(CompendiumError::DuplicatePackId {
                     pack_id: pack.manifest.id,
                     path: zip_path.display().to_string(),
                 });
             }
-            packs.push(pack);
+            packs.push((pack, locators));
         }
     }
     Ok(packs)
@@ -811,6 +1225,13 @@ fn discover_pack_sources(
 }
 
 fn load_pack_from_dir(dir: &Path) -> Result<LoadedCompendiumPack, CompendiumError> {
+    load_pack_from_dir_inner(dir, false).map(|(pack, _)| pack)
+}
+
+fn load_pack_from_dir_inner(
+    dir: &Path,
+    strip_payload: bool,
+) -> Result<(LoadedCompendiumPack, Vec<EntryPayloadLocator>), CompendiumError> {
     let manifest_path = dir.join("pack.json");
     let manifest_bytes = fs::read(&manifest_path).map_err(|source| CompendiumError::Io {
         path: manifest_path.display().to_string(),
@@ -820,6 +1241,7 @@ fn load_pack_from_dir(dir: &Path) -> Result<LoadedCompendiumPack, CompendiumErro
     let manifest = parse_and_validate_manifest(&manifest_bytes, &manifest_display)?;
 
     let mut entries = Vec::new();
+    let mut locators = Vec::new();
     let mut seen_entry_ids = HashSet::new();
     for (category_key, rel_path) in &manifest.categories {
         let entry_path = resolve_safe_relative_path(dir, rel_path, &manifest_display)?;
@@ -828,6 +1250,7 @@ fn load_pack_from_dir(dir: &Path) -> Result<LoadedCompendiumPack, CompendiumErro
             path: entry_display.clone(),
             source,
         })?;
+        let before = entries.len();
         append_validated_category_entries(
             &manifest.id,
             category_key,
@@ -836,16 +1259,44 @@ fn load_pack_from_dir(dir: &Path) -> Result<LoadedCompendiumPack, CompendiumErro
             &mut seen_entry_ids,
             &mut entries,
         )?;
+        let added = entries.len() - before;
+        if strip_payload {
+            let spans = scan_json_array_element_spans(&bytes);
+            if let Some(spans) = spans.filter(|s| s.len() == added) {
+                for (entry, (start, end)) in entries[before..].iter_mut().zip(spans) {
+                    entry.data = Value::Null;
+                    entry.sheet_patch = None;
+                    locators.push(EntryPayloadLocator::FileSpan {
+                        file_path: entry_path.clone(),
+                        offset: start as u64,
+                        len: end - start,
+                    });
+                }
+            } else {
+                locators.resize(entries.len(), EntryPayloadLocator::Inline);
+            }
+        }
     }
 
-    Ok(LoadedCompendiumPack {
-        manifest,
-        origin: dir.to_path_buf(),
-        entries,
-    })
+    Ok((
+        LoadedCompendiumPack {
+            manifest,
+            origin: dir.to_path_buf(),
+            entries,
+        },
+        locators,
+    ))
 }
 
 fn load_packs_from_zip(zip_path: &Path) -> Result<Vec<LoadedCompendiumPack>, CompendiumError> {
+    load_packs_from_zip_inner(zip_path, false)
+        .map(|items| items.into_iter().map(|(pack, _)| pack).collect())
+}
+
+fn load_packs_from_zip_inner(
+    zip_path: &Path,
+    strip_payload: bool,
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
     let zip_display = zip_path.display().to_string();
     let bytes = fs::read(zip_path).map_err(|source| CompendiumError::Io {
         path: zip_display.clone(),
@@ -887,6 +1338,7 @@ fn load_packs_from_zip(zip_path: &Path) -> Result<Vec<LoadedCompendiumPack>, Com
             .map(|(dir, _)| dir)
             .unwrap_or("");
         let mut entries = Vec::new();
+        let mut locators = Vec::new();
         let mut seen_entry_ids = HashSet::new();
 
         for (category_key, rel_path) in &manifest.categories {
@@ -898,6 +1350,7 @@ fn load_packs_from_zip(zip_path: &Path) -> Result<Vec<LoadedCompendiumPack>, Com
             };
             let entry_display = format!("{zip_display}!/{archive_entry_name}");
             let entry_bytes = archive.read_entry(&archive_entry_name, &zip_display)?;
+            let before = entries.len();
             append_validated_category_entries(
                 &manifest.id,
                 category_key,
@@ -906,16 +1359,126 @@ fn load_packs_from_zip(zip_path: &Path) -> Result<Vec<LoadedCompendiumPack>, Com
                 &mut seen_entry_ids,
                 &mut entries,
             )?;
+            let added = entries.len() - before;
+            if strip_payload {
+                let spans = scan_json_array_element_spans(&entry_bytes);
+                if let Some(spans) = spans.filter(|s| s.len() == added) {
+                    for (entry, (start, end)) in entries[before..].iter_mut().zip(spans) {
+                        entry.data = Value::Null;
+                        entry.sheet_patch = None;
+                        locators.push(EntryPayloadLocator::ZipEntry {
+                            zip_path: zip_path.to_path_buf(),
+                            archive_entry: archive_entry_name.clone(),
+                            offset: start,
+                            len: end - start,
+                        });
+                    }
+                } else {
+                    locators.resize(entries.len(), EntryPayloadLocator::Inline);
+                }
+            }
         }
 
-        packs.push(LoadedCompendiumPack {
-            manifest,
-            origin: zip_path.to_path_buf(),
-            entries,
-        });
+        packs.push((
+            LoadedCompendiumPack {
+                manifest,
+                origin: zip_path.to_path_buf(),
+                entries,
+            },
+            locators,
+        ));
     }
 
     Ok(packs)
+}
+
+fn scan_json_array_element_spans(bytes: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'[') {
+        return None;
+    }
+    i += 1;
+
+    let mut spans = Vec::new();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let b = *bytes.get(i)?;
+        if b == b']' {
+            return Some(spans);
+        }
+
+        let elem_start = i;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut elem_end = None;
+
+        while i < bytes.len() {
+            let cur = bytes[i];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if cur == b'\\' {
+                    escape = true;
+                } else if cur == b'"' {
+                    in_string = false;
+                    if depth == 0 {
+                        elem_end = Some(i + 1);
+                        i += 1;
+                        break;
+                    }
+                }
+            } else if cur == b'"' {
+                in_string = true;
+            } else if cur == b'{' || cur == b'[' {
+                depth += 1;
+            } else if cur == b'}' || cur == b']' {
+                if depth == 0 {
+                    if cur == b']' {
+                        let mut end = i;
+                        while end > elem_start && bytes[end - 1].is_ascii_whitespace() {
+                            end -= 1;
+                        }
+                        if end > elem_start {
+                            spans.push((elem_start, end));
+                        }
+                        return Some(spans);
+                    }
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    elem_end = Some(i + 1);
+                    i += 1;
+                    break;
+                }
+            } else if depth == 0 && (cur == b',' || cur.is_ascii_whitespace()) {
+                elem_end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+
+        let end = elem_end?;
+        spans.push((elem_start, end));
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied() {
+            Some(b',') => i += 1,
+            Some(b']') => return Some(spans),
+            _ => return None,
+        }
+    }
 }
 
 fn parse_and_validate_manifest(
@@ -1923,6 +2486,390 @@ mod tests {
             search: "example",
         });
         assert_eq!(hits.len(), 6);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_custom_synthetic_pack(
+        dir: &Path,
+        pack_id: &str,
+        system_id: &str,
+        edition: Option<&str>,
+        version: &str,
+        entries: &[(&str, &str, &str)],
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        let mut categories = BTreeMap::new();
+        categories.insert(String::from("items"), String::from("items.json"));
+        let manifest = CompendiumManifest {
+            schema_version: COMPENDIUM_SCHEMA_VERSION,
+            id: pack_id.to_string(),
+            name: format!("Synthetic {pack_id}"),
+            system_id: system_id.to_string(),
+            version: version.to_string(),
+            edition: edition.map(str::to_string),
+            source: Some(String::from("synthetic")),
+            description: Some(String::from("Synthetic test fixture.")),
+            categories,
+        };
+        fs::write(
+            dir.join("pack.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let items: Vec<Value> = entries
+            .iter()
+            .map(|(id, name, summary)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "category": "items",
+                    "tags": ["synthetic"],
+                    "summary": summary,
+                    "data": { "item_type": "gear", "weight": 1 }
+                })
+            })
+            .collect();
+        fs::write(dir.join("items.json"), serde_json::to_vec_pretty(&items).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn reimporting_updated_pack_folder_replaces_existing_entries_without_duplicates() {
+        let root = temp_compendium_dir("replace_folder");
+        let v1_dir = root.join("src-v1").join("syn-pack");
+        let v2_dir = root.join("src-v2").join("syn-pack");
+        let dest_root = root.join("compendiums");
+
+        write_custom_synthetic_pack(
+            &v1_dir,
+            "syn-pack",
+            "dnd5e",
+            Some("2014"),
+            "1.0.0",
+            &[("item_one", "First Kit v1", "Initial fixture summary.")],
+        );
+        let first = import_compendium_sources(&dest_root, std::slice::from_ref(&v1_dir));
+        assert_eq!(first.imported, vec![String::from("syn-pack")]);
+        assert!(first.replaced.is_empty());
+        assert!(first.errors.is_empty());
+
+        write_custom_synthetic_pack(
+            &v2_dir,
+            "syn-pack",
+            "dnd5e",
+            Some("2014"),
+            "2.0.0",
+            &[
+                ("item_one", "First Kit v2", "Updated fixture summary."),
+                ("item_two", "Second Kit v2", "Added fixture entry."),
+            ],
+        );
+        let second = import_compendium_sources(&dest_root, std::slice::from_ref(&v2_dir));
+        assert_eq!(second.imported, vec![String::from("syn-pack")]);
+        assert_eq!(second.replaced, vec![String::from("syn-pack")]);
+        assert!(second.errors.is_empty());
+
+        let registry = CompendiumRegistry::reload_from_dir(&dest_root);
+        assert_eq!(registry.total_packs(), 1);
+        assert_eq!(registry.total_entries(), 2);
+        let updated = registry.get("syn-pack", "item_one").unwrap();
+        assert_eq!(updated.pack_version, "2.0.0");
+        assert_eq!(updated.entry.name, "First Kit v2");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn importing_renamed_zip_or_folder_replaces_conflicting_pack_ids_and_preserves_partial_zip_packs() {
+        let root = temp_compendium_dir("replace_zip_partial");
+        let src_dir = root.join("sources");
+        let dest_root = root.join("compendiums");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let pack_a_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-alpha",
+            "name": "Alpha",
+            "system_id": "dnd5e",
+            "version": "1.0.0",
+            "edition": "2014",
+            "categories": { "items": "items.json" }
+        });
+        let pack_a_items = serde_json::json!([
+            { "id": "alpha_item", "name": "Alpha Old", "summary": "Old alpha." }
+        ]);
+        let pack_b_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-beta",
+            "name": "Beta",
+            "system_id": "dnd5e",
+            "version": "1.0.0",
+            "edition": "2014",
+            "categories": { "items": "items.json" }
+        });
+        let pack_b_items = serde_json::json!([
+            { "id": "beta_item", "name": "Beta Keep", "summary": "Non-overlapping beta." }
+        ]);
+
+        let multi_zip = src_dir.join("bundle-v1.zip");
+        let multi_bytes = build_test_zip(&[
+            ("alpha/pack.json", &serde_json::to_vec(&pack_a_manifest).unwrap(), true),
+            ("alpha/items.json", &serde_json::to_vec(&pack_a_items).unwrap(), true),
+            ("beta/pack.json", &serde_json::to_vec(&pack_b_manifest).unwrap(), true),
+            ("beta/items.json", &serde_json::to_vec(&pack_b_items).unwrap(), true),
+        ]);
+        fs::write(&multi_zip, multi_bytes).unwrap();
+
+        let rep1 = import_compendium_sources(&dest_root, std::slice::from_ref(&multi_zip));
+        assert_eq!(rep1.imported, vec![String::from("bundle-v1.zip")]);
+        assert!(rep1.errors.is_empty());
+
+        // Import a renamed zip replacing only syn-alpha; syn-beta must survive cleanly.
+        let pack_a_v2_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-alpha",
+            "name": "Alpha",
+            "system_id": "dnd5e",
+            "version": "1.1.0",
+            "edition": "2014",
+            "categories": { "items": "items.json" }
+        });
+        let pack_a_v2_items = serde_json::json!([
+            { "id": "alpha_item", "name": "Alpha Zip v2", "summary": "New zip alpha." }
+        ]);
+        let renamed_zip = src_dir.join("alpha-v2.zip");
+        let alpha_v2_bytes = build_test_zip(&[
+            ("pack.json", &serde_json::to_vec(&pack_a_v2_manifest).unwrap(), true),
+            ("items.json", &serde_json::to_vec(&pack_a_v2_items).unwrap(), true),
+        ]);
+        fs::write(&renamed_zip, alpha_v2_bytes).unwrap();
+
+        let rep2 = import_compendium_sources(&dest_root, std::slice::from_ref(&renamed_zip));
+        assert_eq!(rep2.imported, vec![String::from("alpha-v2.zip")]);
+        assert_eq!(rep2.replaced, vec![String::from("syn-alpha")]);
+        assert!(rep2.errors.is_empty());
+        assert!(!dest_root.join("dnd5e").join("bundle-v1.zip").exists());
+
+        let reg2 = CompendiumRegistry::reload_from_dir(&dest_root);
+        assert_eq!(reg2.total_packs(), 2);
+        assert!(reg2.item_statuses().iter().all(|s| s.error.is_none()));
+        assert_eq!(reg2.get("syn-alpha", "alpha_item").unwrap().entry.name, "Alpha Zip v2");
+        assert_eq!(reg2.get("syn-beta", "beta_item").unwrap().entry.name, "Beta Keep");
+
+        // Switch syn-alpha from .zip to an unpacked folder; old archive must be removed.
+        let alpha_dir = src_dir.join("alpha-dir");
+        write_custom_synthetic_pack(
+            &alpha_dir,
+            "syn-alpha",
+            "dnd5e",
+            Some("2014"),
+            "2.0.0",
+            &[("alpha_item", "Alpha Folder v3", "Replaced zip cleanly.")],
+        );
+        let rep3 = import_compendium_sources(&dest_root, std::slice::from_ref(&alpha_dir));
+        assert_eq!(rep3.imported, vec![String::from("syn-alpha")]);
+        assert_eq!(rep3.replaced, vec![String::from("syn-alpha")]);
+        assert!(!dest_root.join("dnd5e").join("alpha-v2.zip").exists());
+
+        let reg3 = CompendiumRegistry::reload_from_dir(&dest_root);
+        assert_eq!(reg3.total_packs(), 2);
+        assert_eq!(reg3.total_entries(), 2);
+        assert_eq!(reg3.get("syn-alpha", "alpha_item").unwrap().entry.name, "Alpha Folder v3");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_deduplicates_identical_entry_keys_across_packs_preferring_newer_version() {
+        let root = temp_compendium_dir("cross_pack_dedup");
+        let dest_root = root.join("compendiums");
+
+        write_custom_synthetic_pack(
+            &dest_root.join("dnd5e").join("pack-old"),
+            "pack-old",
+            "dnd5e",
+            Some("2024"),
+            "1.0.0",
+            &[("shared_entry", "Old Entry", "From older pack.")],
+        );
+        write_custom_synthetic_pack(
+            &dest_root.join("dnd5e").join("pack-new"),
+            "pack-new",
+            "dnd5e",
+            Some("2024"),
+            "2.1.0",
+            &[("shared_entry", "New Entry", "From newer pack.")],
+        );
+
+        let registry = CompendiumRegistry::reload_from_dir(&dest_root);
+        assert_eq!(registry.total_packs(), 2);
+        assert_eq!(registry.total_entries(), 1);
+        let hits = registry.query(&CompendiumQuery {
+            system_id: Some("dnd5e"),
+            edition: Some("2024"),
+            category: Some("items"),
+            search: "entry",
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pack_id, "pack-new");
+        assert_eq!(hits[0].entry.name, "New Entry");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_loaded_registry_drops_payload_in_index_and_resolves_full_entry_on_demand() {
+        let root = temp_compendium_dir("lazy_resolve");
+        let dest_root = root.join("compendiums");
+
+        let dir_pack = dest_root.join("dnd5e").join("syn-dir-lazy");
+        fs::create_dir_all(&dir_pack).unwrap();
+        let dir_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-dir-lazy",
+            "name": "Lazy Dir Pack",
+            "system_id": "dnd5e",
+            "edition": "2014",
+            "categories": { "monsters": "monsters.json" }
+        });
+        let dir_monsters = serde_json::json!([
+            {
+                "id": "mon_alpha",
+                "name": "Synthetic Sentinel",
+                "tags": ["construct"],
+                "summary": "Heavy fixture sentinel.",
+                "data": {
+                    "ac": 16,
+                    "hp": 45,
+                    "abilities": { "str": 16, "dex": 10, "con": 14, "int": 6, "wis": 10, "cha": 6 }
+                },
+                "sheet_patch": { "ac": 16 }
+            }
+        ]);
+        fs::write(dir_pack.join("pack.json"), serde_json::to_vec_pretty(&dir_manifest).unwrap()).unwrap();
+        fs::write(dir_pack.join("monsters.json"), serde_json::to_vec_pretty(&dir_monsters).unwrap()).unwrap();
+
+        let zip_manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-zip-lazy",
+            "name": "Lazy Zip Pack",
+            "system_id": "dnd5e",
+            "edition": "2024",
+            "categories": { "items": "items.json" }
+        });
+        let zip_items = serde_json::json!([
+            {
+                "id": "item_omega",
+                "name": "Synthetic Chronometer",
+                "tags": ["gear"],
+                "summary": "Portable timing instrument.",
+                "data": { "item_type": "gear", "cost": "25 GP", "weight": 2 },
+                "sheet_patch": { "inventory_notes": "Synthetic Chronometer" }
+            }
+        ]);
+        let zip_bytes = build_test_zip(&[
+            ("pack.json", &serde_json::to_vec_pretty(&zip_manifest).unwrap(), true),
+            ("items.json", &serde_json::to_vec_pretty(&zip_items).unwrap(), true),
+        ]);
+        fs::write(dest_root.join("dnd5e").join("lazy-zip.zip"), zip_bytes).unwrap();
+
+        let registry = CompendiumRegistry::reload_from_dir(&dest_root);
+        assert_eq!(registry.total_packs(), 2);
+        assert_eq!(registry.total_entries(), 2);
+
+        let dir_indexed = registry.get("syn-dir-lazy", "mon_alpha").unwrap();
+        assert!(dir_indexed.entry.data.is_null());
+        assert!(dir_indexed.entry.sheet_patch.is_none());
+
+        let zip_indexed = registry.get("syn-zip-lazy", "item_omega").unwrap();
+        assert!(zip_indexed.entry.data.is_null());
+        assert!(zip_indexed.entry.sheet_patch.is_none());
+
+        let resolved_dir = registry.resolve_entry("syn-dir-lazy", "mon_alpha").unwrap();
+        assert_eq!(resolved_dir.data["ac"], 16);
+        assert_eq!(resolved_dir.data["hp"], 45);
+        assert_eq!(resolved_dir.sheet_patch.as_ref().unwrap()["ac"], 16);
+
+        let resolved_zip = registry.resolve_entry("syn-zip-lazy", "item_omega").unwrap();
+        assert_eq!(resolved_zip.data["cost"], "25 GP");
+        assert_eq!(resolved_zip.data["weight"], 2);
+        assert_eq!(
+            resolved_zip.sheet_patch.as_ref().unwrap()["inventory_notes"],
+            "Synthetic Chronometer"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_edition_pack_matches_each_listed_edition_once_and_records_status_tokens() {
+        let root = temp_compendium_dir("multi_edition_pack");
+        let shared_dir = root.join("dnd5e").join("shared-items");
+        fs::create_dir_all(&shared_dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "syn-shared-pack",
+            "name": "Synthetic Shared Pack",
+            "system_id": "dnd5e",
+            "edition": "2014, 2024",
+            "categories": { "items": "items.json" }
+        });
+        let items = serde_json::json!([
+            {
+                "id": "item_shared",
+                "name": "Synthetic Utility Kit",
+                "tags": ["2014", "2024", "gear"],
+                "summary": "Shared synthetic equipment entry.",
+                "data": { "item_type": "gear", "cost": "5 GP", "weight": 1 }
+            }
+        ]);
+        fs::write(shared_dir.join("pack.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        fs::write(shared_dir.join("items.json"), serde_json::to_vec_pretty(&items).unwrap()).unwrap();
+
+        let registry = CompendiumRegistry::reload_from_dir(&root);
+        assert_eq!(registry.total_packs(), 1);
+        assert_eq!(registry.total_entries(), 1);
+        assert_eq!(
+            registry.item_statuses()[0].editions,
+            vec![String::from("2014"), String::from("2024")]
+        );
+        assert_eq!(
+            registry
+                .query(&CompendiumQuery {
+                    system_id: Some("dnd5e"),
+                    edition: Some("2014"),
+                    ..Default::default()
+                })
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .query(&CompendiumQuery {
+                    system_id: Some("dnd5e"),
+                    edition: Some("2024"),
+                    ..Default::default()
+                })
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .query(&CompendiumQuery {
+                    system_id: Some("dnd5e"),
+                    edition: None,
+                    ..Default::default()
+                })
+                .len(),
+            1
+        );
+        assert!(registry
+            .query(&CompendiumQuery {
+                system_id: Some("dnd5e"),
+                edition: Some("3.5e"),
+                ..Default::default()
+            })
+            .is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -23,3 +23,38 @@ The system SHALL copy validated external compendium folders and `.zip` archives 
 #### Scenario: Importing local packs into the default OS directory and filtering entries
 - **WHEN** a user selects one or more local compendium folders or `.zip` archives containing packs for `dnd5e` (`2014`) and another system, then queries entries while a `dnd5e` (`2014`) campaign or offline character is active
 - **THEN** the loader copies the validated packs into the OS-standard compendiums directory (`Library/Application Support/rpg-atelier/compendiums` on macOS, `%LOCALAPPDATA%\rpg-atelier\compendiums` on Windows, or `$XDG_DATA_HOME/rpg-atelier/compendiums` / `~/.local/share/rpg-atelier/compendiums` on Linux), retains them even if the original source folders are removed, and returns only entries matching `system_id = "dnd5e"` and compatible edition tags matching the search query
+
+### Requirement: Replace matching packs cleanly when importing updated compendium sources
+The system SHALL replace any previously installed compendium pack whose `pack_id` matches a pack in an imported folder or `.zip` archive across folders, renamed `.zip` files, folder/archive format switches, and partial multi-pack archives without creating duplicate packs or deleting unrelated packs, and SHALL report replaced pack IDs in `CompendiumImportReport`.
+
+#### Scenario: Updating an existing pack via a renamed zip or folder switch
+- **WHEN** an installed pack with a given `pack_id` exists in the local compendiums directory and the user imports an updated source containing the same `pack_id` (via the same folder, a `.zip` with a different filename, or switching between folder and `.zip`)
+- **THEN** the old conflicting pack source is replaced by the new pack without duplicate pack ID errors, non-overlapping packs remain intact (including remaining packs unpacked from a partially replaced multi-pack `.zip`), and `CompendiumImportReport.replaced` lists the updated `pack_id`
+
+### Requirement: Deduplicate identical entry keys across distinct packs in CompendiumRegistry
+When `CompendiumRegistry::reload_from_dir` loads multiple distinct valid packs that define the same `(system_id, edition, category, entry.id)`, the registry SHALL retain a single active entry preferring the higher semantic version (and newer modification timestamp on tie), while continuing to reject duplicate `entry.id` entries within a single pack.
+
+#### Scenario: Preferring the newer version when two distinct packs share an entry key
+- **WHEN** two distinct packs with different `pack_id`s define entries with identical `(system_id, edition, category, entry.id)`
+- **THEN** `CompendiumRegistry` exposes only the entry from the pack with the higher semantic version (or newer file timestamp on equal version) in `entries()`, `query()`, and `total_entries()`
+
+### Requirement: Support comma-separated multi-edition pack manifests
+When `CompendiumManifest.edition` specifies a comma-separated list of edition tags (such as `"2014, 2024"`), `CompendiumRegistry` SHALL match queries targeting any listed edition, record each edition token individually in `CompendiumItemStatus.editions`, and present the entry once when no edition filter is selected.
+
+#### Scenario: Querying a shared multi-edition pack across edition filters
+- **WHEN** a pack manifest declares `"edition": "2014, 2024"` for shared entries
+- **THEN** filtering by `"2014"`, `"2024"`, or unfiltered all-editions returns each shared entry once, while unrelated editions exclude it
+
+### Requirement: Document optional structured payload schemas in compendium-pack.schema.json
+`schemas/compendium-pack.schema.json` SHALL remain compatible with `schema_version: 1` while defining optional system-agnostic `$defs` for structured actions, damage parts, creatures, spells, items, classes (including `hp_level_1`, `hp_per_level`, and `multiclassing`), subclasses, species, backgrounds, feats, traits, and tables inside `CompendiumEntry.data`.
+
+#### Scenario: Preserving backward compatibility while documenting structured payloads
+- **WHEN** an existing minimal `schema_version: 1` pack or a rich structured pack is loaded
+- **THEN** both pass validation without requiring migration of `schema_version`
+
+### Requirement: Lazy on-demand entry payload loading and virtualized dropdown filtering in Compendium Browser
+`CompendiumRegistry::reload_from_dir` SHALL index entry metadata and byte locators without retaining full entry payloads (`data` and `sheet_patch`) in RAM, resolving the full entry payload on demand only for the active selected entry or copy action. The Compendium Browser SHALL provide dropdown filters for System, edition (5e / 5.5e when `"dnd5e"` is active), and Entry Type, virtualize rendered entry rows to only visible rows, format structured entry previews with inline/block Markdown and full-width tables, hide empty property cards, and avoid duplicating structured feature lists already represented by structured fields.
+
+#### Scenario: Filtering and previewing large compendium packs without stalling UI frames
+- **WHEN** packs containing thousands of entries across multiple editions and categories are loaded and opened in the Compendium Browser
+- **THEN** the browser renders System, Edition (for `"dnd5e"`), and Entry Type dropdowns, caches query results across frames, renders only visible list rows via virtualized scrolling, resolves full `data` lazily only for the currently previewed entry, and formats the preview as structured fields with styled Markdown prose and full-width tables rather than raw JSON text
