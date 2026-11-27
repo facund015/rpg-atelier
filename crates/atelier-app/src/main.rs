@@ -15,7 +15,7 @@ use atelier_core::character_vault::{
 use atelier_core::compendium::{
     apply_entry_to_sheet, default_compendiums_dir, import_compendium_sources,
     remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
-    CompendiumQuery, CompendiumRegistry, IndexedCompendiumEntry,
+    CompendiumQuery, CompendiumRegistry,
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
@@ -226,6 +226,43 @@ struct PendingCompendiumLoad {
 }
 
 #[derive(Debug, Clone)]
+enum CompendiumListRow {
+    SystemHeader { label: String, count: usize },
+    Entry { registry_index: usize },
+}
+
+#[derive(Debug, Default)]
+struct CompendiumBrowserCache {
+    registry_rev: u64,
+    total_packs: usize,
+    total_entries: usize,
+    system_filter: String,
+    edition_filter: String,
+    category_filter: String,
+    search_query: String,
+    system_counts: Vec<(String, String, usize)>,
+    categories: Vec<String>,
+    rows: Vec<CompendiumListRow>,
+    entry_count: usize,
+    valid: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCompendiumPreview {
+    registry_rev: u64,
+    composite_key: String,
+    entry: CompendiumEntry,
+}
+
+struct ActiveCompendiumPreview {
+    pack_id: String,
+    pack_name: String,
+    edition: Option<String>,
+    source: Option<String>,
+    entry: CompendiumEntry,
+}
+
+#[derive(Debug, Clone)]
 struct DndBeyondReviewDraft {
     name: String,
     edition: String,
@@ -392,6 +429,7 @@ struct AtelierApp {
     dndbeyond_review: Option<DndBeyondReviewDraft>,
     compendiums_dir: PathBuf,
     compendium_registry: CompendiumRegistry,
+    compendium_registry_rev: u64,
     compendium_load_gen: u64,
     pending_compendium_load: Option<PendingCompendiumLoad>,
     pending_compendium_path_pick: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
@@ -399,10 +437,14 @@ struct AtelierApp {
     compendium_browser_open: bool,
     compendium_manager_system_filter: String,
     compendium_browser_system_filter: String,
+    compendium_browser_edition_filter: String,
     compendium_category_filter: String,
     compendium_search_input: String,
     compendium_selected_key: Option<String>,
     compendium_view_campaign_snapshots: bool,
+    compendium_browser_cache: CompendiumBrowserCache,
+    compendium_preview_cache: Option<CachedCompendiumPreview>,
+    compendium_snapshot_preview_cache: Option<(String, i64, CompendiumEntry)>,
     profile_modal_open: bool,
     profile_editing_id: Option<String>,
     profile_name_input: String,
@@ -591,6 +633,7 @@ impl AtelierApp {
             dndbeyond_review: None,
             compendiums_dir,
             compendium_registry: CompendiumRegistry::default(),
+            compendium_registry_rev: 0,
             compendium_load_gen: 0,
             pending_compendium_load: None,
             pending_compendium_path_pick: None,
@@ -598,10 +641,14 @@ impl AtelierApp {
             compendium_browser_open: false,
             compendium_manager_system_filter: String::new(),
             compendium_browser_system_filter: String::new(),
+            compendium_browser_edition_filter: String::new(),
             compendium_category_filter: String::new(),
             compendium_search_input: String::new(),
             compendium_selected_key: None,
             compendium_view_campaign_snapshots: false,
+            compendium_browser_cache: CompendiumBrowserCache::default(),
+            compendium_preview_cache: None,
+            compendium_snapshot_preview_cache: None,
             profile_modal_open: false,
             profile_editing_id: None,
             profile_name_input: String::new(),
@@ -964,7 +1011,7 @@ impl AtelierApp {
                     if msg.gen == self.compendium_load_gen {
                         let packs = msg.registry.total_packs();
                         let entries = msg.registry.total_entries();
-                        self.compendium_registry = msg.registry;
+                        self.set_compendium_registry(msg.registry);
                         if let Some(report) = msg.import_report {
                             self.status_message = format_import_status(&report, packs, entries);
                         } else if self.compendium_manager_open || self.compendium_browser_open {
@@ -1223,12 +1270,19 @@ impl AtelierApp {
         self.pending_compendium_load = Some(PendingCompendiumLoad { gen, rx });
     }
 
+    fn set_compendium_registry(&mut self, registry: CompendiumRegistry) {
+        self.compendium_registry = registry;
+        self.compendium_registry_rev += 1;
+        self.compendium_browser_cache.valid = false;
+        self.compendium_preview_cache = None;
+    }
+
     #[cfg(test)]
     fn wait_for_compendium_load(&mut self) {
         if let Some(pending) = self.pending_compendium_load.take() {
             if let Ok(msg) = pending.rx.recv() {
                 if msg.gen == self.compendium_load_gen {
-                    self.compendium_registry = msg.registry;
+                    self.set_compendium_registry(msg.registry);
                 }
             }
         }
@@ -2104,10 +2158,21 @@ impl AtelierApp {
         self.compendium_browser_open = true;
         self.compendium_manager_open = false;
         self.maps_popup_open = false;
+        let (active_sys, active_ed) = self.active_compendium_context();
         self.compendium_browser_system_filter = preferred_system
             .filter(|s| !s.is_empty())
-            .or_else(|| self.active_compendium_context().0)
+            .or_else(|| active_sys.clone())
             .unwrap_or_default();
+        self.compendium_browser_edition_filter =
+            if self.compendium_browser_system_filter.eq_ignore_ascii_case("dnd5e")
+                && active_sys
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dnd5e"))
+            {
+                active_ed.unwrap_or_default()
+            } else {
+                String::new()
+            };
     }
 
     fn remove_installed_compendium(&mut self, path: &Path) {
@@ -8540,19 +8605,10 @@ impl AtelierApp {
         }
     }
 
-    fn render_compendium_browser_modal(&mut self, ctx: &egui::Context) {
-        let mut open = self.compendium_browser_open;
-        let (active_system_id, active_edition) = self.active_compendium_context();
-        let has_campaign = self.snapshot.is_some();
-        if !has_campaign {
-            self.compendium_view_campaign_snapshots = false;
-        }
-        let campaign_snapshots: Vec<CompendiumSnapshot> = self
-            .snapshot
-            .as_ref()
-            .map(|s| s.compendium_snapshots.clone())
-            .unwrap_or_default();
-
+    fn ensure_compendium_browser_cache(&mut self) {
+        let rev = self.compendium_registry_rev;
+        let total_packs = self.compendium_registry.total_packs();
+        let total_entries = self.compendium_registry.total_entries();
         let system_tabs = collect_compendium_system_tabs(
             self.compendium_registry
                 .packs()
@@ -8566,21 +8622,190 @@ impl AtelierApp {
         {
             self.compendium_browser_system_filter.clear();
         }
-        let selected_system = self.compendium_browser_system_filter.clone();
-        let effective_system_id = (!selected_system.is_empty()).then_some(selected_system.as_str());
-        let edition_for = |sys_id: Option<&str>| -> Option<&str> {
-            match (sys_id, active_edition.as_deref()) {
-                (Some(sel), Some(ed))
-                    if active_system_id
-                        .as_deref()
-                        .is_some_and(|act| act.eq_ignore_ascii_case(sel)) =>
-                {
-                    Some(ed)
-                }
-                _ => None,
-            }
+        if !self
+            .compendium_browser_system_filter
+            .eq_ignore_ascii_case("dnd5e")
+        {
+            self.compendium_browser_edition_filter.clear();
+        }
+
+        let needs_rebuild = !self.compendium_browser_cache.valid
+            || self.compendium_browser_cache.registry_rev != rev
+            || self.compendium_browser_cache.total_packs != total_packs
+            || self.compendium_browser_cache.total_entries != total_entries
+            || self.compendium_browser_cache.system_filter != self.compendium_browser_system_filter
+            || self.compendium_browser_cache.edition_filter
+                != self.compendium_browser_edition_filter
+            || self.compendium_browser_cache.category_filter != self.compendium_category_filter
+            || self.compendium_browser_cache.search_query != self.compendium_search_input;
+        if !needs_rebuild {
+            return;
+        }
+
+        let effective_system_id = (!self.compendium_browser_system_filter.is_empty())
+            .then(|| self.compendium_browser_system_filter.clone());
+        let effective_edition = if effective_system_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dnd5e"))
+            && !self.compendium_browser_edition_filter.is_empty()
+        {
+            Some(self.compendium_browser_edition_filter.clone())
+        } else {
+            None
         };
-        let effective_edition = edition_for(effective_system_id);
+
+        let categories = self
+            .compendium_registry
+            .categories_for(effective_system_id.as_deref(), effective_edition.as_deref());
+        if !self.compendium_category_filter.is_empty()
+            && !categories
+                .iter()
+                .any(|c| c == &self.compendium_category_filter)
+        {
+            self.compendium_category_filter.clear();
+        }
+
+        let query_cat = (!self.compendium_category_filter.is_empty())
+            .then_some(self.compendium_category_filter.as_str());
+        let matched = self.compendium_registry.query_indices(&CompendiumQuery {
+            system_id: effective_system_id.as_deref(),
+            edition: effective_edition.as_deref(),
+            category: query_cat,
+            search: &self.compendium_search_input,
+        });
+
+        let entries = self.compendium_registry.entries();
+        let mut rows = Vec::with_capacity(matched.len() + system_tabs.len() + 1);
+        if effective_system_id.is_none() {
+            let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); system_tabs.len()];
+            let mut other = Vec::new();
+            for &idx in &matched {
+                let sys = &entries[idx].system_id;
+                if let Some(pos) = system_tabs
+                    .iter()
+                    .position(|(id, _)| sys.eq_ignore_ascii_case(id))
+                {
+                    grouped[pos].push(idx);
+                } else {
+                    other.push(idx);
+                }
+            }
+            for ((_, sys_label), group) in system_tabs.iter().zip(grouped) {
+                if group.is_empty() {
+                    continue;
+                }
+                rows.push(CompendiumListRow::SystemHeader {
+                    label: sys_label.clone(),
+                    count: group.len(),
+                });
+                rows.extend(
+                    group
+                        .into_iter()
+                        .map(|registry_index| CompendiumListRow::Entry { registry_index }),
+                );
+            }
+            if !other.is_empty() {
+                rows.push(CompendiumListRow::SystemHeader {
+                    label: String::from("Other"),
+                    count: other.len(),
+                });
+                rows.extend(
+                    other
+                        .into_iter()
+                        .map(|registry_index| CompendiumListRow::Entry { registry_index }),
+                );
+            }
+        } else {
+            rows.extend(
+                matched
+                    .iter()
+                    .copied()
+                    .map(|registry_index| CompendiumListRow::Entry { registry_index }),
+            );
+        }
+
+        let system_counts = system_tabs
+            .iter()
+            .map(|(sys_id, sys_label)| {
+                let ed = if sys_id.eq_ignore_ascii_case("dnd5e")
+                    && !self.compendium_browser_edition_filter.is_empty()
+                {
+                    Some(self.compendium_browser_edition_filter.as_str())
+                } else {
+                    None
+                };
+                let count = self
+                    .compendium_registry
+                    .count_matching(Some(sys_id.as_str()), ed);
+                (sys_id.clone(), sys_label.clone(), count)
+            })
+            .collect();
+
+        self.compendium_browser_cache = CompendiumBrowserCache {
+            registry_rev: rev,
+            total_packs,
+            total_entries,
+            system_filter: self.compendium_browser_system_filter.clone(),
+            edition_filter: self.compendium_browser_edition_filter.clone(),
+            category_filter: self.compendium_category_filter.clone(),
+            search_query: self.compendium_search_input.clone(),
+            system_counts,
+            categories,
+            rows,
+            entry_count: matched.len(),
+            valid: true,
+        };
+    }
+
+    fn resolve_cached_compendium_preview(&mut self, registry_index: usize) -> CompendiumEntry {
+        let rev = self.compendium_registry_rev;
+        let indexed = &self.compendium_registry.entries()[registry_index];
+        let composite_key = indexed.composite_key();
+        if let Some(cached) = &self.compendium_preview_cache {
+            if cached.registry_rev == rev && cached.composite_key == composite_key {
+                return cached.entry.clone();
+            }
+        }
+        let resolved = self
+            .compendium_registry
+            .resolve_entry_at(registry_index)
+            .unwrap_or_else(|_| indexed.entry.clone());
+        self.compendium_preview_cache = Some(CachedCompendiumPreview {
+            registry_rev: rev,
+            composite_key,
+            entry: resolved.clone(),
+        });
+        resolved
+    }
+
+    fn resolve_cached_snapshot_preview(&mut self, snap: &CompendiumSnapshot) -> Option<CompendiumEntry> {
+        if let Some((id, added_at, entry)) = &self.compendium_snapshot_preview_cache {
+            if id == &snap.id && *added_at == snap.added_at {
+                return Some(entry.clone());
+            }
+        }
+        let parsed = snap.parse_entry().ok()?;
+        self.compendium_snapshot_preview_cache =
+            Some((snap.id.clone(), snap.added_at, parsed.clone()));
+        Some(parsed)
+    }
+
+    fn render_compendium_browser_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.compendium_browser_open;
+        let (active_system_id, active_edition) = self.active_compendium_context();
+        let has_campaign = self.snapshot.is_some();
+        if !has_campaign {
+            self.compendium_view_campaign_snapshots = false;
+        }
+        let campaign_snapshots: Vec<CompendiumSnapshot> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.compendium_snapshots.clone())
+            .unwrap_or_default();
+
+        if !self.compendium_view_campaign_snapshots {
+            self.ensure_compendium_browser_cache();
+        }
 
         let categories: Vec<String> = if self.compendium_view_campaign_snapshots {
             let mut set = std::collections::BTreeSet::new();
@@ -8589,18 +8814,16 @@ impl AtelierApp {
                     set.insert(s.category.clone());
                 }
             }
-            set.into_iter().collect()
+            let list: Vec<String> = set.into_iter().collect();
+            if !self.compendium_category_filter.is_empty()
+                && !list.iter().any(|c| c == &self.compendium_category_filter)
+            {
+                self.compendium_category_filter.clear();
+            }
+            list
         } else {
-            self.compendium_registry
-                .categories_for(effective_system_id, effective_edition)
+            self.compendium_browser_cache.categories.clone()
         };
-        if !self.compendium_category_filter.is_empty()
-            && !categories
-                .iter()
-                .any(|c| c == &self.compendium_category_filter)
-        {
-            self.compendium_category_filter.clear();
-        }
 
         let writable_actor_name = self
             .visible_actors()
@@ -8624,24 +8847,131 @@ impl AtelierApp {
             None
         };
 
+        let mut filtered_snapshot_indices: Vec<usize> = Vec::new();
+        let mut resolved_snapshot_entry: Option<(String, String, CompendiumEntry)> = None;
+        let mut active_entry_meta: Option<ActiveCompendiumPreview> = None;
+
+        if self.compendium_view_campaign_snapshots {
+            let tokens: Vec<String> = self
+                .compendium_search_input
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            for (idx, snap) in campaign_snapshots.iter().enumerate() {
+                if !self.compendium_category_filter.is_empty()
+                    && !snap
+                        .category
+                        .eq_ignore_ascii_case(&self.compendium_category_filter)
+                {
+                    continue;
+                }
+                let hay = format!(
+                    "{} {} {}",
+                    snap.name.to_ascii_lowercase(),
+                    snap.category.to_ascii_lowercase(),
+                    snap.source_pack_id.to_ascii_lowercase()
+                );
+                if tokens.iter().all(|t| hay.contains(t.as_str())) {
+                    filtered_snapshot_indices.push(idx);
+                }
+            }
+            let selected_snapshot_idx = self
+                .compendium_selected_key
+                .as_deref()
+                .and_then(|k| {
+                    filtered_snapshot_indices
+                        .iter()
+                        .copied()
+                        .find(|&idx| campaign_snapshots[idx].id == k)
+                })
+                .or_else(|| filtered_snapshot_indices.first().copied());
+            if let Some(idx) = selected_snapshot_idx {
+                let snap = &campaign_snapshots[idx];
+                self.compendium_selected_key = Some(snap.id.clone());
+                if let Some(entry) = self.resolve_cached_snapshot_preview(snap) {
+                    resolved_snapshot_entry =
+                        Some((snap.id.clone(), snap.source_pack_id.clone(), entry));
+                }
+            }
+        } else {
+            let entries = self.compendium_registry.entries();
+            let chosen_idx = self
+                .compendium_selected_key
+                .as_deref()
+                .and_then(|k| {
+                    self.compendium_browser_cache.rows.iter().find_map(|row| match row {
+                        CompendiumListRow::Entry { registry_index }
+                            if entries[*registry_index].composite_key() == k =>
+                        {
+                            Some(*registry_index)
+                        }
+                        _ => None,
+                    })
+                })
+                .or_else(|| {
+                    self.compendium_browser_cache.rows.iter().find_map(|row| match row {
+                        CompendiumListRow::Entry { registry_index } => Some(*registry_index),
+                        _ => None,
+                    })
+                });
+            if let Some(idx) = chosen_idx {
+                let (key, pack_id, pack_name, edition, source) = {
+                    let item = &entries[idx];
+                    (
+                        item.composite_key(),
+                        item.pack_id.clone(),
+                        item.pack_name.clone(),
+                        item.edition.clone(),
+                        item.source.clone(),
+                    )
+                };
+                self.compendium_selected_key = Some(key);
+                let resolved = self.resolve_cached_compendium_preview(idx);
+                active_entry_meta = Some(ActiveCompendiumPreview {
+                    pack_id,
+                    pack_name,
+                    edition,
+                    source,
+                    entry: resolved,
+                });
+            }
+        }
+
         let mut open_manager = false;
         let mut add_campaign_target: Option<(String, CompendiumEntry)> = None;
         let mut add_character_target: Option<(String, CompendiumEntry)> = None;
         let mut remove_snapshot_id: Option<String> = None;
 
         let screen_rect = ctx.content_rect();
-        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let any_popup_open = egui::Popup::is_any_open(ctx);
+        if !any_popup_open
+            && self.pending_delete.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             open = false;
         }
-        let modal_w = (screen_rect.width() - 64.0).clamp(520.0, 880.0);
-        let modal_h = (screen_rect.height() - 64.0).clamp(360.0, 620.0);
+        let modal_w = (screen_rect.width() - 64.0).clamp(520.0, 920.0);
+        let modal_h = (screen_rect.height() - 64.0).clamp(360.0, 660.0);
         let modal_rect =
             egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, modal_h));
         let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
         let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
 
+        let effective_system_id = (!self.compendium_browser_system_filter.is_empty())
+            .then(|| self.compendium_browser_system_filter.clone());
+        let effective_edition = if effective_system_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dnd5e"))
+            && !self.compendium_browser_edition_filter.is_empty()
+        {
+            Some(self.compendium_browser_edition_filter.clone())
+        } else {
+            None
+        };
+
         egui::Area::new(egui::Id::new("compendium_browser_modal_overlay"))
-            .order(egui::Order::Tooltip)
+            .kind(egui::UiKind::Modal)
+            .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
@@ -8653,7 +8983,8 @@ impl AtelierApp {
                     0.0,
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
                 );
-                if backdrop.clicked()
+                if !any_popup_open
+                    && backdrop.clicked()
                     && backdrop
                         .interact_pointer_pos()
                         .is_some_and(|p| !modal_rect.contains(p))
@@ -8699,13 +9030,14 @@ impl AtelierApp {
                             let (header_sys, header_ed) = if self.compendium_view_campaign_snapshots {
                                 (active_system_id.as_deref(), active_edition.as_deref())
                             } else {
-                                (effective_system_id, effective_edition)
+                                (effective_system_id.as_deref(), effective_edition.as_deref())
                             };
                             let sys_label = header_sys
                                 .map(system_display_name)
                                 .unwrap_or_else(|| String::from("All Systems"));
                             let ed_label = header_ed
-                                .map(|e| format!(" · {e}"))
+                                .map(dnd_edition_display_label)
+                                .map(|l| format!(" · {l}"))
                                 .unwrap_or_default();
                             ui.label(theme::muted(format!("Filter: {sys_label}{ed_label}")));
                             if has_campaign {
@@ -8722,77 +9054,152 @@ impl AtelierApp {
                                 );
                             }
                         });
-                        if !self.compendium_view_campaign_snapshots {
-                            ui.add_space(4.0);
-                            let total_all = self.compendium_registry.total_entries();
-                            egui::ScrollArea::horizontal()
-                                .id_salt("compendium_browser_systems")
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+
+                        let is_dnd_filter = self
+                            .compendium_browser_system_filter
+                            .eq_ignore_ascii_case("dnd5e");
+                        ui.horizontal_wrapped(|ui| {
+                            if !self.compendium_view_campaign_snapshots {
+                                let total_all = self.compendium_registry.total_entries();
+                                let selected_sys_label = if self.compendium_browser_system_filter.is_empty() {
+                                    if total_all > 0 {
+                                        format!("All Systems ({total_all})")
+                                    } else {
+                                        String::from("All Systems")
+                                    }
+                                } else {
+                                    self.compendium_browser_cache
+                                        .system_counts
+                                        .iter()
+                                        .find(|(id, _, _)| {
+                                            id.eq_ignore_ascii_case(
+                                                &self.compendium_browser_system_filter,
+                                            )
+                                        })
+                                        .map(|(_, label, count)| format!("{label} ({count})"))
+                                        .unwrap_or_else(|| {
+                                            system_display_name(&self.compendium_browser_system_filter)
+                                        })
+                                };
+                                egui::ComboBox::from_id_salt("compendium_browser_system_combo")
+                                    .width(175.0)
+                                    .selected_text(selected_sys_label)
+                                    .show_ui(ui, |ui| {
                                         let all_label = if total_all > 0 {
-                                            format!("All ({total_all})")
+                                            format!("All Systems ({total_all})")
                                         } else {
-                                            String::from("All")
+                                            String::from("All Systems")
                                         };
-                                        ui.selectable_value(
-                                            &mut self.compendium_browser_system_filter,
-                                            String::new(),
-                                            all_label,
-                                        );
-                                        for (sys_id, sys_label) in &system_tabs {
-                                            let count = self
-                                                .compendium_registry
-                                                .query(&CompendiumQuery {
-                                                    system_id: Some(sys_id.as_str()),
-                                                    edition: edition_for(Some(sys_id.as_str())),
-                                                    category: None,
-                                                    search: "",
-                                                })
-                                                .len();
-                                            let tab_label = if count > 0 {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.compendium_browser_system_filter,
+                                                String::new(),
+                                                all_label,
+                                            )
+                                            .changed()
+                                        {
+                                            self.compendium_browser_edition_filter.clear();
+                                        }
+                                        for (sys_id, sys_label, count) in
+                                            &self.compendium_browser_cache.system_counts
+                                        {
+                                            let opt_label = if *count > 0 {
                                                 format!("{sys_label} ({count})")
                                             } else {
                                                 sys_label.clone()
                                             };
-                                            ui.selectable_value(
-                                                &mut self.compendium_browser_system_filter,
-                                                sys_id.clone(),
-                                                tab_label,
-                                            );
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.compendium_browser_system_filter,
+                                                    sys_id.clone(),
+                                                    opt_label,
+                                                )
+                                                .changed()
+                                                && !sys_id.eq_ignore_ascii_case("dnd5e")
+                                            {
+                                                self.compendium_browser_edition_filter.clear();
+                                            }
                                         }
                                     });
-                                });
-                        }
-                        ui.add_space(6.0);
 
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.compendium_search_input)
-                                .hint_text("Search name, tag, or summary...")
-                                .desired_width(ui.available_width()),
-                        );
-                        if !categories.is_empty() {
-                            ui.add_space(4.0);
-                            egui::ScrollArea::horizontal()
-                                .id_salt("compendium_browser_categories")
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
+                                if is_dnd_filter {
+                                    let selected_ed_label =
+                                        if self.compendium_browser_edition_filter.is_empty() {
+                                            String::from("All Editions")
+                                        } else {
+                                            dnd_edition_display_label(
+                                                &self.compendium_browser_edition_filter,
+                                            )
+                                        };
+                                    egui::ComboBox::from_id_salt("compendium_browser_edition_combo")
+                                        .width(145.0)
+                                        .selected_text(selected_ed_label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.compendium_browser_edition_filter,
+                                                String::new(),
+                                                "All Editions",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.compendium_browser_edition_filter,
+                                                String::from("2014"),
+                                                "D&D 5e (2014)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.compendium_browser_edition_filter,
+                                                String::from("2024"),
+                                                "D&D 5.5e (2024)",
+                                            );
+                                        });
+                                }
+                            }
+
+                            let selected_cat_label = if self.compendium_category_filter.is_empty() {
+                                String::from("All Types")
+                            } else {
+                                compendium_category_display_label(&self.compendium_category_filter)
+                            };
+                            egui::ComboBox::from_id_salt("compendium_browser_category_combo")
+                                .width(145.0)
+                                .selected_text(selected_cat_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.compendium_category_filter,
+                                        String::new(),
+                                        "All Types",
+                                    );
+                                    for cat in &categories {
                                         ui.selectable_value(
                                             &mut self.compendium_category_filter,
-                                            String::new(),
-                                            "All",
+                                            cat.clone(),
+                                            compendium_category_display_label(cat),
                                         );
-                                        for cat in &categories {
-                                            ui.selectable_value(
-                                                &mut self.compendium_category_filter,
-                                                cat.clone(),
-                                                cat,
-                                            );
-                                        }
-                                    });
+                                    }
                                 });
-                        }
+                        });
+                        ui.add_space(6.0);
+
+                        let shown_count = if self.compendium_view_campaign_snapshots {
+                            filtered_snapshot_indices.len()
+                        } else {
+                            self.compendium_browser_cache.entry_count
+                        };
+                        ui.horizontal(|ui| {
+                            let count_text = format!("{shown_count} entries");
+                            let search_w = (ui.available_width() - 92.0).max(160.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.compendium_search_input)
+                                    .hint_text("Search name, tag, or summary...")
+                                    .desired_width(search_w),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(theme::muted(count_text));
+                                },
+                            );
+                        });
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
@@ -8801,109 +9208,87 @@ impl AtelierApp {
                         let two_col = ui.available_width() >= 580.0;
                         let list_h = if two_col { body_h } else { (body_h * 0.45).max(100.0) };
                         let preview_max_h = if two_col {
-                            (body_h - 110.0).max(120.0)
+                            (body_h - 68.0).max(120.0)
                         } else {
-                            (body_h * 0.55 - 80.0).max(100.0)
+                            (body_h * 0.55 - 64.0).max(100.0)
                         };
+                        const ROW_H: f32 = 22.0;
 
                         if self.compendium_view_campaign_snapshots {
-                            let tokens: Vec<String> = self
-                                .compendium_search_input
-                                .split_whitespace()
-                                .map(str::to_ascii_lowercase)
-                                .collect();
-                            let filtered: Vec<&CompendiumSnapshot> = campaign_snapshots
-                                .iter()
-                                .filter(|s| {
-                                    self.compendium_category_filter.is_empty()
-                                        || s.category
-                                            .eq_ignore_ascii_case(&self.compendium_category_filter)
-                                })
-                                .filter(|s| {
-                                    let hay = format!(
-                                        "{} {} {}",
-                                        s.name.to_ascii_lowercase(),
-                                        s.category.to_ascii_lowercase(),
-                                        s.source_pack_id.to_ascii_lowercase()
-                                    );
-                                    tokens.iter().all(|t| hay.contains(t.as_str()))
-                                })
-                                .collect();
-
                             let draw_snapshot_list = |ui: &mut egui::Ui, selected_key: &mut Option<String>| {
+                                let total_rows = filtered_snapshot_indices.len();
                                 egui::ScrollArea::vertical()
                                     .id_salt("compendium_snapshot_list")
                                     .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if filtered.is_empty() {
+                                    .show_rows(ui, ROW_H, total_rows, |ui, row_range| {
+                                        if total_rows == 0 {
                                             ui.label(theme::muted(
                                                 "No campaign snapshots match filter.",
                                             ));
                                             return;
                                         }
-                                        for snap in &filtered {
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        for &snap_idx in &filtered_snapshot_indices[row_range] {
+                                            let snap = &campaign_snapshots[snap_idx];
                                             let selected = selected_key.as_deref()
                                                 == Some(snap.id.as_str());
-                                            if ui
-                                                .selectable_label(
-                                                    selected,
-                                                    format!("{} [{}]", snap.name, snap.category),
-                                                )
-                                                .clicked()
-                                            {
-                                                *selected_key = Some(snap.id.clone());
-                                            }
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), ROW_H),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected,
+                                                            format!("{} [{}]", snap.name, snap.category),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        *selected_key = Some(snap.id.clone());
+                                                    }
+                                                },
+                                            );
                                         }
                                     });
                             };
-                            let draw_snapshot_preview = |ui: &mut egui::Ui, selected_key: &mut Option<String>, add_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
-                                let active = selected_key
-                                    .as_deref()
-                                    .and_then(|k| filtered.iter().find(|s| s.id == k).copied())
-                                    .or_else(|| filtered.first().copied());
-                                if let Some(snap) = active {
-                                    *selected_key = Some(snap.id.clone());
-                                    if let Ok(entry) = snap.parse_entry() {
-                                        render_compendium_entry_preview(
-                                            ui,
-                                            &entry,
-                                            &snap.source_pack_id,
-                                            None,
-                                            None,
-                                            preview_max_h,
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            if let Some(char_name) = &writable_actor_name {
-                                                if ui
-                                                    .add(theme::primary_button(
-                                                        icons::PLUS,
-                                                        "Add to Character",
-                                                    ))
-                                                    .on_hover_text(format!(
-                                                        "Apply to '{char_name}'"
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    *add_target = Some((
-                                                        snap.source_pack_id.clone(),
-                                                        entry.clone(),
-                                                    ));
-                                                }
-                                            }
-                                            if !self.is_remote_player
-                                                && ui
-                                                    .add(theme::danger_button(
-                                                        icons::TRASH,
-                                                        "Remove",
-                                                    ))
-                                                    .clicked()
+                            let draw_snapshot_preview = |ui: &mut egui::Ui, add_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
+                                if let Some((snap_id, source_pack_id, entry)) = &resolved_snapshot_entry {
+                                    render_compendium_entry_preview(
+                                        ui,
+                                        entry,
+                                        source_pack_id,
+                                        None,
+                                        None,
+                                        preview_max_h,
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if let Some(char_name) = &writable_actor_name {
+                                            if ui
+                                                .add(theme::primary_button(
+                                                    icons::PLUS,
+                                                    "Add to Character",
+                                                ))
+                                                .on_hover_text(format!("Apply to '{char_name}'"))
+                                                .clicked()
                                             {
-                                                *remove_id = Some(snap.id.clone());
+                                                *add_target = Some((
+                                                    source_pack_id.clone(),
+                                                    entry.clone(),
+                                                ));
                                             }
-                                        });
-                                    }
+                                        }
+                                        if !self.is_remote_player
+                                            && ui
+                                                .add(theme::danger_button(
+                                                    icons::TRASH,
+                                                    "Remove",
+                                                ))
+                                                .clicked()
+                                        {
+                                            *remove_id = Some(snap_id.clone());
+                                        }
+                                    });
                                 } else {
                                     ui.label(theme::muted(
                                         "Select a snapshot to inspect details.",
@@ -8916,7 +9301,6 @@ impl AtelierApp {
                                     draw_snapshot_list(&mut cols[0], &mut self.compendium_selected_key);
                                     draw_snapshot_preview(
                                         &mut cols[1],
-                                        &mut self.compendium_selected_key,
                                         &mut add_character_target,
                                         &mut remove_snapshot_id,
                                     );
@@ -8928,39 +9312,28 @@ impl AtelierApp {
                                 ui.add_space(6.0);
                                 draw_snapshot_preview(
                                     ui,
-                                    &mut self.compendium_selected_key,
                                     &mut add_character_target,
                                     &mut remove_snapshot_id,
                                 );
                             }
                         } else {
-                            let query_cat = (!self.compendium_category_filter.is_empty())
-                                .then_some(self.compendium_category_filter.as_str());
-                            let results: Vec<IndexedCompendiumEntry> = self
-                                .compendium_registry
-                                .query(&CompendiumQuery {
-                                    system_id: effective_system_id,
-                                    edition: effective_edition,
-                                    category: query_cat,
-                                    search: &self.compendium_search_input,
-                                })
-                                .into_iter()
-                                .cloned()
-                                .collect();
+                            let rows = &self.compendium_browser_cache.rows;
+                            let entries = self.compendium_registry.entries();
+                            let total_packs = self.compendium_registry.total_packs();
+                            let total_rows = rows.len();
 
                             let draw_entry_list = |ui: &mut egui::Ui, selected_key: &mut Option<String>| {
                                 egui::ScrollArea::vertical()
                                     .id_salt("compendium_entry_list")
                                     .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if results.is_empty() {
-                                            let hint = if self.compendium_registry.total_packs() == 0
-                                            {
+                                    .show_rows(ui, ROW_H, total_rows, |ui, row_range| {
+                                        if total_rows == 0 {
+                                            let hint = if total_packs == 0 {
                                                 String::from(
                                                     "Import a compendium pack to browse entries.",
                                                 )
-                                            } else if let Some(sel) = effective_system_id {
+                                            } else if let Some(sel) = effective_system_id.as_deref() {
                                                 format!(
                                                     "No installed entries for {} match active filter.",
                                                     system_display_name(sel)
@@ -8974,85 +9347,48 @@ impl AtelierApp {
                                             return;
                                         }
 
-                                        let mut draw_entry_row =
-                                            |ui: &mut egui::Ui, item: &IndexedCompendiumEntry| {
-                                                let key = item.composite_key();
-                                                let selected =
-                                                    selected_key.as_deref() == Some(key.as_str());
-                                                if ui
-                                                    .selectable_label(
-                                                        selected,
-                                                        format!(
-                                                            "{} [{}]",
-                                                            item.entry.name, item.entry.category
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *selected_key = Some(key);
-                                                }
-                                            };
-
-                                        if effective_system_id.is_none() {
-                                            for (sys_id, sys_label) in &system_tabs {
-                                                let group: Vec<&IndexedCompendiumEntry> = results
-                                                    .iter()
-                                                    .filter(|r| {
-                                                        r.system_id.eq_ignore_ascii_case(sys_id)
-                                                    })
-                                                    .collect();
-                                                if group.is_empty() {
-                                                    continue;
-                                                }
-                                                ui.horizontal(|ui| {
-                                                    ui.strong(sys_label);
-                                                    ui.label(theme::muted(format!(
-                                                        "({})",
-                                                        group.len()
-                                                    )));
-                                                });
-                                                ui.add_space(2.0);
-                                                for item in group {
-                                                    draw_entry_row(ui, item);
-                                                }
-                                                ui.add_space(6.0);
-                                            }
-                                            let unlisted: Vec<&IndexedCompendiumEntry> = results
-                                                .iter()
-                                                .filter(|r| {
-                                                    !system_tabs.iter().any(|(id, _)| {
-                                                        r.system_id.eq_ignore_ascii_case(id)
-                                                    })
-                                                })
-                                                .collect();
-                                            if !unlisted.is_empty() {
-                                                ui.strong("Other");
-                                                ui.add_space(2.0);
-                                                for item in unlisted {
-                                                    draw_entry_row(ui, item);
-                                                }
-                                            }
-                                        } else {
-                                            for item in &results {
-                                                draw_entry_row(ui, item);
-                                            }
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        for row in &rows[row_range] {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), ROW_H),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| match row {
+                                                    CompendiumListRow::SystemHeader { label, count } => {
+                                                        ui.strong(label);
+                                                        ui.label(theme::muted(format!("({count})")));
+                                                    }
+                                                    CompendiumListRow::Entry { registry_index } => {
+                                                        let item = &entries[*registry_index];
+                                                        let key = item.composite_key();
+                                                        let selected =
+                                                            selected_key.as_deref() == Some(key.as_str());
+                                                        if ui
+                                                            .selectable_label(
+                                                                selected,
+                                                                format!(
+                                                                    "{} [{}]",
+                                                                    item.entry.name,
+                                                                    item.entry.category
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            *selected_key = Some(key);
+                                                        }
+                                                    }
+                                                },
+                                            );
                                         }
                                     });
                             };
-                            let draw_entry_preview = |ui: &mut egui::Ui, selected_key: &mut Option<String>, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>| {
-                                let selected_item = selected_key
-                                    .as_deref()
-                                    .and_then(|k| results.iter().find(|r| r.composite_key() == k))
-                                    .or_else(|| results.first());
-
-                                if let Some(item) = selected_item {
-                                    *selected_key = Some(item.composite_key());
+                            let draw_entry_preview = |ui: &mut egui::Ui, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>| {
+                                if let Some(active) = &active_entry_meta {
                                     render_compendium_entry_preview(
                                         ui,
-                                        &item.entry,
-                                        &item.pack_name,
-                                        item.edition.as_deref(),
-                                        item.source.as_deref(),
+                                        &active.entry,
+                                        &active.pack_name,
+                                        active.edition.as_deref(),
+                                        active.source.as_deref(),
                                         preview_max_h,
                                     );
                                     if has_campaign || writable_vault_char_name.is_some() {
@@ -9067,8 +9403,8 @@ impl AtelierApp {
                                                     .clicked()
                                             {
                                                 *add_campaign = Some((
-                                                    item.pack_id.clone(),
-                                                    item.entry.clone(),
+                                                    active.pack_id.clone(),
+                                                    active.entry.clone(),
                                                 ));
                                             }
                                             if let Some(char_name) = writable_actor_name
@@ -9086,8 +9422,8 @@ impl AtelierApp {
                                                     .clicked()
                                                 {
                                                     *add_char = Some((
-                                                        item.pack_id.clone(),
-                                                        item.entry.clone(),
+                                                        active.pack_id.clone(),
+                                                        active.entry.clone(),
                                                     ));
                                                 }
                                             }
@@ -9105,7 +9441,6 @@ impl AtelierApp {
                                     draw_entry_list(&mut cols[0], &mut self.compendium_selected_key);
                                     draw_entry_preview(
                                         &mut cols[1],
-                                        &mut self.compendium_selected_key,
                                         &mut add_campaign_target,
                                         &mut add_character_target,
                                     );
@@ -9117,7 +9452,6 @@ impl AtelierApp {
                                 ui.add_space(6.0);
                                 draw_entry_preview(
                                     ui,
-                                    &mut self.compendium_selected_key,
                                     &mut add_campaign_target,
                                     &mut add_character_target,
                                 );
@@ -13946,6 +14280,1751 @@ fn shorten_lobby_id(id: &str) -> String {
     }
 }
 
+fn dnd_edition_display_label(edition: &str) -> String {
+    match edition.trim() {
+        "2014" => String::from("D&D 5e (2014)"),
+        "2024" => String::from("D&D 5.5e (2024)"),
+        other => other.to_string(),
+    }
+}
+
+fn compendium_category_display_label(cat: &str) -> String {
+    match cat.trim().to_ascii_lowercase().as_str() {
+        "classes" => String::from("Classes"),
+        "subclasses" => String::from("Subclasses"),
+        "species" => String::from("Species"),
+        "ancestries" => String::from("Ancestries"),
+        "backgrounds" => String::from("Backgrounds"),
+        "feats" => String::from("Feats"),
+        "items" => String::from("Items"),
+        "spells" => String::from("Spells"),
+        "monsters" => String::from("Monsters"),
+        "traits" => String::from("Traits"),
+        "tables" => String::from("Tables"),
+        _ => preview_title_case(cat),
+    }
+}
+
+fn preview_title_case(raw: &str) -> String {
+    raw.split(['_', '-', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(chars.as_str());
+                    s
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_signed_mod(score: i64) -> String {
+    let m = (score - 10).div_euclid(2);
+    if m >= 0 {
+        format!("+{m}")
+    } else {
+        m.to_string()
+    }
+}
+
+fn json_string_opt(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(if *b { "Yes" } else { "No" }.to_string()),
+        _ => None,
+    }
+}
+
+fn json_string_list(val: &serde_json::Value) -> Vec<String> {
+    match val {
+        serde_json::Value::Array(arr) => arr.iter().filter_map(json_string_opt).collect(),
+        serde_json::Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn format_damage_parts(val: &serde_json::Value) -> Option<String> {
+    let arr = val.as_array()?;
+    let parts: Vec<String> = arr
+        .iter()
+        .filter_map(|part| {
+            let formula = part.get("formula").and_then(serde_json::Value::as_str)?;
+            let dtype = part
+                .get("damage_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let avg = part
+                .get("average")
+                .and_then(serde_json::Value::as_i64)
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
+            Some(if dtype.is_empty() {
+                format!("{avg}({formula})")
+            } else {
+                format!("{avg}({formula}) {dtype}")
+            })
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" + "))
+}
+
+fn preview_kv_line(ui: &mut egui::Ui, label: &str, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let bold = egui::TextFormat {
+        font_id: egui::FontId::proportional(13.0),
+        color: theme::TEXT_PRIMARY,
+        ..Default::default()
+    };
+    let body = egui::TextFormat {
+        font_id: egui::FontId::proportional(13.0),
+        color: theme::TEXT_MUTED,
+        ..Default::default()
+    };
+    job.append(&format!("{label}: "), 0.0, bold);
+    job.append(value.trim(), 0.0, body);
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn render_preview_kv_card(ui: &mut egui::Ui, rows: &[(&str, String)]) {
+    let visible: Vec<(&str, &str)> = rows
+        .iter()
+        .filter_map(|(k, v)| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then_some((*k, trimmed))
+        })
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    theme::card_frame().fill(theme::BG_CARD).show(ui, |ui| {
+        for (label, value) in visible {
+            preview_kv_line(ui, label, value);
+        }
+    });
+}
+
+fn split_md_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn is_md_table_separator(line: &str) -> Option<usize> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_md_table_row(line);
+    if cells.len() < 2 {
+        return None;
+    }
+    let valid = cells.iter().all(|cell| {
+        let stripped = cell.trim().trim_start_matches(':').trim_end_matches(':');
+        !stripped.is_empty() && stripped.chars().all(|c| c == '-')
+    });
+    valid.then_some(cells.len())
+}
+
+fn parse_md_table_block(
+    lines: &[&str],
+    start: usize,
+) -> Option<(Vec<String>, Vec<Vec<String>>, usize)> {
+    let header_line = lines.get(start)?.trim();
+    let sep_line = lines.get(start + 1)?.trim();
+    if !header_line.contains('|') {
+        return None;
+    }
+    let sep_cols = is_md_table_separator(sep_line)?;
+    let mut headers = split_md_table_row(header_line);
+    if headers.len() < 2 || headers.len() != sep_cols {
+        return None;
+    }
+    let col_count = headers.len();
+    let mut rows = Vec::new();
+    let mut end = start + 2;
+    while end < lines.len() {
+        let row_line = lines[end].trim();
+        if row_line.is_empty() || !row_line.contains('|') {
+            break;
+        }
+        let mut cells = split_md_table_row(row_line);
+        cells.resize(col_count, String::new());
+        rows.push(cells);
+        end += 1;
+    }
+    if headers.iter().all(|h| h.is_empty()) {
+        headers.clear();
+    }
+    Some((headers, rows, end))
+}
+
+fn has_markdown_table(text: &str) -> bool {
+    if !text.contains('|') {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    (0..lines.len()).any(|i| parse_md_table_block(&lines, i).is_some())
+}
+
+fn append_markdown_inline(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    base_size: f32,
+    base_color: egui::Color32,
+    base_bold: bool,
+    base_italic: bool,
+) {
+    fn text_format(size: f32, color: egui::Color32, bold: bool, italic: bool) -> egui::TextFormat {
+        egui::TextFormat {
+            font_id: if bold {
+                egui::FontId::new(size, theme::semibold_family())
+            } else {
+                egui::FontId::proportional(size)
+            },
+            color,
+            italics: italic,
+            ..Default::default()
+        }
+    }
+
+    fn flush_plain(
+        job: &mut egui::text::LayoutJob,
+        buf: &mut String,
+        size: f32,
+        color: egui::Color32,
+        bold: bool,
+        italic: bool,
+    ) {
+        if !buf.is_empty() {
+            job.append(buf, 0.0, text_format(size, color, bold, italic));
+            buf.clear();
+        }
+    }
+
+    let mut rest = text;
+    let mut plain = String::new();
+
+    while !rest.is_empty() {
+        if let Some(after_esc) = rest.strip_prefix('\\') {
+            if let Some(ch) = after_esc.chars().next() {
+                if matches!(ch, '*' | '_' | '`' | '[' | ']' | '\\') {
+                    plain.push(ch);
+                    rest = &after_esc[ch.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix("***") {
+            if let Some(end) = after.find("***") {
+                if end > 0 {
+                    flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                    append_markdown_inline(job, &after[..end], base_size, base_color, true, true);
+                    rest = &after[end + 3..];
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                    append_markdown_inline(job, &after[..end], base_size, base_color, true, base_italic);
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix('*') {
+            if let Some(end) = after.find('*') {
+                if end > 0 && !after[..end].starts_with(' ') && !after[..end].ends_with(' ') {
+                    flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                    append_markdown_inline(job, &after[..end], base_size, base_color, base_bold, true);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix('_') {
+            let prev_ok = plain.chars().last().is_none_or(|c| !c.is_alphanumeric());
+            if prev_ok {
+                if let Some(end) = after.find('_') {
+                    let inner = &after[..end];
+                    let after_end = &after[end + 1..];
+                    let next_ok = after_end.chars().next().is_none_or(|c| !c.is_alphanumeric());
+                    if end > 0
+                        && next_ok
+                        && !inner.starts_with(' ')
+                        && !inner.ends_with(' ')
+                    {
+                        flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                        append_markdown_inline(job, inner, base_size, base_color, base_bold, true);
+                        rest = after_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                if end > 0 {
+                    flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                    job.append(
+                        &after[..end],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::new((base_size - 0.5).max(10.5), egui::FontFamily::Monospace),
+                            color: base_color,
+                            background: theme::BG_INPUT,
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with('[') {
+            if let Some(close_bracket) = rest[1..].find("](") {
+                let label = &rest[1..1 + close_bracket];
+                let url_part = &rest[1 + close_bracket + 2..];
+                if let Some(close_paren) = url_part.find(')') {
+                    let url_inner = url_part[..close_paren].trim();
+                    if !label.is_empty() && !url_inner.contains('\n') {
+                        flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+                        append_markdown_inline(job, label, base_size, base_color, base_bold, base_italic);
+                        rest = &url_part[close_paren + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            plain.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    flush_plain(job, &mut plain, base_size, base_color, base_bold, base_italic);
+}
+
+fn markdown_inline_job(
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    bold: bool,
+    italic: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    append_markdown_inline(&mut job, text, size, color, bold, italic);
+    job
+}
+
+fn needs_markdown_block_layout(text: &str) -> bool {
+    if text.contains('\n') || has_markdown_table(text) {
+        return true;
+    }
+    let trimmed = text.trim_start();
+    trimmed.starts_with('#')
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed == "---"
+        || trimmed == "***"
+        || trimmed == "___"
+}
+
+fn parse_ordered_list_item(trimmed: &str) -> Option<(&str, &str)> {
+    let dot_idx = trimmed.find(". ")?;
+    if dot_idx == 0 || dot_idx > 3 {
+        return None;
+    }
+    let num = &trimmed[..dot_idx];
+    num.chars().all(|c| c.is_ascii_digit()).then_some((num, trimmed[dot_idx + 2..].trim_start()))
+}
+
+fn parse_unordered_list_item(trimmed: &str) -> Option<&str> {
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("• "))
+        .map(str::trim_start)
+}
+
+fn is_md_horizontal_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 3
+        && (trimmed.chars().all(|c| c == '-')
+            || trimmed.chars().all(|c| c == '*')
+            || trimmed.chars().all(|c| c == '_'))
+}
+
+fn render_preview_markdown_text(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    text: &str,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut idx = 0usize;
+    let mut table_idx = 0usize;
+    let mut para_buf: Vec<&str> = Vec::new();
+
+    let flush_para = |ui: &mut egui::Ui, buf: &mut Vec<&str>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = buf.join(" ");
+        let clean = joined.trim();
+        if !clean.is_empty() {
+            let job = markdown_inline_job(clean, 13.0, theme::TEXT_PRIMARY, false, false);
+            ui.add(egui::Label::new(job).wrap());
+            ui.add_space(3.0);
+        }
+        buf.clear();
+    };
+
+    ui.push_id(id_salt, |ui| {
+        while idx < lines.len() {
+            let line = lines[idx];
+            let line_trimmed = line.trim();
+
+            if line_trimmed.is_empty() {
+                flush_para(ui, &mut para_buf);
+                idx += 1;
+                continue;
+            }
+
+            if let Some((headers, rows, next_idx)) = parse_md_table_block(&lines, idx) {
+                flush_para(ui, &mut para_buf);
+                ui.add_space(4.0);
+                render_table_grid(ui, ("md_tbl", table_idx), &headers, &rows);
+                ui.add_space(6.0);
+                table_idx += 1;
+                idx = next_idx;
+                continue;
+            }
+
+            if is_md_horizontal_rule(line_trimmed) {
+                flush_para(ui, &mut para_buf);
+                ui.separator();
+                idx += 1;
+                continue;
+            }
+
+            let hash_count = line_trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hash_count) && line_trimmed[hash_count..].starts_with(' ') {
+                flush_para(ui, &mut para_buf);
+                let heading_text = line_trimmed[hash_count..].trim();
+                let (size, color) = match hash_count {
+                    1 | 2 => (15.5, theme::ACCENT_BRASS),
+                    3 | 4 => (14.2, theme::ACCENT_BRASS),
+                    _ => (13.5, theme::TEXT_PRIMARY),
+                };
+                ui.add_space(4.0);
+                let job = markdown_inline_job(heading_text, size, color, true, false);
+                ui.add(egui::Label::new(job).wrap());
+                if hash_count <= 3 {
+                    ui.separator();
+                }
+                idx += 1;
+                continue;
+            }
+
+            if let Some(quote_rest) = line_trimmed.strip_prefix('>') {
+                flush_para(ui, &mut para_buf);
+                let mut quote_parts = vec![quote_rest.trim()];
+                idx += 1;
+                while idx < lines.len() {
+                    let next_t = lines[idx].trim();
+                    if let Some(next_q) = next_t.strip_prefix('>') {
+                        quote_parts.push(next_q.trim());
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let q_text = quote_parts.join("\n");
+                ui.indent(("md_quote", idx), |ui| {
+                    let job = markdown_inline_job(&q_text, 12.8, theme::TEXT_MUTED, false, true);
+                    ui.add(egui::Label::new(job).wrap());
+                });
+                ui.add_space(3.0);
+                continue;
+            }
+
+            if let Some(item_start) = parse_unordered_list_item(line_trimmed) {
+                flush_para(ui, &mut para_buf);
+                let mut item_parts = vec![item_start];
+                idx += 1;
+                while idx < lines.len() {
+                    let next_l = lines[idx];
+                    let next_t = next_l.trim();
+                    if next_t.is_empty()
+                        || parse_unordered_list_item(next_t).is_some()
+                        || parse_ordered_list_item(next_t).is_some()
+                        || next_t.starts_with('#')
+                        || next_t.starts_with('|')
+                        || is_md_horizontal_rule(next_t)
+                    {
+                        break;
+                    }
+                    if next_l.starts_with(' ') || next_l.starts_with('\t') {
+                        item_parts.push(next_t);
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let item_body = item_parts.join(" ");
+                ui.horizontal_top(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("•").color(theme::ACCENT_BRASS));
+                    let job = markdown_inline_job(&item_body, 13.0, theme::TEXT_PRIMARY, false, false);
+                    ui.add(egui::Label::new(job).wrap());
+                });
+                continue;
+            }
+
+            if let Some((num, item_start)) = parse_ordered_list_item(line_trimmed) {
+                flush_para(ui, &mut para_buf);
+                let mut item_parts = vec![item_start];
+                idx += 1;
+                while idx < lines.len() {
+                    let next_l = lines[idx];
+                    let next_t = next_l.trim();
+                    if next_t.is_empty()
+                        || parse_unordered_list_item(next_t).is_some()
+                        || parse_ordered_list_item(next_t).is_some()
+                        || next_t.starts_with('#')
+                        || next_t.starts_with('|')
+                        || is_md_horizontal_rule(next_t)
+                    {
+                        break;
+                    }
+                    if next_l.starts_with(' ') || next_l.starts_with('\t') {
+                        item_parts.push(next_t);
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let item_body = item_parts.join(" ");
+                ui.horizontal_top(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!("{num}.")).color(theme::ACCENT_BRASS));
+                    let job = markdown_inline_job(&item_body, 13.0, theme::TEXT_PRIMARY, false, false);
+                    ui.add(egui::Label::new(job).wrap());
+                });
+                continue;
+            }
+
+            para_buf.push(line_trimmed);
+            idx += 1;
+        }
+        flush_para(ui, &mut para_buf);
+    });
+}
+
+fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde_json::Value]) {
+    if arr.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.strong(heading);
+    ui.separator();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            if let Some(line) = json_string_opt(item) {
+                let job = markdown_inline_job(&format!("• {line}"), 13.0, theme::TEXT_PRIMARY, false, false);
+                ui.add(egui::Label::new(job).wrap());
+            }
+            continue;
+        };
+        let mut meta = Vec::new();
+        if let Some(act) = item.get("activation").and_then(serde_json::Value::as_str) {
+            if !act.is_empty() && !act.eq_ignore_ascii_case("passive") {
+                meta.push(preview_title_case(act));
+            }
+        }
+        if let Some(rec) = item.get("recharge").and_then(serde_json::Value::as_str) {
+            if !rec.is_empty() {
+                meta.push(format!("Recharge {rec}"));
+            }
+        }
+        if let Some(uses) = item.get("uses").and_then(serde_json::Value::as_i64) {
+            meta.push(format!("{uses}/use"));
+        }
+        if let Some(atk) = item.get("attack_bonus").and_then(serde_json::Value::as_i64) {
+            let kind = item
+                .get("attack_type")
+                .and_then(serde_json::Value::as_str)
+                .map(preview_title_case)
+                .unwrap_or_else(|| String::from("Attack"));
+            let sign = if atk >= 0 { "+" } else { "" };
+            meta.push(format!("{kind} {sign}{atk}"));
+        }
+        if let Some(dc) = item.get("save_dc").and_then(serde_json::Value::as_i64) {
+            let ab = item
+                .get("save_ability")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| String::from("Save"));
+            meta.push(format!("{ab} DC {dc}"));
+        }
+        if let Some(dmg) = item.get("damage_parts").and_then(format_damage_parts) {
+            meta.push(dmg);
+        }
+        if let Some(heal) = item.get("healing_formula").and_then(serde_json::Value::as_str) {
+            if !heal.is_empty() {
+                meta.push(format!("Heal {heal}"));
+            }
+        }
+
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            name,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(13.5, theme::semibold_family()),
+                color: theme::TEXT_PRIMARY,
+                ..Default::default()
+            },
+        );
+        if !meta.is_empty() {
+            job.append(
+                &format!(" ({})", meta.join(" · ")),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.5),
+                    color: theme::TEXT_MUTED,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let desc_opt = item
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let desc_needs_blocks = desc_opt.is_some_and(needs_markdown_block_layout);
+        if let Some(desc) = desc_opt {
+            if !desc_needs_blocks {
+                job.append(
+                    ". ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(13.0),
+                        color: theme::TEXT_PRIMARY,
+                        ..Default::default()
+                    },
+                );
+                append_markdown_inline(&mut job, desc, 13.0, theme::TEXT_PRIMARY, false, false);
+            }
+        }
+        ui.add(egui::Label::new(job).wrap());
+        if let Some(desc) = desc_opt {
+            if desc_needs_blocks {
+                render_preview_markdown_text(ui, (heading, name), desc);
+            }
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn render_creature_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut subtitle = Vec::new();
+    if let Some(sz) = data.get("size").and_then(serde_json::Value::as_str) {
+        subtitle.push(sz.to_string());
+    }
+    if let Some(ct) = data.get("creature_type").and_then(serde_json::Value::as_str) {
+        let mut s = ct.to_string();
+        if let Some(sub) = data.get("subtype").and_then(serde_json::Value::as_str) {
+            if !sub.is_empty() {
+                s.push_str(&format!(" ({sub})"));
+            }
+        }
+        subtitle.push(s);
+    }
+    if let Some(al) = data.get("alignment").and_then(serde_json::Value::as_str) {
+        if !al.is_empty() {
+            subtitle.push(al.to_string());
+        }
+    }
+    if !subtitle.is_empty() {
+        ui.add(egui::Label::new(theme::muted(subtitle.join(", "))).wrap());
+        ui.add_space(4.0);
+    }
+
+    let mut card_rows = Vec::new();
+    if let Some(ac) = data.get("ac").and_then(serde_json::Value::as_i64) {
+        let notes = data
+            .get("ac_notes")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        card_rows.push(("AC", format!("{ac}{notes}")));
+    }
+    if let Some(hp) = data.get("hp").and_then(serde_json::Value::as_i64) {
+        let formula = data
+            .get("hp_formula")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        card_rows.push(("HP", format!("{hp}{formula}")));
+    }
+    if let Some(speed) = data.get("speed").and_then(serde_json::Value::as_object) {
+        let parts: Vec<String> = speed
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{} {} ft.", preview_title_case(k), json_string_opt(v)?)))
+            .collect();
+        if !parts.is_empty() {
+            card_rows.push(("Speed", parts.join(", ")));
+        }
+    }
+    if let Some(init) = data.get("initiative_bonus").and_then(serde_json::Value::as_i64) {
+        let sign = if init >= 0 { "+" } else { "" };
+        card_rows.push(("Initiative", format!("{sign}{init}")));
+    }
+    render_preview_kv_card(ui, &card_rows);
+
+    if let Some(abils) = data.get("abilities").and_then(serde_json::Value::as_object) {
+        ui.add_space(4.0);
+        egui::Grid::new("preview_creature_abilities")
+            .num_columns(6)
+            .spacing([12.0, 2.0])
+            .show(ui, |ui| {
+                for key in ["str", "dex", "con", "int", "wis", "cha"] {
+                    ui.strong(key.to_ascii_uppercase());
+                }
+                ui.end_row();
+                for key in ["str", "dex", "con", "int", "wis", "cha"] {
+                    let text = abils
+                        .get(key)
+                        .and_then(serde_json::Value::as_i64)
+                        .map(|v| format!("{v} ({})", format_signed_mod(v)))
+                        .unwrap_or_else(|| String::from("—"));
+                    ui.label(text);
+                }
+                ui.end_row();
+            });
+    }
+
+    ui.add_space(4.0);
+    if let Some(saves) = data.get("saving_throws").and_then(serde_json::Value::as_object) {
+        let parts: Vec<String> = saves
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = v.as_i64()?;
+                let sign = if n >= 0 { "+" } else { "" };
+                Some(format!("{} {sign}{n}", k.to_ascii_uppercase()))
+            })
+            .collect();
+        if !parts.is_empty() {
+            preview_kv_line(ui, "Saving Throws", &parts.join(", "));
+        }
+    }
+    if let Some(skills) = data.get("skills").and_then(serde_json::Value::as_object) {
+        let parts: Vec<String> = skills
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = v.as_i64()?;
+                let sign = if n >= 0 { "+" } else { "" };
+                Some(format!("{} {sign}{n}", preview_title_case(k)))
+            })
+            .collect();
+        if !parts.is_empty() {
+            preview_kv_line(ui, "Skills", &parts.join(", "));
+        }
+    }
+    for (field, label) in [
+        ("damage_vulnerabilities", "Vulnerabilities"),
+        ("damage_resistances", "Resistances"),
+        ("damage_immunities", "Damage Immunities"),
+        ("condition_immunities", "Condition Immunities"),
+        ("languages", "Languages"),
+        ("gear", "Gear"),
+        ("habitat", "Habitat"),
+        ("treasure", "Treasure"),
+    ] {
+        if let Some(v) = data.get(field) {
+            let list = json_string_list(v);
+            if !list.is_empty() {
+                preview_kv_line(ui, label, &list.join(", "));
+            }
+        }
+    }
+    if let Some(senses) = data.get("senses").and_then(serde_json::Value::as_object) {
+        let parts: Vec<String> = senses
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{} {}", preview_title_case(k), json_string_opt(v)?)))
+            .collect();
+        if !parts.is_empty() {
+            preview_kv_line(ui, "Senses", &parts.join(", "));
+        }
+    }
+    if let Some(cr) = data.get("challenge_rating").and_then(json_string_opt) {
+        let mut cr_text = cr;
+        if let Some(xp) = data.get("xp").and_then(serde_json::Value::as_i64) {
+            cr_text.push_str(&format!(" ({xp} XP)"));
+        }
+        if let Some(pb) = data.get("proficiency_bonus").and_then(serde_json::Value::as_i64) {
+            cr_text.push_str(&format!(" · PB +{pb}"));
+        }
+        preview_kv_line(ui, "Challenge", &cr_text);
+    }
+
+    for (field, title) in [
+        ("traits", "Traits"),
+        ("actions", "Actions"),
+        ("bonus_actions", "Bonus Actions"),
+        ("reactions", "Reactions"),
+        ("legendary_actions", "Legendary Actions"),
+        ("lair_actions", "Lair Actions"),
+    ] {
+        if let Some(arr) = data.get(field).and_then(serde_json::Value::as_array) {
+            render_compendium_action_block(ui, title, arr);
+        }
+    }
+    if let Some(spellcasting) = data.get("spellcasting").and_then(serde_json::Value::as_object) {
+        ui.add_space(6.0);
+        ui.strong("Spellcasting");
+        ui.separator();
+        if let Some(desc) = spellcasting.get("description").and_then(serde_json::Value::as_str) {
+            if !desc.trim().is_empty() {
+                ui.add(egui::Label::new(desc.trim()).wrap());
+            }
+        }
+        if let Some(lists) = spellcasting.get("lists").and_then(serde_json::Value::as_object) {
+            for (k, v) in lists {
+                let items = json_string_list(v);
+                if !items.is_empty() {
+                    preview_kv_line(ui, &preview_title_case(k), &items.join(", "));
+                } else if let Some(obj) = v.as_object() {
+                    for (slot, spells) in obj {
+                        let slot_spells = json_string_list(spells);
+                        if !slot_spells.is_empty() {
+                            preview_kv_line(ui, slot, &slot_spells.join(", "));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let level_text = data
+        .get("level")
+        .and_then(serde_json::Value::as_i64)
+        .map(|lvl| {
+            if lvl == 0 {
+                String::from("Cantrip")
+            } else {
+                format!("Level {lvl}")
+            }
+        })
+        .unwrap_or_default();
+    let school = data
+        .get("school")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let mut tags = Vec::new();
+    if data.get("ritual").and_then(serde_json::Value::as_bool) == Some(true) {
+        tags.push("Ritual");
+    }
+    if data.get("concentration").and_then(serde_json::Value::as_bool) == Some(true) {
+        tags.push("Concentration");
+    }
+    let header = [level_text.as_str(), school]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !header.is_empty() || !tags.is_empty() {
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", tags.join(", "))
+        };
+        ui.add(egui::Label::new(theme::muted(format!("{header}{suffix}"))).wrap());
+        ui.add_space(4.0);
+    }
+
+    let mut card_rows = Vec::new();
+    if let Some(ct) = data.get("casting_time").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Casting Time", ct.to_string()));
+    }
+    if let Some(range) = data.get("range").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Range", range.to_string()));
+    }
+    if let Some(comp) = data.get("components") {
+        let mut comps = json_string_list(comp).join(", ");
+        if let Some(mat) = data.get("material").and_then(serde_json::Value::as_str) {
+            if !mat.trim().is_empty() {
+                comps.push_str(&format!(" ({})", mat.trim()));
+            }
+        }
+        card_rows.push(("Components", comps));
+    }
+    if let Some(dur) = data.get("duration").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Duration", dur.to_string()));
+    }
+    if let Some(area) = data.get("area").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Area", area.to_string()));
+    }
+    if let Some(atk) = data.get("attack_type").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Attack", preview_title_case(atk)));
+    }
+    if let Some(save) = data.get("save_ability").and_then(serde_json::Value::as_str) {
+        let half = data
+            .get("save_half_on_success")
+            .and_then(serde_json::Value::as_bool)
+            .map(|b| if b { " (half on success)" } else { "" })
+            .unwrap_or("");
+        card_rows.push(("Saving Throw", format!("{}{half}", save.to_ascii_uppercase())));
+    }
+    if let Some(dmg) = data.get("damage_parts").and_then(format_damage_parts) {
+        card_rows.push(("Damage", dmg));
+    }
+    if let Some(heal) = data.get("healing_formula").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Healing", heal.to_string()));
+    }
+    if let Some(conds) = data.get("conditions") {
+        let list = json_string_list(conds);
+        if !list.is_empty() {
+            card_rows.push(("Conditions", list.join(", ")));
+        }
+    }
+    if let Some(classes) = data.get("classes") {
+        let list = json_string_list(classes);
+        if !list.is_empty() {
+            card_rows.push(("Classes", list.join(", ")));
+        }
+    }
+    render_preview_kv_card(ui, &card_rows);
+
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        if !desc.trim().is_empty() {
+            ui.add_space(6.0);
+            render_preview_markdown_text(ui, "spell_desc", desc);
+        }
+    }
+    if let Some(hl) = data.get("higher_levels").and_then(serde_json::Value::as_str) {
+        if !hl.trim().is_empty() {
+            ui.add_space(6.0);
+            ui.strong("At Higher Levels");
+            render_preview_markdown_text(ui, "spell_hl", hl);
+        }
+    }
+}
+
+fn render_item_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut header = Vec::new();
+    for field in ["subtype", "item_type", "rarity"] {
+        if let Some(val) = data.get(field).and_then(serde_json::Value::as_str) {
+            let formatted = if field == "item_type" {
+                preview_title_case(val)
+            } else {
+                val.to_string()
+            };
+            if !formatted.is_empty() && !header.iter().any(|h: &String| h.eq_ignore_ascii_case(&formatted)) {
+                header.push(formatted);
+            }
+        }
+    }
+    if data.get("requires_attunement").and_then(serde_json::Value::as_bool) == Some(true) {
+        let req = data
+            .get("attunement_requirement")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("Attunement ({s})"))
+            .unwrap_or_else(|| String::from("Requires Attunement"));
+        header.push(req);
+    }
+    if !header.is_empty() {
+        ui.add(egui::Label::new(theme::muted(header.join(" · "))).wrap());
+        ui.add_space(4.0);
+    }
+
+    let mut card_rows = Vec::new();
+    if let Some(cost) = data.get("cost").and_then(json_string_opt) {
+        card_rows.push(("Cost", cost));
+    }
+    if let Some(wt) = data.get("weight").and_then(serde_json::Value::as_f64) {
+        let formatted = if wt.fract() == 0.0 {
+            format!("{} lb.", wt as i64)
+        } else {
+            format!("{wt} lb.")
+        };
+        card_rows.push(("Weight", formatted));
+    }
+    if let Some(ac) = data.get("ac").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("AC", ac.to_string()));
+    }
+    if let Some(bonus) = data.get("ac_bonus").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("AC Bonus", format!("+{bonus}")));
+    }
+    if let Some(dmg) = data.get("damage_parts").and_then(format_damage_parts) {
+        card_rows.push(("Damage", dmg));
+    }
+    if let Some(vers) = data.get("versatile_damage").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Versatile", vers.to_string()));
+    }
+    if let Some(props) = data.get("weapon_properties") {
+        let list = json_string_list(props);
+        if !list.is_empty() {
+            card_rows.push(("Properties", list.join(", ")));
+        }
+    }
+    if let Some(mastery) = data.get("mastery").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Mastery", mastery.to_string()));
+    }
+    if let Some(range) = data.get("range").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Range", range.to_string()));
+    }
+    if let Some(str_min) = data.get("str_minimum").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("Strength Min", str_min.to_string()));
+    }
+    if data.get("stealth_disadvantage").and_then(serde_json::Value::as_bool) == Some(true) {
+        card_rows.push(("Stealth", String::from("Disadvantage")));
+    }
+    if let Some(charges) = data.get("charges").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("Charges", charges.to_string()));
+    }
+    let has_ac_bonus = data.get("ac_bonus").and_then(serde_json::Value::as_i64).is_some();
+    let mut dynamic_bonus_rows: Vec<(String, String)> = Vec::new();
+    if let Some(bonuses) = data.get("bonuses").and_then(serde_json::Value::as_object) {
+        let format_signed_bonus = |n: i64| -> String {
+            if n >= 0 {
+                format!("+{n}")
+            } else {
+                n.to_string()
+            }
+        };
+        let atk = bonuses.get("attack").and_then(serde_json::Value::as_i64);
+        let dmg = bonuses.get("damage").and_then(serde_json::Value::as_i64);
+        match (atk, dmg) {
+            (Some(a), Some(d)) if a == d => {
+                card_rows.push(("Attack / Damage", format_signed_bonus(a)));
+            }
+            _ => {
+                if let Some(a) = atk {
+                    card_rows.push(("Attack Bonus", format_signed_bonus(a)));
+                }
+                if let Some(d) = dmg {
+                    card_rows.push(("Damage Bonus", format_signed_bonus(d)));
+                }
+            }
+        }
+        if !has_ac_bonus {
+            if let Some(ac) = bonuses.get("ac").and_then(serde_json::Value::as_i64) {
+                card_rows.push(("AC Bonus", format_signed_bonus(ac)));
+            }
+        }
+        for (field, label) in [
+            ("saving_throws", "Saving Throws"),
+            ("ability_checks", "Ability Checks"),
+            ("spell_attack", "Spell Attack"),
+            ("spell_save_dc", "Spell Save DC"),
+        ] {
+            if let Some(n) = bonuses.get(field).and_then(serde_json::Value::as_i64) {
+                card_rows.push((label, format_signed_bonus(n)));
+            }
+        }
+        let mut init_parts = Vec::new();
+        if let Some(init) = bonuses.get("initiative").and_then(serde_json::Value::as_i64) {
+            init_parts.push(format_signed_bonus(init));
+        }
+        if bonuses
+            .get("initiative_advantage")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            init_parts.push(String::from("Advantage"));
+        }
+        if !init_parts.is_empty() {
+            card_rows.push(("Initiative", init_parts.join(", ")));
+        }
+        for (ab, score_label, mod_label) in [
+            ("str", "STR Score", "STR"),
+            ("dex", "DEX Score", "DEX"),
+            ("con", "CON Score", "CON"),
+            ("int", "INT Score", "INT"),
+            ("wis", "WIS Score", "WIS"),
+            ("cha", "CHA Score", "CHA"),
+        ] {
+            let set_key = format!("{ab}_set");
+            if let Some(v) = bonuses.get(&set_key).and_then(serde_json::Value::as_i64) {
+                card_rows.push((score_label, format!("Set to {v}")));
+            }
+            if let Some(v) = bonuses.get(ab).and_then(serde_json::Value::as_i64) {
+                card_rows.push((mod_label, format_signed_bonus(v)));
+            }
+        }
+        for (key, val) in bonuses {
+            if matches!(
+                key.as_str(),
+                "attack"
+                    | "damage"
+                    | "ac"
+                    | "saving_throws"
+                    | "ability_checks"
+                    | "spell_attack"
+                    | "spell_save_dc"
+                    | "initiative"
+                    | "initiative_advantage"
+                    | "str"
+                    | "dex"
+                    | "con"
+                    | "int"
+                    | "wis"
+                    | "cha"
+                    | "str_set"
+                    | "dex_set"
+                    | "con_set"
+                    | "int_set"
+                    | "wis_set"
+                    | "cha_set"
+            ) {
+                continue;
+            }
+            if let Some(n) = val.as_i64() {
+                dynamic_bonus_rows.push((preview_title_case(key), format_signed_bonus(n)));
+            } else if let Some(s) = json_string_opt(val) {
+                dynamic_bonus_rows.push((preview_title_case(key), s));
+            }
+        }
+    }
+    for (k, v) in &dynamic_bonus_rows {
+        card_rows.push((k.as_str(), v.clone()));
+    }
+    for (field, label) in [
+        ("damage_resistances", "Resistances"),
+        ("damage_immunities", "Damage Immunities"),
+        ("condition_immunities", "Condition Immunities"),
+    ] {
+        if let Some(v) = data.get(field) {
+            let list = json_string_list(v);
+            if !list.is_empty() {
+                card_rows.push((label, list.join(", ")));
+            }
+        }
+    }
+    render_preview_kv_card(ui, &card_rows);
+
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        if !desc.trim().is_empty() {
+            ui.add_space(6.0);
+            render_preview_markdown_text(ui, "item_desc", desc);
+        }
+    }
+    if let Some(effects) = data.get("effects").and_then(serde_json::Value::as_array) {
+        render_compendium_action_block(ui, "Effects", effects);
+    }
+}
+
+fn render_features_by_level_map(
+    ui: &mut egui::Ui,
+    features_map: &serde_json::Map<String, serde_json::Value>,
+) {
+    let mut keys: Vec<&String> = features_map.keys().collect();
+    keys.sort_by_key(|k| k.parse::<u32>().unwrap_or(u32::MAX));
+    for lvl in keys {
+        let Some(arr) = features_map.get(lvl).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        if arr.is_empty() {
+            continue;
+        }
+        render_compendium_action_block(ui, &format!("Level {lvl}"), arr);
+    }
+}
+
+fn render_table_grid(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    headers: &[String],
+    rows: &[Vec<String>],
+) {
+    if headers.is_empty() && rows.is_empty() {
+        return;
+    }
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return;
+    }
+
+    let avail_w = ui.available_width().max(120.0);
+    let inner_w = (avail_w - 18.0).max(100.0);
+    let spacing_x = 12.0_f32;
+    let frame = egui::Frame::NONE
+        .fill(theme::BG_PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(8, 6));
+
+    ui.push_id(id_salt, |ui| {
+        frame.show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            if col_count <= 4 {
+                let mut weights = vec![4.0_f32; col_count];
+                for (c, hdr) in headers.iter().enumerate() {
+                    weights[c] = weights[c].max(hdr.chars().count().clamp(4, 48) as f32);
+                }
+                for row in rows.iter().take(30) {
+                    for (c, cell) in row.iter().take(col_count).enumerate() {
+                        weights[c] = weights[c].max(cell.chars().count().clamp(4, 48) as f32);
+                    }
+                }
+                let total_content_w = (inner_w - spacing_x * (col_count.saturating_sub(1) as f32))
+                    .max(24.0 * col_count as f32);
+                let weight_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+                let min_col_w = 42.0_f32.min(total_content_w / col_count as f32);
+                let mut col_widths: Vec<f32> = weights
+                    .iter()
+                    .map(|w| (total_content_w * (*w / weight_sum)).max(min_col_w))
+                    .collect();
+                let current_sum: f32 = col_widths.iter().sum();
+                if current_sum > total_content_w + 0.5 {
+                    let excess = current_sum - total_content_w;
+                    let shrinkable: f32 = col_widths.iter().map(|w| (*w - min_col_w).max(0.0)).sum();
+                    if shrinkable > 0.0 {
+                        for w in &mut col_widths {
+                            let give = (*w - min_col_w).max(0.0);
+                            *w -= excess * (give / shrinkable);
+                        }
+                    }
+                }
+
+                egui::Grid::new("grid")
+                    .striped(true)
+                    .num_columns(col_count)
+                    .min_col_width(0.0)
+                    .spacing([spacing_x, 6.0])
+                    .show(ui, |ui| {
+                        if !headers.is_empty() {
+                            for (c, w) in col_widths.iter().enumerate() {
+                                let hdr = headers.get(c).map(String::as_str).unwrap_or("");
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(*w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_min_width(*w);
+                                        ui.set_max_width(*w);
+                                        let job = markdown_inline_job(
+                                            hdr,
+                                            13.0,
+                                            theme::TEXT_PRIMARY,
+                                            true,
+                                            false,
+                                        );
+                                        ui.add(egui::Label::new(job).wrap());
+                                    },
+                                );
+                            }
+                            ui.end_row();
+                        }
+                        for row in rows {
+                            for (c, w) in col_widths.iter().enumerate() {
+                                let cell = row.get(c).map(String::as_str).unwrap_or("");
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(*w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_min_width(*w);
+                                        ui.set_max_width(*w);
+                                        let job = markdown_inline_job(
+                                            cell,
+                                            12.8,
+                                            theme::TEXT_PRIMARY,
+                                            false,
+                                            false,
+                                        );
+                                        ui.add(egui::Label::new(job).wrap());
+                                    },
+                                );
+                            }
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                let min_col_w = ((inner_w - spacing_x * (col_count.saturating_sub(1) as f32))
+                    / col_count as f32)
+                    .max(56.0);
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        egui::Grid::new("grid")
+                            .striped(true)
+                            .num_columns(col_count)
+                            .min_col_width(min_col_w)
+                            .spacing([spacing_x, 6.0])
+                            .show(ui, |ui| {
+                                if !headers.is_empty() {
+                                    for c in 0..col_count {
+                                        let hdr = headers.get(c).map(String::as_str).unwrap_or("");
+                                        let job = markdown_inline_job(
+                                            hdr,
+                                            13.0,
+                                            theme::TEXT_PRIMARY,
+                                            true,
+                                            false,
+                                        );
+                                        ui.add(egui::Label::new(job));
+                                    }
+                                    ui.end_row();
+                                }
+                                for row in rows {
+                                    for c in 0..col_count {
+                                        let cell = row.get(c).map(String::as_str).unwrap_or("");
+                                        let job = markdown_inline_job(
+                                            cell,
+                                            12.8,
+                                            theme::TEXT_PRIMARY,
+                                            false,
+                                            false,
+                                        );
+                                        ui.add(egui::Label::new(job));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+    });
+}
+
+fn render_class_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    if let Some(hd) = data.get("hit_die").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("Hit Die", format!("d{hd}")));
+    }
+    for (field, label) in [
+        ("hp_level_1", "HP at Level 1"),
+        ("hp_per_level", "HP per Level"),
+    ] {
+        if let Some(val) = data.get(field).and_then(json_string_opt) {
+            if !val.trim().is_empty() {
+                card_rows.push((label, val));
+            }
+        }
+    }
+    for (field, label) in [
+        ("primary_abilities", "Primary Abilities"),
+        ("saving_throws", "Saving Throws"),
+        ("armor_proficiencies", "Armor"),
+        ("weapon_proficiencies", "Weapons"),
+        ("tool_proficiencies", "Tools"),
+    ] {
+        if let Some(v) = data.get(field) {
+            let list = json_string_list(v);
+            if !list.is_empty() {
+                let text = if field == "saving_throws" {
+                    list.iter().map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>().join(", ")
+                } else {
+                    list.join(", ")
+                };
+                card_rows.push((label, text));
+            }
+        }
+    }
+    if let Some(sc) = data.get("skill_choices").and_then(serde_json::Value::as_object) {
+        let choose = sc.get("choose").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let from = sc.get("from").map(json_string_list).unwrap_or_default();
+        if choose > 0 || !from.is_empty() {
+            card_rows.push(("Skills", format!("Choose {choose}: {}", from.join(", "))));
+        }
+    }
+    if let Some(sp) = data.get("spellcasting").and_then(serde_json::Value::as_object) {
+        let ab = sp.get("ability").and_then(serde_json::Value::as_str).unwrap_or("");
+        let kind = sp.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if !ab.is_empty() && !kind.eq_ignore_ascii_case("none") {
+            card_rows.push(("Spellcasting", format!("{ab} ({kind})")));
+        }
+    }
+    if let Some(sub_title) = data.get("subclass_title").and_then(serde_json::Value::as_str) {
+        if !sub_title.trim().is_empty() {
+            let sub_text = match data.get("subclass_level").and_then(serde_json::Value::as_i64) {
+                Some(lvl) => format!("{sub_title} (Level {lvl})"),
+                None => sub_title.to_string(),
+            };
+            card_rows.push(("Subclass", sub_text));
+        }
+    }
+    if let Some(eq) = data.get("starting_equipment").and_then(serde_json::Value::as_str) {
+        if !eq.trim().is_empty() {
+            card_rows.push(("Starting Equipment", eq.to_string()));
+        }
+    }
+    if let Some(mc) = data.get("multiclassing").and_then(serde_json::Value::as_object) {
+        if let Some(prereq) = mc
+            .get("prerequisite")
+            .or_else(|| mc.get("prerequisites"))
+            .and_then(json_string_opt)
+        {
+            if !prereq.trim().is_empty() {
+                card_rows.push(("Multiclassing Prerequisite", prereq));
+            }
+        }
+        if let Some(profs_val) = mc
+            .get("proficiencies")
+            .or_else(|| mc.get("proficiencies_gained"))
+        {
+            let prof_list = json_string_list(profs_val);
+            let prof_text = if !prof_list.is_empty() {
+                prof_list.join(", ")
+            } else {
+                json_string_opt(profs_val).unwrap_or_default()
+            };
+            if !prof_text.trim().is_empty() {
+                card_rows.push(("Multiclassing Proficiencies", prof_text));
+            }
+        }
+    }
+    render_preview_kv_card(ui, &card_rows);
+
+    let has_structured_features = data
+        .get("features_by_level")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        let preview_desc = if has_structured_features {
+            extract_intro_before_features(desc)
+        } else {
+            desc.trim()
+        };
+        if !preview_desc.is_empty() {
+            ui.add_space(6.0);
+            render_preview_markdown_text(ui, "class_desc", preview_desc);
+        }
+    }
+
+    if let Some(lt) = data.get("level_table").and_then(serde_json::Value::as_object) {
+        let headers = lt.get("headers").map(json_string_list).unwrap_or_default();
+        let rows: Vec<Vec<String>> = lt
+            .get("rows")
+            .and_then(serde_json::Value::as_array)
+            .map(|r| {
+                r.iter()
+                    .map(|row| {
+                        row.as_array()
+                            .map(|cells| cells.iter().map(|c| json_string_opt(c).unwrap_or_default()).collect())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Level Progression Table")
+                .default_open(false)
+                .show(ui, |ui| render_table_grid(ui, "class_level_table", &headers, &rows));
+        }
+    }
+
+    if let Some(feats) = data.get("features_by_level").and_then(serde_json::Value::as_object) {
+        if !feats.is_empty() {
+            ui.add_space(6.0);
+            render_features_by_level_map(ui, feats);
+        }
+    }
+}
+
+fn extract_intro_before_features(desc: &str) -> &str {
+    let mut offset = 0usize;
+    for line in desc.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_feature_start = trimmed.starts_with("#### Level ")
+            || trimmed.starts_with("***Level ")
+            || trimmed.starts_with("***Domain Spells.***")
+            || trimmed.starts_with("***Expanded Spell List.***")
+            || trimmed.starts_with("##### ");
+        if is_feature_start {
+            return desc[..offset].trim();
+        }
+        offset += line.len();
+    }
+    desc.trim()
+}
+
+fn render_subclass_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(cls) = data.get("class_name").and_then(serde_json::Value::as_str) {
+        preview_kv_line(ui, "Class", cls);
+    }
+    let has_structured_features = data
+        .get("features_by_level")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        let preview_desc = if has_structured_features {
+            extract_intro_before_features(desc)
+        } else {
+            desc.trim()
+        };
+        if !preview_desc.is_empty() {
+            ui.add_space(4.0);
+            render_preview_markdown_text(ui, "subclass_desc", preview_desc);
+        }
+    }
+    if let Some(bonus) = data.get("bonus_spells").and_then(serde_json::Value::as_object) {
+        if !bonus.is_empty() {
+            ui.add_space(6.0);
+            ui.strong("Bonus Spells");
+            ui.separator();
+            render_generic_structured_object(ui, bonus, 0);
+        }
+    }
+    if let Some(feats) = data.get("features_by_level").and_then(serde_json::Value::as_object) {
+        render_features_by_level_map(ui, feats);
+    }
+}
+
+fn render_species_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    if let Some(ct) = data.get("creature_type").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Creature Type", ct.to_string()));
+    }
+    if let Some(sz) = data.get("size").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Size", sz.to_string()));
+    }
+    if let Some(sp) = data.get("speed").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("Speed", format!("{sp} ft.")));
+    }
+    if let Some(dv) = data.get("darkvision").and_then(serde_json::Value::as_i64) {
+        card_rows.push(("Darkvision", format!("{dv} ft.")));
+    }
+    if let Some(langs) = data.get("languages") {
+        let list = json_string_list(langs);
+        if !list.is_empty() {
+            card_rows.push(("Languages", list.join(", ")));
+        }
+    }
+    if let Some(profs) = data.get("proficiencies") {
+        let list = json_string_list(profs);
+        if !list.is_empty() {
+            card_rows.push(("Proficiencies", list.join(", ")));
+        }
+    }
+    render_preview_kv_card(ui, &card_rows);
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        if !desc.trim().is_empty() {
+            ui.add_space(6.0);
+            render_preview_markdown_text(ui, "species_desc", desc);
+        }
+    }
+    if let Some(traits) = data.get("traits").and_then(serde_json::Value::as_array) {
+        render_compendium_action_block(ui, "Traits", traits);
+    }
+    if let Some(subs) = data.get("subraces").and_then(serde_json::Value::as_array) {
+        if !subs.is_empty() {
+            render_compendium_action_block(ui, "Lineages / Variants", subs);
+        }
+    }
+}
+
+fn render_background_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    if let Some(ab) = data.get("ability_scores") {
+        let list = json_string_list(ab);
+        if !list.is_empty() {
+            card_rows.push(("Ability Scores", list.join(", ")));
+        }
+    }
+    if let Some(feat) = data.get("feat").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Feat", feat.to_string()));
+    }
+    for (field, label) in [
+        ("skill_proficiencies", "Skills"),
+        ("tool_proficiencies", "Tools"),
+    ] {
+        if let Some(v) = data.get(field) {
+            let list = json_string_list(v);
+            if !list.is_empty() {
+                card_rows.push((label, list.join(", ")));
+            }
+        }
+    }
+    if let Some(lang) = data.get("languages").and_then(json_string_opt) {
+        card_rows.push(("Languages", lang));
+    }
+    if let Some(eq) = data.get("starting_equipment").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Equipment", eq.to_string()));
+    }
+    render_preview_kv_card(ui, &card_rows);
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        if !desc.trim().is_empty() {
+            ui.add_space(6.0);
+            render_preview_markdown_text(ui, "bg_desc", desc);
+        }
+    }
+    if let Some(feat) = data.get("feature").and_then(serde_json::Value::as_object) {
+        ui.add_space(6.0);
+        if let Some(name) = feat.get("name").and_then(serde_json::Value::as_str) {
+            ui.strong(format!("Feature: {name}"));
+        }
+        if let Some(desc) = feat.get("description").and_then(serde_json::Value::as_str) {
+            render_preview_markdown_text(ui, "bg_feat_desc", desc);
+        }
+    }
+}
+
+fn render_feat_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    if let Some(cat) = data.get("category").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Category", cat.to_string()));
+    }
+    if let Some(pre) = data.get("prerequisites").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Prerequisite", pre.to_string()));
+    }
+    if let Some(ab) = data.get("ability_bonuses") {
+        let list = json_string_list(ab);
+        if !list.is_empty() {
+            card_rows.push(("Ability Increase", list.join(", ")));
+        }
+    }
+    if data.get("repeatable").and_then(serde_json::Value::as_bool) == Some(true) {
+        card_rows.push(("Repeatable", String::from("Yes")));
+    }
+    render_preview_kv_card(ui, &card_rows);
+    let desc_opt = data
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(desc) = desc_opt {
+        ui.add_space(6.0);
+        render_preview_markdown_text(ui, "feat_desc", desc);
+    } else if let Some(effects) = data.get("effects").and_then(serde_json::Value::as_array) {
+        render_compendium_action_block(ui, "Benefits", effects);
+    }
+}
+
+fn render_table_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(dice) = data.get("dice").and_then(serde_json::Value::as_str) {
+        preview_kv_line(ui, "Roll", dice);
+    }
+    if let Some(desc) = data.get("description").and_then(serde_json::Value::as_str) {
+        if !desc.trim().is_empty() {
+            ui.add_space(4.0);
+            render_preview_markdown_text(ui, "table_desc", desc);
+        }
+    }
+    let headers = data.get("columns").map(json_string_list).unwrap_or_default();
+    let rows: Vec<Vec<String>> = data
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .map(|r| {
+            r.iter()
+                .map(|row| {
+                    row.as_array()
+                        .map(|cells| cells.iter().map(|c| json_string_opt(c).unwrap_or_default()).collect())
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !rows.is_empty() || !headers.is_empty() {
+        ui.add_space(6.0);
+        render_table_grid(ui, "compendium_table_preview", &headers, &rows);
+    }
+}
+
+fn render_generic_structured_object(
+    ui: &mut egui::Ui,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    for (key, val) in obj {
+        if val.is_null() {
+            continue;
+        }
+        let label = preview_title_case(key);
+        match val {
+            serde_json::Value::String(s) => {
+                if !s.trim().is_empty() {
+                    if s.len() > 90 || s.contains('\n') || has_markdown_table(s) {
+                        ui.strong(format!("{label}:"));
+                        render_preview_markdown_text(ui, ("gen_str", key, depth), s);
+                        ui.add_space(3.0);
+                    } else {
+                        preview_kv_line(ui, &label, s.trim());
+                    }
+                }
+            }
+            serde_json::Value::Number(n) => preview_kv_line(ui, &label, &n.to_string()),
+            serde_json::Value::Bool(b) => preview_kv_line(ui, &label, if *b { "Yes" } else { "No" }),
+            serde_json::Value::Array(arr) => {
+                if arr.is_empty() {
+                    continue;
+                }
+                if arr.iter().all(|v| v.is_string() || v.is_number() || v.is_boolean()) {
+                    let items: Vec<String> = arr.iter().filter_map(json_string_opt).collect();
+                    preview_kv_line(ui, &label, &items.join(", "));
+                } else {
+                    render_compendium_action_block(ui, &label, arr);
+                }
+            }
+            serde_json::Value::Object(nested) => {
+                if nested.is_empty() {
+                    continue;
+                }
+                ui.add_space(3.0);
+                ui.strong(label);
+                ui.indent((key, depth), |ui| {
+                    render_generic_structured_object(ui, nested, depth + 1);
+                });
+            }
+            serde_json::Value::Null => {}
+        }
+    }
+}
+
 fn render_compendium_entry_preview(
     ui: &mut egui::Ui,
     entry: &CompendiumEntry,
@@ -13955,31 +16034,53 @@ fn render_compendium_entry_preview(
     max_height: f32,
 ) {
     ui.strong(&entry.name);
-    let mut meta = vec![pack_label.to_string(), entry.category.clone()];
+    let mut meta = vec![
+        pack_label.to_string(),
+        compendium_category_display_label(&entry.category),
+    ];
     if let Some(ed) = edition.filter(|s| !s.is_empty()) {
         meta.push(ed.to_string());
     }
     if let Some(src) = source.filter(|s| !s.is_empty()) {
         meta.push(src.to_string());
     }
-    ui.label(theme::muted(meta.join(" · ")));
+    ui.add(egui::Label::new(theme::muted(meta.join(" · "))).wrap());
     if !entry.tags.is_empty() {
-        ui.label(theme::mono(entry.tags.join(", ")));
+        ui.add(egui::Label::new(theme::muted(format!("Tags: {}", entry.tags.join(", ")))).wrap());
     }
     ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .id_salt(("compendium_entry_preview", &entry.id))
         .max_height(max_height)
-        .auto_shrink([false, true])
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            if !entry.summary.is_empty() {
-                ui.add(egui::Label::new(&entry.summary).wrap());
+            let data_desc = entry
+                .data
+                .as_object()
+                .and_then(|o| o.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim);
+            if !entry.summary.trim().is_empty()
+                && data_desc != Some(entry.summary.trim())
+            {
+                render_preview_markdown_text(ui, "entry_summary", &entry.summary);
                 ui.add_space(6.0);
             }
-            if !entry.data.is_null() {
-                if let Ok(pretty) = serde_json::to_string_pretty(&entry.data) {
-                    ui.add(egui::Label::new(theme::mono(pretty)).wrap());
+            if let Some(obj) = entry.data.as_object() {
+                match entry.category.trim().to_ascii_lowercase().as_str() {
+                    "monsters" => render_creature_preview(ui, obj),
+                    "spells" => render_spell_preview(ui, obj),
+                    "items" => render_item_preview(ui, obj),
+                    "classes" => render_class_preview(ui, obj),
+                    "subclasses" => render_subclass_preview(ui, obj),
+                    "species" | "ancestries" => render_species_preview(ui, obj),
+                    "backgrounds" => render_background_preview(ui, obj),
+                    "feats" => render_feat_preview(ui, obj),
+                    "tables" => render_table_preview(ui, obj),
+                    _ => render_generic_structured_object(ui, obj, 0),
                 }
+            } else if let Some(text) = json_string_opt(&entry.data) {
+                ui.add(egui::Label::new(text).wrap());
             }
         });
 }
@@ -14516,6 +16617,11 @@ fn render_compendium_item_card(
 }
 
 fn format_import_status(report: &CompendiumImportReport, packs: usize, entries: usize) -> String {
+    let updated_suffix = if report.replaced.is_empty() {
+        String::new()
+    } else {
+        format!(", updated {} existing pack(s)", report.replaced.len())
+    };
     match (report.imported.len(), report.errors.len()) {
         (0, 0) => String::from("No valid compendium packs found in selection."),
         (0, err_count) => {
@@ -14523,11 +16629,13 @@ fn format_import_status(report: &CompendiumImportReport, packs: usize, entries: 
             format!("Compendium import failed ({err_count} error(s)): {first_err}")
         }
         (ok_count, 0) => format!(
-            "Imported {ok_count} compendium source(s) ({entries} entries across {packs} pack(s))."
+            "Imported {ok_count} compendium source(s){updated_suffix} ({entries} entries across {packs} pack(s))."
         ),
         (ok_count, err_count) => {
             let first_err = &report.errors[0].1;
-            format!("Imported {ok_count} source(s) ({err_count} failed: {first_err}).")
+            format!(
+                "Imported {ok_count} source(s){updated_suffix} ({err_count} failed: {first_err})."
+            )
         }
     }
 }
@@ -18120,13 +20228,14 @@ mod tests {
             search: "warden",
         });
         assert_eq!(filtered.len(), 1);
-        let warden_entry = filtered[0].entry.clone();
+        let warden_entry = app
+            .compendium_registry
+            .resolve_entry("syn-2014", &filtered[0].entry.id)
+            .unwrap();
         let item_entry = app
             .compendium_registry
-            .get("syn-2014", "item_torch")
-            .unwrap()
-            .entry
-            .clone();
+            .resolve_entry("syn-2014", "item_torch")
+            .unwrap();
 
         assert!(app.add_compendium_entry_to_selected_character("syn-2014", &warden_entry));
         assert!(app.add_compendium_entry_to_campaign("syn-2014", &item_entry));
@@ -18280,6 +20389,595 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn compendium_browser_dropdowns_formatted_preview_and_virtualization() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_app_compendium_browser_opt_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).unwrap();
+        let compendiums_dir = test_dir.join("compendiums");
+
+        let pack_2014 = test_dir.join("src").join("syn-2014");
+        fs::create_dir_all(&pack_2014).unwrap();
+        fs::write(
+            pack_2014.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2014.join("monsters.json"),
+            serde_json::to_vec_pretty(&serde_json::json!([
+                {
+                    "id": "mon_construct",
+                    "name": "Clockwork Warden",
+                    "tags": ["construct"],
+                    "summary": "Synthetic construct guard.",
+                    "data": {
+                        "size": "Medium",
+                        "creature_type": "Construct",
+                        "ac": 17,
+                        "hp": 52,
+                        "hp_formula": "8d8+16",
+                        "speed": { "walk": 30 },
+                        "abilities": { "str": 16, "dex": 12, "con": 14, "int": 8, "wis": 10, "cha": 6 },
+                        "damage_resistances": ["cold"],
+                        "challenge_rating": "3",
+                        "xp": 700,
+                        "actions": [{
+                            "name": "Slam",
+                            "kind": "attack",
+                            "attack_type": "melee",
+                            "attack_bonus": 5,
+                            "damage_parts": [{ "formula": "2d6+3", "damage_type": "bludgeoning", "average": 10 }],
+                            "description": "Strikes one adjacent target."
+                        }]
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let many_items: Vec<serde_json::Value> = (0..300)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("item_{i:03}"),
+                    "name": format!("Synthetic Utility Item {i:03}"),
+                    "tags": ["gear"],
+                    "summary": "Synthetic fixture item.",
+                    "data": { "item_type": "gear", "cost": "5 gp", "weight": 1 }
+                })
+            })
+            .collect();
+        fs::write(
+            pack_2014.join("items.json"),
+            serde_json::to_vec_pretty(&many_items).unwrap(),
+        )
+        .unwrap();
+
+        let pack_2024 = test_dir.join("src").join("syn-2024");
+        fs::create_dir_all(&pack_2024).unwrap();
+        fs::write(
+            pack_2024.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"spells":"spells.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2024.join("spells.json"),
+            serde_json::to_vec_pretty(&serde_json::json!([
+                {
+                    "id": "spl_flare",
+                    "name": "Arcane Flare",
+                    "tags": ["utility"],
+                    "summary": "Synthetic light pulse.",
+                    "data": {
+                        "level": 2,
+                        "school": "Evocation",
+                        "casting_time": "Action",
+                        "range": "60 feet",
+                        "components": ["V", "S"],
+                        "duration": "Instantaneous",
+                        "save_ability": "dex",
+                        "save_half_on_success": true,
+                        "damage_parts": [{ "formula": "3d6", "damage_type": "radiant" }],
+                        "description": "Emits a focused burst of light."
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut app = AtelierApp {
+            compendiums_dir: compendiums_dir.clone(),
+            ..Default::default()
+        };
+        app.import_compendium_paths(vec![pack_2014, pack_2024]);
+        app.wait_for_compendium_load();
+        assert_eq!(app.compendium_registry.total_entries(), 302);
+        // Index keeps payloads stripped until selected for preview.
+        assert!(app
+            .compendium_registry
+            .get("syn-2014", "mon_construct")
+            .unwrap()
+            .entry
+            .data
+            .is_null());
+
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+        app.compendium_browser_edition_filter = String::from("2014");
+        app.compendium_category_filter = String::from("items");
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let out_2014_items = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let texts_2014_items = collect_rendered_texts(&out_2014_items);
+        let rendered_item_rows = texts_2014_items
+            .iter()
+            .filter(|t| t.starts_with("Synthetic Utility Item ") && t.ends_with("[items]"))
+            .count();
+        assert!(
+            rendered_item_rows > 0 && rendered_item_rows < 60,
+            "expected virtualized list to render only visible rows out of 300, got {rendered_item_rows}"
+        );
+        assert!(texts_2014_items.iter().any(|t| t == "D&D 5e (2014)"));
+        assert!(!texts_2014_items.iter().any(|t| t == "Arcane Flare [spells]"));
+
+        // Switch to monsters and verify formatted creature preview without raw JSON braces.
+        app.compendium_category_filter = String::from("monsters");
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let mon_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let mon_texts = collect_rendered_texts(&mon_out);
+        assert!(mon_texts.iter().any(|t| t == "Clockwork Warden [monsters]"));
+        assert!(mon_texts.iter().any(|t| t.contains("AC: 17")));
+        assert!(mon_texts.iter().any(|t| t.contains("HP: 52 (8d8+16)")));
+        assert!(
+            mon_texts.iter().any(|t| t.contains("Slam") && t.contains("2d6+3")),
+            "missing Slam in {mon_texts:?}"
+        );
+        assert!(!mon_texts.iter().any(|t| t.contains("\"ac\":")));
+        assert_eq!(
+            app.compendium_preview_cache
+                .as_ref()
+                .map(|c| c.composite_key.as_str()),
+            Some("syn-2014:mon_construct")
+        );
+
+        // Click the D&D 5e (2014) ComboBox interactively to open the dropdown popup and choose 5.5e (2024).
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        children.iter().find_map(|c| walk(c, needle))
+                    }
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|c| walk(&c.shape, needle))
+        };
+        let click_at = |pos: egui::Pos2, app: &mut AtelierApp| -> egui::FullOutput {
+            let mut down = input.clone();
+            down.events.push(egui::Event::PointerMoved(pos));
+            down.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run_ui(down, |ui| app.render_ui(ui));
+            let mut up = input.clone();
+            up.events.push(egui::Event::PointerMoved(pos));
+            up.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run_ui(up, |ui| app.render_ui(ui));
+            ctx.run_ui(input.clone(), |ui| app.render_ui(ui))
+        };
+
+        let combo_pos = find_text_center(&mon_out, "D&D 5e (2014)").expect("edition combo center");
+        let popup_out = click_at(combo_pos, &mut app);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "expected edition ComboBox popup to open on click"
+        );
+        let popup_texts = collect_rendered_texts(&popup_out);
+        assert!(
+            popup_texts.iter().any(|t| t == "D&D 5.5e (2024)"),
+            "expected 2024 option in popup menu, got {popup_texts:?}"
+        );
+        let opt_2024_pos =
+            find_text_center(&popup_out, "D&D 5.5e (2024)").expect("2024 popup item center");
+        let after_select_out = click_at(opt_2024_pos, &mut app);
+        assert!(app.compendium_browser_open);
+        assert_eq!(app.compendium_browser_edition_filter, "2024");
+        let spell_out = after_select_out;
+        let spell_texts = collect_rendered_texts(&spell_out);
+        assert!(spell_texts.iter().any(|t| t == "D&D 5.5e (2024)"));
+        assert!(spell_texts.iter().any(|t| t == "Arcane Flare [spells]"));
+        assert!(spell_texts.iter().any(|t| t.contains("Casting Time: Action")));
+        assert!(!spell_texts.iter().any(|t| t == "Clockwork Warden [monsters]"));
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn compendium_preview_hides_empty_property_card_and_formats_markdown_tables() {
+        let empty_prop_item = CompendiumEntry {
+            id: String::from("item_plain"),
+            name: String::from("Plain Variant"),
+            category: String::from("items"),
+            tags: vec![String::from("variant")],
+            summary: String::from("Short variant line."),
+            data: serde_json::json!({
+                "item_type": "generic_variant",
+                "rarity": "Uncommon",
+                "description": "Applies a flat modifier without weight or cost fields."
+            }),
+            sheet_patch: None,
+        };
+        let table_entry = CompendiumEntry {
+            id: String::from("item_table_desc"),
+            name: String::from("Survey Table Item"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Contains inline table."),
+            data: serde_json::json!({
+                "item_type": "gear",
+                "cost": "10 GP",
+                "description": "Roll on the table below:\n\n| d4 | Outcome |\n| --- | --- |\n| 1 | Alpha Key |\n| 2 | Brass Lantern |\n\nKeep the result."
+            }),
+            sheet_patch: None,
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+
+        fn has_bg_card_rect(shape: &egui::epaint::Shape) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => r.fill == theme::BG_CARD,
+                egui::epaint::Shape::Vec(children) => children.iter().any(has_bg_card_rect),
+                _ => false,
+            }
+        }
+
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &empty_prop_item,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let plain_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &empty_prop_item,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        assert!(
+            !plain_out.shapes.iter().any(|c| has_bg_card_rect(&c.shape)),
+            "empty property card should not be drawn when item has no properties"
+        );
+
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &table_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let table_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &table_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let table_texts = collect_rendered_texts(&table_out);
+        assert!(table_texts.iter().any(|t| t == "d4"));
+        assert!(table_texts.iter().any(|t| t == "Outcome"));
+        assert!(table_texts.iter().any(|t| t == "Alpha Key"));
+        assert!(table_texts.iter().any(|t| t == "Brass Lantern"));
+        assert!(!table_texts.iter().any(|t| t.contains("| --- |")));
+
+        fn max_bg_panel_rect_width(shape: &egui::epaint::Shape) -> f32 {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.fill == theme::BG_PANEL => r.rect.width(),
+                egui::epaint::Shape::Vec(children) => children
+                    .iter()
+                    .map(max_bg_panel_rect_width)
+                    .fold(0.0_f32, f32::max),
+                _ => 0.0,
+            }
+        }
+        let max_tbl_w = table_out
+            .shapes
+            .iter()
+            .map(|c| max_bg_panel_rect_width(&c.shape))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_tbl_w >= 580.0,
+            "expected table container to fill preview section width (>= 580.0), got {max_tbl_w}"
+        );
+
+        let md_entry = CompendiumEntry {
+            id: String::from("item_md_prose"),
+            name: String::from("Synthetic Prose Manual"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Formatted markdown test."),
+            data: serde_json::json!({
+                "item_type": "gear",
+                "rarity": "Common",
+                "description": "#### Section\n\nUse **Strong**, *Emphasis*, ***Combo***, and `1d6`.\n\n- Item one"
+            }),
+            sheet_patch: None,
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &md_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let md_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &md_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let md_texts = collect_rendered_texts(&md_out);
+        assert!(md_texts.iter().any(|t| t == "Section"));
+        assert!(md_texts.iter().any(|t| t.contains("Strong") && t.contains("Emphasis") && t.contains("Combo") && t.contains("1d6")));
+        assert!(md_texts.iter().any(|t| t == "•"));
+        assert!(md_texts.iter().any(|t| t == "Item one"));
+        assert!(!md_texts.iter().any(|t| t.contains("####") || t.contains("**") || t.contains("`") || t.contains("- Item one")));
+
+        let bonus_item = CompendiumEntry {
+            id: String::from("item_bonuses"),
+            name: String::from("Synthetic Focus"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Grants combat and stat bonuses."),
+            data: serde_json::json!({
+                "item_type": "wondrous_item",
+                "rarity": "Rare",
+                "bonuses": {
+                    "attack": 1,
+                    "damage": 1,
+                    "spell_save_dc": 2,
+                    "str_set": 21,
+                    "initiative_advantage": true,
+                    "athletics": 3
+                },
+                "damage_resistances": ["fire"]
+            }),
+            sheet_patch: None,
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &bonus_item,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let bonus_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &bonus_item,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                360.0,
+            );
+        });
+        let bonus_texts = collect_rendered_texts(&bonus_out);
+        assert!(bonus_texts.iter().any(|t| t.contains("Attack / Damage: +1")));
+        assert!(bonus_texts.iter().any(|t| t.contains("Spell Save DC: +2")));
+        assert!(bonus_texts.iter().any(|t| t.contains("STR Score: Set to 21")));
+        assert!(bonus_texts.iter().any(|t| t.contains("Initiative: Advantage")));
+        assert!(bonus_texts.iter().any(|t| t.contains("Athletics: +3")));
+        assert!(bonus_texts.iter().any(|t| t.contains("Resistances: fire")));
+
+        let class_entry = CompendiumEntry {
+            id: String::from("class_warden"),
+            name: String::from("Synthetic Warden"),
+            category: String::from("classes"),
+            tags: vec![String::from("class")],
+            summary: String::from("Synthetic frontline class."),
+            data: serde_json::json!({
+                "hit_die": 10,
+                "hp_level_1": "10 + Stat B modifier",
+                "hp_per_level": "D10 + Stat B modifier, or 6 + Stat B modifier",
+                "primary_abilities": ["Stat A"],
+                "saving_throws": ["stat_a", "stat_b"],
+                "armor_proficiencies": ["Light armor", "Medium armor"],
+                "weapon_proficiencies": ["Simple gear", "Martial gear"],
+                "tool_proficiencies": ["Drafting kit"],
+                "skill_choices": { "choose": 2, "from": ["Track", "Survey", "Resolve"] },
+                "starting_equipment": "Pack Option A or 50 GP",
+                "subclass_level": 3,
+                "subclass_title": "Warden Archetype",
+                "multiclassing": {
+                    "prerequisite": "Stat A 13",
+                    "proficiencies": "Light armor, Simple gear"
+                },
+                "features_by_level": {
+                    "1": [
+                        {
+                            "name": "Warden Stance",
+                            "kind": "feature",
+                            "activation": "bonus_action",
+                            "description": "Hold defensive posture for **1 round**."
+                        }
+                    ]
+                },
+                "description": "Frontline guardian intro blurb.\n\n#### Level 1: Warden Stance\nHold defensive posture for **1 round**."
+            }),
+            sheet_patch: None,
+        };
+        let class_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(class_input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &class_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                800.0,
+            );
+        });
+        let class_out = ctx.run_ui(class_input.clone(), |ui| {
+            render_compendium_entry_preview(
+                ui,
+                &class_entry,
+                "Synthetic Pack",
+                Some("2024"),
+                Some("syn"),
+                800.0,
+            );
+        });
+        let class_texts = collect_rendered_texts(&class_out);
+        assert!(class_texts.iter().any(|t| t.contains("HP at Level 1: 10 + Stat B modifier")));
+        assert!(class_texts.iter().any(|t| t.contains("HP per Level: D10 + Stat B modifier")));
+        assert!(class_texts.iter().any(|t| t.contains("Primary Abilities: Stat A")));
+        assert!(class_texts.iter().any(|t| t.contains("Saving Throws: STAT_A, STAT_B")));
+        assert!(class_texts.iter().any(|t| t.contains("Armor: Light armor, Medium armor")));
+        assert!(class_texts.iter().any(|t| t.contains("Weapons: Simple gear, Martial gear")));
+        assert!(class_texts.iter().any(|t| t.contains("Tools: Drafting kit")));
+        assert!(class_texts.iter().any(|t| t.contains("Skills: Choose 2: Track, Survey, Resolve")));
+        assert!(class_texts.iter().any(|t| t.contains("Subclass: Warden Archetype (Level 3)")));
+        assert!(class_texts.iter().any(|t| t.contains("Starting Equipment: Pack Option A or 50 GP")));
+        assert!(class_texts.iter().any(|t| t.contains("Multiclassing Prerequisite: Stat A 13")));
+        assert!(class_texts.iter().any(|t| t.contains("Multiclassing Proficiencies: Light armor, Simple gear")));
+        assert!(class_texts.iter().any(|t| t.contains("Frontline guardian intro blurb.")));
+        assert_eq!(
+            class_texts.iter().filter(|t| t.contains("Hold defensive posture for 1 round.")).count(),
+            1,
+            "class feature description should render once, not duplicated"
+        );
+
+        let subclass_entry = CompendiumEntry {
+            id: String::from("sub_bastion"),
+            name: String::from("Bastion Path"),
+            category: String::from("subclasses"),
+            tags: vec![],
+            summary: String::from("Defensive subclass."),
+            data: serde_json::json!({
+                "class_name": "Synthetic Warden",
+                "features_by_level": {
+                    "3": [
+                        {
+                            "name": "Iron Wall",
+                            "kind": "feature",
+                            "activation": "passive",
+                            "description": "Reduce incoming force by 2."
+                        }
+                    ]
+                },
+                "description": "Bastion flavor intro.\n\n***Level 3: Iron Wall.*** Reduce incoming force by 2."
+            }),
+            sheet_patch: None,
+        };
+        let _ = ctx.run_ui(class_input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &subclass_entry, "Synthetic Pack", Some("2024"), Some("syn"), 800.0);
+        });
+        let sub_out = ctx.run_ui(class_input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &subclass_entry, "Synthetic Pack", Some("2024"), Some("syn"), 800.0);
+        });
+        let sub_texts = collect_rendered_texts(&sub_out);
+        assert!(sub_texts.iter().any(|t| t.contains("Bastion flavor intro.")));
+        assert_eq!(
+            sub_texts.iter().filter(|t| t.contains("Reduce incoming force by 2.")).count(),
+            1,
+            "subclass feature description should render once, not duplicated"
+        );
+
+        let feat_entry = CompendiumEntry {
+            id: String::from("feat_focus"),
+            name: String::from("Tactical Focus"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::from("General feat."),
+            data: serde_json::json!({
+                "category": "General",
+                "description": "Gain the following benefit.\n\n***Keen Eye.*** Add +2 to search checks.",
+                "effects": [
+                    {
+                        "name": "Keen Eye",
+                        "kind": "trait",
+                        "activation": "passive",
+                        "description": "Add +2 to search checks."
+                    }
+                ]
+            }),
+            sheet_patch: None,
+        };
+        let _ = ctx.run_ui(class_input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &feat_entry, "Synthetic Pack", Some("2024"), Some("syn"), 800.0);
+        });
+        let feat_out = ctx.run_ui(class_input, |ui| {
+            render_compendium_entry_preview(ui, &feat_entry, "Synthetic Pack", Some("2024"), Some("syn"), 800.0);
+        });
+        let feat_texts = collect_rendered_texts(&feat_out);
+        assert_eq!(
+            feat_texts.iter().filter(|t| t.contains("Add +2 to search checks.")).count(),
+            1,
+            "feat benefit description should render once when description is present"
+        );
     }
 
     fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
