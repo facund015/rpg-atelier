@@ -158,10 +158,14 @@ fn dynamic_image_to_decoded(hash: &str, decoded: image::DynamicImage) -> Decoded
     }
 }
 
-pub fn decode_map_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
+/// Decodes image bytes into both full-size and thumbnail (`<= MAP_THUMBNAIL_MAX_DIMENSION`) buffers.
+pub fn decode_map_image_and_thumbnail(
+    hash: &str,
+    bytes: &[u8],
+) -> Result<(DecodedMapImage, DecodedMapImage), String> {
     let decoded =
         atelier_core::assets::decode_map_dynamic_image(bytes).map_err(|e| e.to_string())?;
-    Ok(dynamic_image_to_decoded(hash, decoded))
+    Ok(decoded_map_and_thumbnail_from_image(hash, decoded))
 }
 
 /// Decodes image bytes into a downscaled thumbnail (`<= MAP_THUMBNAIL_MAX_DIMENSION`) for map previews.

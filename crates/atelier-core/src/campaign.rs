@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -97,6 +97,8 @@ pub struct ActorRecord {
     pub id: i64,
     pub name: String,
     pub owner_peer_id: Option<String>,
+    #[serde(default)]
+    pub owner_name: Option<String>,
     pub sheet_json: String,
     #[serde(default = "default_actor_rev")]
     pub rev: i64,
@@ -322,6 +324,7 @@ impl CampaignStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 owner_peer_id TEXT,
+                owner_name TEXT,
                 sheet_json TEXT NOT NULL,
                 rev INTEGER NOT NULL DEFAULT 1,
                 vault_linked INTEGER NOT NULL DEFAULT 0,
@@ -468,6 +471,9 @@ impl CampaignStore {
         if version < 10 {
             migrate_v9_to_v10(&mut conn)?;
         }
+        if version < 11 {
+            migrate_v10_to_v11(&mut conn)?;
+        }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
@@ -587,7 +593,7 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut actor_stmt = self.conn.prepare(
-            "SELECT id, name, owner_peer_id, sheet_json, rev, vault_linked, created_at, updated_at FROM actors ORDER BY id ASC",
+            "SELECT id, name, owner_peer_id, owner_name, sheet_json, rev, vault_linked, created_at, updated_at FROM actors ORDER BY id ASC",
         )?;
         let actors = actor_stmt
             .query_map([], |r| {
@@ -595,11 +601,12 @@ impl CampaignStore {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     owner_peer_id: r.get(2)?,
-                    sheet_json: r.get(3)?,
-                    rev: r.get(4)?,
-                    vault_linked: r.get::<_, i64>(5)? != 0,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    owner_name: r.get(3)?,
+                    sheet_json: r.get(4)?,
+                    rev: r.get(5)?,
+                    vault_linked: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -691,6 +698,21 @@ impl CampaignStore {
                 height: r.get::<_, i64>(3)? as u32,
                 data: r.get(4)?,
             }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn load_asset_dimensions(&self, hash: &str) -> Result<Option<[u32; 2]>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT width, height FROM assets WHERE hash = ?1")?;
+        let mut rows = stmt.query(params![hash])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some([
+                r.get::<_, i64>(0)? as u32,
+                r.get::<_, i64>(1)? as u32,
+            ]))
         } else {
             Ok(None)
         }
@@ -943,6 +965,16 @@ impl CampaignStore {
         owner_peer_id: Option<&str>,
         sheet_json: &str,
     ) -> Result<ActorRecord, StorageError> {
+        self.create_actor_with_owner(name, owner_peer_id, None, sheet_json)
+    }
+
+    pub fn create_actor_with_owner(
+        &self,
+        name: &str,
+        owner_peer_id: Option<&str>,
+        owner_name: Option<&str>,
+        sheet_json: &str,
+    ) -> Result<ActorRecord, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankActorName);
@@ -951,12 +983,13 @@ impl CampaignStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let clean_owner_name = normalize_owner_name(clean_owner.as_deref(), owner_name);
         let now = unix_timestamp();
         let pack = self.active_pack()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO actors (name, owner_peer_id, sheet_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![trimmed, clean_owner, sheet_json, now, now],
+            "INSERT INTO actors (name, owner_peer_id, owner_name, sheet_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![trimmed, clean_owner, clean_owner_name, sheet_json, now, now],
         )?;
         let id = tx.last_insert_rowid();
         sync_actor_to_system_table(&tx, &pack, id, sheet_json)?;
@@ -965,6 +998,7 @@ impl CampaignStore {
             id,
             name: trimmed.to_string(),
             owner_peer_id: clean_owner,
+            owner_name: clean_owner_name,
             sheet_json: sheet_json.to_string(),
             rev: 1,
             vault_linked: false,
@@ -984,14 +1018,17 @@ impl CampaignStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let clean_owner_name =
+            normalize_owner_name(clean_owner.as_deref(), actor.owner_name.as_deref());
         let now = unix_timestamp();
         let pack = self.active_pack()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE actors SET name = ?1, owner_peer_id = ?2, sheet_json = ?3, vault_linked = ?4, rev = rev + 1, updated_at = ?5 WHERE id = ?6",
+            "UPDATE actors SET name = ?1, owner_peer_id = ?2, owner_name = ?3, sheet_json = ?4, vault_linked = ?5, rev = rev + 1, updated_at = ?6 WHERE id = ?7",
             params![
                 trimmed,
                 clean_owner,
+                clean_owner_name,
                 actor.sheet_json,
                 i64::from(actor.vault_linked),
                 now,
@@ -1011,12 +1048,31 @@ impl CampaignStore {
             id: actor.id,
             name: trimmed.to_string(),
             owner_peer_id: clean_owner,
+            owner_name: clean_owner_name,
             sheet_json: actor.sheet_json.clone(),
             rev: new_rev,
             vault_linked: actor.vault_linked,
             created_at: actor.created_at,
             updated_at: now,
         })
+    }
+
+    /// Backfills or updates the stored display name for a peer's characters without incrementing `rev`.
+    pub fn sync_owner_name_for_peer(
+        &self,
+        peer_id: &str,
+        owner_name: &str,
+    ) -> Result<usize, StorageError> {
+        let clean_peer = peer_id.trim();
+        let clean_name = owner_name.trim();
+        if clean_peer.is_empty() || clean_peer == EVERYONE_OWNER_ID || clean_name.is_empty() {
+            return Ok(0);
+        }
+        let changed = self.conn.execute(
+            "UPDATE actors SET owner_name = ?1 WHERE owner_peer_id = ?2 AND (owner_name IS NULL OR owner_name != ?1)",
+            params![clean_name, clean_peer],
+        )?;
+        Ok(changed)
     }
 
     /// Updates `vault_linked` metadata on an actor without incrementing `rev`.
@@ -1034,18 +1090,19 @@ impl CampaignStore {
             return Ok(None);
         }
         let actor = self.conn.query_row(
-            "SELECT id, name, owner_peer_id, sheet_json, rev, vault_linked, created_at, updated_at FROM actors WHERE id = ?1",
+            "SELECT id, name, owner_peer_id, owner_name, sheet_json, rev, vault_linked, created_at, updated_at FROM actors WHERE id = ?1",
             params![actor_id],
             |r| {
                 Ok(ActorRecord {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     owner_peer_id: r.get(2)?,
-                    sheet_json: r.get(3)?,
-                    rev: r.get(4)?,
-                    vault_linked: r.get::<_, i64>(5)? != 0,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    owner_name: r.get(3)?,
+                    sheet_json: r.get(4)?,
+                    rev: r.get(5)?,
+                    vault_linked: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             },
         )?;
@@ -1404,6 +1461,16 @@ fn migrate_v8_to_v9(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn normalize_owner_name(clean_owner_id: Option<&str>, owner_name: Option<&str>) -> Option<String> {
+    match clean_owner_id {
+        None | Some(EVERYONE_OWNER_ID) => None,
+        Some(_) => owner_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    }
+}
+
 fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
     tx.execute_batch(
@@ -1411,6 +1478,19 @@ fn migrate_v9_to_v10(conn: &mut Connection) -> Result<(), StorageError> {
         ALTER TABLE actors ADD COLUMN vault_linked INTEGER NOT NULL DEFAULT 0;
         DELETE FROM schema_meta;
         INSERT INTO schema_meta (version) VALUES (10);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        ALTER TABLE actors ADD COLUMN owner_name TEXT;
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (11);
         ",
     )?;
     tx.commit()?;
@@ -2519,23 +2599,23 @@ mod tests {
         let setup = crate::system_pack::builtin_pack_setup("dnd5e")
             .unwrap()
             .expect("dnd5e setup");
+        assert!(setup.presets.is_empty());
 
-        for (preset_id, expected_edition, expected_col, absent_col) in [
-            ("5e_2014", "2014", "race", "species"),
-            ("55e_2024", "2024", "species", "race"),
+        for (expected_edition, expected_col, absent_col) in [
+            ("2014", "race", "species"),
+            ("2024", "species", "race"),
         ] {
-            let db_path = temp_db_path(&format!("dnd5e_{preset_id}"));
-            let preset = setup
-                .presets
-                .iter()
-                .find(|p| p.id == preset_id)
-                .expect("edition preset");
+            let db_path = temp_db_path(&format!("dnd5e_{expected_edition}"));
+            let selection = std::collections::HashMap::from([(
+                String::from("edition"),
+                vec![String::from(expected_edition)],
+            )]);
             {
                 let store = CampaignStore::create_with_options(
                     &db_path,
                     "Sword Coast",
                     "dnd5e",
-                    &preset.selection,
+                    &selection,
                 )
                 .unwrap();
                 let cols: Vec<String> = {
@@ -2802,5 +2882,166 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_asset_dimensions_without_reading_blob() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_asset_dims_{}.sqlite", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        let store = CampaignStore::create(&path, "Asset Dims", "dnd5e").unwrap();
+        let img = image::RgbaImage::from_pixel(32, 18, image::Rgba([20, 40, 80, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let prepared = crate::assets::prepare_map_image(&png_bytes).unwrap();
+        let hash = store.store_asset(&prepared).unwrap();
+
+        assert_eq!(store.load_asset_dimensions(&hash).unwrap(), Some([32, 18]));
+        assert_eq!(store.load_asset_dimensions("missing_hash").unwrap(), None);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v10_to_v11_and_persists_actor_owner_name_without_bumping_rev() {
+        let v10_path = temp_db_path("migrate_v10_v11");
+        let conn = Connection::open(&v10_path).unwrap();
+        let sel_2014 = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let (pack, manifest_json, script_src) =
+            assemble_pack(DEFAULT_SYSTEM_ID, &sel_2014).unwrap();
+        conn.execute_batch(&format!(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (10);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e',
+                active_scene_id INTEGER
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+            VALUES (1, 'Legacy v10', 1700000000, zeroblob(32), 'dnd5e', 1);
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                system_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                pack_version TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                script_src TEXT NOT NULL
+            );
+            CREATE TABLE assets (
+                hash TEXT PRIMARY KEY,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 5.0,
+                unit_label TEXT NOT NULL DEFAULT 'ft',
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            INSERT INTO scenes (id, name) VALUES (1, 'Start');
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL DEFAULT 1,
+                label TEXT NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                vault_linked INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE compendium_snapshots (
+                id TEXT PRIMARY KEY,
+                source_pack_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+            {}
+            INSERT INTO actors (id, name, owner_peer_id, sheet_json, rev, vault_linked, created_at, updated_at)
+            VALUES (1, 'Legacy PC', 'peer_legacy', '{{}}', 3, 1, 100, 100);
+            ",
+            create_sheet_table_sql("dnd5e_sheets", &pack.manifest).unwrap()
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO system_config (id, system_id, pack_name, pack_version, manifest_json, script_src) VALUES (1, 'dnd5e', ?1, ?2, ?3, ?4)",
+            params![pack.manifest.name, pack.manifest.version, manifest_json, script_src],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = CampaignStore::open(&v10_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let alice = store
+            .create_actor_with_owner("Kael", Some("peer_alice"), Some("  Alice "), "{}")
+            .unwrap();
+        assert_eq!(alice.owner_name.as_deref(), Some("Alice"));
+
+        assert_eq!(
+            store.sync_owner_name_for_peer("peer_legacy", "Bob").unwrap(),
+            1
+        );
+        assert_eq!(
+            store.sync_owner_name_for_peer("peer_legacy", "Bob").unwrap(),
+            0
+        );
+
+        drop(store);
+        let reopened = CampaignStore::open(&v10_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        let legacy = snap.actors.iter().find(|a| a.id == 1).unwrap();
+        assert_eq!(legacy.owner_name.as_deref(), Some("Bob"));
+        assert_eq!(legacy.rev, 3);
+        let kael = snap.actors.iter().find(|a| a.id == alice.id).unwrap();
+        assert_eq!(kael.owner_name.as_deref(), Some("Alice"));
+
+        let mut cleared = kael.clone();
+        cleared.owner_peer_id = Some(EVERYONE_OWNER_ID.to_string());
+        let saved_everyone = reopened.update_actor(&cleared).unwrap();
+        assert_eq!(saved_everyone.owner_name, None);
+
+        drop(reopened);
+        let _ = fs::remove_file(&v10_path);
     }
 }
