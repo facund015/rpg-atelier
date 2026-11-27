@@ -309,6 +309,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         String::from("hit_dice_remaining"),
         Value::from(hit_dice_remaining),
     );
+    sheet.insert(String::from("hit_dice_max"), Value::from(level));
 
     // Track handled modifier (type, subType) pairs to surface unmapped ones cleanly.
     let mut handled_mods: HashSet<(String, String)> = HashSet::new();
@@ -1649,6 +1650,7 @@ mod tests {
             sheet.get("hit_dice_remaining").and_then(Value::as_i64),
             Some(4)
         );
+        assert_eq!(sheet.get("hit_dice_max").and_then(Value::as_i64), Some(5));
         assert_eq!(sheet.get("str").and_then(Value::as_i64), Some(18));
         assert_eq!(sheet.get("dex").and_then(Value::as_i64), Some(14));
         // Unequipped item 103 CON bonus is ignored.
