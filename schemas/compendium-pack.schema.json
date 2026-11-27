@@ -56,12 +56,12 @@
         "edition": {
           "type": "string",
           "minLength": 1,
-          "description": "Optional edition filter tag matched against active system configuration (e.g. \"2014\", \"2024\")."
+          "description": "Optional edition filter tag (or comma-separated list such as \"2014, 2024\") matched against active system configuration."
         },
         "source": {
           "type": "string",
           "minLength": 1,
-          "description": "Optional source tag identifying the external book or module set (e.g. \"core-phb\", \"core-mm\", \"core-dmg\")."
+          "description": "Optional source tag identifying the external book or module set."
         },
         "description": {
           "type": "string",
@@ -126,7 +126,21 @@
         },
         "data": {
           "type": "object",
-          "description": "Arbitrary structured entry payload preserved in campaign snapshots."
+          "additionalProperties": true,
+          "description": "Structured system-agnostic payload preserved in campaign snapshots; may follow one of the category payload definitions.",
+          "anyOf": [
+            { "$ref": "#/$defs/CreatureData" },
+            { "$ref": "#/$defs/SpellData" },
+            { "$ref": "#/$defs/ItemData" },
+            { "$ref": "#/$defs/ClassData" },
+            { "$ref": "#/$defs/SubclassData" },
+            { "$ref": "#/$defs/SpeciesData" },
+            { "$ref": "#/$defs/BackgroundData" },
+            { "$ref": "#/$defs/FeatData" },
+            { "$ref": "#/$defs/TraitData" },
+            { "$ref": "#/$defs/TableData" },
+            { "type": "object" }
+          ]
         },
         "sheet_patch": {
           "type": "object",
@@ -138,6 +152,235 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/CompendiumEntry"
+      }
+    },
+    "DamagePart": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["formula", "damage_type"],
+      "properties": {
+        "formula": { "type": "string" },
+        "damage_type": { "type": "string" },
+        "average": { "type": "integer" },
+        "condition": { "type": "string" }
+      }
+    },
+    "ActionEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "description"],
+      "properties": {
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "activation": { "type": "string" },
+        "attack_bonus": { "type": "integer" },
+        "attack_type": { "type": "string" },
+        "reach_or_range": { "type": "string" },
+        "target": { "type": "string" },
+        "save_ability": { "type": "string" },
+        "save_dc": { "type": "integer" },
+        "save_half_on_success": { "type": "boolean" },
+        "damage_parts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DamagePart" }
+        },
+        "healing_formula": { "type": "string" },
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "uses": { "type": "integer" },
+        "recharge": { "type": "string" },
+        "description": { "type": "string" }
+      }
+    },
+    "CreatureData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "size": { "type": "string" },
+        "creature_type": { "type": "string" },
+        "subtype": { "type": "string" },
+        "alignment": { "type": "string" },
+        "ac": { "type": "integer" },
+        "ac_notes": { "type": "string" },
+        "hp": { "type": "integer" },
+        "hp_formula": { "type": "string" },
+        "speed": { "type": "object", "additionalProperties": true },
+        "initiative_bonus": { "type": "integer" },
+        "abilities": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "saving_throws": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "skills": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "damage_resistances": { "type": "array", "items": { "type": "string" } },
+        "damage_immunities": { "type": "array", "items": { "type": "string" } },
+        "damage_vulnerabilities": { "type": "array", "items": { "type": "string" } },
+        "condition_immunities": { "type": "array", "items": { "type": "string" } },
+        "senses": { "type": "object", "additionalProperties": true },
+        "languages": { "type": "array", "items": { "type": "string" } },
+        "challenge_rating": { "type": "string" },
+        "xp": { "type": "integer" },
+        "proficiency_bonus": { "type": "integer" },
+        "gear": { "type": "array", "items": { "type": "string" } },
+        "habitat": { "type": "array", "items": { "type": "string" } },
+        "treasure": { "type": "array", "items": { "type": "string" } },
+        "traits": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "bonus_actions": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "reactions": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "legendary_actions": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "legendary_actions_count": { "type": "integer" },
+        "lair_actions": { "type": "array", "items": { "type": "string" } },
+        "spellcasting": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "SpellData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "level": { "type": "integer", "minimum": 0 },
+        "school": { "type": "string" },
+        "ritual": { "type": "boolean" },
+        "concentration": { "type": "boolean" },
+        "casting_time": { "type": "string" },
+        "range": { "type": "string" },
+        "components": { "type": "array", "items": { "type": "string" } },
+        "material": { "type": "string" },
+        "duration": { "type": "string" },
+        "classes": { "type": "array", "items": { "type": "string" } },
+        "attack_type": { "type": "string" },
+        "save_ability": { "type": "string" },
+        "save_half_on_success": { "type": "boolean" },
+        "damage_parts": { "type": "array", "items": { "$ref": "#/$defs/DamagePart" } },
+        "healing_formula": { "type": "string" },
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "area": { "type": "string" },
+        "higher_levels": { "type": "string" },
+        "description": { "type": "string" }
+      }
+    },
+    "ItemData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "item_type": { "type": "string" },
+        "subtype": { "type": "string" },
+        "category": { "type": "string" },
+        "rarity": { "type": "string" },
+        "requires_attunement": { "type": "boolean" },
+        "attunement_requirement": { "type": "string" },
+        "cost": { "type": "string" },
+        "weight": { "type": "number" },
+        "ac": { "type": "integer" },
+        "ac_bonus": { "type": "integer" },
+        "stealth_disadvantage": { "type": "boolean" },
+        "str_minimum": { "type": "integer" },
+        "damage_parts": { "type": "array", "items": { "$ref": "#/$defs/DamagePart" } },
+        "versatile_damage": { "type": "string" },
+        "weapon_properties": { "type": "array", "items": { "type": "string" } },
+        "mastery": { "type": "string" },
+        "range": { "type": "string" },
+        "charges": { "type": "integer" },
+        "bonuses": { "type": "object", "additionalProperties": true },
+        "damage_resistances": { "type": "array", "items": { "type": "string" } },
+        "damage_immunities": { "type": "array", "items": { "type": "string" } },
+        "condition_immunities": { "type": "array", "items": { "type": "string" } },
+        "effects": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "description": { "type": "string" }
+      }
+    },
+    "ClassData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "hit_die": { "type": "integer" },
+        "hp_level_1": { "type": "string" },
+        "hp_per_level": { "type": "string" },
+        "primary_abilities": { "type": "array", "items": { "type": "string" } },
+        "saving_throws": { "type": "array", "items": { "type": "string" } },
+        "armor_proficiencies": { "type": "array", "items": { "type": "string" } },
+        "weapon_proficiencies": { "type": "array", "items": { "type": "string" } },
+        "tool_proficiencies": { "type": "array", "items": { "type": "string" } },
+        "skill_choices": { "type": "object", "additionalProperties": true },
+        "starting_equipment": { "type": "string" },
+        "multiclassing": { "type": "object", "additionalProperties": true },
+        "spellcasting": { "type": "object", "additionalProperties": true },
+        "subclass_level": { "type": "integer" },
+        "subclass_title": { "type": "string" },
+        "features_by_level": { "type": "object", "additionalProperties": true },
+        "level_table": { "type": "object", "additionalProperties": true },
+        "description": { "type": "string" }
+      }
+    },
+    "SubclassData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "class_id": { "type": "string" },
+        "class_name": { "type": "string" },
+        "features_by_level": { "type": "object", "additionalProperties": true },
+        "bonus_spells": { "type": "object", "additionalProperties": true },
+        "description": { "type": "string" }
+      }
+    },
+    "SpeciesData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "creature_type": { "type": "string" },
+        "size": { "type": "string" },
+        "speed": { "type": "integer" },
+        "darkvision": { "type": "integer" },
+        "ability_bonuses": { "type": "object", "additionalProperties": true },
+        "languages": { "type": "array", "items": { "type": "string" } },
+        "proficiencies": { "type": "array", "items": { "type": "string" } },
+        "traits": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "subraces": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+        "description": { "type": "string" }
+      }
+    },
+    "BackgroundData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "ability_scores": { "type": "array", "items": { "type": "string" } },
+        "feat": { "type": "string" },
+        "skill_proficiencies": { "type": "array", "items": { "type": "string" } },
+        "tool_proficiencies": { "type": "array", "items": { "type": "string" } },
+        "languages": { "type": "string" },
+        "starting_equipment": { "type": "string" },
+        "feature": { "type": "object", "additionalProperties": true },
+        "description": { "type": "string" }
+      }
+    },
+    "FeatData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "category": { "type": "string" },
+        "prerequisites": { "type": "string" },
+        "ability_bonuses": { "type": "array", "items": { "type": "string" } },
+        "repeatable": { "type": "boolean" },
+        "effects": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "description": { "type": "string" }
+      }
+    },
+    "TraitData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "trait_type": { "type": "string" },
+        "source_kind": { "type": "string" },
+        "uses": { "type": "string" },
+        "recharge": { "type": "string" },
+        "effects": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
+        "description": { "type": "string" }
+      }
+    },
+    "TableData": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "dice": { "type": "string" },
+        "columns": { "type": "array", "items": { "type": "string" } },
+        "rows": { "type": "array", "items": { "type": "array" } },
+        "description": { "type": "string" }
       }
     }
   }

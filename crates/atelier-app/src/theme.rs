@@ -58,7 +58,7 @@ fn phosphor_family() -> FontFamily {
     FontFamily::Name(Arc::from("phosphor"))
 }
 
-fn semibold_family() -> FontFamily {
+pub fn semibold_family() -> FontFamily {
     FontFamily::Name(Arc::from("semibold"))
 }
 
