@@ -33,6 +33,12 @@ use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::importers::dndbeyond::{
     normalize_dndbeyond_target, parse_dndbeyond_json, set_imported_character_edition, ImportResult,
 };
+use atelier_core::inventory::{
+    attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
+    remove_inventory_item, set_currency, set_inventory, total_carried_weight,
+    transfer_currency, transfer_inventory_item, upsert_inventory_item, CurrencyWallet,
+    InventoryItem,
+};
 use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
 };
@@ -336,6 +342,13 @@ struct DndBeyondReviewDraft {
     source_label: String,
 }
 
+struct ToastNotification {
+    id: u64,
+    title: String,
+    body: String,
+    created_at: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompendiumPickKind {
     Folder,
@@ -477,6 +490,23 @@ struct AtelierApp {
     initiative_enroll_actor_id: Option<i64>,
     initiative_custom_name: String,
     initiative_custom_score: i32,
+    notifications: Vec<ToastNotification>,
+    next_notification_id: u64,
+    last_ui_time: f64,
+    inventory_add_open: bool,
+    inventory_new_name: String,
+    inventory_new_qty: u32,
+    inventory_new_weight: f32,
+    inventory_new_category: String,
+    inventory_new_attune: bool,
+    inventory_new_desc: String,
+    inventory_transfer_open: bool,
+    inventory_transfer_target_id: Option<i64>,
+    inventory_transfer_item_id: Option<String>,
+    inventory_transfer_qty: u32,
+    inventory_transfer_currency: CurrencyWallet,
+    inventory_grant_coins_open: bool,
+    inventory_grant_coins: CurrencyWallet,
     custom_action_open: bool,
     custom_action_name: String,
     custom_action_category: String,
@@ -709,6 +739,23 @@ impl AtelierApp {
             initiative_enroll_actor_id: None,
             initiative_custom_name: String::new(),
             initiative_custom_score: 10,
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            last_ui_time: 0.0,
+            inventory_add_open: false,
+            inventory_new_name: String::new(),
+            inventory_new_qty: 1,
+            inventory_new_weight: 0.0,
+            inventory_new_category: String::from("Gear"),
+            inventory_new_attune: false,
+            inventory_new_desc: String::new(),
+            inventory_transfer_open: false,
+            inventory_transfer_target_id: None,
+            inventory_transfer_item_id: None,
+            inventory_transfer_qty: 1,
+            inventory_transfer_currency: CurrencyWallet::default(),
+            inventory_grant_coins_open: false,
+            inventory_grant_coins: CurrencyWallet::default(),
             custom_action_open: false,
             custom_action_name: String::new(),
             custom_action_category: String::from("attack"),
@@ -2566,6 +2613,28 @@ impl AtelierApp {
         actor.sheet_json = json;
         self.apply_actor_update(actor.clone());
         let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+        if !self.is_remote_player
+            && actor.owner_peer_id.is_some()
+            && entry.category.eq_ignore_ascii_case("items")
+        {
+            let body = format!("GM gave '{}' to {}.", entry.name, actor.name);
+            let content = format_combat_log_entry(
+                "Item Given",
+                &[CombatLogRow {
+                    subject: actor.name.clone(),
+                    badge: String::from("USED"),
+                    roll_detail: Some(entry.name.clone()),
+                    headline: None,
+                    notes: vec![],
+                }],
+            );
+            self.append_combat_log("combat", "GM", &content);
+            self.send_peer_notification(
+                actor.owner_peer_id.clone(),
+                String::from("Item Received"),
+                body,
+            );
+        }
         self.status_message = format!("Applied '{}' to '{}'.", entry.name, actor.name);
         true
     }
@@ -3928,6 +3997,176 @@ impl AtelierApp {
         }
         self.save_and_broadcast_initiative();
         self.status_message = String::from("Cleared initiative tracker.");
+    }
+
+    fn push_local_notification(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.saturating_add(1);
+        self.notifications.push(ToastNotification {
+            id,
+            title: title.into(),
+            body: body.into(),
+            created_at: self.last_ui_time,
+        });
+        if self.notifications.len() > 4 {
+            let drain_count = self.notifications.len() - 4;
+            self.notifications.drain(..drain_count);
+        }
+    }
+
+    fn send_peer_notification(
+        &self,
+        target_peer_id: Option<String>,
+        title: String,
+        body: String,
+    ) {
+        if !self.is_remote_player && self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::Broadcast(ServerBroadcast::Notification {
+                    target_peer_id,
+                    title,
+                    body,
+                }));
+        }
+    }
+
+    fn gm_grant_currency_to_actor(&mut self, to_actor_id: i64, amount: CurrencyWallet) {
+        if self.is_remote_player {
+            return;
+        }
+        let clean = amount.clamped_non_negative();
+        if clean.is_zero() {
+            return;
+        }
+        let target = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == to_actor_id).cloned());
+        let Some(mut actor) = target else {
+            return;
+        };
+        let next_wallet = extract_currency(&actor.sheet_json).saturating_add(clean);
+        let Some(updated_json) = set_currency(&actor.sheet_json, next_wallet) else {
+            return;
+        };
+        actor.sheet_json = updated_json;
+        if self.save_and_broadcast_actor_update(&actor).is_none() {
+            return;
+        }
+        let summary = clean.format_summary();
+        let content = format_combat_log_entry(
+            "Currency Grant",
+            &[CombatLogRow {
+                subject: actor.name.clone(),
+                badge: String::from("HEAL"),
+                roll_detail: Some(summary.clone()),
+                headline: None,
+                notes: vec![],
+            }],
+        );
+        self.append_combat_log("combat", "GM", &content);
+        if actor.owner_peer_id.is_some() {
+            self.send_peer_notification(
+                actor.owner_peer_id,
+                String::from("Currency Received"),
+                format!("GM gave {summary} to {}.", actor.name),
+            );
+        }
+        self.status_message = format!("Gave {summary} to {}.", actor.name);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_inventory_transfer_authoritative(
+        &mut self,
+        from_actor_id: i64,
+        to_actor_id: i64,
+        item_id: Option<&str>,
+        quantity: u32,
+        currency: Option<CurrencyWallet>,
+        initiator_peer_id: Option<&str>,
+    ) {
+        if self.is_remote_player || from_actor_id == to_actor_id {
+            return;
+        }
+        let (from_opt, to_opt) = self
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                (
+                    s.actors.iter().find(|a| a.id == from_actor_id).cloned(),
+                    s.actors.iter().find(|a| a.id == to_actor_id).cloned(),
+                )
+            })
+            .unwrap_or((None, None));
+        let (Some(mut from_actor), Some(mut to_actor)) = (from_opt, to_opt) else {
+            return;
+        };
+
+        let summary = if let Some(iid) = item_id {
+            let Some((next_from, next_to, item_name, moved_qty)) =
+                transfer_inventory_item(&from_actor.sheet_json, &to_actor.sheet_json, iid, quantity.max(1))
+            else {
+                self.status_message = String::from("Transfer failed: insufficient item quantity.");
+                return;
+            };
+            from_actor.sheet_json = next_from;
+            to_actor.sheet_json = next_to;
+            format!("{item_name} (x{moved_qty})")
+        } else if let Some(wallet) = currency {
+            let clean = wallet.clamped_non_negative();
+            let Some((next_from, next_to)) =
+                transfer_currency(&from_actor.sheet_json, &to_actor.sheet_json, clean)
+            else {
+                self.status_message = String::from("Transfer failed: insufficient coins.");
+                return;
+            };
+            from_actor.sheet_json = next_from;
+            to_actor.sheet_json = next_to;
+            clean.format_summary()
+        } else {
+            return;
+        };
+
+        if self.save_and_broadcast_actor_update(&from_actor).is_none()
+            || self.save_and_broadcast_actor_update(&to_actor).is_none()
+        {
+            return;
+        }
+
+        let content = format_combat_log_entry(
+            "Inventory Transfer",
+            &[CombatLogRow {
+                subject: format!("{} -> {}", from_actor.name, to_actor.name),
+                badge: String::from("USED"),
+                roll_detail: Some(summary.clone()),
+                headline: None,
+                notes: vec![],
+            }],
+        );
+        self.append_combat_log("combat", &from_actor.name, &content);
+        self.status_message = format!("{} transferred {summary} to {}.", from_actor.name, to_actor.name);
+
+        if initiator_peer_id.is_some() {
+            self.push_local_notification(
+                "Inventory Transfer",
+                format!("{} gave {summary} to {}.", from_actor.name, to_actor.name),
+            );
+        }
+        if let Some(target_peer) = &to_actor.owner_peer_id {
+            let same_sender = initiator_peer_id == Some(target_peer.as_str());
+            if !same_sender {
+                let title = if initiator_peer_id.is_none() {
+                    "Item Received"
+                } else {
+                    "Transfer Received"
+                };
+                self.send_peer_notification(
+                    Some(target_peer.clone()),
+                    String::from(title),
+                    format!("{} gave {summary} to {}.", from_actor.name, to_actor.name),
+                );
+            }
+        }
     }
 
     fn evaluate_formula_amount(formula: &str) -> i64 {
@@ -6117,17 +6356,35 @@ impl AtelierApp {
                                 &existing.sheet_json,
                                 &sheet_json,
                             )?;
+                            let added_items =
+                                diff_inventory_additions(&existing.sheet_json, &clean_sheet);
                             let mut next = existing.clone();
                             if !name.trim().is_empty() {
                                 next.name = name;
                             }
                             next.sheet_json = clean_sheet;
-                            Some(next)
+                            Some((next, added_items))
                         })
                 });
-                if let Some(req) = updated_req {
+                if let Some((req, added_items)) = updated_req {
                     self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
-                    let _ = self.save_and_broadcast_actor_update(&req);
+                    if self.save_and_broadcast_actor_update(&req).is_some() {
+                        for (item_name, qty) in added_items {
+                            let body = format!("{} added {} (x{}).", req.name, item_name, qty);
+                            self.push_local_notification("Inventory Added", body);
+                            let content = format_combat_log_entry(
+                                "Inventory Added",
+                                &[CombatLogRow {
+                                    subject: req.name.clone(),
+                                    badge: String::from("USED"),
+                                    roll_detail: Some(format!("{item_name} (x{qty})")),
+                                    headline: None,
+                                    notes: vec![],
+                                }],
+                            );
+                            self.append_combat_log("combat", &req.name, &content);
+                        }
+                    }
                 }
             }
             NetEvent::RemoteSubmitActorDraft {
@@ -6364,6 +6621,33 @@ impl AtelierApp {
                 });
                 if can_end {
                     self.step_initiative_turn(true);
+                }
+            }
+            NetEvent::RemoteTransferInventory {
+                peer_id,
+                from_actor_id,
+                to_actor_id,
+                item_id,
+                quantity,
+                currency,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let allowed = self.snapshot.as_ref().is_some_and(|snap| {
+                    snap.actors
+                        .iter()
+                        .any(|a| a.id == from_actor_id && actor_accessible_to(a, &peer_id))
+                });
+                if allowed {
+                    self.execute_inventory_transfer_authoritative(
+                        from_actor_id,
+                        to_actor_id,
+                        item_id.as_deref(),
+                        quantity,
+                        currency,
+                        Some(&peer_id),
+                    );
                 }
             }
             NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
@@ -6681,6 +6965,9 @@ impl AtelierApp {
                         if let Some(snap) = &mut self.snapshot {
                             snap.initiative = initiative;
                         }
+                    }
+                    ServerBroadcast::Notification { title, body, .. } => {
+                        self.push_local_notification(title, body);
                     }
                     ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
                         if let Some(snap) = &mut self.snapshot {
@@ -11856,6 +12143,63 @@ impl AtelierApp {
                     });
                 });
             });
+
+        self.render_notifications_overlay(ctx, canvas_rect);
+    }
+
+    fn render_notifications_overlay(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
+        let now = ctx.input(|i| i.time);
+        self.last_ui_time = now;
+        if self.notifications.is_empty() {
+            return;
+        }
+        self.notifications.retain(|n| now - n.created_at < 7.0);
+        if self.notifications.is_empty() {
+            return;
+        }
+
+        let toast_w = (canvas_rect.width() - 28.0).clamp(200.0, 320.0).floor();
+        let pos = egui::pos2(
+            (canvas_rect.max.x - 14.0).floor(),
+            (canvas_rect.max.y - 58.0).floor(),
+        );
+        let mut dismiss_id: Option<u64> = None;
+        egui::Area::new(egui::Id::new("hud_notifications_stack"))
+            .order(egui::Order::Tooltip)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_max_width(toast_w);
+                for toast in self.notifications.iter().rev() {
+                    theme::hud_pill_frame().show(ui, |ui| {
+                        ui.set_width((toast_w - 20.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&toast.title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::ACCENT_BRASS),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(theme::small_button(theme::icon_text(icons::X, "")))
+                                        .clicked()
+                                    {
+                                        dismiss_id = Some(toast.id);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add(egui::Label::new(theme::muted(&toast.body)).wrap());
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some(id) = dismiss_id {
+            self.notifications.retain(|n| n.id != id);
+        }
     }
 
     fn render_dice_log_bar(
@@ -14998,6 +15342,27 @@ impl AtelierApp {
         let mut exec_action: Option<SheetAction> = None;
         let mut uses_reset_op: Option<(String, String)> = None;
         let mut remove_action_op: Option<(String, String)> = None;
+        let mut inv_transfer_op: Option<(i64, Option<String>, u32, Option<CurrencyWallet>)> = None;
+        let mut gm_grant_coins_op: Option<(i64, CurrencyWallet)> = None;
+        let transfer_targets: Vec<(i64, String)> = self
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                if self.is_remote_player {
+                    s.public_targets
+                        .iter()
+                        .filter(|t| t.actor_id != updated_actor.id)
+                        .map(|t| (t.actor_id, t.name.clone()))
+                        .collect()
+                } else {
+                    s.actors
+                        .iter()
+                        .filter(|a| a.id != updated_actor.id)
+                        .map(|a| (a.id, a.name.clone()))
+                        .collect()
+                }
+            })
+            .unwrap_or_default();
         let existing_scene_token_id = self.snapshot.as_ref().and_then(|snap| {
             let sid = snap.active_scene().map(|sc| sc.id)?;
             snap.tokens
@@ -16436,6 +16801,501 @@ impl AtelierApp {
                             });
                     });
 
+                    let mut inv_items = extract_inventory(&updated_actor.sheet_json);
+                    let mut wallet = extract_currency(&updated_actor.sheet_json);
+                    let mut inv_changed = false;
+                    let mut wallet_changed = false;
+                    let carried_wt = total_carried_weight(&inv_items);
+                    let att_cnt = attuned_count(&inv_items);
+
+                    ui.add_space(6.0);
+                    theme::show_full_width_subcard(ui, |ui| {
+                        let inv_summary = if att_cnt > 0 {
+                            format!(
+                                "Inventory & Currency ({} · {:.1} lb · {} att)",
+                                inv_items.len(),
+                                carried_wt,
+                                att_cnt
+                            )
+                        } else {
+                            format!("Inventory & Currency ({} · {:.1} lb)", inv_items.len(), carried_wt)
+                        };
+                        egui::CollapsingHeader::new(inv_summary)
+                            .id_salt(("actor_inventory_currency", updated_actor.id))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(theme::muted(format!(
+                                        "Wallet ≈ {:.2} gp",
+                                        wallet.total_gp_value()
+                                    )));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if can_edit
+                                                && ui
+                                                    .add(theme::small_button(
+                                                        if self.inventory_add_open {
+                                                            "Close"
+                                                        } else {
+                                                            "+ Custom"
+                                                        },
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                self.inventory_add_open = !self.inventory_add_open;
+                                            }
+                                            if can_edit
+                                                && !transfer_targets.is_empty()
+                                                && ui
+                                                    .add(theme::small_button(
+                                                        if self.inventory_transfer_open {
+                                                            "Close"
+                                                        } else {
+                                                            "Transfer"
+                                                        },
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                self.inventory_transfer_open =
+                                                    !self.inventory_transfer_open;
+                                            }
+                                            if !self.is_remote_player
+                                                && ui
+                                                    .add(theme::small_button(
+                                                        if self.inventory_grant_coins_open {
+                                                            "Close"
+                                                        } else {
+                                                            "+ Coins"
+                                                        },
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                self.inventory_grant_coins_open =
+                                                    !self.inventory_grant_coins_open;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, val) in [
+                                        ("CP", &mut wallet.cp),
+                                        ("SP", &mut wallet.sp),
+                                        ("EP", &mut wallet.ep),
+                                        ("GP", &mut wallet.gp),
+                                        ("PP", &mut wallet.pp),
+                                    ] {
+                                        ui.label(theme::muted(label));
+                                        if can_edit {
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(val)
+                                                        .speed(1.0)
+                                                        .range(0..=9_999_999),
+                                                )
+                                                .changed()
+                                            {
+                                                wallet_changed = true;
+                                            }
+                                        } else {
+                                            ui.label(theme::mono(val.to_string()));
+                                        }
+                                    }
+                                });
+
+                                if !self.is_remote_player && self.inventory_grant_coins_open {
+                                    ui.add_space(4.0);
+                                    theme::show_field_group_block(ui, |ui| {
+                                        ui.label(theme::muted("GM Coin Grant"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (lbl, v) in [
+                                                ("CP", &mut self.inventory_grant_coins.cp),
+                                                ("SP", &mut self.inventory_grant_coins.sp),
+                                                ("EP", &mut self.inventory_grant_coins.ep),
+                                                ("GP", &mut self.inventory_grant_coins.gp),
+                                                ("PP", &mut self.inventory_grant_coins.pp),
+                                            ] {
+                                                ui.label(theme::muted(lbl));
+                                                ui.add(
+                                                    egui::DragValue::new(v)
+                                                        .speed(1.0)
+                                                        .range(0..=999_999),
+                                                );
+                                            }
+                                        });
+                                        if ui
+                                            .add_enabled(
+                                                !self.inventory_grant_coins.is_zero(),
+                                                theme::primary_button(icons::PLUS, "Give Coins"),
+                                            )
+                                            .clicked()
+                                        {
+                                            gm_grant_coins_op = Some((
+                                                updated_actor.id,
+                                                self.inventory_grant_coins,
+                                            ));
+                                            self.inventory_grant_coins = CurrencyWallet::default();
+                                            self.inventory_grant_coins_open = false;
+                                        }
+                                    });
+                                }
+
+                                if can_edit && self.inventory_add_open {
+                                    ui.add_space(4.0);
+                                    theme::show_field_group_block(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::muted("Name"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.inventory_new_name,
+                                                )
+                                                .hint_text("e.g. Healing Potion")
+                                                .desired_width(ui.available_width()),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(theme::muted("Qty"));
+                                            let mut q = self.inventory_new_qty.max(1);
+                                            if ui
+                                                .add(egui::DragValue::new(&mut q).range(1..=9999))
+                                                .changed()
+                                            {
+                                                self.inventory_new_qty = q;
+                                            }
+                                            ui.label(theme::muted("Wt"));
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.inventory_new_weight)
+                                                    .speed(0.1)
+                                                    .range(0.0..=5000.0),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.inventory_new_attune,
+                                                "Attune",
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::muted("Cat"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.inventory_new_category,
+                                                )
+                                                .desired_width(ui.available_width()),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::muted("Note"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.inventory_new_desc,
+                                                )
+                                                .desired_width(ui.available_width()),
+                                            );
+                                        });
+                                        if ui
+                                            .add_enabled(
+                                                !self.inventory_new_name.trim().is_empty(),
+                                                theme::primary_button(icons::PLUS, "Add Item"),
+                                            )
+                                            .clicked()
+                                        {
+                                            let item = InventoryItem {
+                                                id: String::new(),
+                                                name: self.inventory_new_name.trim().to_string(),
+                                                quantity: self.inventory_new_qty.max(1),
+                                                weight: self.inventory_new_weight.max(0.0),
+                                                cost: String::new(),
+                                                category: self.inventory_new_category.trim().to_string(),
+                                                rarity: String::new(),
+                                                equipped: false,
+                                                attuned: false,
+                                                requires_attunement: self.inventory_new_attune,
+                                                damage_resistances: Vec::new(),
+                                                damage_immunities: Vec::new(),
+                                                description: self.inventory_new_desc.trim().to_string(),
+                                                compendium_ref: None,
+                                            };
+                                            if let Some(patched) =
+                                                upsert_inventory_item(&updated_actor.sheet_json, item)
+                                            {
+                                                updated_actor.sheet_json = patched;
+                                                inv_items = extract_inventory(&updated_actor.sheet_json);
+                                                sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                                actor_changed = true;
+                                                self.inventory_new_name.clear();
+                                                self.inventory_new_desc.clear();
+                                                self.inventory_new_qty = 1;
+                                                self.inventory_new_weight = 0.0;
+                                                self.inventory_new_attune = false;
+                                                self.inventory_add_open = false;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                if can_edit && self.inventory_transfer_open && !transfer_targets.is_empty() {
+                                    if self.inventory_transfer_target_id.is_none_or(|tid| {
+                                        !transfer_targets.iter().any(|(id, _)| *id == tid)
+                                    }) {
+                                        self.inventory_transfer_target_id =
+                                            transfer_targets.first().map(|(id, _)| *id);
+                                    }
+                                    ui.add_space(4.0);
+                                    theme::show_field_group_block(ui, |ui| {
+                                        ui.label(theme::muted("Transfer To"));
+                                        let target_label = self
+                                            .inventory_transfer_target_id
+                                            .and_then(|tid| {
+                                                transfer_targets
+                                                    .iter()
+                                                    .find(|(id, _)| *id == tid)
+                                                    .map(|(_, n)| n.as_str())
+                                            })
+                                            .unwrap_or("Recipient...");
+                                        egui::ComboBox::from_id_salt((
+                                            "inv_transfer_recipient",
+                                            updated_actor.id,
+                                        ))
+                                        .selected_text(target_label)
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            for (tid, tname) in &transfer_targets {
+                                                ui.selectable_value(
+                                                    &mut self.inventory_transfer_target_id,
+                                                    Some(*tid),
+                                                    tname,
+                                                );
+                                            }
+                                        });
+                                        let item_label = self
+                                            .inventory_transfer_item_id
+                                            .as_deref()
+                                            .and_then(|iid| {
+                                                inv_items
+                                                    .iter()
+                                                    .find(|i| i.id == iid)
+                                                    .map(|i| i.name.as_str())
+                                            })
+                                            .unwrap_or("Coins (Wallet)");
+                                        egui::ComboBox::from_id_salt((
+                                            "inv_transfer_payload",
+                                            updated_actor.id,
+                                        ))
+                                        .selected_text(item_label)
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.inventory_transfer_item_id,
+                                                None,
+                                                "Coins (Wallet)",
+                                            );
+                                            for item in &inv_items {
+                                                ui.selectable_value(
+                                                    &mut self.inventory_transfer_item_id,
+                                                    Some(item.id.clone()),
+                                                    format!("{} (x{})", item.name, item.quantity),
+                                                );
+                                            }
+                                        });
+                                        if self.inventory_transfer_item_id.is_some() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(theme::muted("Qty"));
+                                                let mut q = self.inventory_transfer_qty.max(1);
+                                                ui.add(egui::DragValue::new(&mut q).range(1..=9999));
+                                                self.inventory_transfer_qty = q;
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (lbl, v) in [
+                                                    ("CP", &mut self.inventory_transfer_currency.cp),
+                                                    ("SP", &mut self.inventory_transfer_currency.sp),
+                                                    ("EP", &mut self.inventory_transfer_currency.ep),
+                                                    ("GP", &mut self.inventory_transfer_currency.gp),
+                                                    ("PP", &mut self.inventory_transfer_currency.pp),
+                                                ] {
+                                                    ui.label(theme::muted(lbl));
+                                                    ui.add(
+                                                        egui::DragValue::new(v)
+                                                            .speed(1.0)
+                                                            .range(0..=999_999),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        let can_send = self.inventory_transfer_target_id.is_some()
+                                            && (self.inventory_transfer_item_id.is_some()
+                                                || !self.inventory_transfer_currency.is_zero());
+                                        if ui
+                                            .add_enabled(
+                                                can_send,
+                                                theme::primary_button(
+                                                    icons::ARROW_CLOCKWISE,
+                                                    "Send Transfer",
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(tid) = self.inventory_transfer_target_id {
+                                                let iid = self.inventory_transfer_item_id.clone();
+                                                let qty = if iid.is_some() {
+                                                    self.inventory_transfer_qty.max(1)
+                                                } else {
+                                                    0
+                                                };
+                                                let coins = if iid.is_none() {
+                                                    Some(self.inventory_transfer_currency)
+                                                } else {
+                                                    None
+                                                };
+                                                inv_transfer_op = Some((tid, iid, qty, coins));
+                                                self.inventory_transfer_currency =
+                                                    CurrencyWallet::default();
+                                                self.inventory_transfer_qty = 1;
+                                                self.inventory_transfer_open = false;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(4.0);
+                                if inv_items.is_empty() {
+                                    ui.label(theme::muted("No items carried yet."));
+                                } else {
+                                    let mut remove_iid: Option<String> = None;
+                                    for item in &mut inv_items {
+                                        let active_fx = item.is_active_effect();
+                                        ui.horizontal(|ui| {
+                                            ui.add_enabled_ui(can_edit, |ui| {
+                                                if ui
+                                                    .checkbox(&mut item.equipped, "Eq")
+                                                    .on_hover_text("Equipped")
+                                                    .changed()
+                                                {
+                                                    inv_changed = true;
+                                                }
+                                                if item.requires_attunement
+                                                    && ui
+                                                        .checkbox(&mut item.attuned, "Att")
+                                                        .on_hover_text("Attuned")
+                                                        .changed()
+                                                {
+                                                    inv_changed = true;
+                                                }
+                                            });
+                                            ui.add(egui::Label::new(
+                                                egui::RichText::new(&item.name).strong().color(
+                                                    if active_fx {
+                                                        theme::TEXT_PRIMARY
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    },
+                                                ),
+                                            ).wrap());
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if can_edit
+                                                        && ui
+                                                            .add(theme::small_button(
+                                                                theme::icon_text(icons::X, ""),
+                                                            ))
+                                                            .on_hover_text("Remove item")
+                                                            .clicked()
+                                                    {
+                                                        remove_iid = Some(item.id.clone());
+                                                    }
+                                                    if can_edit {
+                                                        let mut q = item.quantity;
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut q)
+                                                                    .range(1..=9999)
+                                                                    .prefix("x"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            item.quantity = q.max(1);
+                                                            inv_changed = true;
+                                                        }
+                                                    } else {
+                                                        ui.label(theme::mono(format!(
+                                                            "x{}",
+                                                            item.quantity
+                                                        )));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        let mut meta_parts = Vec::new();
+                                        if !item.category.is_empty() {
+                                            meta_parts.push(item.category.clone());
+                                        }
+                                        if !item.rarity.is_empty() {
+                                            meta_parts.push(item.rarity.clone());
+                                        }
+                                        if item.weight > 0.0 {
+                                            meta_parts.push(format!(
+                                                "{:.1} lb",
+                                                item.weight * (item.quantity as f32)
+                                            ));
+                                        }
+                                        if !item.damage_resistances.is_empty() {
+                                            let prefix = if active_fx {
+                                                "Res (Active)"
+                                            } else {
+                                                "Res (Inactive)"
+                                            };
+                                            meta_parts.push(format!(
+                                                "{prefix}: {}",
+                                                item.damage_resistances.join(", ")
+                                            ));
+                                        }
+                                        if !item.damage_immunities.is_empty() {
+                                            let prefix = if active_fx {
+                                                "Imm (Active)"
+                                            } else {
+                                                "Imm (Inactive)"
+                                            };
+                                            meta_parts.push(format!(
+                                                "{prefix}: {}",
+                                                item.damage_immunities.join(", ")
+                                            ));
+                                        }
+                                        if !meta_parts.is_empty() {
+                                            ui.label(theme::muted(meta_parts.join(" · ")));
+                                        }
+                                    }
+                                    if let Some(iid) = remove_iid {
+                                        if let Some(patched) =
+                                            remove_inventory_item(&updated_actor.sheet_json, &iid)
+                                        {
+                                            updated_actor.sheet_json = patched;
+                                            inv_items = extract_inventory(&updated_actor.sheet_json);
+                                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                            actor_changed = true;
+                                            inv_changed = false;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                    if inv_changed {
+                        if let Some(patched) = set_inventory(&updated_actor.sheet_json, &inv_items) {
+                            updated_actor.sheet_json = patched;
+                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                            actor_changed = true;
+                        }
+                    }
+                    if wallet_changed {
+                        if let Some(patched) = set_currency(&updated_actor.sheet_json, wallet) {
+                            updated_actor.sheet_json = patched;
+                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                            actor_changed = true;
+                        }
+                    }
+
                     render_pack_sections(
                         ui,
                         "live",
@@ -16476,6 +17336,33 @@ impl AtelierApp {
                 updated_actor.sheet_json = patched;
                 self.apply_actor_update(updated_actor);
             }
+            return;
+        }
+        if let Some((to_actor_id, item_id, quantity, currency)) = inv_transfer_op {
+            if self.is_remote_player {
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::TransferInventory {
+                        from_actor_id: updated_actor.id,
+                        to_actor_id,
+                        item_id,
+                        quantity,
+                        currency,
+                    },
+                ));
+            } else {
+                self.execute_inventory_transfer_authoritative(
+                    updated_actor.id,
+                    to_actor_id,
+                    item_id.as_deref(),
+                    quantity,
+                    currency,
+                    None,
+                );
+            }
+            return;
+        }
+        if let Some((to_actor_id, coins)) = gm_grant_coins_op {
+            self.gm_grant_currency_to_actor(to_actor_id, coins);
             return;
         }
 
@@ -29018,9 +29905,14 @@ mod tests {
         assert!(!save_texts.iter().any(|t| t == "Atk +"));
 
         // Verify structured combat log renders cleanly with zero duplicate save roll entries.
-        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 4);
-        assert!(parse_combat_log_content(&app.snapshot.as_ref().unwrap().log_entries[0].content)
-            .is_some());
+        let logs = &app.snapshot.as_ref().unwrap().log_entries;
+        assert_eq!(logs.len(), 5);
+        let blade_entry = logs
+            .iter()
+            .find(|e| e.content.starts_with("[Synthetic Blade]"))
+            .expect("expected Synthetic Blade log entry")
+            .clone();
+        assert!(parse_combat_log_content(&blade_entry.content).is_some());
         app.custom_action_open = false;
         app.dice_log_expanded = true;
         let _ = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
@@ -29033,7 +29925,6 @@ mod tests {
         assert!(log_texts.iter().any(|t| t == "+5 HP"));
 
         // Verify attack hit card renders cleanly as well.
-        let blade_entry = app.snapshot.as_ref().unwrap().log_entries[0].clone();
         let card_out = ctx.run_ui(big_input, |ui| {
             egui::CentralPanel::default().show_inside(ui, |ui| {
                 render_log_entry_contents(ui, &blade_entry, false);
@@ -29644,6 +30535,197 @@ mod tests {
         );
 
         drop(reopened);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inventory_currency_compendium_equip_transfer_and_notifications_lifecycle() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_inventory_ui_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut gm_app = AtelierApp {
+            campaign_name_input: String::from("Inventory Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        gm_app.create_campaign();
+
+        let store = gm_app.store.as_ref().unwrap();
+        let hero_a = store
+            .create_actor("Aria", Some("peer_a"), r#"{"actor_kind":"pc","hp":24,"max_hp":24}"#)
+            .unwrap();
+        let hero_b = store
+            .create_actor("Kael", Some("peer_b"), r#"{"actor_kind":"pc","hp":28,"max_hp":28}"#)
+            .unwrap();
+        gm_app.snapshot = Some(store.load_snapshot().unwrap());
+        gm_app.selected_actor_id = Some(hero_a.id);
+
+        // 1. GM grants a compendium item with attunement + resistance -> sheet receives it + log entry written.
+        let cloak = CompendiumEntry {
+            id: String::from("cloak_frost"),
+            name: String::from("Frost Cloak"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Shields wearer from cold."),
+            data: serde_json::json!({
+                "item_type": "Wondrous",
+                "rarity": "Uncommon",
+                "weight": 1.0,
+                "requires_attunement": true,
+                "damage_resistances": ["cold"]
+            }),
+            sheet_patch: None,
+        };
+        assert!(gm_app.add_compendium_entry_to_selected_character("syn", &cloak));
+        let aria_after_give = gm_app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == hero_a.id)
+            .unwrap()
+            .clone();
+        let inv = extract_inventory(&aria_after_give.sheet_json);
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].name, "Frost Cloak");
+        assert!(!inv[0].equipped);
+        assert!(!inv[0].attuned);
+        assert!(inv[0].requires_attunement);
+        assert!(gm_app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .log_entries
+            .iter()
+            .any(|l| l.content.contains("Item Given")));
+
+        // 2. GM grants coins to Aria, then Aria transfers 4 gp to Kael -> both wallets update & GM gets local toast.
+        gm_app.gm_grant_currency_to_actor(
+            hero_a.id,
+            CurrencyWallet {
+                gp: 10,
+                sp: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            extract_currency(
+                &gm_app
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .actors
+                    .iter()
+                    .find(|a| a.id == hero_a.id)
+                    .unwrap()
+                    .sheet_json
+            )
+            .gp,
+            10
+        );
+        gm_app.handle_net_event(NetEvent::RemoteTransferInventory {
+            peer_id: String::from("peer_a"),
+            from_actor_id: hero_a.id,
+            to_actor_id: hero_b.id,
+            item_id: None,
+            quantity: 0,
+            currency: Some(CurrencyWallet {
+                gp: 4,
+                ..Default::default()
+            }),
+        });
+        let snap = gm_app.snapshot.as_ref().unwrap();
+        assert_eq!(
+            extract_currency(&snap.actors.iter().find(|a| a.id == hero_a.id).unwrap().sheet_json).gp,
+            6
+        );
+        assert_eq!(
+            extract_currency(&snap.actors.iter().find(|a| a.id == hero_b.id).unwrap().sheet_json).gp,
+            4
+        );
+        assert!(gm_app
+            .notifications
+            .iter()
+            .any(|n| n.title == "Inventory Transfer" && n.body.contains("4 gp")));
+
+        // 3. Player updates sheet adding a custom item over P2P -> GM receives Inventory Added toast + log entry.
+        let mut aria_player_edit = snap
+            .actors
+            .iter()
+            .find(|a| a.id == hero_a.id)
+            .unwrap()
+            .clone();
+        aria_player_edit.sheet_json = upsert_inventory_item(
+            &aria_player_edit.sheet_json,
+            InventoryItem {
+                id: String::from("custom_torch"),
+                name: String::from("Sun Torch"),
+                quantity: 2,
+                weight: 1.0,
+                cost: String::from("1 cp"),
+                category: String::from("Gear"),
+                rarity: String::new(),
+                equipped: true,
+                attuned: false,
+                requires_attunement: false,
+                damage_resistances: Vec::new(),
+                damage_immunities: Vec::new(),
+                description: String::from("Bright light."),
+                compendium_ref: None,
+            },
+        )
+        .unwrap();
+        gm_app.handle_net_event(NetEvent::RemoteUpdateActorSheet {
+            peer_id: String::from("peer_a"),
+            actor_id: hero_a.id,
+            name: String::from("Aria"),
+            sheet_json: aria_player_edit.sheet_json,
+        });
+        assert!(gm_app
+            .notifications
+            .iter()
+            .any(|n| n.title == "Inventory Added" && n.body.contains("Sun Torch (x2)")));
+
+        // 4. Render Characters tab + HUD toasts headlessly and assert Inventory & Currency + toast text render.
+        gm_app.drawer_tab = DrawerTab::Characters;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            time: Some(gm_app.last_ui_time + 1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| gm_app.render_ui(ui));
+        let out = ctx.run_ui(input, |ui| gm_app.render_ui(ui));
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("Inventory & Currency")));
+        assert!(texts.iter().any(|t| t == "Frost Cloak"));
+        assert!(texts.iter().any(|t| t == "Sun Torch"));
+        assert!(texts.iter().any(|t| t.contains("Inventory Added")));
+
+        // 5. After 8 seconds elapse, expired toasts auto-clear.
+        let expired_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            time: Some(gm_app.last_ui_time + 8.0),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(expired_input, |ui| gm_app.render_ui(ui));
+        assert!(gm_app.notifications.is_empty());
+
+        drop(gm_app);
         let _ = fs::remove_file(&path);
     }
 }
