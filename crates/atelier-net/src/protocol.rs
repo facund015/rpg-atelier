@@ -185,6 +185,16 @@ pub enum ClientRequest {
     EndActorTurn {
         actor_id: i64,
     },
+    TransferInventory {
+        from_actor_id: i64,
+        to_actor_id: i64,
+        #[serde(default)]
+        item_id: Option<String>,
+        #[serde(default)]
+        quantity: u32,
+        #[serde(default)]
+        currency: Option<atelier_core::inventory::CurrencyWallet>,
+    },
     UpsertCompendiumSnapshot {
         snapshot: CompendiumSnapshot,
     },
@@ -215,6 +225,12 @@ pub enum ServerBroadcast {
     },
     InitiativeUpdated {
         initiative: InitiativeState,
+    },
+    Notification {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_peer_id: Option<String>,
+        title: String,
+        body: String,
     },
     CompendiumSnapshotUpserted { snapshot: CompendiumSnapshot },
     CompendiumSnapshotDeleted { snapshot_id: String },
