@@ -176,11 +176,29 @@ pub fn extract_defense_profile(sheet_json: &str) -> DefenseProfile {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(sheet_json) else {
         return DefenseProfile::default();
     };
-    DefenseProfile {
+    let mut profile = DefenseProfile {
         resistances: normalize_damage_type_list(obj.get("damage_resistances")),
         vulnerabilities: normalize_damage_type_list(obj.get("damage_vulnerabilities")),
         immunities: normalize_damage_type_list(obj.get("damage_immunities")),
+    };
+    for item in crate::inventory::extract_inventory(sheet_json) {
+        if !item.is_active_effect() {
+            continue;
+        }
+        for dt in &item.damage_resistances {
+            let norm = dt.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !profile.resistances.contains(&norm) {
+                profile.resistances.push(norm);
+            }
+        }
+        for dt in &item.damage_immunities {
+            let norm = dt.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !profile.immunities.contains(&norm) {
+                profile.immunities.push(norm);
+            }
+        }
     }
+    profile
 }
 
 pub fn set_defense_profile(sheet_json: &str, profile: &DefenseProfile) -> Option<String> {
@@ -901,5 +919,30 @@ mod tests {
 
         // Plain roll log lines must not match combat log parser.
         assert!(parse_combat_log_content("[Stealth] 15 | Kept: d20:15").is_none());
+    }
+
+    #[test]
+    fn equipped_and_attuned_inventory_items_grant_active_defenses() {
+        let mut base = json!({
+            "sheet_inventory": [{
+                "id": "ring_warmth",
+                "name": "Warmth Ring",
+                "quantity": 1,
+                "equipped": false,
+                "attuned": false,
+                "requires_attunement": true,
+                "damage_resistances": ["cold"],
+                "damage_immunities": ["fire"]
+            }]
+        });
+        assert!(extract_defense_profile(&base.to_string()).resistances.is_empty());
+
+        base["sheet_inventory"][0]["equipped"] = json!(true);
+        assert!(extract_defense_profile(&base.to_string()).resistances.is_empty());
+
+        base["sheet_inventory"][0]["attuned"] = json!(true);
+        let prof = extract_defense_profile(&base.to_string());
+        assert_eq!(prof.resistances, vec![String::from("cold")]);
+        assert_eq!(prof.immunities, vec![String::from("fire")]);
     }
 }

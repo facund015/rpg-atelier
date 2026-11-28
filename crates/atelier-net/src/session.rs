@@ -113,6 +113,14 @@ pub enum NetEvent {
         peer_id: String,
         actor_id: i64,
     },
+    RemoteTransferInventory {
+        peer_id: String,
+        from_actor_id: i64,
+        to_actor_id: i64,
+        item_id: Option<String>,
+        quantity: u32,
+        currency: Option<atelier_core::inventory::CurrencyWallet>,
+    },
     RemoteUpsertCompendiumSnapshot {
         peer_id: String,
         snapshot: CompendiumSnapshot,
@@ -616,6 +624,26 @@ impl HostShared {
                 }))
                 .await;
             }
+            ServerBroadcast::Notification {
+                target_peer_id,
+                title,
+                body,
+            } => {
+                let send_all = target_peer_id
+                    .as_deref()
+                    .is_none_or(|t| t == atelier_core::campaign::EVERYONE_OWNER_ID);
+                let msg = WireMessage::Broadcast(ServerBroadcast::Notification {
+                    target_peer_id: target_peer_id.clone(),
+                    title,
+                    body,
+                });
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    if send_all || target_peer_id.as_deref() == Some(peer_id.as_str()) {
+                        let _ = peer.tx.send(msg.clone());
+                    }
+                }
+            }
             other => {
                 self.broadcast_all(WireMessage::Broadcast(other)).await;
             }
@@ -1010,6 +1038,32 @@ impl ProtocolHandler for AtelierProtocol {
                                     },
                                 ));
                             }
+                        }
+                    }
+                    ClientRequest::TransferInventory {
+                        from_actor_id,
+                        to_actor_id,
+                        item_id,
+                        quantity,
+                        currency,
+                    } => {
+                        if !self.shared.is_actor_owner(from_actor_id, &peer_id).await {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own the source character"),
+                            }));
+                        } else if from_actor_id == to_actor_id {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("cannot transfer to the same character"),
+                            }));
+                        } else {
+                            self.shared.emit(NetEvent::RemoteTransferInventory {
+                                peer_id: peer_id.clone(),
+                                from_actor_id,
+                                to_actor_id,
+                                item_id,
+                                quantity,
+                                currency,
+                            });
                         }
                     }
                     ClientRequest::UpsertCompendiumSnapshot { snapshot } => {
@@ -3861,5 +3915,233 @@ mod tests {
         let _ = client_task.await;
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inventory_transfer_and_targeted_notifications_sync_privately() {
+        use atelier_core::inventory::CurrencyWallet;
+
+        let alice_secret = [86u8; 32];
+        let alice_peer = crate::protocol::peer_id_for_secret_key(&alice_secret);
+        let bob_secret = [87u8; 32];
+        let bob_peer = crate::protocol::peer_id_for_secret_key(&bob_secret);
+
+        let alice_pc = ActorRecord {
+            id: 1,
+            name: String::from("Alice"),
+            owner_peer_id: Some(alice_peer.clone()),
+            owner_name: None,
+            sheet_json: String::from("{}"),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let bob_pc = ActorRecord {
+            id: 2,
+            name: String::from("Bob"),
+            owner_peer_id: Some(bob_peer.clone()),
+            owner_name: None,
+            sheet_json: String::from("{}"),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Inventory Net Host"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![alice_pc, bob_pc],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (alice_ev_tx, alice_ev_rx) = std_mpsc::channel();
+        let (bob_ev_tx, bob_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [89u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cache_a = std::env::temp_dir().join(format!("rpg_inv_a_{}", std::process::id()));
+        let cache_b = std::env::temp_dir().join(format!("rpg_inv_b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
+
+        let (cmd_a_tx, mut cmd_a_rx) = tokio_mpsc::unbounded_channel();
+        let (cmd_b_tx, mut cmd_b_rx) = tokio_mpsc::unbounded_channel();
+        let addr_a = host_addr.clone();
+        let addr_b = host_addr;
+        let rep_a = repaint.clone();
+        let rep_b = repaint;
+        let ca_clone = cache_a.clone();
+        let cb_clone = cache_b.clone();
+        let task_a = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Alice"),
+                String::from("#22c55e"),
+                alice_secret,
+                InviteTarget::Addr(addr_a),
+                ca_clone,
+                1024 * 1024,
+                &mut cmd_a_rx,
+                alice_ev_tx,
+                rep_a,
+                false,
+            )
+            .await
+        });
+        let task_b = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Bob"),
+                String::from("#3b82f6"),
+                bob_secret,
+                InviteTarget::Addr(addr_b),
+                cb_clone,
+                1024 * 1024,
+                &mut cmd_b_rx,
+                bob_ev_tx,
+                rep_b,
+                false,
+            )
+            .await
+        });
+
+        let wait_connect = |rx: &std_mpsc::Receiver<NetEvent>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, NetEvent::ClientConnected { .. }) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait_connect(&alice_ev_rx));
+        assert!(wait_connect(&bob_ev_rx));
+
+        // Send targeted notification only to Alice -> Bob must never see it.
+        host.shared
+            .broadcast_server_message(ServerBroadcast::Notification {
+                target_peer_id: Some(alice_peer),
+                title: String::from("Item Received"),
+                body: String::from("GM gave Potion to Alice"),
+            })
+            .await;
+
+        let mut alice_got = false;
+        let mut bob_got = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl && !alice_got {
+            while let Ok(ev) = alice_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Notification { title, .. }) = ev {
+                    if title == "Item Received" {
+                        alice_got = true;
+                    }
+                }
+            }
+            while let Ok(ev) = bob_ev_rx.try_recv() {
+                if matches!(
+                    ev,
+                    NetEvent::ClientBroadcast(ServerBroadcast::Notification { .. })
+                ) {
+                    bob_got = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(alice_got);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        while let Ok(ev) = bob_ev_rx.try_recv() {
+            if matches!(
+                ev,
+                NetEvent::ClientBroadcast(ServerBroadcast::Notification { .. })
+            ) {
+                bob_got = true;
+            }
+        }
+        assert!(!bob_got, "Bob should not receive Alice's private notification");
+
+        // Bob tries transferring from Alice (rejected); Alice transfers 5 gp to Bob (accepted).
+        let _ = cmd_b_tx.send(ClientCommand::SendRequest(
+            ClientRequest::TransferInventory {
+                from_actor_id: 1,
+                to_actor_id: 2,
+                item_id: None,
+                quantity: 0,
+                currency: Some(CurrencyWallet {
+                    gp: 5,
+                    ..Default::default()
+                }),
+            },
+        ));
+        let _ = cmd_a_tx.send(ClientCommand::SendRequest(
+            ClientRequest::TransferInventory {
+                from_actor_id: 1,
+                to_actor_id: 2,
+                item_id: None,
+                quantity: 0,
+                currency: Some(CurrencyWallet {
+                    gp: 5,
+                    ..Default::default()
+                }),
+            },
+        ));
+
+        let mut bob_rejected = false;
+        let mut host_got_transfer = false;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && !(bob_rejected && host_got_transfer) {
+            while let Ok(ev) = bob_ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) {
+                    bob_rejected = true;
+                }
+            }
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteTransferInventory {
+                    from_actor_id,
+                    to_actor_id,
+                    currency: Some(w),
+                    ..
+                } = ev
+                {
+                    assert_eq!(from_actor_id, 1);
+                    assert_eq!(to_actor_id, 2);
+                    assert_eq!(w.gp, 5);
+                    host_got_transfer = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(bob_rejected && host_got_transfer);
+
+        let _ = cmd_a_tx.send(ClientCommand::Disconnect);
+        let _ = cmd_b_tx.send(ClientCommand::Disconnect);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
     }
 }

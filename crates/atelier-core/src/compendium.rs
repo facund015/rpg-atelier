@@ -1992,6 +1992,8 @@ fn populate_structured_sheet_actions_from_entry(
             }
         }
         "items" => {
+            let inv_item = crate::inventory::inventory_item_from_compendium(snapshot_id, entry);
+            crate::inventory::upsert_inventory_in_map(sheet, inv_item);
             if let Some(obj) = data {
                 merge_defense_strings(sheet, "damage_resistances", obj);
                 merge_defense_strings(sheet, "damage_immunities", obj);
@@ -3467,6 +3469,7 @@ mod tests {
         assert_eq!(sheet["sheet_spells"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["sheet_attacks"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["sheet_features"].as_array().unwrap().len(), 1);
+        assert_eq!(sheet["sheet_inventory"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["damage_resistances"].as_array().unwrap(), &vec![serde_json::json!("radiant")]);
         assert_eq!(sheet["_compendium_refs"].as_array().unwrap().len(), 3);
     }
