@@ -5,14 +5,22 @@ use atelier_core::assets::{
     prepare_map_image_with_decoded_progress, MapPrepareStage, PreparedImage,
 };
 use atelier_core::campaign::{
-    actor_accessible_to, apply_hp_delta, compute_token_health_bar, creature_size_to_token_cells,
-    extract_actor_hp, extract_actor_kind, set_actor_temp_hp, ActorRecord, AssetRecord,
-    CampaignSnapshot, CampaignStore, CompendiumSnapshot, OppositionChallenge, SceneRecord,
-    SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
+    actor_accessible_to, apply_hp_delta, compute_public_targets, compute_token_health_bar,
+    creature_size_to_token_cells, extract_actor_hp, extract_actor_kind, set_actor_temp_hp,
+    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CompendiumSnapshot,
+    OppositionChallenge, SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
+};
+use atelier_core::combat::{
+    damage_type_label, decrement_action_use, double_damage_dice_formula, extract_actor_ac,
+    extract_actor_actions, extract_defense_profile, format_combat_log_entry,
+    parse_combat_log_content, remove_sheet_action, reset_action_uses,
+    resolve_damage_against_sheet, resolve_healing_against_sheet, set_defense_profile,
+    upsert_custom_sheet_action, CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog,
+    PendingSaveEffect, SheetAction, DAMAGE_TYPES, SAVE_ABILITIES,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
@@ -71,6 +79,17 @@ fn main() -> eframe::Result<()> {
 const OPP_ACTION_CUSTOM_DICE: &str = "custom_dice";
 const OPP_ACTION_CUSTOM_TARGET: &str = "custom_target";
 
+fn derived_json_map(
+    pack: &SystemPack,
+    sheet: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    pack.evaluate_derived(sheet)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::from(v)))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LauncherRole {
     Gm,
@@ -103,6 +122,14 @@ impl ActorKindFilter {
             Self::Monsters => kind == "monster",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CustomActionResolution {
+    #[default]
+    Attack,
+    Save,
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +406,10 @@ enum PendingDeleteAction {
 
 type PendingTokenImagePickRx = std::sync::mpsc::Receiver<(i64, Result<Option<PathBuf>, String>)>;
 
+const DICE_LOG_MIN_WIDTH: f32 = 220.0;
+const DICE_LOG_DEFAULT_WIDTH: f32 = 310.0;
+const DICE_LOG_MAX_WIDTH: f32 = 720.0;
+
 struct AtelierApp {
     repaint: RepaintFn,
     campaign_load_gen: u64,
@@ -439,6 +470,21 @@ struct AtelierApp {
     push_roll_as_contest: bool,
     contest_target_actor_id: Option<i64>,
     next_challenge_id: i64,
+    action_target_actor_ids: Vec<i64>,
+    gm_contest_responder_id: HashMap<i64, Option<i64>>,
+    custom_action_open: bool,
+    custom_action_name: String,
+    custom_action_category: String,
+    custom_action_resolution: CustomActionResolution,
+    custom_action_attack_bonus: String,
+    custom_action_save_ability: String,
+    custom_action_save_dc: String,
+    custom_action_save_half: bool,
+    custom_action_damage_formula: String,
+    custom_action_damage_type: String,
+    custom_action_healing_formula: String,
+    custom_action_uses: String,
+    expanded_action_id: Option<String>,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
     saved_campaigns: SavedCampaignsStore,
@@ -497,6 +543,7 @@ struct AtelierApp {
     saved_lobby_id_popup: Option<String>,
     drawer_open: bool,
     dice_log_expanded: bool,
+    dice_log_width: f32,
     lobby_id_popup_open: bool,
     hud_two_row: bool,
     hud_show_status: bool,
@@ -652,6 +699,21 @@ impl AtelierApp {
             push_roll_as_contest: false,
             contest_target_actor_id: None,
             next_challenge_id: 1,
+            action_target_actor_ids: Vec::new(),
+            gm_contest_responder_id: HashMap::new(),
+            custom_action_open: false,
+            custom_action_name: String::new(),
+            custom_action_category: String::from("attack"),
+            custom_action_resolution: CustomActionResolution::Attack,
+            custom_action_attack_bonus: String::new(),
+            custom_action_save_ability: String::new(),
+            custom_action_save_dc: String::new(),
+            custom_action_save_half: true,
+            custom_action_damage_formula: String::new(),
+            custom_action_damage_type: String::new(),
+            custom_action_healing_formula: String::new(),
+            custom_action_uses: String::new(),
+            expanded_action_id: None,
             remote_assets: HashMap::new(),
             saved_lobbies,
             saved_campaigns,
@@ -710,6 +772,7 @@ impl AtelierApp {
             saved_lobby_id_popup: None,
             drawer_open: true,
             dice_log_expanded: false,
+            dice_log_width: DICE_LOG_DEFAULT_WIDTH,
             lobby_id_popup_open: false,
             hud_two_row: false,
             hud_show_status: true,
@@ -744,6 +807,11 @@ impl AtelierApp {
         self.failed_thumbnail_hashes.clear();
         self.pending_token_image_pick = None;
         self.failed_token_image_hashes.clear();
+        self.action_target_actor_ids.clear();
+        self.gm_contest_responder_id.clear();
+        self.custom_action_open = false;
+        self.custom_action_resolution = CustomActionResolution::Attack;
+        self.expanded_action_id = None;
         self.maps_popup_open = false;
         self.map_rename_drafts.clear();
         self.camera_dirty_since = None;
@@ -3082,11 +3150,20 @@ impl AtelierApp {
         self.snapshot
             .as_ref()
             .map(|s| {
+                let actor_is_gm_only = s
+                    .actors
+                    .iter()
+                    .find(|a| a.id == actor_id)
+                    .is_some_and(|a| a.owner_peer_id.is_none());
                 s.opposition_queue
                     .iter()
                     .filter(|c| {
-                        (c.target_actor_id.is_none() || c.target_actor_id == Some(actor_id))
-                            && c.source_actor_id != Some(actor_id)
+                        let targets_actor = if c.target_is_gm {
+                            actor_is_gm_only
+                        } else {
+                            c.target_actor_id.is_none() || c.target_actor_id == Some(actor_id)
+                        };
+                        targets_actor && c.source_actor_id != Some(actor_id)
                     })
                     .cloned()
                     .collect()
@@ -3113,13 +3190,16 @@ impl AtelierApp {
             .and_then(|c| c.source_actor_id)
             .filter(|&sid| sid != source_actor_id)
             .or_else(|| target_hint.filter(|&tid| tid != source_actor_id));
+        let target_is_gm = matched_challenge.is_none() && target_actor_id.is_none();
         let challenge = OppositionChallenge {
             id: self.next_challenge_id,
             target_actor_id,
             source_actor_id: Some(source_actor_id),
+            target_is_gm,
             label: format!("Contest: {source_actor_name}"),
             target: outcome.total,
             summary: outcome.summary(),
+            pending_save: None,
         };
         self.next_challenge_id += 1;
         if let Some(snap) = &mut self.snapshot {
@@ -3248,9 +3328,11 @@ impl AtelierApp {
             id: self.next_challenge_id,
             target_actor_id: self.opposition_target_actor_id,
             source_actor_id: None,
+            target_is_gm: false,
             label: label.clone(),
             target: target_val,
             summary: summary.clone(),
+            pending_save: None,
         };
         self.next_challenge_id += 1;
 
@@ -3320,43 +3402,54 @@ impl AtelierApp {
                     expression,
                     challenge_id: active_challenge.map(|c| c.id),
                     push_as_contest: self.push_roll_as_contest,
-                    contest_target_actor_id: None,
+                    contest_target_actor_id: self.contest_target_actor_id,
                 },
             ));
             return;
         }
 
         let matched_challenge = active_challenge;
-        let push_contest = self.push_roll_as_contest;
+        let is_save_challenge = matched_challenge
+            .as_ref()
+            .is_some_and(|c| c.pending_save.is_some());
+        let push_contest = self.push_roll_as_contest && !is_save_challenge;
         let contest_target_hint = self.contest_target_actor_id;
         let mut queue_changed = false;
         let mut evaluated_outcome = None;
         if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
             match dice::evaluate(&expression) {
                 Ok(outcome) => {
-                    let fallback_target = matched_challenge.as_ref().map(|ch| ch.target);
-                    let content = format!("[{label}] {}", outcome.summary_with_target(fallback_target));
-                    if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
-                        snap.log_entries.push(entry.clone());
-                        if let Some(ch) = &matched_challenge {
-                            snap.opposition_queue.retain(|c| c.id != ch.id);
-                            queue_changed = true;
-                        }
-                        self.status_message = format!("{} rolled {content}", actor.name);
-                        if self.net.is_hosting() {
-                            self.net
-                                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
-                            self.net.send_host(HostCommand::Broadcast(
-                                ServerBroadcast::LogAppended { entry },
-                            ));
-                        }
-                        evaluated_outcome = Some(outcome);
+                    if let Some(ch) = &matched_challenge {
+                        snap.opposition_queue.retain(|c| c.id != ch.id);
+                        queue_changed = true;
                     }
+                    if !is_save_challenge {
+                        let fallback_target = matched_challenge.as_ref().map(|ch| ch.target);
+                        let content =
+                            format!("[{label}] {}", outcome.summary_with_target(fallback_target));
+                        if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
+                            snap.log_entries.push(entry.clone());
+                            self.status_message = format!("{} rolled {content}", actor.name);
+                            if self.net.is_hosting() {
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::LogAppended { entry },
+                                ));
+                            }
+                        }
+                    }
+                    evaluated_outcome = Some(outcome);
                 }
                 Err(err) => self.status_message = format!("Check roll error: {err}"),
             }
         }
         if let Some(outcome) = evaluated_outcome {
+            if let Some(ch) = &matched_challenge {
+                if ch.pending_save.is_some() {
+                    self.resolve_pending_save_for_actor(actor.id, ch, &outcome);
+                }
+            }
             if push_contest
                 && self.push_contest_challenge(
                     actor.id,
@@ -3372,6 +3465,843 @@ impl AtelierApp {
                 self.broadcast_challenge_queue();
             }
         }
+    }
+
+    fn append_combat_log(&mut self, kind: &str, actor_name: &str, content: &str) {
+        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            if let Ok(entry) = store.append_log(kind, actor_name, content) {
+                snap.log_entries.push(entry.clone());
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::LogAppended { entry },
+                    ));
+                }
+            }
+        }
+    }
+
+    fn evaluate_formula_amount(formula: &str) -> i64 {
+        let trimmed = formula.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Ok(outcome) = dice::evaluate(trimmed) {
+            return i64::from(outcome.total).max(0);
+        }
+        trimmed.parse::<i64>().unwrap_or(0).max(0)
+    }
+
+    fn compute_actor_save_expression(
+        pack: Option<&SystemPack>,
+        sheet: &serde_json::Map<String, serde_json::Value>,
+        ability: &str,
+        mode_id: &str,
+    ) -> String {
+        let norm = ability.trim().to_ascii_lowercase();
+        let short = if norm.starts_with("fort") {
+            "fort"
+        } else if norm.starts_with("ref") {
+            "ref"
+        } else if norm.starts_with("will") {
+            "will"
+        } else if norm.len() >= 3 {
+            &norm[..3]
+        } else {
+            norm.as_str()
+        };
+        let d20_dice = match mode_id {
+            "advantage" => "2d20kh1",
+            "disadvantage" => "2d20kl1",
+            _ => "1d20",
+        };
+        if let Some(saves) = sheet.get("saving_throws").and_then(|v| v.as_object()) {
+            let explicit = saves
+                .get(&norm)
+                .or_else(|| saves.get(short))
+                .and_then(|v| v.as_i64());
+            if let Some(bonus) = explicit {
+                return if bonus >= 0 {
+                    format!("{d20_dice}+{bonus}")
+                } else {
+                    format!("{d20_dice}{bonus}")
+                };
+            }
+        }
+        if let Some(p) = pack {
+            let candidates: Vec<String> = match short {
+                "fort" => vec![String::from("save_fort"), String::from("fortitude_save")],
+                "ref" => vec![String::from("save_ref"), String::from("reflex_save")],
+                "will" => vec![String::from("save_will"), String::from("will_save")],
+                other => vec![format!("save_{other}")],
+            };
+            for action_id in candidates {
+                if p.manifest.roll_actions.iter().any(|a| a.id == action_id) {
+                    if let Ok(expr) = p.build_roll_expression(sheet, &action_id, mode_id) {
+                        return expr;
+                    }
+                }
+            }
+        }
+        let score = sheet
+            .get("abilities")
+            .and_then(|v| v.as_object())
+            .and_then(|ab| ab.get(short).or_else(|| ab.get(&norm)))
+            .or_else(|| sheet.get(short).or_else(|| sheet.get(&norm)))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10);
+        let mod_val = (score - 10).div_euclid(2);
+        if mod_val >= 0 {
+            format!("{d20_dice}+{mod_val}")
+        } else {
+            format!("{d20_dice}{mod_val}")
+        }
+    }
+
+    fn trigger_actor_save_roll(
+        &mut self,
+        actor: &ActorRecord,
+        ability: &str,
+        challenge: &OppositionChallenge,
+    ) {
+        if !self.can_edit_actor(actor) {
+            return;
+        }
+        let sheet = self
+            .active_pack
+            .as_ref()
+            .map(|p| p.parse_sheet(&actor.sheet_json))
+            .unwrap_or_else(|| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    &actor.sheet_json,
+                )
+                .unwrap_or_default()
+            });
+        let mode_id = if self.actor_roll_mode_id.is_empty() {
+            self.active_pack
+                .as_ref()
+                .map(|p| p.default_roll_mode_id())
+                .unwrap_or_else(|| String::from("normal"))
+        } else {
+            self.actor_roll_mode_id.clone()
+        };
+        let expression =
+            Self::compute_actor_save_expression(self.active_pack.as_ref(), &sheet, ability, &mode_id);
+        let save_label = format!("{} Save vs {}", ability.trim().to_ascii_uppercase(), challenge.label);
+
+        if self.is_remote_player {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::RollActorCheck {
+                    actor_id: actor.id,
+                    action_label: save_label,
+                    expression,
+                    challenge_id: Some(challenge.id),
+                    push_as_contest: false,
+                    contest_target_actor_id: None,
+                },
+            ));
+            return;
+        }
+
+        let outcome = match dice::evaluate(&expression) {
+            Ok(out) => out,
+            Err(err) => {
+                self.status_message = format!("Save roll error: {err}");
+                return;
+            }
+        };
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.retain(|c| c.id != challenge.id);
+        }
+        self.resolve_pending_save_for_actor(actor.id, challenge, &outcome);
+        self.broadcast_challenge_queue();
+    }
+
+    fn format_compact_dice_note(outcome: &dice::RollOutcome) -> String {
+        let dice_bits: Vec<String> = outcome
+            .rolls
+            .iter()
+            .filter(|r| !r.excluded)
+            .map(|r| {
+                if r.kept {
+                    format!("d{}:{}", r.sides, r.value)
+                } else {
+                    format!("(d{}:{})", r.sides, r.value)
+                }
+            })
+            .collect();
+        if dice_bits.is_empty() {
+            return outcome.summary();
+        }
+        if outcome.modifier == 0 {
+            format!("Dice: {}", dice_bits.join(", "))
+        } else {
+            let sign = if outcome.modifier > 0 { "+" } else { "" };
+            format!("Dice: {} ({sign}{})", dice_bits.join(", "), outcome.modifier)
+        }
+    }
+
+    fn resolve_pending_save_for_actor(
+        &mut self,
+        actor_id: i64,
+        challenge: &OppositionChallenge,
+        save_outcome: &dice::RollOutcome,
+    ) {
+        let Some(pending) = challenge.pending_save.as_ref() else {
+            return;
+        };
+        let Some(mut actor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+        else {
+            return;
+        };
+        let saved = save_outcome.total >= challenge.target;
+        let outcome_tag = if saved { "SAVED" } else { "FAILED" };
+        let roll_detail = format!("{} vs DC {}", save_outcome.total, challenge.target);
+        let dice_note = Self::format_compact_dice_note(save_outcome);
+
+        if saved && !pending.save_half_on_success {
+            let row = CombatLogRow {
+                subject: actor.name.clone(),
+                badge: String::from(outcome_tag),
+                roll_detail: Some(roll_detail.clone()),
+                headline: Some(String::from("0 dmg")),
+                notes: vec![dice_note],
+            };
+            let entry_text = format_combat_log_entry(&pending.action_name, &[row]);
+            self.status_message = format!(
+                "{}: {} {outcome_tag} ({roll_detail}) -> 0 dmg",
+                pending.action_name, actor.name
+            );
+            self.append_combat_log("combat", &actor.name, &entry_text);
+            return;
+        }
+        let half_from_save = saved && pending.save_half_on_success;
+        if let Some((updated_json, res)) = resolve_damage_against_sheet(
+            &actor.sheet_json,
+            &pending.damage_packets,
+            half_from_save,
+        ) {
+            actor.sheet_json = updated_json;
+            let _ = self.save_and_broadcast_actor_update(&actor);
+            let mut notes = vec![dice_note];
+            if res.temp_hp_absorbed > 0 {
+                notes.push(format!("{} temp absorbed", res.temp_hp_absorbed));
+            }
+            if !res.breakdown.is_empty() {
+                notes.push(res.breakdown.join(", "));
+            }
+            let row = CombatLogRow {
+                subject: actor.name.clone(),
+                badge: String::from(outcome_tag),
+                roll_detail: Some(roll_detail.clone()),
+                headline: Some(format!("{} dmg", res.effective_total)),
+                notes,
+            };
+            let entry_text = format_combat_log_entry(&pending.action_name, &[row]);
+            self.status_message = format!(
+                "{}: {} {outcome_tag} ({roll_detail}) -> {} dmg",
+                pending.action_name, actor.name, res.effective_total
+            );
+            self.append_combat_log("combat", &actor.name, &entry_text);
+        }
+    }
+
+    fn execute_actor_action(
+        &mut self,
+        actor: &ActorRecord,
+        action: &SheetAction,
+        target_actor_ids: &[i64],
+    ) {
+        if !self.can_edit_actor(actor) {
+            return;
+        }
+        let mode_id = if self.actor_roll_mode_id.is_empty() {
+            self.active_pack
+                .as_ref()
+                .map(|p| p.default_roll_mode_id())
+                .unwrap_or_else(|| String::from("normal"))
+        } else {
+            self.actor_roll_mode_id.clone()
+        };
+        if self.is_remote_player {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::ExecuteActorAction {
+                    actor_id: actor.id,
+                    action: Box::new(action.clone()),
+                    target_actor_ids: target_actor_ids.to_vec(),
+                    roll_mode_id: mode_id,
+                },
+            ));
+            return;
+        }
+        self.execute_actor_action_authoritative(actor.id, action, target_actor_ids, &mode_id);
+    }
+
+    fn execute_actor_action_authoritative(
+        &mut self,
+        actor_id: i64,
+        action: &SheetAction,
+        target_actor_ids: &[i64],
+        roll_mode_id: &str,
+    ) {
+        let mut normalized_action = action.clone();
+        normalized_action.normalize_resolution();
+        let action = &normalized_action;
+        let Some(mut actor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+        else {
+            return;
+        };
+
+        if action.uses_max.is_some() {
+            if let Some(arr_key) = action.source_array_key.as_deref() {
+                match decrement_action_use(&actor.sheet_json, arr_key, &action.id)
+                    .or_else(|| decrement_action_use(&actor.sheet_json, arr_key, &action.name))
+                {
+                    Some(updated) => {
+                        actor.sheet_json = updated;
+                        if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
+                            actor = saved;
+                        }
+                    }
+                    None => {
+                        self.status_message = format!("No uses remaining for '{}'.", action.name);
+                        return;
+                    }
+                }
+            } else if action.uses_remaining == Some(0) {
+                self.status_message = format!("No uses remaining for '{}'.", action.name);
+                return;
+            }
+        }
+
+        let mut log_rows: Vec<CombatLogRow> = Vec::new();
+        let mut status_parts: Vec<String> = Vec::new();
+        let mut queue_changed = false;
+
+        // 1. Save-based action: roll damage once, then queue PendingSaveEffect per target.
+        if let Some(save_ability) = action.save_ability.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let dc = action.save_dc.unwrap_or(10).max(1);
+            let mut packets = Vec::new();
+            for part in &action.damage_parts {
+                let amt = Self::evaluate_formula_amount(&part.formula);
+                packets.push(DamagePacket {
+                    amount: amt,
+                    damage_type: part.damage_type.clone(),
+                });
+            }
+            let dmg_summary: Vec<String> = packets
+                .iter()
+                .map(|p| {
+                    if p.damage_type.trim().is_empty() {
+                        format!("{}", p.amount)
+                    } else {
+                        format!("{} {}", p.amount, damage_type_label(&p.damage_type))
+                    }
+                })
+                .collect();
+            let pending_headline = if dmg_summary.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{} dmg{}",
+                    dmg_summary.join(" + "),
+                    if action.save_half_on_success { " (half on save)" } else { "" }
+                ))
+            };
+            let pending_note = pending_headline
+                .clone()
+                .unwrap_or_else(|| String::from("Effect"));
+            let badge = format!("DC {dc} {}", save_ability.to_ascii_uppercase());
+            status_parts.push(format!("{badge} · {pending_note}"));
+
+            let mut queued_names = Vec::new();
+            let valid_targets: Vec<(i64, String)> = self
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    target_actor_ids
+                        .iter()
+                        .filter_map(|&tid| {
+                            s.actors
+                                .iter()
+                                .find(|a| a.id == tid)
+                                .map(|a| (a.id, a.name.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for (tid, tname) in valid_targets {
+                let ch = OppositionChallenge {
+                    id: self.next_challenge_id,
+                    target_actor_id: Some(tid),
+                    source_actor_id: Some(actor.id),
+                    target_is_gm: false,
+                    label: format!(
+                        "{} ({} Save)",
+                        action.name,
+                        save_ability.to_ascii_uppercase()
+                    ),
+                    target: dc,
+                    summary: format!("{pending_note} vs {tname}"),
+                    pending_save: Some(PendingSaveEffect {
+                        action_name: action.name.clone(),
+                        save_ability: save_ability.to_string(),
+                        save_half_on_success: action.save_half_on_success,
+                        damage_packets: packets.clone(),
+                        healing_amount: 0,
+                    }),
+                };
+                self.next_challenge_id += 1;
+                if let Some(snap) = &mut self.snapshot {
+                    snap.opposition_queue.push(ch);
+                    queue_changed = true;
+                    queued_names.push(tname);
+                }
+            }
+            let notes = if queued_names.is_empty() {
+                Vec::new()
+            } else {
+                status_parts.push(format!("Prompted {}", queued_names.join(", ")));
+                vec![format!("Targets: {}", queued_names.join(", "))]
+            };
+            log_rows.push(CombatLogRow {
+                subject: String::from("Save"),
+                badge,
+                roll_detail: None,
+                headline: pending_headline,
+                notes,
+            });
+        } else if action.attack_bonus.is_some() || action.attack_type.is_some() {
+            // 2. Attack action: roll to hit per target, double damage dice on nat-20 crit, apply defenses.
+            let atk_bonus = action.attack_bonus.unwrap_or(0);
+            let atk_dice = match roll_mode_id {
+                "advantage" => "2d20kh1",
+                "disadvantage" => "2d20kl1",
+                _ => "1d20",
+            };
+            let atk_expr = if atk_bonus >= 0 {
+                format!("{atk_dice}+{atk_bonus}")
+            } else {
+                format!("{atk_dice}{atk_bonus}")
+            };
+
+            if target_actor_ids.is_empty() {
+                if let Ok(atk_out) = dice::evaluate(&atk_expr) {
+                    let is_crit = atk_out
+                        .rolls
+                        .iter()
+                        .any(|r| r.kept && r.sides == 20 && r.value == 20);
+                    let mut total_dmg = 0i64;
+                    let mut dmg_parts = Vec::new();
+                    for part in &action.damage_parts {
+                        let formula = if is_crit {
+                            double_damage_dice_formula(&part.formula)
+                        } else {
+                            part.formula.clone()
+                        };
+                        let amt = Self::evaluate_formula_amount(&formula);
+                        total_dmg = total_dmg.saturating_add(amt);
+                        dmg_parts.push(format!(
+                            "{amt}{}",
+                            if part.damage_type.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", damage_type_label(&part.damage_type))
+                            }
+                        ));
+                    }
+                    let mut notes = vec![Self::format_compact_dice_note(&atk_out)];
+                    if !dmg_parts.is_empty() {
+                        notes.push(dmg_parts.join(", "));
+                    }
+                    let badge = String::from(if is_crit { "CRIT" } else { "ROLL" });
+                    let headline = (!dmg_parts.is_empty()).then(|| format!("{total_dmg} dmg"));
+                    log_rows.push(CombatLogRow {
+                        subject: actor.name.clone(),
+                        badge,
+                        roll_detail: Some(format!("Roll {}", atk_out.total)),
+                        headline,
+                        notes,
+                    });
+                    status_parts.push(format!("Roll {} ({total_dmg} dmg)", atk_out.total));
+                }
+            } else {
+                for &tid in target_actor_ids {
+                    let target_actor = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.actors.iter().find(|a| a.id == tid).cloned());
+                    let Some(mut tgt) = target_actor else {
+                        continue;
+                    };
+                    let Ok(atk_out) = dice::evaluate(&atk_expr) else {
+                        continue;
+                    };
+                    let is_crit = atk_out
+                        .rolls
+                        .iter()
+                        .any(|r| r.kept && r.sides == 20 && r.value == 20);
+                    let is_fumble = atk_out
+                        .rolls
+                        .iter()
+                        .any(|r| r.kept && r.sides == 20 && r.value == 1);
+                    let (tgt_sheet, tgt_derived) = if let Some(pack) = &self.active_pack {
+                        let s = pack.parse_sheet(&tgt.sheet_json);
+                        let d = derived_json_map(pack, &s);
+                        (s, d)
+                    } else {
+                        let s = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                            &tgt.sheet_json,
+                        )
+                        .unwrap_or_default();
+                        (s, serde_json::Map::new())
+                    };
+                    let ac_opt = extract_actor_ac(&tgt_sheet, &tgt_derived);
+                    let hits = is_crit || (!is_fumble && ac_opt.is_none_or(|ac| atk_out.total >= ac));
+                    let roll_detail = match ac_opt {
+                        Some(ac) => format!("{} vs AC {ac}", atk_out.total),
+                        None => format!("Roll {}", atk_out.total),
+                    };
+                    let dice_note = Self::format_compact_dice_note(&atk_out);
+                    if !hits {
+                        status_parts.push(format!("{}: MISS ({roll_detail})", tgt.name));
+                        log_rows.push(CombatLogRow {
+                            subject: tgt.name,
+                            badge: String::from("MISS"),
+                            roll_detail: Some(roll_detail),
+                            headline: None,
+                            notes: vec![dice_note],
+                        });
+                        continue;
+                    }
+                    let mut packets = Vec::new();
+                    for part in &action.damage_parts {
+                        let formula = if is_crit {
+                            double_damage_dice_formula(&part.formula)
+                        } else {
+                            part.formula.clone()
+                        };
+                        packets.push(DamagePacket {
+                            amount: Self::evaluate_formula_amount(&formula),
+                            damage_type: part.damage_type.clone(),
+                        });
+                    }
+                    let hit_tag = if is_crit { "CRIT" } else { "HIT" };
+                    if packets.is_empty() {
+                        status_parts.push(format!("{}: {hit_tag} ({roll_detail})", tgt.name));
+                        log_rows.push(CombatLogRow {
+                            subject: tgt.name,
+                            badge: String::from(hit_tag),
+                            roll_detail: Some(roll_detail),
+                            headline: None,
+                            notes: vec![dice_note],
+                        });
+                    } else if let Some((updated_json, res)) =
+                        resolve_damage_against_sheet(&tgt.sheet_json, &packets, false)
+                    {
+                        tgt.sheet_json = updated_json;
+                        let _ = self.save_and_broadcast_actor_update(&tgt);
+                        let mut notes = vec![dice_note];
+                        if res.temp_hp_absorbed > 0 {
+                            notes.push(format!("{} temp absorbed", res.temp_hp_absorbed));
+                        }
+                        if !res.breakdown.is_empty() {
+                            notes.push(res.breakdown.join(", "));
+                        }
+                        status_parts.push(format!(
+                            "{}: {hit_tag} -> {} dmg",
+                            tgt.name, res.effective_total
+                        ));
+                        log_rows.push(CombatLogRow {
+                            subject: tgt.name,
+                            badge: String::from(hit_tag),
+                            roll_detail: Some(roll_detail),
+                            headline: Some(format!("{} dmg", res.effective_total)),
+                            notes,
+                        });
+                    }
+                }
+            }
+        } else {
+            // 3. Direct damage and/or healing without attack roll or save.
+            let mut dmg_packets = Vec::new();
+            for part in &action.damage_parts {
+                dmg_packets.push(DamagePacket {
+                    amount: Self::evaluate_formula_amount(&part.formula),
+                    damage_type: part.damage_type.clone(),
+                });
+            }
+            let heal_amt = action
+                .healing_formula
+                .as_deref()
+                .map(Self::evaluate_formula_amount)
+                .unwrap_or(0);
+            let effective_targets: Vec<i64> = if target_actor_ids.is_empty() && heal_amt > 0 {
+                vec![actor.id]
+            } else {
+                target_actor_ids.to_vec()
+            };
+            if effective_targets.is_empty() {
+                if !dmg_packets.is_empty() {
+                    let sum: i64 = dmg_packets.iter().map(|p| p.amount).sum();
+                    status_parts.push(format!("{sum} dmg"));
+                    log_rows.push(CombatLogRow {
+                        subject: actor.name.clone(),
+                        badge: String::from("DMG"),
+                        roll_detail: None,
+                        headline: Some(format!("{sum} dmg")),
+                        notes: vec![],
+                    });
+                }
+                if heal_amt > 0 {
+                    status_parts.push(format!("+{heal_amt} HP"));
+                    log_rows.push(CombatLogRow {
+                        subject: actor.name.clone(),
+                        badge: String::from("HEAL"),
+                        roll_detail: None,
+                        headline: Some(format!("+{heal_amt} HP")),
+                        notes: vec![],
+                    });
+                }
+                if log_rows.is_empty() {
+                    status_parts.push(String::from("Activated"));
+                    log_rows.push(CombatLogRow {
+                        subject: actor.name.clone(),
+                        badge: String::from("USED"),
+                        roll_detail: None,
+                        headline: None,
+                        notes: vec![],
+                    });
+                }
+            } else {
+                for tid in effective_targets {
+                    let target_actor = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.actors.iter().find(|a| a.id == tid).cloned());
+                    let Some(mut tgt) = target_actor else {
+                        continue;
+                    };
+                    if !dmg_packets.is_empty() {
+                        if let Some((updated_json, res)) =
+                            resolve_damage_against_sheet(&tgt.sheet_json, &dmg_packets, false)
+                        {
+                            tgt.sheet_json = updated_json;
+                            let _ = self.save_and_broadcast_actor_update(&tgt);
+                            let mut notes = Vec::new();
+                            if res.temp_hp_absorbed > 0 {
+                                notes.push(format!("{} temp absorbed", res.temp_hp_absorbed));
+                            }
+                            if !res.breakdown.is_empty() {
+                                notes.push(res.breakdown.join(", "));
+                            }
+                            status_parts.push(format!("{}: {} dmg", tgt.name, res.effective_total));
+                            log_rows.push(CombatLogRow {
+                                subject: tgt.name.clone(),
+                                badge: String::from("DMG"),
+                                roll_detail: None,
+                                headline: Some(format!("{} dmg", res.effective_total)),
+                                notes,
+                            });
+                        }
+                    }
+                    if heal_amt > 0 {
+                        if let Some((updated_json, hres)) =
+                            resolve_healing_against_sheet(&tgt.sheet_json, heal_amt)
+                        {
+                            tgt.sheet_json = updated_json;
+                            let _ = self.save_and_broadcast_actor_update(&tgt);
+                            status_parts.push(format!("{}: +{} HP", tgt.name, hres.actual_healed));
+                            log_rows.push(CombatLogRow {
+                                subject: tgt.name.clone(),
+                                badge: String::from("HEAL"),
+                                roll_detail: None,
+                                headline: Some(format!("+{} HP", hres.actual_healed)),
+                                notes: vec![],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if log_rows.is_empty() {
+            log_rows.push(CombatLogRow {
+                subject: actor.name.clone(),
+                badge: String::from("USED"),
+                roll_detail: None,
+                headline: None,
+                notes: vec![],
+            });
+        }
+        if queue_changed {
+            self.broadcast_challenge_queue();
+        }
+        let log_body = format_combat_log_entry(&action.name, &log_rows);
+        self.status_message = if status_parts.is_empty() {
+            format!("{}: {}", actor.name, action.name)
+        } else {
+            format!("{}: {} — {}", actor.name, action.name, status_parts.join(" · "))
+        };
+        self.append_combat_log("combat", &actor.name, &log_body);
+    }
+
+    fn answer_gm_opposition_challenge(
+        &mut self,
+        challenge: &OppositionChallenge,
+        responder_actor_id: Option<i64>,
+    ) {
+        if let Some(save) = &challenge.pending_save {
+            if let Some(rid) = responder_actor_id {
+                let responder = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.actors.iter().find(|a| a.id == rid).cloned());
+                if let Some(actor) = responder {
+                    self.trigger_actor_save_roll(&actor, &save.save_ability, challenge);
+                    return;
+                }
+            }
+            if let Ok(outcome) = dice::evaluate("1d20") {
+                let saved = outcome.total >= challenge.target;
+                let tag = if saved { "SAVED" } else { "FAILED" };
+                let roll_detail = format!("{} vs DC {}", outcome.total, challenge.target);
+                let row = CombatLogRow {
+                    subject: format!("GM ({} Save)", save.save_ability.to_ascii_uppercase()),
+                    badge: String::from(tag),
+                    roll_detail: Some(roll_detail.clone()),
+                    headline: None,
+                    notes: vec![Self::format_compact_dice_note(&outcome)],
+                };
+                let entry_text = format_combat_log_entry(&save.action_name, &[row]);
+                self.append_combat_log("combat", "GM", &entry_text);
+                self.status_message =
+                    format!("{}: GM {tag} ({roll_detail})", save.action_name);
+            }
+            if let Some(snap) = &mut self.snapshot {
+                snap.opposition_queue.retain(|c| c.id != challenge.id);
+            }
+            self.broadcast_challenge_queue();
+            return;
+        }
+
+        if let Some(rid) = responder_actor_id {
+            let Some(responder) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.actors.iter().find(|a| a.id == rid).cloned())
+            else {
+                return;
+            };
+            let expr = if let Some(pack) = &self.active_pack {
+                let sheet = pack.parse_sheet(&responder.sheet_json);
+                let action_id = if !self.actor_roll_action_id.is_empty()
+                    && pack
+                        .manifest
+                        .roll_actions
+                        .iter()
+                        .any(|a| !a.gm_only && a.id == self.actor_roll_action_id)
+                {
+                    self.actor_roll_action_id.clone()
+                } else {
+                    pack.manifest
+                        .roll_actions
+                        .iter()
+                        .find(|a| !a.gm_only)
+                        .map(|a| a.id.clone())
+                        .unwrap_or_default()
+                };
+                let mode_id = if self.actor_roll_mode_id.is_empty() {
+                    pack.default_roll_mode_id()
+                } else {
+                    self.actor_roll_mode_id.clone()
+                };
+                if !action_id.is_empty() {
+                    pack.build_roll_expression(&sheet, &action_id, &mode_id)
+                        .unwrap_or_else(|_| String::from("1d20"))
+                } else {
+                    String::from("1d20")
+                }
+            } else {
+                String::from("1d20")
+            };
+            let Ok(outcome) = dice::evaluate(&expr) else {
+                return;
+            };
+            let content = format!(
+                "[Answer vs {}] {}",
+                challenge.label,
+                outcome.summary_with_target(Some(challenge.target))
+            );
+            self.append_combat_log("roll", &responder.name, &content);
+            if let Some(snap) = &mut self.snapshot {
+                snap.opposition_queue.retain(|c| c.id != challenge.id);
+            }
+            let _ = self.push_contest_challenge(
+                responder.id,
+                &responder.name,
+                &outcome,
+                Some(challenge),
+                None,
+            );
+            self.status_message = format!("{} answered {}", responder.name, challenge.label);
+            self.broadcast_challenge_queue();
+            return;
+        }
+
+        // GM Opposition responder using selected GM opposition action.
+        let expr = if self.opposition_action_id == OPP_ACTION_CUSTOM_DICE {
+            self.opposition_dice_input.trim().to_string()
+        } else if let Some(pack) = &self.active_pack {
+            let mut eval_sheet = self.gm_sheet.clone();
+            eval_sheet.retain(|k, _| gm_field_relevant_for_action(k, &self.opposition_action_id));
+            let mode_id = if self.actor_roll_mode_id.is_empty() {
+                pack.default_roll_mode_id()
+            } else {
+                self.actor_roll_mode_id.clone()
+            };
+            pack.build_roll_expression(&eval_sheet, &self.opposition_action_id, &mode_id)
+                .unwrap_or_else(|_| String::from("1d20"))
+        } else {
+            String::from("1d20")
+        };
+        let Ok(outcome) = dice::evaluate(&expr) else {
+            return;
+        };
+        let beat = outcome.total > challenge.target;
+        let content = format!(
+            "[GM Answer vs {}] {}",
+            challenge.label,
+            outcome.summary_with_target(Some(challenge.target))
+        );
+        self.append_combat_log("roll", "GM", &content);
+        if let Some(snap) = &mut self.snapshot {
+            snap.opposition_queue.retain(|c| c.id != challenge.id);
+            if beat {
+                let escalate = OppositionChallenge {
+                    id: self.next_challenge_id,
+                    target_actor_id: challenge.source_actor_id,
+                    source_actor_id: None,
+                    target_is_gm: false,
+                    label: String::from("Contest: GM"),
+                    target: outcome.total,
+                    summary: outcome.summary(),
+                    pending_save: None,
+                };
+                self.next_challenge_id += 1;
+                snap.opposition_queue.push(escalate);
+            }
+        }
+        self.status_message = content;
+        self.broadcast_challenge_queue();
     }
 
     fn sync_active_scene_to_net(&self) {
@@ -4816,6 +5746,7 @@ impl AtelierApp {
                 }
                 let mut queue_changed = false;
                 let mut contest_payload = None;
+                let mut save_payload = None;
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     if let Some(actor) = snap
                         .actors
@@ -4834,42 +5765,51 @@ impl AtelierApp {
                                 })
                                 .cloned()
                         });
+                        let public_targets = compute_public_targets(snap);
                         let safe_target_hint = contest_target_actor_id.filter(|&tid| {
-                            tid != actor_id
-                                && snap
-                                    .actors
-                                    .iter()
-                                    .any(|a| a.id == tid && actor_accessible_to(a, &peer_id))
+                            tid != actor_id && public_targets.iter().any(|t| t.actor_id == tid)
                         });
+                        let is_save_challenge = matched_challenge
+                            .as_ref()
+                            .is_some_and(|c| c.pending_save.is_some());
                         if let Ok(outcome) = dice::evaluate(&expression) {
-                            let fallback_target = matched_challenge.as_ref().map(|c| c.target);
-                            let content = format!(
-                                "[{action_label}] {}",
-                                outcome.summary_with_target(fallback_target)
-                            );
-                            if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
-                                snap.log_entries.push(entry.clone());
-                                if let Some(ch) = &matched_challenge {
-                                    snap.opposition_queue.retain(|c| c.id != ch.id);
-                                    queue_changed = true;
+                            if let Some(ch) = &matched_challenge {
+                                snap.opposition_queue.retain(|c| c.id != ch.id);
+                                queue_changed = true;
+                            }
+                            if is_save_challenge {
+                                if let Some(ch) = matched_challenge.clone() {
+                                    save_payload = Some((ch, outcome.clone()));
                                 }
-                                self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
-                                self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::LogAppended { entry },
-                                ));
-                                self.status_message = format!("{actor_name} rolled {content}");
-                                if push_as_contest {
-                                    contest_payload = Some((
-                                        actor_name,
-                                        outcome,
-                                        matched_challenge,
-                                        safe_target_hint,
+                            } else {
+                                let fallback_target = matched_challenge.as_ref().map(|c| c.target);
+                                let content = format!(
+                                    "[{action_label}] {}",
+                                    outcome.summary_with_target(fallback_target)
+                                );
+                                if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
+                                    snap.log_entries.push(entry.clone());
+                                    self.net
+                                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    self.net.send_host(HostCommand::Broadcast(
+                                        ServerBroadcast::LogAppended { entry },
                                     ));
+                                    self.status_message = format!("{actor_name} rolled {content}");
+                                    if push_as_contest {
+                                        contest_payload = Some((
+                                            actor_name,
+                                            outcome,
+                                            matched_challenge,
+                                            safe_target_hint,
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if let Some((ch, outcome)) = save_payload {
+                    self.resolve_pending_save_for_actor(actor_id, &ch, &outcome);
                 }
                 if let Some((actor_name, outcome, matched_challenge, safe_target_hint)) =
                     contest_payload
@@ -4886,6 +5826,43 @@ impl AtelierApp {
                 }
                 if queue_changed {
                     self.broadcast_challenge_queue();
+                }
+            }
+            NetEvent::RemoteExecuteActorAction {
+                peer_id,
+                actor_id,
+                action,
+                target_actor_ids,
+                roll_mode_id,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let filtered_targets: Option<Vec<i64>> = self.snapshot.as_ref().and_then(|snap| {
+                    let actor_ok = snap
+                        .actors
+                        .iter()
+                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id));
+                    if !actor_ok {
+                        return None;
+                    }
+                    let public_targets = compute_public_targets(snap);
+                    Some(
+                        target_actor_ids
+                            .into_iter()
+                            .filter(|&tid| {
+                                tid == actor_id || public_targets.iter().any(|t| t.actor_id == tid)
+                            })
+                            .collect(),
+                    )
+                });
+                if let Some(targets) = filtered_targets {
+                    self.execute_actor_action_authoritative(
+                        actor_id,
+                        &action,
+                        &targets,
+                        &roll_mode_id,
+                    );
                 }
             }
             NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
@@ -5192,6 +6169,11 @@ impl AtelierApp {
                     ServerBroadcast::ChallengeQueueUpdated { queue } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.opposition_queue = queue;
+                        }
+                    }
+                    ServerBroadcast::PublicTargetsUpdated { targets } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.public_targets = targets;
                         }
                     }
                     ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
@@ -10376,7 +11358,7 @@ impl AtelierApp {
         two_row: bool,
     ) {
         let dice_top_y = if !two_row {
-            (right_rect.bottom() + 8.0).floor()
+            (right_rect.bottom().max(left_rect.bottom()) + 8.0).floor()
         } else {
             (left_rect
                 .bottom()
@@ -10385,9 +11367,10 @@ impl AtelierApp {
                 .floor()
         };
         let frame_margin_x = theme::hud_pill_frame().total_margin().sum().x;
-        let bar_w = (canvas_rect.width() - 28.0 - frame_margin_x)
-            .clamp(180.0, 310.0)
-            .floor();
+        let available_bar_w = (canvas_rect.width() - 28.0 - frame_margin_x).max(180.0);
+        let max_bar_w = available_bar_w.min(DICE_LOG_MAX_WIDTH);
+        let min_bar_w = DICE_LOG_MIN_WIDTH.min(max_bar_w);
+        let bar_w = self.dice_log_width.clamp(min_bar_w, max_bar_w).floor();
         let max_body_h = (canvas_rect.max.y - dice_top_y - 120.0).max(80.0);
         let bar_left = (canvas_rect.max.x - 14.0 - (bar_w + frame_margin_x))
             .max(canvas_rect.min.x + 14.0)
@@ -10399,7 +11382,8 @@ impl AtelierApp {
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                theme::hud_pill_frame().show(ui, |ui| {
+                ui.set_max_width(bar_w + frame_margin_x);
+                let frame_resp = theme::hud_pill_frame().show(ui, |ui| {
                     ui.set_width(bar_w);
                     theme::action_row(ui, |ui| {
                         let (caret_icon, caret_hint) = if self.dice_log_expanded {
@@ -10474,6 +11458,50 @@ impl AtelierApp {
                         }
                     }
                 });
+
+                let bar_rect = frame_resp.response.rect;
+                let handle_rect = egui::Rect::from_min_max(
+                    egui::pos2(bar_rect.min.x, bar_rect.min.y + 4.0),
+                    egui::pos2(bar_rect.min.x + 8.0, bar_rect.max.y - 4.0),
+                );
+                let resize_resp = ui.interact(
+                    handle_rect,
+                    egui::Id::new("hud_dice_log_resize_left"),
+                    egui::Sense::click_and_drag(),
+                );
+                let grip_color = if resize_resp.dragged() || resize_resp.hovered() {
+                    theme::ACCENT_BRASS
+                } else {
+                    theme::BORDER_SUBTLE
+                };
+                let grip_h = (bar_rect.height() - 18.0).clamp(14.0, 36.0);
+                let grip_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar_rect.min.x + 3.5, bar_rect.center().y),
+                    egui::vec2(2.0, grip_h),
+                );
+                ui.painter()
+                    .rect_filled(grip_rect, egui::CornerRadius::same(1), grip_color);
+
+                if resize_resp.hovered() || resize_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if resize_resp.double_clicked() {
+                    self.dice_log_width = DICE_LOG_DEFAULT_WIDTH;
+                } else {
+                    if resize_resp.drag_started() {
+                        self.dice_log_width = bar_w;
+                    }
+                    if resize_resp.dragged() {
+                        let delta_x = resize_resp.drag_delta().x;
+                        if delta_x != 0.0 {
+                            self.dice_log_width =
+                                (self.dice_log_width - delta_x).clamp(min_bar_w, max_bar_w);
+                        }
+                    }
+                }
+                if !resize_resp.dragged() {
+                    resize_resp.on_hover_text("Drag to resize log width (double-click to reset)");
+                }
             });
 
         if roll_triggered {
@@ -12038,6 +13066,7 @@ impl AtelierApp {
         let mut trigger_selected: Option<(String, String)> = None;
         let mut remove_id: Option<i64> = None;
         let mut clear_all = false;
+        let mut answer_action: Option<(OppositionChallenge, Option<i64>)> = None;
 
         theme::show_full_width_subcard(ui, |ui| {
             ui.horizontal(|ui| {
@@ -12280,14 +13309,28 @@ impl AtelierApp {
 
             if !queue.is_empty() {
                 ui.add_space(6.0);
+                let responders: Vec<&ActorRecord> = actors
+                    .iter()
+                    .filter(|a| {
+                        a.owner_peer_id.is_none()
+                            || matches!(
+                                extract_actor_kind(&a.sheet_json).as_str(),
+                                "npc" | "monster"
+                            )
+                    })
+                    .collect();
                 for (idx, ch) in queue.iter().enumerate() {
-                    let who = match ch.target_actor_id {
-                        None => String::from("All"),
-                        Some(tid) => actors
-                            .iter()
-                            .find(|a| a.id == tid)
-                            .map(|a| a.name.clone())
-                            .unwrap_or_else(|| format!("#{tid}")),
+                    let who = if ch.target_is_gm {
+                        String::from("GM")
+                    } else {
+                        match ch.target_actor_id {
+                            None => String::from("All"),
+                            Some(tid) => actors
+                                .iter()
+                                .find(|a| a.id == tid)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| format!("#{tid}")),
+                        }
                     };
                     ui.horizontal(|ui| {
                         ui.label(theme::mono(format!(
@@ -12310,12 +13353,72 @@ impl AtelierApp {
                     if !ch.summary.is_empty() {
                         render_roll_summary_str(ui, &ch.summary, true);
                     }
+                    let target_is_npc_or_monster = ch.target_actor_id.is_some_and(|tid| {
+                        actors.iter().find(|a| a.id == tid).is_some_and(|a| {
+                            a.owner_peer_id.is_none()
+                                || matches!(
+                                    extract_actor_kind(&a.sheet_json).as_str(),
+                                    "npc" | "monster"
+                                )
+                        })
+                    });
+                    if ch.target_is_gm || ch.target_actor_id.is_none() || target_is_npc_or_monster {
+                        let default_resp = ch
+                            .target_actor_id
+                            .filter(|tid| responders.iter().any(|a| a.id == *tid));
+                        let entry = self
+                            .gm_contest_responder_id
+                            .entry(ch.id)
+                            .or_insert(default_resp);
+                        let selected_name = entry
+                            .and_then(|rid| actors.iter().find(|a| a.id == rid).map(|a| a.name.clone()))
+                            .unwrap_or_else(|| String::from("GM Opposition"));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("gm_opp_responder", ch.id))
+                                .selected_text(selected_name)
+                                .width((ui.available_width() - 96.0).max(80.0))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(entry, None, "GM Opposition");
+                                    for resp in &responders {
+                                        let kind_tag =
+                                            match extract_actor_kind(&resp.sheet_json).as_str() {
+                                                "monster" => "Monster",
+                                                "npc" => "NPC",
+                                                _ => "GM",
+                                            };
+                                        ui.selectable_value(
+                                            entry,
+                                            Some(resp.id),
+                                            format!("{} ({kind_tag})", resp.name),
+                                        );
+                                    }
+                                });
+                            let btn_label = if let Some(save) = &ch.pending_save {
+                                format!("Roll {} Save", save.save_ability.to_ascii_uppercase())
+                            } else {
+                                String::from("Answer")
+                            };
+                            if ui
+                                .add(theme::secondary_accent_button(
+                                    icons::DICE_FIVE,
+                                    &btn_label,
+                                ))
+                                .clicked()
+                            {
+                                answer_action = Some((ch.clone(), *entry));
+                            }
+                        });
+                    }
                 }
             }
         });
 
         if clear_all {
             self.clear_challenges();
+            return;
+        }
+        if let Some((ch, resp_id)) = answer_action {
+            self.answer_gm_opposition_challenge(&ch, resp_id);
             return;
         }
         if let Some(cid) = remove_id {
@@ -12729,6 +13832,10 @@ impl AtelierApp {
         let mut focus_token_id: Option<i64> = None;
         let mut char_hp_delta: Option<(i64, i64)> = None;
         let mut char_temp_hp: Option<(i64, i64)> = None;
+        let mut trigger_save: Option<(String, OppositionChallenge)> = None;
+        let mut exec_action: Option<SheetAction> = None;
+        let mut uses_reset_op: Option<(String, String)> = None;
+        let mut remove_action_op: Option<(String, String)> = None;
         let existing_scene_token_id = self.snapshot.as_ref().and_then(|snap| {
             let sid = snap.active_scene().map(|sc| sc.id)?;
             snap.tokens
@@ -12768,6 +13875,22 @@ impl AtelierApp {
                         );
                         if !front.summary.is_empty() {
                             render_roll_summary_str(ui, &front.summary, false);
+                        }
+                        if let Some(save) = &front.pending_save {
+                            if can_edit
+                                && ui
+                                    .add(theme::primary_button(
+                                        icons::DICE_FIVE,
+                                        &format!(
+                                            "Roll {} Save (DC {})",
+                                            save.save_ability.to_ascii_uppercase(),
+                                            front.target
+                                        ),
+                                    ))
+                                    .clicked()
+                            {
+                                trigger_save = Some((save.save_ability.clone(), front.clone()));
+                            }
                         }
                         ui.checkbox(&mut self.apply_queued_challenge, "Apply next roll to #1");
                         for (idx, ch) in actor_challenges.iter().enumerate().skip(1) {
@@ -13353,14 +14476,47 @@ impl AtelierApp {
                                 ui.label(theme::muted(
                                     "Reply escalates back to challenger if you beat target",
                                 ));
-                            } else if !self.is_remote_player {
-                                let target_label = match self.contest_target_actor_id {
-                                    Some(tid) if tid != updated_actor.id => actors
+                            } else {
+                                let contest_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                                    self.snapshot
+                                        .as_ref()
+                                        .map(|s| {
+                                            s.public_targets
+                                                .iter()
+                                                .filter(|t| t.actor_id != updated_actor.id)
+                                                .map(|t| {
+                                                    let kind_tag = match t.actor_kind.as_str() {
+                                                        "monster" => "Monster",
+                                                        "npc" => "NPC",
+                                                        _ => "PC",
+                                                    };
+                                                    (t.actor_id, format!("{} ({kind_tag})", t.name))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    actors
                                         .iter()
-                                        .find(|a| a.id == tid)
-                                        .map(|a| a.name.clone())
-                                        .unwrap_or_else(|| String::from("All / Open")),
-                                    _ => String::from("All / Open"),
+                                        .filter(|a| a.id != updated_actor.id)
+                                        .map(|a| {
+                                            let kind_tag =
+                                                match extract_actor_kind(&a.sheet_json).as_str() {
+                                                    "monster" => "Monster",
+                                                    "npc" => "NPC",
+                                                    _ => "PC",
+                                                };
+                                            (a.id, format!("{} ({kind_tag})", a.name))
+                                        })
+                                        .collect()
+                                };
+                                let target_label = match self.contest_target_actor_id {
+                                    Some(tid) if tid != updated_actor.id => contest_candidates
+                                        .iter()
+                                        .find(|(id, _)| *id == tid)
+                                        .map(|(_, lbl)| lbl.clone())
+                                        .unwrap_or_else(|| String::from("GM (General)")),
+                                    _ => String::from("GM (General)"),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(theme::muted("Contest Target"));
@@ -13374,22 +14530,17 @@ impl AtelierApp {
                                         ui.selectable_value(
                                             &mut self.contest_target_actor_id,
                                             None,
-                                            "All / Open",
+                                            "GM (General)",
                                         );
-                                        for target in actors
-                                            .iter()
-                                            .filter(|a| a.id != updated_actor.id)
-                                        {
+                                        for (tid, tlabel) in &contest_candidates {
                                             ui.selectable_value(
                                                 &mut self.contest_target_actor_id,
-                                                Some(target.id),
-                                                &target.name,
+                                                Some(*tid),
+                                                tlabel,
                                             );
                                         }
                                     });
                                 });
-                            } else {
-                                ui.label(theme::muted("Posts open Contest target for GM / opponents"));
                             }
                         }
                         if let Some(selected_action) =
@@ -13518,6 +14669,611 @@ impl AtelierApp {
                         }
                     }
 
+                    let derived = derived_json_map(pack, &sheet);
+                    let sheet_actions = extract_actor_actions(&sheet, &derived);
+                    ui.add_space(6.0);
+                    theme::show_full_width_subcard(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::SPARKLE,
+                                &format!("Actions, Spells & Features ({})", sheet_actions.len()),
+                            ));
+                            if can_edit {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let custom_lbl = if self.custom_action_open {
+                                            "Close"
+                                        } else {
+                                            "+ Custom"
+                                        };
+                                        if ui.add(theme::small_button(custom_lbl)).clicked() {
+                                            self.custom_action_open = !self.custom_action_open;
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        // Target selector row
+                        let target_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                            self.snapshot
+                                .as_ref()
+                                .map(|s| {
+                                    s.public_targets
+                                        .iter()
+                                        .map(|t| (t.actor_id, t.name.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            actors
+                                .iter()
+                                .map(|a| (a.id, a.name.clone()))
+                                .collect()
+                        };
+                        self.action_target_actor_ids
+                            .retain(|tid| target_candidates.iter().any(|(id, _)| id == tid));
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::muted("Targets:"));
+                            if self.action_target_actor_ids.is_empty() {
+                                ui.label(theme::muted("None"));
+                            } else {
+                                let mut remove_tid: Option<i64> = None;
+                                for &tid in &self.action_target_actor_ids {
+                                    let tname = target_candidates
+                                        .iter()
+                                        .find(|(id, _)| *id == tid)
+                                        .map(|(_, n)| n.as_str())
+                                        .unwrap_or("Target");
+                                    if ui
+                                        .add(theme::chip_button(format!("{tname} ×")))
+                                        .clicked()
+                                    {
+                                        remove_tid = Some(tid);
+                                    }
+                                }
+                                if let Some(rtid) = remove_tid {
+                                    self.action_target_actor_ids.retain(|id| *id != rtid);
+                                }
+                            }
+                        });
+                        if can_edit {
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt(("action_add_target", updated_actor.id))
+                                    .selected_text("+ Add Target")
+                                    .width(140.0)
+                                    .show_ui(ui, |ui| {
+                                        for (tid, tname) in &target_candidates {
+                                            if !self.action_target_actor_ids.contains(tid)
+                                                && ui.selectable_label(false, tname).clicked()
+                                            {
+                                                self.action_target_actor_ids.push(*tid);
+                                            }
+                                        }
+                                    });
+                                if ui.add(theme::small_button("Use Map Sel")).clicked() {
+                                    let sel_tokens = self.canvas.effective_selected_token_ids();
+                                    if let Some(snap) = &self.snapshot {
+                                        for tid in sel_tokens {
+                                            if let Some(aid) = snap
+                                                .tokens
+                                                .iter()
+                                                .find(|t| t.id == tid)
+                                                .and_then(|t| t.actor_id)
+                                            {
+                                                if target_candidates.iter().any(|(id, _)| *id == aid)
+                                                    && !self.action_target_actor_ids.contains(&aid)
+                                                {
+                                                    self.action_target_actor_ids.push(aid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !self.action_target_actor_ids.is_empty()
+                                    && ui.add(theme::small_button("Clear")).clicked()
+                                {
+                                    self.action_target_actor_ids.clear();
+                                }
+                            });
+                        }
+
+                        if self.custom_action_open && can_edit {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Name"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_action_name)
+                                        .hint_text("Longsword, Frost Bolt...")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Kind"));
+                                for (k, lbl) in [
+                                    ("attack", "Attack"),
+                                    ("spell", "Spell"),
+                                    ("feature", "Feature"),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.custom_action_category,
+                                        k.to_string(),
+                                        lbl,
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Roll"));
+                                let mut chosen_res = self.custom_action_resolution;
+                                ui.selectable_value(
+                                    &mut chosen_res,
+                                    CustomActionResolution::Attack,
+                                    "Attack",
+                                );
+                                ui.selectable_value(
+                                    &mut chosen_res,
+                                    CustomActionResolution::Save,
+                                    "Save",
+                                );
+                                ui.selectable_value(
+                                    &mut chosen_res,
+                                    CustomActionResolution::None,
+                                    "None",
+                                );
+                                if chosen_res != self.custom_action_resolution {
+                                    self.custom_action_resolution = chosen_res;
+                                    match chosen_res {
+                                        CustomActionResolution::Attack => {
+                                            self.custom_action_save_ability.clear();
+                                            self.custom_action_save_dc.clear();
+                                        }
+                                        CustomActionResolution::Save => {
+                                            self.custom_action_attack_bonus.clear();
+                                            if self.custom_action_save_ability.trim().is_empty() {
+                                                self.custom_action_save_ability =
+                                                    String::from("dex");
+                                            }
+                                        }
+                                        CustomActionResolution::None => {
+                                            self.custom_action_attack_bonus.clear();
+                                            self.custom_action_save_ability.clear();
+                                            self.custom_action_save_dc.clear();
+                                        }
+                                    }
+                                }
+                            });
+                            match self.custom_action_resolution {
+                                CustomActionResolution::Attack => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::muted("Atk +"));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.custom_action_attack_bonus,
+                                            )
+                                            .hint_text("5")
+                                            .desired_width(48.0),
+                                        );
+                                    });
+                                }
+                                CustomActionResolution::Save => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::muted("Save"));
+                                        let ab_norm = self
+                                            .custom_action_save_ability
+                                            .trim()
+                                            .to_ascii_lowercase();
+                                        let ab_display = SAVE_ABILITIES
+                                            .iter()
+                                            .find(|(id, _)| *id == ab_norm)
+                                            .map(|(_, lbl)| *lbl)
+                                            .unwrap_or("DEX");
+                                        if ab_norm.is_empty() {
+                                            self.custom_action_save_ability = String::from("dex");
+                                        }
+                                        egui::ComboBox::from_id_salt((
+                                            "custom_action_save_ab",
+                                            updated_actor.id,
+                                        ))
+                                        .selected_text(ab_display)
+                                        .width(64.0)
+                                        .show_ui(ui, |ui| {
+                                            for (ab_id, ab_lbl) in SAVE_ABILITIES {
+                                                ui.selectable_value(
+                                                    &mut self.custom_action_save_ability,
+                                                    (*ab_id).to_string(),
+                                                    *ab_lbl,
+                                                );
+                                            }
+                                        });
+                                        ui.label(theme::muted("DC"));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.custom_action_save_dc,
+                                            )
+                                            .hint_text("14")
+                                            .desired_width(40.0),
+                                        );
+                                        ui.checkbox(&mut self.custom_action_save_half, "Half");
+                                    });
+                                }
+                                CustomActionResolution::None => {}
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Dmg"));
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.custom_action_damage_formula,
+                                    )
+                                    .hint_text("1d8+3")
+                                    .desired_width(72.0),
+                                );
+                                let dmg_type_lbl =
+                                    if self.custom_action_damage_type.trim().is_empty() {
+                                        String::from("None")
+                                    } else {
+                                        damage_type_label(&self.custom_action_damage_type)
+                                    };
+                                egui::ComboBox::from_id_salt((
+                                    "custom_action_dmg_type",
+                                    updated_actor.id,
+                                ))
+                                .selected_text(dmg_type_lbl)
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.custom_action_damage_type,
+                                        String::new(),
+                                        "None",
+                                    );
+                                    for (dt_id, dt_lbl) in DAMAGE_TYPES {
+                                        ui.selectable_value(
+                                            &mut self.custom_action_damage_type,
+                                            (*dt_id).to_string(),
+                                            *dt_lbl,
+                                        );
+                                    }
+                                });
+                                ui.label(theme::muted("Heal"));
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.custom_action_healing_formula,
+                                    )
+                                    .hint_text("1d8+3")
+                                    .desired_width(56.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(theme::muted("Uses"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_action_uses)
+                                        .hint_text("optional")
+                                        .desired_width(64.0),
+                                );
+                                let can_add = !self.custom_action_name.trim().is_empty();
+                                if ui
+                                    .add_enabled(can_add, theme::small_button("Save Action"))
+                                    .clicked()
+                                {
+                                    let name = self.custom_action_name.trim().to_string();
+                                    let (atk_bonus, save_ab, save_dc, save_half) =
+                                        match self.custom_action_resolution {
+                                            CustomActionResolution::Attack => (
+                                                Some(
+                                                    self.custom_action_attack_bonus
+                                                        .trim()
+                                                        .parse::<i32>()
+                                                        .unwrap_or(0),
+                                                ),
+                                                None,
+                                                None,
+                                                false,
+                                            ),
+                                            CustomActionResolution::Save => (
+                                                None,
+                                                Some({
+                                                    let s =
+                                                        self.custom_action_save_ability.trim();
+                                                    if s.is_empty() {
+                                                        String::from("dex")
+                                                    } else {
+                                                        s.to_ascii_lowercase()
+                                                    }
+                                                }),
+                                                Some(
+                                                    self.custom_action_save_dc
+                                                        .trim()
+                                                        .parse::<i32>()
+                                                        .unwrap_or(10),
+                                                ),
+                                                self.custom_action_save_half,
+                                            ),
+                                            CustomActionResolution::None => (None, None, None, false),
+                                        };
+                                    let mut damage_parts = Vec::new();
+                                    let dmg_f = self.custom_action_damage_formula.trim();
+                                    if !dmg_f.is_empty() {
+                                        damage_parts.push(DamagePartSpec {
+                                            formula: dmg_f.to_string(),
+                                            damage_type: self
+                                                .custom_action_damage_type
+                                                .trim()
+                                                .to_ascii_lowercase(),
+                                        });
+                                    }
+                                    let heal_f = {
+                                        let s = self.custom_action_healing_formula.trim();
+                                        (!s.is_empty()).then(|| s.to_string())
+                                    };
+                                    let uses_max = self
+                                        .custom_action_uses
+                                        .trim()
+                                        .parse::<i32>()
+                                        .ok()
+                                        .filter(|&u| u > 0);
+                                    let array_key = match self.custom_action_category.as_str() {
+                                        "spell" => "sheet_spells",
+                                        "feature" => "sheet_features",
+                                        _ => "sheet_attacks",
+                                    };
+                                    let action = SheetAction {
+                                        id: format!(
+                                            "custom:{}:{}",
+                                            name.to_ascii_lowercase().replace(' ', "_"),
+                                            current_unix_seconds()
+                                        ),
+                                        name,
+                                        category: self.custom_action_category.clone(),
+                                        activation: String::new(),
+                                        range: String::new(),
+                                        attack_bonus: atk_bonus,
+                                        attack_type: atk_bonus.map(|_| {
+                                            if self.custom_action_category == "spell" {
+                                                String::from("ranged_spell")
+                                            } else {
+                                                String::from("melee_weapon")
+                                            }
+                                        }),
+                                        save_ability: save_ab,
+                                        save_dc,
+                                        save_half_on_success: save_half,
+                                        damage_parts,
+                                        healing_formula: heal_f,
+                                        uses_max,
+                                        uses_remaining: uses_max,
+                                        recharge: None,
+                                        description: String::new(),
+                                        source_array_key: Some(array_key.to_string()),
+                                    };
+                                    if let Some(patched) = upsert_custom_sheet_action(
+                                        &updated_actor.sheet_json,
+                                        array_key,
+                                        &action,
+                                    ) {
+                                        updated_actor.sheet_json = patched;
+                                        sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                        actor_changed = true;
+                                        self.custom_action_name.clear();
+                                        self.custom_action_attack_bonus.clear();
+                                        self.custom_action_save_ability.clear();
+                                        self.custom_action_save_dc.clear();
+                                        self.custom_action_damage_formula.clear();
+                                        self.custom_action_damage_type.clear();
+                                        self.custom_action_healing_formula.clear();
+                                        self.custom_action_uses.clear();
+                                        self.custom_action_resolution =
+                                            CustomActionResolution::Attack;
+                                        self.custom_action_open = false;
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        if sheet_actions.is_empty() {
+                            ui.label(theme::muted(
+                                "Pull spells, weapons, or features from Compendium, or add + Custom.",
+                            ));
+                        } else {
+                            for act in &sheet_actions {
+                                let mut tags = Vec::new();
+                                if let Some(ab) = act.attack_bonus {
+                                    let sign = if ab >= 0 { "+" } else { "" };
+                                    tags.push(format!("{sign}{ab} Atk"));
+                                }
+                                if let Some(sa) = &act.save_ability {
+                                    let dc = act.save_dc.unwrap_or(10);
+                                    tags.push(format!("DC {dc} {}", sa.to_ascii_uppercase()));
+                                }
+                                if !act.damage_parts.is_empty() {
+                                    let dmg_str: Vec<String> = act
+                                        .damage_parts
+                                        .iter()
+                                        .map(|p| {
+                                            if p.damage_type.is_empty() {
+                                                p.formula.clone()
+                                            } else {
+                                                format!("{} {}", p.formula, p.damage_type)
+                                            }
+                                        })
+                                        .collect();
+                                    tags.push(dmg_str.join(" + "));
+                                }
+                                if let Some(hf) = &act.healing_formula {
+                                    tags.push(format!("Heal {hf}"));
+                                }
+                                if let Some(max_u) = act.uses_max {
+                                    let rem = act.uses_remaining.unwrap_or(max_u);
+                                    tags.push(format!("{rem}/{max_u} uses"));
+                                }
+                                let action_btn_lbl = if act.save_ability.is_some()
+                                    || act.category == "spell"
+                                {
+                                    "Cast"
+                                } else if act.attack_bonus.is_some() || act.attack_type.is_some() {
+                                    "Attack"
+                                } else if act.healing_formula.is_some() {
+                                    "Heal"
+                                } else {
+                                    "Use"
+                                };
+                                let has_uses = act.uses_remaining != Some(0);
+                                ui.horizontal(|ui| {
+                                    ui.strong(&act.name);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if can_edit
+                                                && matches!(
+                                                    act.source_array_key.as_deref(),
+                                                    Some(
+                                                        "sheet_attacks"
+                                                            | "sheet_spells"
+                                                            | "sheet_features"
+                                                    )
+                                                )
+                                                && ui.add(theme::small_button("×")).clicked()
+                                            {
+                                                remove_action_op = Some((
+                                                    act.source_array_key
+                                                        .clone()
+                                                        .unwrap_or_default(),
+                                                    act.id.clone(),
+                                                ));
+                                            }
+                                            if !act.description.is_empty()
+                                                && ui.add(theme::small_button("?")).clicked()
+                                            {
+                                                if self.expanded_action_id.as_deref()
+                                                    == Some(act.id.as_str())
+                                                {
+                                                    self.expanded_action_id = None;
+                                                } else {
+                                                    self.expanded_action_id = Some(act.id.clone());
+                                                }
+                                            }
+                                            if can_edit
+                                                && act.uses_max.is_some()
+                                                && act.uses_remaining < act.uses_max
+                                                && ui.add(theme::small_button("Reset")).clicked()
+                                            {
+                                                if let Some(key) = &act.source_array_key {
+                                                    uses_reset_op =
+                                                        Some((key.clone(), act.id.clone()));
+                                                }
+                                            }
+                                            if can_edit
+                                                && ui
+                                                    .add_enabled(
+                                                        has_uses,
+                                                        theme::secondary_accent_button(
+                                                            icons::DICE_FIVE,
+                                                            action_btn_lbl,
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                exec_action = Some(act.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                                if !tags.is_empty() {
+                                    ui.label(theme::muted(tags.join(" · ")));
+                                }
+                                if self.expanded_action_id.as_deref() == Some(act.id.as_str())
+                                    && !act.description.is_empty()
+                                {
+                                    ui.add(
+                                        egui::Label::new(theme::muted(&act.description)).wrap(),
+                                    );
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("Defenses (Resistances / Vulnerabilities / Immunities)")
+                            .id_salt(("actor_defenses", updated_actor.id))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let mut profile = extract_defense_profile(&updated_actor.sheet_json);
+                                let mut def_changed = false;
+                                for (label, key, list) in [
+                                    ("Resist", "res", &mut profile.resistances),
+                                    ("Vuln", "vuln", &mut profile.vulnerabilities),
+                                    ("Immune", "imm", &mut profile.immunities),
+                                ] {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(theme::muted(label));
+                                        if list.is_empty() && !can_edit {
+                                            ui.label(theme::muted("None"));
+                                        } else {
+                                            let mut remove_idx: Option<usize> = None;
+                                            for (idx, dt) in list.iter().enumerate() {
+                                                let chip = if can_edit {
+                                                    format!("{} ×", damage_type_label(dt))
+                                                } else {
+                                                    damage_type_label(dt)
+                                                };
+                                                if ui
+                                                    .add_enabled(can_edit, theme::chip_button(chip))
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            }
+                                            if let Some(idx) = remove_idx {
+                                                list.remove(idx);
+                                                def_changed = true;
+                                            }
+                                        }
+                                        if can_edit {
+                                            let remaining: Vec<(&str, &str)> = DAMAGE_TYPES
+                                                .iter()
+                                                .copied()
+                                                .filter(|(id, _)| {
+                                                    !list.iter().any(|existing| existing == id)
+                                                })
+                                                .collect();
+                                            if !remaining.is_empty() {
+                                                egui::ComboBox::from_id_salt((
+                                                    "actor_def_add",
+                                                    key,
+                                                    updated_actor.id,
+                                                ))
+                                                .selected_text("+ Add")
+                                                .width(96.0)
+                                                .show_ui(ui, |ui| {
+                                                    for (dt_id, dt_lbl) in remaining {
+                                                        if ui
+                                                            .selectable_label(false, dt_lbl)
+                                                            .clicked()
+                                                        {
+                                                            list.push(dt_id.to_string());
+                                                            def_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                                if def_changed {
+                                    if let Some(patched) =
+                                        set_defense_profile(&updated_actor.sheet_json, &profile)
+                                    {
+                                        updated_actor.sheet_json = patched;
+                                        sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                        actor_changed = true;
+                                    }
+                                }
+                            });
+                    });
+
                     render_pack_sections(
                         ui,
                         "live",
@@ -13536,6 +15292,30 @@ impl AtelierApp {
                     }
                 }
             });
+
+        if let Some((ability, ch)) = trigger_save {
+            self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
+            return;
+        }
+        if let Some(action) = exec_action {
+            let targets = self.action_target_actor_ids.clone();
+            self.execute_actor_action(&updated_actor, &action, &targets);
+            return;
+        }
+        if let Some((arr_key, act_id)) = uses_reset_op {
+            if let Some(patched) = reset_action_uses(&updated_actor.sheet_json, &arr_key, &act_id) {
+                updated_actor.sheet_json = patched;
+                self.apply_actor_update(updated_actor);
+            }
+            return;
+        }
+        if let Some((arr_key, act_id)) = remove_action_op {
+            if let Some(patched) = remove_sheet_action(&updated_actor.sheet_json, &arr_key, &act_id) {
+                updated_actor.sheet_json = patched;
+                self.apply_actor_update(updated_actor);
+            }
+            return;
+        }
 
         if let Some((aid, tok_size, color)) = spawn_token_for {
             if self.spawn_actor_token(aid, tok_size, &color).is_some() {
@@ -15550,6 +17330,97 @@ fn render_parsed_roll_summary(
     }
 }
 
+const LOG_STATUS_OK_BG: egui::Color32 = egui::Color32::from_rgb(24, 56, 43);
+
+fn render_parsed_combat_log(
+    ui: &mut egui::Ui,
+    parsed: &ParsedCombatLog,
+    compact: bool,
+    show_header: bool,
+) {
+    if show_header {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&parsed.action_name)
+                    .size(12.0)
+                    .strong()
+                    .color(theme::ACCENT_SAPPHIRE),
+            )
+            .wrap(),
+        );
+    }
+
+    for row in &parsed.rows {
+        let (fg, bg, border) = match row.badge.as_str() {
+            "CRIT" => (
+                theme::ACCENT_BRASS,
+                theme::ACCENT_BRASS_BG,
+                theme::ACCENT_BRASS,
+            ),
+            "HIT" | "DMG" | "FAILED" => (
+                theme::STATUS_DANGER,
+                theme::STATUS_DANGER_BG,
+                theme::STATUS_DANGER,
+            ),
+            "SAVED" | "HEAL" => (theme::STATUS_OK, LOG_STATUS_OK_BG, theme::STATUS_OK),
+            "MISS" => (theme::TEXT_MUTED, theme::BG_INPUT, theme::BORDER_SUBTLE),
+            _ => (
+                theme::ACCENT_SAPPHIRE,
+                theme::ACCENT_SAPPHIRE_BG,
+                theme::ACCENT_SAPPHIRE,
+            ),
+        };
+        ui.horizontal_wrapped(|ui| {
+            if !row.subject.is_empty() {
+                ui.label(
+                    egui::RichText::new(&row.subject)
+                        .size(if compact { 12.0 } else { 12.5 })
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            }
+            render_log_pill(ui, &row.badge, fg, bg, border, false);
+            if let Some(headline) = &row.headline {
+                let h_color = if row.badge == "HEAL" || headline.starts_with('+') {
+                    theme::STATUS_OK
+                } else if row.badge.starts_with("DC ") {
+                    theme::ACCENT_BRASS
+                } else if headline == "0 dmg" {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::STATUS_DANGER
+                };
+                ui.label(
+                    egui::RichText::new(headline)
+                        .size(if compact { 12.5 } else { 13.5 })
+                        .strong()
+                        .color(h_color),
+                );
+            }
+            if let Some(roll) = &row.roll_detail {
+                render_log_pill(
+                    ui,
+                    roll,
+                    theme::TEXT_MUTED,
+                    theme::BG_PANEL,
+                    theme::BORDER_SUBTLE,
+                    true,
+                );
+            }
+        });
+        if !row.notes.is_empty() && (!compact || parsed.rows.len() == 1) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(row.notes.join(" · "))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        }
+    }
+}
+
 fn render_log_entry_contents(
     ui: &mut egui::Ui,
     entry: &atelier_core::campaign::LogEntry,
@@ -15557,14 +17428,23 @@ fn render_log_entry_contents(
 ) {
     let local_time = format_local_log_timestamp(entry.created_at);
     let full_time = format_local_log_datetime(entry.created_at);
-    let parsed = dice::parse_roll_log_content(&entry.content);
+    let combat_parsed = parse_combat_log_content(&entry.content);
+    let parsed = if combat_parsed.is_none() {
+        dice::parse_roll_log_content(&entry.content)
+    } else {
+        None
+    };
 
     ui.horizontal_wrapped(|ui| {
         ui.strong(&entry.actor);
         ui.label(theme::muted(local_time))
             .on_hover_text(format!("[{}] · {full_time}", entry.kind));
         if compact {
-            if let Some(header) = parsed.as_ref().and_then(|p| p.header.as_deref()) {
+            let inline_header = combat_parsed
+                .as_ref()
+                .map(|c| c.action_name.as_str())
+                .or_else(|| parsed.as_ref().and_then(|p| p.header.as_deref()));
+            if let Some(header) = inline_header {
                 ui.label(
                     egui::RichText::new(header)
                         .size(11.5)
@@ -15574,6 +17454,11 @@ fn render_log_entry_contents(
             }
         }
     });
+
+    if let Some(combat) = &combat_parsed {
+        render_parsed_combat_log(ui, combat, compact, !compact);
+        return;
+    }
 
     let Some(parsed) = parsed else {
         ui.add(egui::Label::new(theme::mono(&entry.content)).wrap());
@@ -18489,6 +20374,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         app.handle_net_event(NetEvent::ClientConnected {
@@ -18558,6 +20444,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: Box::new(snap),
@@ -19904,19 +21791,23 @@ mod tests {
             id: 1,
             target_actor_id: Some(actor_id),
             source_actor_id: None,
+            target_is_gm: false,
             label: String::from("Climb Cliff"),
             target: 14,
             summary: String::from(
                 "14 | Effect d10 | Kept: d10:8, d8:6 | Unkept: d10:3 | Excluded(1): 1 [d6:1] | Expr: pool(d10+d10+d8+d6;keep=2;exclude=1;effect)",
             ),
+            pending_save: None,
         });
         snap.opposition_queue.push(OppositionChallenge {
             id: 2,
             target_actor_id: None,
             source_actor_id: None,
+            target_is_gm: false,
             label: String::from("Trap"),
             target: 11,
             summary: String::from("Static Target 11"),
+            pending_save: None,
         });
 
         let input = egui::RawInput {
@@ -24427,6 +26318,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         // 1. Joining via ClientConnected restores active scene camera position and zoom.
@@ -24497,6 +26389,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: Box::new(snap_no_cam),
@@ -25708,5 +27601,670 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_targeting_damage_math_and_save_contest_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_phase3_combat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Combat Math Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        // Create Aria (PC) at 20/30 HP and Warden (Monster) at 40/40 HP + 5 temp HP, AC 1.
+        app.new_actor_name = String::from("Aria");
+        app.create_actor();
+        let mut aria = app.snapshot.as_ref().unwrap().actors[0].clone();
+        aria.owner_peer_id = Some(String::from("peer_pc"));
+        aria.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "hp": 20,
+            "max_hp": 30,
+            "temp_hp": 0,
+            "ac": 14
+        })
+        .to_string();
+        let aria = app.save_and_broadcast_actor_update(&aria).unwrap();
+
+        let warden_entry = CompendiumEntry {
+            id: String::from("syn_warden"),
+            name: String::from("Synthetic Warden"),
+            category: String::from("monsters"),
+            tags: vec![String::from("construct")],
+            summary: String::from("Armored construct."),
+            data: serde_json::json!({
+                "size": "Large",
+                "ac": 1,
+                "hp": 40,
+                "abilities": { "str": 16, "dex": 10, "con": 16, "int": 6, "wis": 10, "cha": 5 },
+                "saving_throws": { "dex": 0 },
+                "damage_resistances": ["fire"],
+                "damage_vulnerabilities": ["cold"],
+                "damage_immunities": ["poison"]
+            }),
+            sheet_patch: None,
+        };
+        let (mut warden, warden_tok) = app
+            .spawn_monster_from_compendium("core", &warden_entry)
+            .expect("warden spawn");
+        warden.sheet_json = set_actor_temp_hp(&warden.sheet_json, 5).unwrap();
+        let warden = app.save_and_broadcast_actor_update(&warden).unwrap();
+
+        // Apply compendium weapon, save spell, and healing feature onto Aria.
+        app.selected_actor_id = Some(aria.id);
+        let blade = CompendiumEntry {
+            id: String::from("syn_blade"),
+            name: String::from("Synthetic Blade"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Multi-element test weapon."),
+            data: serde_json::json!({
+                "attack_bonus": 20,
+                "damage_parts": [
+                    { "formula": "4", "damage_type": "fire" },
+                    { "formula": "4", "damage_type": "cold" },
+                    { "formula": "5", "damage_type": "poison" }
+                ]
+            }),
+            sheet_patch: None,
+        };
+        let frost_burst = CompendiumEntry {
+            id: String::from("syn_frost_burst"),
+            name: String::from("Frost Burst"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Save-based cold burst."),
+            data: serde_json::json!({
+                "save_ability": "dex",
+                "save_dc": 30,
+                "save_half_on_success": true,
+                "uses": 2,
+                "damage_parts": [{ "formula": "6", "damage_type": "cold" }]
+            }),
+            sheet_patch: None,
+        };
+        let surge = CompendiumEntry {
+            id: String::from("syn_surge"),
+            name: String::from("Second Wind"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::from("Restore 5 HP."),
+            data: serde_json::json!({
+                "uses": 1,
+                "effects": [{
+                    "name": "Second Wind",
+                    "healing_formula": "5",
+                    "uses": 1,
+                    "description": "Self heal."
+                }]
+            }),
+            sheet_patch: None,
+        };
+        assert!(app.add_compendium_entry_to_selected_character("core", &blade));
+        assert!(app.add_compendium_entry_to_selected_character("core", &frost_burst));
+        assert!(app.add_compendium_entry_to_selected_character("core", &surge));
+
+        let aria = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let (derived, blade_act, frost_act, surge_act) = {
+            let pack = app.active_pack.as_ref().unwrap();
+            let sheet = pack.parse_sheet(&aria.sheet_json);
+            let derived = derived_json_map(pack, &sheet);
+            let actions = extract_actor_actions(&sheet, &derived);
+            (
+                derived,
+                actions.iter().find(|a| a.name == "Synthetic Blade").unwrap().clone(),
+                actions.iter().find(|a| a.name == "Frost Burst").unwrap().clone(),
+                actions.iter().find(|a| a.name == "Second Wind").unwrap().clone(),
+            )
+        };
+
+        // 1. Execute weapon attack (4 fire -> 2 + 4 cold -> 8 + 5 poison -> 0 = 10; absorbs 5 temp HP + 5 HP -> 35/40).
+        app.execute_actor_action(&aria, &blade_act, &[warden.id]);
+        let snap = app.snapshot.as_ref().unwrap();
+        let w1 = snap.actors.iter().find(|a| a.id == warden.id).unwrap();
+        assert_eq!(extract_actor_hp(&w1.sheet_json), Some((35, 40, 0)));
+        let tok_bar = snap
+            .tokens
+            .iter()
+            .find(|t| t.id == warden_tok.id)
+            .and_then(|t| t.health_bar.as_ref())
+            .unwrap();
+        assert_eq!((tok_bar.current, tok_bar.max), (Some(35), Some(40)));
+        let atk_log = &snap.log_entries.last().unwrap().content;
+        assert!(atk_log.contains("10 dmg"), "expected 10 dmg in log: {atk_log}");
+        assert!(!atk_log.contains("35/40"), "must not leak remaining HP in log");
+
+        // 2. Execute save spell: decrements uses to 1, queues PendingSaveEffect, GM resolves DEX save fail (6 cold * 2 vuln = 12 -> 23/40).
+        app.execute_actor_action(&aria, &frost_act, &[warden.id]);
+        let aria_after_cast = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let acts_after = extract_actor_actions(
+            &app.active_pack
+                .as_ref()
+                .unwrap()
+                .parse_sheet(&aria_after_cast.sheet_json),
+            &derived,
+        );
+        assert_eq!(
+            acts_after
+                .iter()
+                .find(|a| a.name == "Frost Burst")
+                .unwrap()
+                .uses_remaining,
+            Some(1)
+        );
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let save_ch = app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert!(save_ch.pending_save.is_some());
+        app.answer_gm_opposition_challenge(&save_ch, Some(warden.id));
+        assert!(app.snapshot.as_ref().unwrap().opposition_queue.is_empty());
+        let w2 = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == warden.id)
+            .unwrap();
+        assert_eq!(extract_actor_hp(&w2.sheet_json), Some((23, 40, 0)));
+
+        // 3. Execute self-heal feature (20 -> 25 HP).
+        app.execute_actor_action(&aria_after_cast, &surge_act, &[]);
+        let aria_healed = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap();
+        assert_eq!(extract_actor_hp(&aria_healed.sheet_json), Some((25, 30, 0)));
+
+        // Render Characters tab with Actions, Spells & Features card.
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Characters;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("Actions, Spells & Features")));
+        assert!(texts.iter().any(|t| t.contains("Defenses")));
+
+        // Verify mutually exclusive Attack vs Save fields and deterministic damage type dropdown.
+        let big_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        app.custom_action_open = true;
+        app.custom_action_damage_type = String::from("fire");
+        app.custom_action_resolution = CustomActionResolution::Attack;
+        let _ = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let atk_out = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let atk_texts = collect_rendered_texts(&atk_out);
+        assert!(atk_texts.iter().any(|t| t == "Atk +"));
+        assert!(atk_texts.iter().any(|t| t == "Fire"));
+        assert!(!atk_texts.iter().any(|t| t == "DC"));
+        assert!(!atk_texts.iter().any(|t| t == "Half"));
+
+        app.custom_action_resolution = CustomActionResolution::Save;
+        let _ = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let save_out = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let save_texts = collect_rendered_texts(&save_out);
+        assert!(save_texts.iter().any(|t| t == "Save"));
+        assert!(save_texts.iter().any(|t| t == "DC"));
+        assert!(save_texts.iter().any(|t| t == "Half"));
+        assert!(!save_texts.iter().any(|t| t == "Atk +"));
+
+        // Verify structured combat log renders cleanly with zero duplicate save roll entries.
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 4);
+        assert!(parse_combat_log_content(&app.snapshot.as_ref().unwrap().log_entries[0].content)
+            .is_some());
+        app.custom_action_open = false;
+        app.dice_log_expanded = true;
+        let _ = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let log_out = ctx.run_ui(big_input.clone(), |ui| app.render_ui(ui));
+        let log_texts = collect_rendered_texts(&log_out);
+        assert!(log_texts.iter().any(|t| t == "Frost Burst"));
+        assert!(log_texts.iter().any(|t| t == "FAILED"));
+        assert!(log_texts.iter().any(|t| t == "12 dmg"));
+        assert!(log_texts.iter().any(|t| t == "HEAL"));
+        assert!(log_texts.iter().any(|t| t == "+5 HP"));
+
+        // Verify attack hit card renders cleanly as well.
+        let blade_entry = app.snapshot.as_ref().unwrap().log_entries[0].clone();
+        let card_out = ctx.run_ui(big_input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                render_log_entry_contents(ui, &blade_entry, false);
+            });
+        });
+        let card_texts = collect_rendered_texts(&card_out);
+        assert!(card_texts.iter().any(|t| t == "Synthetic Blade"));
+        assert!(card_texts.iter().any(|t| t == "HIT" || t == "CRIT"));
+        assert!(card_texts.iter().any(|t| t == "10 dmg"));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_contest_targeting_and_gm_responder_flow() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_issue69_contest_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut gm_app = AtelierApp {
+            campaign_name_input: String::from("Issue 69 Contests"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        gm_app.create_campaign();
+
+        gm_app.new_actor_name = String::from("Aria");
+        gm_app.create_actor();
+        gm_app.new_actor_name = String::from("Kael");
+        gm_app.create_actor();
+        gm_app.new_actor_name = String::from("Visible Brute");
+        gm_app.create_actor();
+        gm_app.new_actor_name = String::from("Visible Scout");
+        gm_app.create_actor();
+        gm_app.new_actor_name = String::from("Hidden Stalker");
+        gm_app.create_actor();
+
+        let mut aria = gm_app.snapshot.as_ref().unwrap().actors[0].clone();
+        aria.owner_peer_id = Some(String::from("peer_a"));
+        aria.sheet_json = String::from(r#"{"actor_kind":"pc","hp":20,"max_hp":20}"#);
+        let aria = gm_app.save_and_broadcast_actor_update(&aria).unwrap();
+
+        let mut kael = gm_app.snapshot.as_ref().unwrap().actors[1].clone();
+        kael.owner_peer_id = Some(String::from("peer_b"));
+        kael.sheet_json = String::from(r#"{"actor_kind":"pc","hp":20,"max_hp":20}"#);
+        let kael = gm_app.save_and_broadcast_actor_update(&kael).unwrap();
+
+        let mut brute = gm_app.snapshot.as_ref().unwrap().actors[2].clone();
+        brute.sheet_json = String::from(r#"{"actor_kind":"monster","hp":30,"max_hp":30}"#);
+        let brute = gm_app.save_and_broadcast_actor_update(&brute).unwrap();
+
+        let mut scout = gm_app.snapshot.as_ref().unwrap().actors[3].clone();
+        scout.sheet_json = String::from(r#"{"actor_kind":"npc","hp":22,"max_hp":22}"#);
+        let scout = gm_app.save_and_broadcast_actor_update(&scout).unwrap();
+
+        let mut stalker = gm_app.snapshot.as_ref().unwrap().actors[4].clone();
+        stalker.sheet_json = String::from(r#"{"actor_kind":"monster","hp":40,"max_hp":40}"#);
+        let stalker = gm_app.save_and_broadcast_actor_update(&stalker).unwrap();
+
+        assert!(gm_app.spawn_actor_token(brute.id, 1.0, "#ef4444").is_some());
+        assert!(gm_app.spawn_actor_token(scout.id, 1.0, "#f59e0b").is_some());
+        let stalker_tok = gm_app.spawn_actor_token(stalker.id, 1.0, "#ef4444").unwrap();
+        assert_eq!(gm_app.set_tokens_visibility(&[stalker_tok.id], false), 1);
+
+        let pub_targets = compute_public_targets(gm_app.snapshot.as_ref().unwrap());
+        let pub_ids: Vec<i64> = pub_targets.iter().map(|t| t.actor_id).collect();
+        assert_eq!(pub_ids, vec![aria.id, kael.id, brute.id, scout.id]);
+        assert!(!pub_ids.contains(&stalker.id));
+
+        // 1. Remote player pushes Contest targeting GM (General) -> routes strictly to GM (target_is_gm = true).
+        gm_app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Athletics"),
+            expression: String::from("1d1+12"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: None,
+        });
+        assert_eq!(gm_app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let gm_ch = gm_app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert!(gm_ch.target_is_gm);
+        assert!(gm_app.visible_challenges_for_actor(kael.id).is_empty());
+
+        // GM answers with NPC Visible Scout and escalates on high roll.
+        gm_app.actor_roll_action_id = String::from("check_str");
+        gm_app.opposition_action_id = OPP_ACTION_CUSTOM_DICE.to_string();
+        gm_app.opposition_dice_input = String::from("1d1+20");
+        gm_app.answer_gm_opposition_challenge(&gm_ch, None);
+        assert_eq!(gm_app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        let reply = gm_app.snapshot.as_ref().unwrap().opposition_queue[0].clone();
+        assert_eq!(reply.target_actor_id, Some(aria.id));
+        gm_app.clear_challenges();
+
+        // 2. Remote player pushes Contest against another PC, visible Monster, and hidden Monster.
+        gm_app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Shove"),
+            expression: String::from("1d1+14"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: Some(kael.id),
+        });
+        gm_app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Feint"),
+            expression: String::from("1d1+15"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: Some(brute.id),
+        });
+        gm_app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Blind Guess"),
+            expression: String::from("1d1+16"),
+            challenge_id: None,
+            push_as_contest: true,
+            contest_target_actor_id: Some(stalker.id),
+        });
+
+        let q = &gm_app.snapshot.as_ref().unwrap().opposition_queue;
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[0].target_actor_id, Some(kael.id));
+        assert_eq!(gm_app.visible_challenges_for_actor(kael.id).len(), 1);
+        assert_eq!(q[1].target_actor_id, Some(brute.id));
+        assert!(q[2].target_is_gm);
+        assert_eq!(q[2].target_actor_id, None);
+
+        // GM renders Play tab Opposition Queue and sees Answer button + responder controls.
+        gm_app.canvas.clear_token_selection();
+        gm_app.drawer_open = true;
+        gm_app.drawer_tab = DrawerTab::Play;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| gm_app.render_ui(ui));
+        let gm_out = ctx.run_ui(input.clone(), |ui| gm_app.render_ui(ui));
+        let gm_texts = collect_rendered_texts(&gm_out);
+        assert!(gm_texts.iter().any(|t| t.contains("Answer")));
+
+        // Remote player client renders Contest Target selector with "GM (General)" (no hidden monster).
+        let mut client_app = AtelierApp::default();
+        let mut aria_for_client = aria.clone();
+        aria_for_client.owner_peer_id = Some(client_app.local_peer_id());
+        let mut filtered = gm_app.snapshot.as_ref().unwrap().clone();
+        filtered.public_targets = pub_targets;
+        filtered.actors = vec![aria_for_client];
+        filtered.tokens.retain(|t| t.visible_to_players);
+        client_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(filtered),
+            peers: vec![],
+            active_asset: None,
+        });
+        client_app.push_roll_as_contest = true;
+        client_app.selected_actor_id = Some(aria.id);
+        client_app.drawer_open = true;
+        client_app.drawer_tab = DrawerTab::Characters;
+        let _ = ctx.run_ui(input.clone(), |ui| client_app.render_ui(ui));
+        let cl_out = ctx.run_ui(input, |ui| client_app.render_ui(ui));
+        let cl_texts = collect_rendered_texts(&cl_out);
+        assert!(cl_texts.iter().any(|t| t.contains("Contest Target")));
+        assert!(cl_texts.iter().any(|t| t.contains("GM (General)")));
+
+        drop(client_app);
+        drop(gm_app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dice_log_bar_width_resizes_by_dragging_left_edge_and_clamps_to_bounds() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_dice_log_resize_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Resize Log Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.dice_input = String::from("2d20kh1+5");
+        app.submit_roll();
+        app.dice_log_expanded = true;
+
+        let canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 800.0));
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut sim_time = 1.0_f64;
+        let mut run_frame = |events: Vec<egui::Event>, rect: egui::Rect, app: &mut AtelierApp| {
+            sim_time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(sim_time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.render_hud_overlays(ui.ctx(), rect);
+            })
+        };
+
+        for _ in 0..2 {
+            let _ = run_frame(Vec::new(), canvas_rect, &mut app);
+        }
+        let initial_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        let initial_w = initial_rect.width();
+        let initial_right = initial_rect.max.x;
+
+        // Drag the left edge left by 180px across 3 steps.
+        let mut pos = egui::pos2(initial_rect.min.x + 4.0, initial_rect.center().y);
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            canvas_rect,
+            &mut app,
+        );
+        for _ in 0..3 {
+            pos.x -= 60.0;
+            let _ = run_frame(vec![egui::Event::PointerMoved(pos)], canvas_rect, &mut app);
+        }
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            canvas_rect,
+            &mut app,
+        );
+        let _ = run_frame(Vec::new(), canvas_rect, &mut app);
+
+        let widened_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        let left_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_top_left")))
+            .unwrap();
+        let right_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_top_right")))
+            .unwrap();
+        assert!(
+            (app.dice_log_width - (DICE_LOG_DEFAULT_WIDTH + 180.0)).abs() < 2.0,
+            "expected dice_log_width near 490.0, got {}",
+            app.dice_log_width
+        );
+        assert!(
+            (widened_rect.width() - (initial_w + 180.0)).abs() < 2.0,
+            "expected rendered width to grow by ~180px: before={initial_w}, after={}",
+            widened_rect.width()
+        );
+        assert!(
+            (widened_rect.max.x - initial_right).abs() < 1.5,
+            "right edge drifted during resize: before={initial_right}, after={}",
+            widened_rect.max.x
+        );
+        assert!(!widened_rect.intersects(left_rect));
+        assert!(!widened_rect.intersects(right_rect));
+
+        // Clamp at DICE_LOG_MAX_WIDTH when dragging far left, then DICE_LOG_MIN_WIDTH when dragging far right.
+        let drag_start = egui::pos2(widened_rect.min.x + 4.0, widened_rect.center().y);
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            canvas_rect,
+            &mut app,
+        );
+        let far_left = egui::pos2(20.0, drag_start.y);
+        let _ = run_frame(
+            vec![egui::Event::PointerMoved(far_left)],
+            canvas_rect,
+            &mut app,
+        );
+        assert!(
+            (app.dice_log_width - DICE_LOG_MAX_WIDTH).abs() < 1.5,
+            "expected clamp to max {}, got {}",
+            DICE_LOG_MAX_WIDTH,
+            app.dice_log_width
+        );
+        let far_right = egui::pos2(canvas_rect.max.x - 10.0, drag_start.y);
+        let _ = run_frame(
+            vec![egui::Event::PointerMoved(far_right)],
+            canvas_rect,
+            &mut app,
+        );
+        assert!(
+            (app.dice_log_width - DICE_LOG_MIN_WIDTH).abs() < 1.5,
+            "expected clamp to min {}, got {}",
+            DICE_LOG_MIN_WIDTH,
+            app.dice_log_width
+        );
+        let _ = run_frame(
+            vec![egui::Event::PointerButton {
+                pos: far_right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            canvas_rect,
+            &mut app,
+        );
+        let _ = run_frame(Vec::new(), canvas_rect, &mut app);
+
+        // Double-clicking the left-edge resize handle resets width back to DICE_LOG_DEFAULT_WIDTH.
+        let min_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        let handle_center = egui::pos2(min_rect.min.x + 4.0, min_rect.center().y);
+        for _ in 0..2 {
+            let _ = run_frame(
+                vec![
+                    egui::Event::PointerMoved(handle_center),
+                    egui::Event::PointerButton {
+                        pos: handle_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: handle_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                canvas_rect,
+                &mut app,
+            );
+        }
+        let _ = run_frame(Vec::new(), canvas_rect, &mut app);
+        assert!(
+            (app.dice_log_width - DICE_LOG_DEFAULT_WIDTH).abs() < 1.5,
+            "expected double-click reset to {}, got {}",
+            DICE_LOG_DEFAULT_WIDTH,
+            app.dice_log_width
+        );
+
+        // Narrow viewport safely constrains bar inside canvas_rect without overlapping top HUD.
+        let narrow_canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 800.0));
+        app.dice_log_width = DICE_LOG_MAX_WIDTH;
+        for _ in 0..2 {
+            let _ = run_frame(Vec::new(), narrow_canvas, &mut app);
+        }
+        let narrow_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
+            .unwrap();
+        let narrow_left = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_top_left")))
+            .unwrap();
+        let narrow_right = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_top_right")))
+            .unwrap();
+        assert!(narrow_rect.min.x >= narrow_canvas.min.x);
+        assert!(narrow_rect.max.x <= narrow_canvas.max.x);
+        assert!(!narrow_rect.intersects(narrow_left));
+        assert!(!narrow_rect.intersects(narrow_right));
+
+        drop(app);
+        let _ = fs::remove_file(&path);
     }
 }
