@@ -20,6 +20,10 @@ use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
 #[derive(Debug)]
 pub enum HostCommand {
     UpdateSnapshot(CampaignSnapshot),
+    PublishAsset {
+        asset_hash: String,
+        data: Vec<u8>,
+    },
     PublishMapAndSyncScene {
         scene: atelier_core::campaign::SceneRecord,
         asset_hash: String,
@@ -358,6 +362,7 @@ struct ConnectedPeer {
 struct HostShared {
     snapshot: RwLock<CampaignSnapshot>,
     active_asset: RwLock<Option<AssetRef>>,
+    published_assets: RwLock<HashMap<String, AssetRef>>,
     blobs: MemStore,
     peers: Mutex<HashMap<String, ConnectedPeer>>,
     events_tx: EventSink,
@@ -365,16 +370,29 @@ struct HostShared {
 }
 
 impl HostShared {
-    async fn publish_asset(&self, asset_hash: String, data: Vec<u8>) -> Result<AssetRef, String> {
+    async fn publish_asset_blob(
+        &self,
+        asset_hash: String,
+        data: Vec<u8>,
+    ) -> Result<AssetRef, String> {
         let tag = self
             .blobs
             .add_slice(&data)
             .await
             .map_err(|e| format!("blob add error: {e}"))?;
         let asset_ref = AssetRef {
-            asset_hash,
+            asset_hash: asset_hash.clone(),
             blob_hash: tag.hash.to_string(),
         };
+        self.published_assets
+            .write()
+            .await
+            .insert(asset_hash, asset_ref.clone());
+        Ok(asset_ref)
+    }
+
+    async fn publish_asset(&self, asset_hash: String, data: Vec<u8>) -> Result<AssetRef, String> {
+        let asset_ref = self.publish_asset_blob(asset_hash, data).await?;
         *self.active_asset.write().await = Some(asset_ref.clone());
         Ok(asset_ref)
     }
@@ -403,8 +421,21 @@ impl HostShared {
     async fn broadcast_server_message(&self, broadcast: ServerBroadcast) {
         match broadcast {
             ServerBroadcast::ActorUpserted { actor } => {
+                let snap = self.snapshot.read().await;
                 let peers = self.peers.lock().await;
                 let deleted_id = actor.id;
+                let mut merged_actors = snap.actors.clone();
+                if let Some(existing) = merged_actors.iter_mut().find(|a| a.id == actor.id) {
+                    *existing = actor.clone();
+                } else {
+                    merged_actors.push(actor.clone());
+                }
+                let linked_tokens: Vec<atelier_core::campaign::TokenRecord> = snap
+                    .tokens
+                    .iter()
+                    .filter(|t| t.actor_id == Some(actor.id))
+                    .cloned()
+                    .collect();
                 for (peer_id, peer) in peers.iter() {
                     let msg = if atelier_core::campaign::actor_accessible_to(&actor, peer_id) {
                         ServerBroadcast::ActorUpserted {
@@ -417,6 +448,100 @@ impl HostShared {
                         }
                     };
                     let _ = peer.tx.send(WireMessage::Broadcast(msg));
+                    for tok in &linked_tokens {
+                        if !tok.visible_to_players {
+                            continue;
+                        }
+                        let mut peer_tok = tok.clone();
+                        peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
+                            &peer_tok,
+                            &merged_actors,
+                            Some(peer_id),
+                        );
+                        let _ = peer.tx.send(WireMessage::Broadcast(
+                            ServerBroadcast::TokenUpdated { token: peer_tok },
+                        ));
+                    }
+                }
+            }
+            ServerBroadcast::TokenCreated { token } => {
+                if !token.visible_to_players {
+                    return;
+                }
+                let snap = self.snapshot.read().await;
+                let asset = match token.image_asset_hash.as_deref() {
+                    Some(hash) => self.published_assets.read().await.get(hash).cloned(),
+                    None => None,
+                };
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    if let Some(asset_ref) = &asset {
+                        let _ = peer.tx.send(WireMessage::Broadcast(
+                            ServerBroadcast::AssetAvailable {
+                                asset: asset_ref.clone(),
+                            },
+                        ));
+                    }
+                    let mut peer_tok = token.clone();
+                    peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
+                        &peer_tok,
+                        &snap.actors,
+                        Some(peer_id),
+                    );
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::TokenCreated { token: peer_tok },
+                    ));
+                }
+            }
+            ServerBroadcast::TokenUpdated { token } => {
+                if !token.visible_to_players {
+                    self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::TokenDeleted {
+                        token_id: token.id,
+                    }))
+                    .await;
+                    return;
+                }
+                let snap = self.snapshot.read().await;
+                let asset = match token.image_asset_hash.as_deref() {
+                    Some(hash) => self.published_assets.read().await.get(hash).cloned(),
+                    None => None,
+                };
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    if let Some(asset_ref) = &asset {
+                        let _ = peer.tx.send(WireMessage::Broadcast(
+                            ServerBroadcast::AssetAvailable {
+                                asset: asset_ref.clone(),
+                            },
+                        ));
+                    }
+                    let mut peer_tok = token.clone();
+                    peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
+                        &peer_tok,
+                        &snap.actors,
+                        Some(peer_id),
+                    );
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::TokenUpdated { token: peer_tok },
+                    ));
+                }
+            }
+            ServerBroadcast::TokenMoved { token_id, x, y } => {
+                let is_visible = self
+                    .snapshot
+                    .read()
+                    .await
+                    .tokens
+                    .iter()
+                    .find(|t| t.id == token_id)
+                    .is_some_and(|t| t.visible_to_players);
+                if is_visible {
+                    self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::TokenMoved {
+                        token_id,
+                        x,
+                        y,
+                    }))
+                    .await;
                 }
             }
             ServerBroadcast::ChallengeQueueUpdated { queue } => {
@@ -534,6 +659,11 @@ fn challenge_visible_to(
 
 fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot {
     let mut filtered = snap.clone();
+    filtered.tokens.retain(|t| t.visible_to_players);
+    for token in &mut filtered.tokens {
+        token.health_bar =
+            atelier_core::campaign::compute_token_health_bar(token, &snap.actors, Some(peer_id));
+    }
     filtered
         .actors
         .retain(|a| atelier_core::campaign::actor_accessible_to(a, peer_id));
@@ -600,12 +730,28 @@ impl ProtocolHandler for AtelierProtocol {
 
         let snapshot = snapshot_for_peer(&*self.shared.snapshot.read().await, &peer_id);
         let active_asset = self.shared.active_asset.read().await.clone();
+        let token_assets = {
+            let published = self.shared.published_assets.read().await;
+            let mut seen = std::collections::HashSet::new();
+            let mut assets = Vec::new();
+            for tok in &snapshot.tokens {
+                if let Some(hash) = tok.image_asset_hash.as_deref() {
+                    if seen.insert(hash.to_string()) {
+                        if let Some(asset_ref) = published.get(hash) {
+                            assets.push(asset_ref.clone());
+                        }
+                    }
+                }
+            }
+            assets
+        };
         let peers_snapshot = self.shared.peer_list().await;
 
         let _ = peer_tx.send(WireMessage::Welcome {
             snapshot: Box::new(snapshot),
             peers: peers_snapshot.clone(),
             active_asset,
+            token_assets,
         });
 
         self.shared
@@ -849,6 +995,7 @@ async fn bind_host_with_preset(
     let shared = Arc::new(HostShared {
         snapshot: RwLock::new(initial_snapshot),
         active_asset: RwLock::new(None),
+        published_assets: RwLock::new(HashMap::new()),
         blobs: blobs.clone(),
         peers: Mutex::new(HashMap::new()),
         events_tx,
@@ -912,6 +1059,11 @@ async fn run_host(
         match cmd {
             HostCommand::UpdateSnapshot(snap) => {
                 *handle.shared.snapshot.write().await = snap;
+            }
+            HostCommand::PublishAsset { asset_hash, data } => {
+                if let Err(err) = handle.shared.publish_asset_blob(asset_hash, data).await {
+                    handle.shared.emit(NetEvent::Error(err));
+                }
             }
             HostCommand::PublishMapAndSyncScene {
                 scene,
@@ -1029,7 +1181,7 @@ async fn run_client_with_preset(
 ) -> Result<(), String> {
     let events_tx = events_tx.into();
     let client_secret = SecretKey::from_bytes(&secret_key);
-    let (conn, mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset) = tokio::select! {
+    let (conn, mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset, token_assets) = tokio::select! {
         res = async {
             let endpoint = if use_n0 {
                 Endpoint::builder(presets::N0)
@@ -1078,6 +1230,7 @@ async fn run_client_with_preset(
                 snapshot,
                 peers,
                 active_asset,
+                token_assets,
             }) = welcome
             else {
                 return Err(String::from("unexpected handshake response from host"));
@@ -1092,6 +1245,7 @@ async fn run_client_with_preset(
                 snapshot,
                 peers,
                 active_asset,
+                token_assets,
             ))
         } => res?,
         _ = wait_for_disconnect(cmd_rx) => {
@@ -1113,6 +1267,17 @@ async fn run_client_with_preset(
     let client_blobs = MemStore::new();
 
     if let Some(asset_ref) = active_asset {
+        spawn_asset_fetch(
+            endpoint.clone(),
+            host_id,
+            client_blobs.clone(),
+            cache.clone(),
+            asset_ref,
+            events_tx.clone(),
+            repaint.clone(),
+        );
+    }
+    for asset_ref in token_assets {
         spawn_asset_fetch(
             endpoint.clone(),
             host_id,
@@ -1168,6 +1333,16 @@ async fn run_client_with_preset(
                                 client_blobs.clone(),
                                 cache.clone(),
                                 asset_ref.clone(),
+                                events_tx.clone(),
+                                repaint.clone(),
+                            );
+                        } else if let ServerBroadcast::AssetAvailable { asset } = &broadcast {
+                            spawn_asset_fetch(
+                                endpoint.clone(),
+                                host_id,
+                                client_blobs.clone(),
+                                cache.clone(),
+                                asset.clone(),
                                 events_tx.clone(),
                                 repaint.clone(),
                             );
@@ -1319,6 +1494,9 @@ mod tests {
                 size: 1.0,
                 color: String::from("#3b82f6"),
                 actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
             }],
             log_entries: vec![],
             actors: vec![],
@@ -1461,6 +1639,9 @@ mod tests {
                 size: 1.0,
                 color: String::from("#3b82f6"),
                 actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
             }],
             log_entries: vec![],
             actors: vec![],
@@ -2654,6 +2835,335 @@ mod tests {
 
         bridge.shutdown();
         let _ = bridge.runtime.block_on(host.router.shutdown());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn token_health_bar_replicates_exact_for_owner_and_bar_only_for_monster() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("rpg_atelier_hp_bar_net_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let alice_secret = [81u8; 32];
+        let alice_peer_id = crate::protocol::peer_id_for_secret_key(&alice_secret);
+
+        let monster = ActorRecord {
+            id: 101,
+            name: String::from("Synthetic Stalker"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(
+                r#"{"actor_kind":"monster","hp":30,"max_hp":30,"temp_hp":0}"#,
+            ),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let alice_pc = ActorRecord {
+            id: 102,
+            name: String::from("Alice Hero"),
+            owner_peer_id: Some(alice_peer_id.clone()),
+            owner_name: Some(String::from("Alice")),
+            sheet_json: String::from(r#"{"actor_kind":"pc","hp":24,"max_hp":24,"temp_hp":0}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("HP Privacy"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: Some(1),
+            scenes: vec![],
+            tokens: vec![
+                TokenRecord {
+                    id: 1,
+                    scene_id: 1,
+                    label: String::from("Synthetic Stalker"),
+                    x: 32.0,
+                    y: 32.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(101),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                TokenRecord {
+                    id: 2,
+                    scene_id: 1,
+                    label: String::from("Alice Hero"),
+                    x: 96.0,
+                    y: 32.0,
+                    size: 1.0,
+                    color: String::from("#3b82f6"),
+                    actor_id: Some(102),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![monster.clone(), alice_pc],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+
+        let (host, host_addr) = bind_host_with_preset(
+            [82u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let cache_clone = cache_dir.clone();
+        let addr_clone = host_addr.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Alice"),
+                String::from("#22c55e"),
+                alice_secret,
+                InviteTarget::Addr(addr_clone),
+                cache_clone,
+                1024 * 1024,
+                &mut client_cmd_rx,
+                client_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        let mut welcome_snap = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < dl && welcome_snap.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_snap = Some(*snapshot);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ws = welcome_snap.expect("client did not receive Welcome");
+        assert_eq!(ws.actors.len(), 1);
+        assert_eq!(ws.actors[0].id, 102);
+
+        let mon_tok = ws.tokens.iter().find(|t| t.id == 1).unwrap();
+        let mon_bar = mon_tok.health_bar.as_ref().unwrap();
+        assert!((mon_bar.ratio - 1.0).abs() < 1e-4);
+        assert_eq!(mon_bar.current, None);
+        assert_eq!(mon_bar.max, None);
+
+        let pc_tok = ws.tokens.iter().find(|t| t.id == 2).unwrap();
+        let pc_bar = pc_tok.health_bar.as_ref().unwrap();
+        assert_eq!(pc_bar.current, Some(24));
+        assert_eq!(pc_bar.max, Some(24));
+
+        // GM updates monster to half HP -> player receives sanitized TokenUpdated with ratio 0.5 and no numbers.
+        let mut damaged_monster = monster;
+        damaged_monster.sheet_json =
+            String::from(r#"{"actor_kind":"monster","hp":15,"max_hp":30,"temp_hp":0}"#);
+        host.shared
+            .broadcast_server_message(ServerBroadcast::ActorUpserted {
+                actor: damaged_monster,
+            })
+            .await;
+
+        let mut got_updated_bar = None;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && got_updated_bar.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::TokenUpdated { token }) = ev {
+                    if token.id == 1 {
+                        got_updated_bar = token.health_bar;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let bar2 = got_updated_bar.expect("client should receive sanitized TokenUpdated");
+        assert!((bar2.ratio - 0.5).abs() < 1e-4);
+        assert_eq!(bar2.current, None);
+        assert_eq!(bar2.max, None);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hidden_tokens_and_token_image_assets_sync_privately_to_peers() {
+        let img_bytes = b"synthetic-token-portrait-bytes".to_vec();
+        let img_hash = blake3::hash(&img_bytes).to_hex().to_string();
+        let hidden_tok = TokenRecord {
+            id: 50,
+            scene_id: 1,
+            label: String::from("Hidden Assassin"),
+            x: 32.0,
+            y: 32.0,
+            size: 1.0,
+            color: String::from("#ef4444"),
+            actor_id: None,
+            image_asset_hash: Some(img_hash.clone()),
+            visible_to_players: false,
+            health_bar: None,
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Visibility Sync"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: Some(1),
+            scenes: vec![],
+            tokens: vec![hidden_tok.clone()],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+
+        let (host, host_addr) = bind_host_with_preset(
+            [88u8; 32],
+            snapshot.clone(),
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        host.shared
+            .publish_asset_blob(img_hash.clone(), img_bytes.clone())
+            .await
+            .unwrap();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_hidden_tok_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_task = tokio::spawn({
+            let cache_dir = cache_dir.clone();
+            async move {
+                let _ = run_client_with_preset(
+                    String::from("Player"),
+                    String::from("#22c55e"),
+                    [89u8; 32],
+                    InviteTarget::Addr(host_addr),
+                    cache_dir,
+                    DEFAULT_CACHE_MAX_BYTES,
+                    &mut client_cmd_rx,
+                    client_ev_tx,
+                    repaint,
+                    false,
+                )
+                .await;
+            }
+        });
+
+        let mut welcome_tokens = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < dl && welcome_tokens.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_tokens = Some(snapshot.tokens);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            welcome_tokens.unwrap().is_empty(),
+            "hidden tokens must be omitted from Welcome snapshot"
+        );
+
+        // Revealing the token publishes its portrait asset and TokenUpdated.
+        let mut revealed = hidden_tok.clone();
+        revealed.visible_to_players = true;
+        {
+            let mut snap = host.shared.snapshot.write().await;
+            snap.tokens[0] = revealed.clone();
+        }
+        host.shared
+            .broadcast_server_message(ServerBroadcast::TokenUpdated {
+                token: revealed.clone(),
+            })
+            .await;
+
+        let mut got_asset = false;
+        let mut got_revealed = false;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && !(got_asset && got_revealed) {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                match ev {
+                    NetEvent::AssetReady { hash, bytes } if hash == img_hash => {
+                        assert_eq!(bytes, img_bytes);
+                        got_asset = true;
+                    }
+                    NetEvent::ClientBroadcast(ServerBroadcast::TokenUpdated { token })
+                        if token.id == 50 && token.visible_to_players =>
+                    {
+                        got_revealed = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(got_asset && got_revealed);
+
+        // Hiding the token sends TokenDeleted to connected clients.
+        revealed.visible_to_players = false;
+        {
+            let mut snap = host.shared.snapshot.write().await;
+            snap.tokens[0] = revealed.clone();
+        }
+        host.shared
+            .broadcast_server_message(ServerBroadcast::TokenUpdated { token: revealed })
+            .await;
+
+        let mut got_deleted = false;
+        let dl3 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl3 && !got_deleted {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::TokenDeleted { token_id }) = ev {
+                    if token_id == 50 {
+                        got_deleted = true;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(got_deleted, "hiding a visible token must send TokenDeleted");
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }

@@ -125,6 +125,41 @@ enum EntryPayloadLocator {
     },
 }
 
+#[derive(Debug, Clone)]
+struct EntryIndexMeta {
+    locator: EntryPayloadLocator,
+    challenge_rating: Option<String>,
+    xp: Option<u64>,
+}
+
+/// Extracts `challenge_rating` and `xp` from a creature compendium payload before lazy stripping.
+pub fn extract_creature_cr_xp(data: &Value) -> (Option<String>, Option<u64>) {
+    let cr = data
+        .get("challenge_rating")
+        .or_else(|| data.get("cr"))
+        .and_then(|v| match v {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    let xp = data.get("xp").and_then(|v| match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64)),
+        Value::String(s) => s
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != ',')
+            .collect::<String>()
+            .parse::<u64>()
+            .ok(),
+        _ => None,
+    });
+    (cr, xp)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedCompendiumEntry {
     pub pack_id: String,
@@ -133,6 +168,8 @@ pub struct IndexedCompendiumEntry {
     pub system_id: String,
     pub edition: Option<String>,
     pub source: Option<String>,
+    pub challenge_rating: Option<String>,
+    pub xp: Option<u64>,
     pub entry: CompendiumEntry,
     search_blob: String,
     payload_locator: EntryPayloadLocator,
@@ -310,15 +347,21 @@ impl CompendiumRegistry {
         &mut self,
         pack: LoadedCompendiumPack,
         mtime: Option<SystemTime>,
-        locators: Vec<EntryPayloadLocator>,
+        metas: Vec<EntryIndexMeta>,
         seen_entry_keys: &mut HashMap<EntryDedupKey, EntryPrecedence>,
     ) {
         let manifest = pack.manifest;
         let semver = parse_semver_tuple(&manifest.version);
-        let mut loc_iter = locators.into_iter();
+        let mut meta_iter = metas.into_iter();
         for entry in pack.entries {
-            let payload_locator = loc_iter.next().unwrap_or(EntryPayloadLocator::Inline);
-            let search_blob = build_search_blob(&manifest, &entry);
+            let (payload_locator, challenge_rating, xp) = match meta_iter.next() {
+                Some(meta) => (meta.locator, meta.challenge_rating, meta.xp),
+                None => {
+                    let (cr, xp) = extract_creature_cr_xp(&entry.data);
+                    (EntryPayloadLocator::Inline, cr, xp)
+                }
+            };
+            let search_blob = build_search_blob(&manifest, &entry, challenge_rating.as_deref());
             let dedup_key = entry_dedup_key(&manifest, &entry);
             let indexed = IndexedCompendiumEntry {
                 pack_id: manifest.id.clone(),
@@ -327,6 +370,8 @@ impl CompendiumRegistry {
                 system_id: manifest.system_id.clone(),
                 edition: manifest.edition.clone(),
                 source: manifest.source.clone(),
+                challenge_rating,
+                xp,
                 entry,
                 search_blob,
                 payload_locator,
@@ -1104,14 +1149,14 @@ pub fn load_packs_from_path(path: impl AsRef<Path>) -> Result<Vec<LoadedCompendi
 
 fn load_packs_for_index_from_path(
     path: &Path,
-) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryIndexMeta>)>, CompendiumError> {
     load_packs_from_path_inner(path, true)
 }
 
 fn load_packs_from_path_inner(
     path: &Path,
     strip_payload: bool,
-) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryIndexMeta>)>, CompendiumError> {
     let meta = fs::metadata(path).map_err(|source| CompendiumError::Io {
         path: path.display().to_string(),
         source,
@@ -1231,7 +1276,7 @@ fn load_pack_from_dir(dir: &Path) -> Result<LoadedCompendiumPack, CompendiumErro
 fn load_pack_from_dir_inner(
     dir: &Path,
     strip_payload: bool,
-) -> Result<(LoadedCompendiumPack, Vec<EntryPayloadLocator>), CompendiumError> {
+) -> Result<(LoadedCompendiumPack, Vec<EntryIndexMeta>), CompendiumError> {
     let manifest_path = dir.join("pack.json");
     let manifest_bytes = fs::read(&manifest_path).map_err(|source| CompendiumError::Io {
         path: manifest_path.display().to_string(),
@@ -1264,16 +1309,28 @@ fn load_pack_from_dir_inner(
             let spans = scan_json_array_element_spans(&bytes);
             if let Some(spans) = spans.filter(|s| s.len() == added) {
                 for (entry, (start, end)) in entries[before..].iter_mut().zip(spans) {
+                    let (challenge_rating, xp) = extract_creature_cr_xp(&entry.data);
                     entry.data = Value::Null;
                     entry.sheet_patch = None;
-                    locators.push(EntryPayloadLocator::FileSpan {
-                        file_path: entry_path.clone(),
-                        offset: start as u64,
-                        len: end - start,
+                    locators.push(EntryIndexMeta {
+                        locator: EntryPayloadLocator::FileSpan {
+                            file_path: entry_path.clone(),
+                            offset: start as u64,
+                            len: end - start,
+                        },
+                        challenge_rating,
+                        xp,
                     });
                 }
             } else {
-                locators.resize(entries.len(), EntryPayloadLocator::Inline);
+                for entry in &entries[before..] {
+                    let (challenge_rating, xp) = extract_creature_cr_xp(&entry.data);
+                    locators.push(EntryIndexMeta {
+                        locator: EntryPayloadLocator::Inline,
+                        challenge_rating,
+                        xp,
+                    });
+                }
             }
         }
     }
@@ -1296,7 +1353,7 @@ fn load_packs_from_zip(zip_path: &Path) -> Result<Vec<LoadedCompendiumPack>, Com
 fn load_packs_from_zip_inner(
     zip_path: &Path,
     strip_payload: bool,
-) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryPayloadLocator>)>, CompendiumError> {
+) -> Result<Vec<(LoadedCompendiumPack, Vec<EntryIndexMeta>)>, CompendiumError> {
     let zip_display = zip_path.display().to_string();
     let bytes = fs::read(zip_path).map_err(|source| CompendiumError::Io {
         path: zip_display.clone(),
@@ -1364,17 +1421,29 @@ fn load_packs_from_zip_inner(
                 let spans = scan_json_array_element_spans(&entry_bytes);
                 if let Some(spans) = spans.filter(|s| s.len() == added) {
                     for (entry, (start, end)) in entries[before..].iter_mut().zip(spans) {
+                        let (challenge_rating, xp) = extract_creature_cr_xp(&entry.data);
                         entry.data = Value::Null;
                         entry.sheet_patch = None;
-                        locators.push(EntryPayloadLocator::ZipEntry {
-                            zip_path: zip_path.to_path_buf(),
-                            archive_entry: archive_entry_name.clone(),
-                            offset: start,
-                            len: end - start,
+                        locators.push(EntryIndexMeta {
+                            locator: EntryPayloadLocator::ZipEntry {
+                                zip_path: zip_path.to_path_buf(),
+                                archive_entry: archive_entry_name.clone(),
+                                offset: start,
+                                len: end - start,
+                            },
+                            challenge_rating,
+                            xp,
                         });
                     }
                 } else {
-                    locators.resize(entries.len(), EntryPayloadLocator::Inline);
+                    for entry in &entries[before..] {
+                        let (challenge_rating, xp) = extract_creature_cr_xp(&entry.data);
+                        locators.push(EntryIndexMeta {
+                            locator: EntryPayloadLocator::Inline,
+                            challenge_rating,
+                            xp,
+                        });
+                    }
                 }
             }
         }
@@ -1640,7 +1709,11 @@ fn resolve_safe_relative_path(
     Ok(root.join(rel))
 }
 
-fn build_search_blob(manifest: &CompendiumManifest, entry: &CompendiumEntry) -> String {
+fn build_search_blob(
+    manifest: &CompendiumManifest,
+    entry: &CompendiumEntry,
+    challenge_rating: Option<&str>,
+) -> String {
     let mut parts = vec![
         entry.name.to_ascii_lowercase(),
         entry.id.to_ascii_lowercase(),
@@ -1648,6 +1721,9 @@ fn build_search_blob(manifest: &CompendiumManifest, entry: &CompendiumEntry) -> 
         entry.summary.to_ascii_lowercase(),
         manifest.name.to_ascii_lowercase(),
     ];
+    if let Some(cr) = challenge_rating {
+        parts.push(format!("cr {}", cr.to_ascii_lowercase()));
+    }
     if let Some(source) = &manifest.source {
         parts.push(source.to_ascii_lowercase());
     }
@@ -1772,6 +1848,149 @@ fn append_sheet_note(sheet: &mut Map<String, Value>, key: &str, entry_name: &str
             Value::String(format!("{existing}, {entry_name}")),
         );
     }
+}
+
+/// Converts a structured `"monsters"` compendium entry into an editable campaign creature `sheet_json` map.
+pub fn build_creature_sheet_from_compendium(
+    pack_id: &str,
+    entry: &CompendiumEntry,
+) -> Map<String, Value> {
+    let mut sheet = Map::new();
+    sheet.insert(
+        String::from("actor_kind"),
+        Value::String(String::from("monster")),
+    );
+
+    if let Some(src) = entry.data.as_object() {
+        for key in [
+            "size",
+            "creature_type",
+            "subtype",
+            "alignment",
+            "ac",
+            "ac_notes",
+            "hp_formula",
+            "initiative_bonus",
+            "saving_throws",
+            "skills",
+            "damage_vulnerabilities",
+            "damage_resistances",
+            "damage_immunities",
+            "condition_immunities",
+            "senses",
+            "languages",
+            "challenge_rating",
+            "xp",
+            "proficiency_bonus",
+            "traits",
+            "actions",
+            "bonus_actions",
+            "reactions",
+            "legendary_actions",
+            "legendary_actions_count",
+            "lair_actions",
+            "spellcasting",
+            "description",
+        ] {
+            if let Some(val) = src.get(key) {
+                if !val.is_null() {
+                    sheet.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+
+        if let Some(cr) = src.get("cr").or_else(|| src.get("challenge_rating")) {
+            if !cr.is_null() {
+                sheet.insert(String::from("cr"), cr.clone());
+            }
+        }
+
+        let max_hp = src
+            .get("max_hp")
+            .or_else(|| src.get("hp"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(1)
+            .max(1);
+        let cur_hp = src
+            .get("hp")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(max_hp)
+            .clamp(0, max_hp);
+        let temp_hp = src
+            .get("temp_hp")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(0)
+            .max(0);
+        sheet.insert(String::from("hp"), Value::from(cur_hp));
+        sheet.insert(String::from("max_hp"), Value::from(max_hp));
+        sheet.insert(String::from("temp_hp"), Value::from(temp_hp));
+
+        if let Some(speed_val) = src.get("speed") {
+            if let Some(n) = speed_val.as_i64() {
+                sheet.insert(String::from("speed"), Value::from(n.max(0)));
+            } else if let Some(obj) = speed_val.as_object() {
+                sheet.insert(String::from("speeds"), Value::Object(obj.clone()));
+                let walk = obj
+                    .get("walk")
+                    .and_then(Value::as_i64)
+                    .or_else(|| obj.values().filter_map(Value::as_i64).max())
+                    .unwrap_or(30);
+                sheet.insert(String::from("speed"), Value::from(walk));
+            }
+        }
+
+        if let Some(abilities) = src.get("abilities").and_then(Value::as_object) {
+            sheet.insert(String::from("abilities"), Value::Object(abilities.clone()));
+            for ab in ["str", "dex", "con", "int", "wis", "cha"] {
+                if let Some(val) = abilities.get(ab) {
+                    if let Some(score) = val.as_i64() {
+                        sheet.insert(ab.to_string(), Value::from(score));
+                    }
+                }
+            }
+        } else {
+            for ab in ["str", "dex", "con", "int", "wis", "cha"] {
+                if let Some(val) = src.get(ab) {
+                    if let Some(score) = val.as_i64() {
+                        sheet.insert(ab.to_string(), Value::from(score));
+                    }
+                }
+            }
+        }
+
+        if !sheet.contains_key("passive_perception") {
+            if let Some(pp) = src
+                .get("passive_perception")
+                .or_else(|| src.get("senses").and_then(|s| s.get("passive_perception")))
+            {
+                if !pp.is_null() {
+                    sheet.insert(String::from("passive_perception"), pp.clone());
+                }
+            }
+        }
+    } else {
+        sheet.insert(String::from("hp"), Value::from(1));
+        sheet.insert(String::from("max_hp"), Value::from(1));
+        sheet.insert(String::from("temp_hp"), Value::from(0));
+    }
+
+    if !sheet.contains_key("description") && !entry.summary.trim().is_empty() {
+        sheet.insert(
+            String::from("description"),
+            Value::String(entry.summary.clone()),
+        );
+    }
+
+    apply_entry_to_sheet(&mut sheet, pack_id, entry);
+    let mut source = Map::new();
+    source.insert(String::from("pack_id"), Value::String(pack_id.to_string()));
+    source.insert(String::from("entry_id"), Value::String(entry.id.clone()));
+    source.insert(
+        String::from("category"),
+        Value::String(entry.category.clone()),
+    );
+    sheet.insert(String::from("compendium_source"), Value::Object(source));
+    sheet
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -2741,6 +2960,8 @@ mod tests {
                 "data": {
                     "ac": 16,
                     "hp": 45,
+                    "challenge_rating": "3",
+                    "xp": 700,
                     "abilities": { "str": 16, "dex": 10, "con": 14, "int": 6, "wis": 10, "cha": 6 }
                 },
                 "sheet_patch": { "ac": 16 }
@@ -2780,6 +3001,8 @@ mod tests {
         let dir_indexed = registry.get("syn-dir-lazy", "mon_alpha").unwrap();
         assert!(dir_indexed.entry.data.is_null());
         assert!(dir_indexed.entry.sheet_patch.is_none());
+        assert_eq!(dir_indexed.challenge_rating.as_deref(), Some("3"));
+        assert_eq!(dir_indexed.xp, Some(700));
 
         let zip_indexed = registry.get("syn-zip-lazy", "item_omega").unwrap();
         assert!(zip_indexed.entry.data.is_null());
@@ -2872,5 +3095,44 @@ mod tests {
             .is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_creature_sheet_maps_core_stats_actions_and_source_provenance() {
+        let entry = CompendiumEntry {
+            id: String::from("syn_warden"),
+            name: String::from("Synthetic Colossus"),
+            category: String::from("monsters"),
+            tags: vec![String::from("construct")],
+            summary: String::from("Large mechanical sentinel."),
+            data: serde_json::json!({
+                "size": "Large",
+                "creature_type": "Construct",
+                "alignment": "Unaligned",
+                "ac": 16,
+                "hp": 45,
+                "speed": { "walk": 30, "fly": 20 },
+                "abilities": { "str": 18, "dex": 10, "con": 16, "int": 6, "wis": 10, "cha": 5 },
+                "challenge_rating": "3",
+                "damage_resistances": ["cold"],
+                "actions": [
+                    { "name": "Slam", "attack_bonus": 6, "description": "Melee attack." }
+                ]
+            }),
+            sheet_patch: None,
+        };
+        let sheet = build_creature_sheet_from_compendium("syn-pack", &entry);
+        assert_eq!(sheet["actor_kind"], "monster");
+        assert_eq!(sheet["hp"], 45);
+        assert_eq!(sheet["max_hp"], 45);
+        assert_eq!(sheet["temp_hp"], 0);
+        assert_eq!(sheet["ac"], 16);
+        assert_eq!(sheet["speed"], 30);
+        assert_eq!(sheet["str"], 18);
+        assert_eq!(sheet["cr"], "3");
+        assert_eq!(sheet["size"], "Large");
+        assert_eq!(sheet["compendium_source"]["pack_id"], "syn-pack");
+        assert_eq!(sheet["compendium_source"]["entry_id"], "syn_warden");
+        assert_eq!(sheet["actions"].as_array().unwrap().len(), 1);
     }
 }

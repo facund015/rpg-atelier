@@ -1,0 +1,11 @@
+## Tasks
+- [x] 1. Create OpenSpec change and branch `feat/monsters-and-token-health-bars` off `origin/main`
+- [x] 2. Add `TokenHealthBar`, `TokenRecord.health_bar`, HP extraction/delta helpers, and creature size mapper in `crates/atelier-core/src/campaign.rs`
+- [x] 3. Add `build_creature_sheet_from_compendium` in `crates/atelier-core/src/compendium.rs` and unit tests in `atelier-core`
+- [x] 4. Sanitize and broadcast `TokenHealthBar` per peer in `crates/atelier-net/src/session.rs` (`Welcome`, `TokenCreated`, `TokenUpdated`, and linked `ActorUpserted`) + integration test
+- [x] 5. Render token health bars (numeric for owner/GM, bar-only for non-owners) in `crates/atelier-app/src/canvas.rs`
+- [x] 6. Add GM "Spawn Monster", Play tab HP quick controls, Characters tab filter/Spawn Token/statblock view, and UI tests in `crates/atelier-app/src/main.rs`
+- [x] 7. Verify `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `git diff --check`
+- [x] 8. Add dedicated GM `Add Monster` quick-spawn menu under `Compendium` in the Play tab with automatic system/edition/category filtering, inline search, copy count, and UI test
+- [x] 9. Redesign Characters sidepanel with filter ComboBox selector (`All`, `PCs`, `NPCs`, `Monsters`), GM `Type` selector (`PC` / `NPC` / `Monster`), entity search bar, straight vertical list, and separator above content, and enforce at most one token per actor per scene
+- [x] 10. Add token portrait images (SQLite v12, P2P blob replication, circular canvas texture), GM visibility toggle + `EYE_SLASH` indicator + P2P filtering, and `Area` marquee multi-select with group drag and visibility-only inspector
