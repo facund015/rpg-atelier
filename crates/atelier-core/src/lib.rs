@@ -2,6 +2,7 @@ pub mod assets;
 pub mod campaign;
 pub mod campaigns;
 pub mod character_vault;
+pub mod combat;
 pub mod compendium;
 pub mod dice;
 pub mod grid;

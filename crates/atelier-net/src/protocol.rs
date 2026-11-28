@@ -169,6 +169,14 @@ pub enum ClientRequest {
         #[serde(default)]
         contest_target_actor_id: Option<i64>,
     },
+    ExecuteActorAction {
+        actor_id: i64,
+        action: Box<atelier_core::combat::SheetAction>,
+        #[serde(default)]
+        target_actor_ids: Vec<i64>,
+        #[serde(default)]
+        roll_mode_id: String,
+    },
     UpsertCompendiumSnapshot {
         snapshot: CompendiumSnapshot,
     },
@@ -194,6 +202,9 @@ pub enum ServerBroadcast {
     ActorUpserted { actor: ActorRecord },
     ActorDeleted { actor_id: i64 },
     ChallengeQueueUpdated { queue: Vec<OppositionChallenge> },
+    PublicTargetsUpdated {
+        targets: Vec<atelier_core::campaign::PublicTarget>,
+    },
     CompendiumSnapshotUpserted { snapshot: CompendiumSnapshot },
     CompendiumSnapshotDeleted { snapshot_id: String },
     LogAppended { entry: LogEntry },

@@ -274,15 +274,50 @@ pub struct SystemConfigRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicTarget {
+    pub actor_id: i64,
+    pub name: String,
+    pub actor_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OppositionChallenge {
     pub id: i64,
     pub target_actor_id: Option<i64>,
     #[serde(default)]
     pub source_actor_id: Option<i64>,
+    #[serde(default)]
+    pub target_is_gm: bool,
     pub label: String,
     pub target: i32,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub pending_save: Option<crate::combat::PendingSaveEffect>,
+}
+
+/// Computes campaign actors visible to players as Contest or action targets:
+/// all owned/shared characters plus any actor represented by a player-visible token on the active scene.
+pub fn compute_public_targets(snap: &CampaignSnapshot) -> Vec<PublicTarget> {
+    let active_scene_id = snap.active_scene().map(|s| s.id);
+    snap.actors
+        .iter()
+        .filter(|actor| {
+            actor.owner_peer_id.is_some()
+                || active_scene_id.is_some_and(|sid| {
+                    snap.tokens.iter().any(|t| {
+                        t.scene_id == sid
+                            && t.actor_id == Some(actor.id)
+                            && t.visible_to_players
+                    })
+                })
+        })
+        .map(|actor| PublicTarget {
+            actor_id: actor.id,
+            name: actor.name.clone(),
+            actor_kind: extract_actor_kind(&actor.sheet_json),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +369,8 @@ pub struct CampaignSnapshot {
     pub opposition_queue: Vec<OppositionChallenge>,
     #[serde(default)]
     pub compendium_snapshots: Vec<CompendiumSnapshot>,
+    #[serde(default)]
+    pub public_targets: Vec<PublicTarget>,
 }
 
 impl CampaignSnapshot {
@@ -775,6 +812,7 @@ impl CampaignStore {
             system_config,
             opposition_queue: Vec::new(),
             compendium_snapshots,
+            public_targets: Vec::new(),
         })
     }
 
@@ -3417,5 +3455,107 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn public_targets_excludes_hidden_gm_monsters() {
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Targets"),
+                created_at: 1,
+                system_id: String::from("dnd5e"),
+            },
+            active_scene_id: Some(1),
+            scenes: vec![SceneRecord {
+                id: 1,
+                name: String::from("Hall"),
+                map_kind: MapKind::Zone,
+                grid_kind: crate::grid::GridKind::Square,
+                grid_size: 48.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: None,
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
+            }],
+            tokens: vec![
+                TokenRecord {
+                    id: 1,
+                    scene_id: 1,
+                    label: String::from("Visible Ogre"),
+                    x: 10.0,
+                    y: 10.0,
+                    size: 2.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(2),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                TokenRecord {
+                    id: 2,
+                    scene_id: 1,
+                    label: String::from("Hidden Assassin"),
+                    x: 20.0,
+                    y: 20.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(3),
+                    image_asset_hash: None,
+                    visible_to_players: false,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![
+                ActorRecord {
+                    id: 1,
+                    name: String::from("Aria"),
+                    owner_peer_id: Some(String::from("peer_a")),
+                    owner_name: Some(String::from("Alice")),
+                    sheet_json: String::from(r#"{"actor_kind":"pc"}"#),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                ActorRecord {
+                    id: 2,
+                    name: String::from("Visible Ogre"),
+                    owner_peer_id: None,
+                    owner_name: None,
+                    sheet_json: String::from(r#"{"actor_kind":"monster"}"#),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                ActorRecord {
+                    id: 3,
+                    name: String::from("Hidden Assassin"),
+                    owner_peer_id: None,
+                    owner_name: None,
+                    sheet_json: String::from(r#"{"actor_kind":"npc"}"#),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            ],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+        };
+        let targets = compute_public_targets(&snap);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].actor_id, 1);
+        assert_eq!(targets[0].actor_kind, "pc");
+        assert_eq!(targets[1].actor_id, 2);
+        assert_eq!(targets[1].actor_kind, "monster");
     }
 }
