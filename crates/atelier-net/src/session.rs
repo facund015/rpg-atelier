@@ -5,8 +5,9 @@ use crate::protocol::{
 };
 use crate::ALPN_PROTOCOL;
 use atelier_core::campaign::{
-    ActorRecord, CampaignSnapshot, CompendiumSnapshot, OppositionChallenge,
+    ActorRecord, CampaignSnapshot, CompendiumSnapshot, OppositionChallenge, PublicTarget,
 };
+use atelier_core::combat::SheetAction;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
@@ -95,6 +96,13 @@ pub enum NetEvent {
         challenge_id: Option<i64>,
         push_as_contest: bool,
         contest_target_actor_id: Option<i64>,
+    },
+    RemoteExecuteActorAction {
+        peer_id: String,
+        actor_id: i64,
+        action: Box<SheetAction>,
+        target_actor_ids: Vec<i64>,
+        roll_mode_id: String,
     },
     RemoteUpsertCompendiumSnapshot {
         peer_id: String,
@@ -649,6 +657,9 @@ fn challenge_visible_to(
     actors: &[ActorRecord],
     peer_id: &str,
 ) -> bool {
+    if challenge.target_is_gm {
+        return false;
+    }
     match challenge.target_actor_id {
         None => true,
         Some(actor_id) => actors
@@ -659,6 +670,7 @@ fn challenge_visible_to(
 
 fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot {
     let mut filtered = snap.clone();
+    filtered.public_targets = atelier_core::campaign::compute_public_targets(snap);
     filtered.tokens.retain(|t| t.visible_to_players);
     for token in &mut filtered.tokens {
         token.health_bar =
@@ -914,6 +926,26 @@ impl ProtocolHandler for AtelierProtocol {
                             }));
                         }
                     }
+                    ClientRequest::ExecuteActorAction {
+                        actor_id,
+                        action,
+                        target_actor_ids,
+                        roll_mode_id,
+                    } => {
+                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteExecuteActorAction {
+                                peer_id: peer_id.clone(),
+                                actor_id,
+                                action,
+                                target_actor_ids,
+                                roll_mode_id,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        }
+                    }
                     ClientRequest::UpsertCompendiumSnapshot { snapshot } => {
                         if snapshot.id.trim().is_empty() || snapshot.name.trim().is_empty() {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -1058,7 +1090,23 @@ async fn run_host(
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             HostCommand::UpdateSnapshot(snap) => {
-                *handle.shared.snapshot.write().await = snap;
+                let new_targets = atelier_core::campaign::compute_public_targets(&snap);
+                let targets_changed = {
+                    let mut guard = handle.shared.snapshot.write().await;
+                    let old_targets = atelier_core::campaign::compute_public_targets(&guard);
+                    *guard = snap;
+                    old_targets != new_targets
+                };
+                if targets_changed {
+                    handle
+                        .shared
+                        .broadcast_all(WireMessage::Broadcast(
+                            ServerBroadcast::PublicTargetsUpdated {
+                                targets: new_targets,
+                            },
+                        ))
+                        .await;
+                }
             }
             HostCommand::PublishAsset { asset_hash, data } => {
                 if let Err(err) = handle.shared.publish_asset_blob(asset_hash, data).await {
@@ -1072,10 +1120,13 @@ async fn run_host(
             } => {
                 match handle.shared.publish_asset(asset_hash, data).await {
                     Ok(asset_ref) => {
-                        {
+                        let targets_update = {
                             let mut snap = handle.shared.snapshot.write().await;
+                            let old_targets = atelier_core::campaign::compute_public_targets(&snap);
                             upsert_active_scene(&mut snap, scene.clone());
-                        }
+                            let new_targets = atelier_core::campaign::compute_public_targets(&snap);
+                            (old_targets != new_targets).then_some(new_targets)
+                        };
                         handle
                             .shared
                             .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
@@ -1083,11 +1134,20 @@ async fn run_host(
                                 active_asset: Some(asset_ref),
                             }))
                             .await;
+                        if let Some(targets) = targets_update {
+                            handle
+                                .shared
+                                .broadcast_all(WireMessage::Broadcast(
+                                    ServerBroadcast::PublicTargetsUpdated { targets },
+                                ))
+                                .await;
+                        }
                     }
                     Err(err) => handle.shared.emit(NetEvent::Error(err)),
                 }
             }
             HostCommand::Broadcast(broadcast) => {
+                let mut targets_update: Option<Vec<PublicTarget>> = None;
                 if let ServerBroadcast::SceneUpdated {
                     scene,
                     active_asset,
@@ -1102,9 +1162,22 @@ async fn run_host(
                         }
                     }
                     let mut snap = handle.shared.snapshot.write().await;
+                    let old_targets = atelier_core::campaign::compute_public_targets(&snap);
                     upsert_active_scene(&mut snap, scene.clone());
+                    let new_targets = atelier_core::campaign::compute_public_targets(&snap);
+                    if old_targets != new_targets {
+                        targets_update = Some(new_targets);
+                    }
                 }
                 handle.shared.broadcast_server_message(broadcast).await;
+                if let Some(targets) = targets_update {
+                    handle
+                        .shared
+                        .broadcast_all(WireMessage::Broadcast(
+                            ServerBroadcast::PublicTargetsUpdated { targets },
+                        ))
+                        .await;
+                }
             }
             HostCommand::Stop => {
                 handle
@@ -1503,6 +1576,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1648,6 +1722,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1719,6 +1794,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1761,6 +1837,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1872,6 +1949,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2103,17 +2181,21 @@ mod tests {
             id: 1,
             target_actor_id: Some(10),
             source_actor_id: None,
+            target_is_gm: false,
             label: String::from("Ambush"),
             target: 11,
             summary: String::from("pool(2d8) = 11"),
+            pending_save: None,
         };
         let ch_open = OppositionChallenge {
             id: 2,
             target_actor_id: None,
             source_actor_id: None,
+            target_is_gm: false,
             label: String::from("Hazard"),
             target: 8,
             summary: String::from("pool(2d6) = 8"),
+            pending_save: None,
         };
         host.shared
             .broadcast_server_message(ServerBroadcast::ChallengeQueueUpdated {
@@ -2309,6 +2391,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![existing_snap.clone()],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2479,6 +2562,7 @@ mod tests {
             }),
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2760,6 +2844,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2915,6 +3000,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -3041,6 +3127,7 @@ mod tests {
             system_config: None,
             opposition_queue: vec![],
             compendium_snapshots: vec![],
+            public_targets: vec![],
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -3160,6 +3247,255 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(got_deleted, "hiding a visible token must send TokenDeleted");
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn public_targets_and_gm_targeted_challenges_filter_privately() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_pub_targets_net_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let alice_secret = [31u8; 32];
+        let bob_secret = [32u8; 32];
+        let alice_id = SecretKey::from_bytes(&alice_secret).public().to_string();
+        let bob_id = SecretKey::from_bytes(&bob_secret).public().to_string();
+
+        let alice_pc = ActorRecord {
+            id: 1,
+            name: String::from("Alice PC"),
+            owner_peer_id: Some(alice_id.clone()),
+            owner_name: Some(String::from("Alice")),
+            sheet_json: String::from(r#"{"actor_kind":"pc","hp":20,"max_hp":20}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let bob_pc = ActorRecord {
+            id: 2,
+            name: String::from("Bob PC"),
+            owner_peer_id: Some(bob_id.clone()),
+            owner_name: Some(String::from("Bob")),
+            sheet_json: String::from(r#"{"actor_kind":"pc","hp":18,"max_hp":18}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let visible_mon = ActorRecord {
+            id: 3,
+            name: String::from("Visible Beast"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(r#"{"actor_kind":"monster","hp":30,"max_hp":30}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let hidden_mon = ActorRecord {
+            id: 4,
+            name: String::from("Hidden Stalker"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(r#"{"actor_kind":"monster","hp":40,"max_hp":40}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let ch_gm_only = OppositionChallenge {
+            id: 10,
+            target_actor_id: None,
+            source_actor_id: Some(1),
+            target_is_gm: true,
+            label: String::from("Contest: Alice PC"),
+            target: 15,
+            summary: String::from("15"),
+            pending_save: None,
+        };
+        let ch_alice = OppositionChallenge {
+            id: 11,
+            target_actor_id: Some(1),
+            source_actor_id: Some(2),
+            target_is_gm: false,
+            label: String::from("Contest: Bob PC"),
+            target: 14,
+            summary: String::from("14"),
+            pending_save: None,
+        };
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Public Targets"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: Some(1),
+            scenes: vec![atelier_core::campaign::SceneRecord {
+                id: 1,
+                name: String::from("Crypt"),
+                map_kind: atelier_core::campaign::MapKind::Zone,
+                grid_kind: atelier_core::grid::GridKind::Square,
+                grid_size: 48.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: None,
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
+            }],
+            tokens: vec![
+                atelier_core::campaign::TokenRecord {
+                    id: 1,
+                    scene_id: 1,
+                    label: String::from("Visible Beast"),
+                    x: 10.0,
+                    y: 10.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(3),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                atelier_core::campaign::TokenRecord {
+                    id: 2,
+                    scene_id: 1,
+                    label: String::from("Hidden Stalker"),
+                    x: 20.0,
+                    y: 20.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(4),
+                    image_asset_hash: None,
+                    visible_to_players: false,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![alice_pc, bob_pc, visible_mon, hidden_mon],
+            system_config: None,
+            opposition_queue: vec![ch_gm_only.clone(), ch_alice.clone()],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [83u8; 32],
+            snapshot.clone(),
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_task = tokio::spawn({
+            let cache_dir = cache_dir.clone();
+            async move {
+                run_client_with_preset(
+                    String::from("Alice"),
+                    String::from("#22c55e"),
+                    alice_secret,
+                    InviteTarget::Addr(host_addr),
+                    cache_dir,
+                    1024 * 1024,
+                    &mut client_cmd_rx,
+                    client_ev_tx,
+                    repaint,
+                    false,
+                )
+                .await
+            }
+        });
+
+        let mut welcome_snap = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < dl && welcome_snap.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_snap = Some(*snapshot);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ws = welcome_snap.expect("client must receive Welcome");
+        let target_ids: Vec<i64> = ws.public_targets.iter().map(|t| t.actor_id).collect();
+        assert_eq!(target_ids, vec![1, 2, 3]);
+        assert!(!target_ids.contains(&4));
+        assert_eq!(ws.opposition_queue.len(), 1);
+        assert_eq!(ws.opposition_queue[0].id, 11);
+
+        // Unowned actor ExecuteActorAction is rejected; owned actor succeeds.
+        let sample_action = SheetAction {
+            id: String::from("strike"),
+            name: String::from("Strike"),
+            category: String::from("attack"),
+            activation: String::from("1 action"),
+            range: String::from("5 ft."),
+            attack_bonus: Some(5),
+            attack_type: Some(String::from("melee_weapon")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: None,
+        };
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
+            actor_id: 2,
+            action: Box::new(sample_action.clone()),
+            target_actor_ids: vec![3],
+            roll_mode_id: String::from("normal"),
+        }));
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
+            actor_id: 1,
+            action: Box::new(sample_action),
+            target_actor_ids: vec![3],
+            roll_mode_id: String::from("normal"),
+        }));
+
+        let mut got_reject = false;
+        let mut got_exec = false;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && !(got_reject && got_exec) {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
+                    got_reject = true;
+                }
+            }
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteExecuteActorAction { actor_id, target_actor_ids, .. } = ev {
+                    assert_eq!(actor_id, 1);
+                    assert_eq!(target_actor_ids, vec![3]);
+                    got_exec = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(got_reject && got_exec);
 
         let _ = client_cmd_tx.send(ClientCommand::Disconnect);
         let _ = client_task.await;

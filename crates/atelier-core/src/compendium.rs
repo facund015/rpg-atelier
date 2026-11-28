@@ -1815,7 +1815,7 @@ pub fn apply_entry_to_sheet(
         .any(|r| r.get("snapshot_id").and_then(|v| v.as_str()) == Some(snapshot_id.as_str()));
     if !already_recorded {
         let mut provenance = Map::new();
-        provenance.insert(String::from("snapshot_id"), Value::String(snapshot_id));
+        provenance.insert(String::from("snapshot_id"), Value::String(snapshot_id.clone()));
         provenance.insert(String::from("pack_id"), Value::String(pack_id.to_string()));
         provenance.insert(String::from("entry_id"), Value::String(entry.id.clone()));
         provenance.insert(
@@ -1825,6 +1825,280 @@ pub fn apply_entry_to_sheet(
         provenance.insert(String::from("name"), Value::String(entry.name.clone()));
         refs.push(Value::Object(provenance));
         sheet.insert(String::from("_compendium_refs"), Value::Array(refs));
+    }
+
+    populate_structured_sheet_actions_from_entry(sheet, &snapshot_id, entry);
+}
+
+fn push_unique_sheet_action_value(sheet: &mut Map<String, Value>, array_key: &str, action: Value) {
+    let id_str = action.get("id").and_then(Value::as_str).map(str::to_string);
+    let name_str = action
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let arr = sheet
+        .entry(array_key.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !arr.is_array() {
+        *arr = Value::Array(Vec::new());
+    }
+    if let Some(items) = arr.as_array_mut() {
+        let pos = items.iter().position(|existing| {
+            id_str
+                .as_deref()
+                .is_some_and(|id| existing.get("id").and_then(Value::as_str) == Some(id))
+                || name_str
+                    .as_deref()
+                    .is_some_and(|n| existing.get("name").and_then(Value::as_str) == Some(n))
+        });
+        if let Some(idx) = pos {
+            items[idx] = action;
+        } else {
+            items.push(action);
+        }
+    }
+}
+
+fn merge_defense_strings(sheet: &mut Map<String, Value>, field_key: &str, src: &Map<String, Value>) {
+    let Some(items) = src.get(field_key).and_then(Value::as_array) else {
+        return;
+    };
+    let arr = sheet
+        .entry(field_key.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !arr.is_array() {
+        *arr = Value::Array(Vec::new());
+    }
+    if let Some(dest) = arr.as_array_mut() {
+        for item in items {
+            if let Some(raw) = item.as_str() {
+                let norm = raw.trim().to_ascii_lowercase();
+                if !norm.is_empty()
+                    && !dest
+                        .iter()
+                        .any(|d| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&norm)))
+                {
+                    dest.push(Value::String(norm));
+                }
+            }
+        }
+    }
+}
+
+fn action_value_from_obj(
+    id: String,
+    default_name: &str,
+    category: &str,
+    default_desc: &str,
+    obj: &Map<String, Value>,
+) -> Value {
+    let mut out = Map::new();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_name);
+    out.insert(String::from("id"), Value::String(id));
+    out.insert(String::from("name"), Value::String(name.to_string()));
+    out.insert(String::from("category"), Value::String(category.to_string()));
+    if let Some(act) = obj
+        .get("activation")
+        .or_else(|| obj.get("casting_time"))
+        .and_then(Value::as_str)
+    {
+        out.insert(String::from("activation"), Value::String(act.to_string()));
+    }
+    if let Some(rng) = obj
+        .get("range")
+        .or_else(|| obj.get("reach_or_range"))
+        .and_then(Value::as_str)
+    {
+        out.insert(String::from("range"), Value::String(rng.to_string()));
+    }
+    for key in [
+        "attack_bonus",
+        "attack_type",
+        "save_ability",
+        "save_dc",
+        "save_half_on_success",
+        "damage_parts",
+        "healing_formula",
+        "recharge",
+    ] {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                out.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    if let Some(uses_val) = obj.get("uses_max").or_else(|| obj.get("uses")) {
+        if let Some(n) = uses_val.as_i64() {
+            out.insert(String::from("uses_max"), Value::from(n));
+            out.insert(String::from("uses_remaining"), Value::from(n));
+        } else if let Some(s) = uses_val.as_str() {
+            if let Ok(n) = s.trim().parse::<i64>() {
+                out.insert(String::from("uses_max"), Value::from(n));
+                out.insert(String::from("uses_remaining"), Value::from(n));
+            }
+        }
+    }
+    let desc = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_desc);
+    if !desc.is_empty() {
+        out.insert(String::from("description"), Value::String(desc.to_string()));
+    }
+    Value::Object(out)
+}
+
+fn populate_structured_sheet_actions_from_entry(
+    sheet: &mut Map<String, Value>,
+    snapshot_id: &str,
+    entry: &CompendiumEntry,
+) {
+    let data = entry.data.as_object();
+    match entry.category.as_str() {
+        "spells" => {
+            if let Some(obj) = data {
+                let mut val = action_value_from_obj(
+                    snapshot_id.to_string(),
+                    &entry.name,
+                    "spell",
+                    &entry.summary,
+                    obj,
+                );
+                if let Some(map) = val.as_object_mut() {
+                    if map
+                        .get("attack_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.to_ascii_lowercase().contains("spell"))
+                    {
+                        let existing = map
+                            .get("attack_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        map.insert(
+                            String::from("attack_type"),
+                            Value::String(format!("{existing}_spell")),
+                        );
+                    }
+                }
+                push_unique_sheet_action_value(sheet, "sheet_spells", val);
+            }
+        }
+        "items" => {
+            if let Some(obj) = data {
+                merge_defense_strings(sheet, "damage_resistances", obj);
+                merge_defense_strings(sheet, "damage_immunities", obj);
+                let has_dmg = obj
+                    .get("damage_parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if has_dmg {
+                    let mut val = action_value_from_obj(
+                        snapshot_id.to_string(),
+                        &entry.name,
+                        "attack",
+                        &entry.summary,
+                        obj,
+                    );
+                    if let Some(map) = val.as_object_mut() {
+                        if !map.contains_key("attack_type") {
+                            let is_ranged = map
+                                .get("range")
+                                .and_then(Value::as_str)
+                                .is_some_and(|r| r.contains('/'))
+                                || obj
+                                    .get("weapon_properties")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|props| {
+                                        props.iter().any(|p| {
+                                            p.as_str().is_some_and(|s| {
+                                                let low = s.to_ascii_lowercase();
+                                                low.contains("ammunition") || low.contains("thrown")
+                                            })
+                                        })
+                                    });
+                            map.insert(
+                                String::from("attack_type"),
+                                Value::String(String::from(if is_ranged {
+                                    "ranged_weapon"
+                                } else {
+                                    "melee_weapon"
+                                })),
+                            );
+                        }
+                    }
+                    push_unique_sheet_action_value(sheet, "sheet_attacks", val);
+                }
+                if let Some(effects) = obj.get("effects").and_then(Value::as_array) {
+                    for (idx, eff) in effects.iter().enumerate() {
+                        if let Some(eobj) = eff.as_object() {
+                            let target_arr = if eobj.contains_key("attack_type")
+                                || eobj
+                                    .get("damage_parts")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                            {
+                                "sheet_attacks"
+                            } else {
+                                "sheet_features"
+                            };
+                            let cat = if target_arr == "sheet_attacks" {
+                                "attack"
+                            } else {
+                                "feature"
+                            };
+                            let val = action_value_from_obj(
+                                format!("{snapshot_id}:eff:{idx}"),
+                                &entry.name,
+                                cat,
+                                &entry.summary,
+                                eobj,
+                            );
+                            push_unique_sheet_action_value(sheet, target_arr, val);
+                        }
+                    }
+                }
+            }
+        }
+        "feats" | "traits" => {
+            let empty = Map::new();
+            let obj = data.unwrap_or(&empty);
+            let effects = obj
+                .get("effects")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            if let Some(eff_list) = effects {
+                for (idx, eff) in eff_list.iter().enumerate() {
+                    if let Some(eobj) = eff.as_object() {
+                        let val = action_value_from_obj(
+                            format!("{snapshot_id}:eff:{idx}"),
+                            &entry.name,
+                            "feature",
+                            &entry.summary,
+                            eobj,
+                        );
+                        push_unique_sheet_action_value(sheet, "sheet_features", val);
+                    }
+                }
+            } else if data.is_some() || !entry.summary.trim().is_empty() {
+                let val = action_value_from_obj(
+                    snapshot_id.to_string(),
+                    &entry.name,
+                    "feature",
+                    &entry.summary,
+                    obj,
+                );
+                push_unique_sheet_action_value(sheet, "sheet_features", val);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3134,5 +3408,66 @@ mod tests {
         assert_eq!(sheet["compendium_source"]["pack_id"], "syn-pack");
         assert_eq!(sheet["compendium_source"]["entry_id"], "syn_warden");
         assert_eq!(sheet["actions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apply_entry_to_sheet_populates_structured_actions_and_defenses() {
+        let mut sheet = Map::new();
+        let spell = CompendiumEntry {
+            id: String::from("frost_orb"),
+            name: String::from("Frost Orb"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Chilling sphere."),
+            data: serde_json::json!({
+                "casting_time": "1 action",
+                "range": "60 feet",
+                "save_ability": "dex",
+                "save_half_on_success": true,
+                "damage_parts": [{ "formula": "4d6", "damage_type": "cold" }]
+            }),
+            sheet_patch: None,
+        };
+        let weapon = CompendiumEntry {
+            id: String::from("sun_blade"),
+            name: String::from("Sun Blade"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Radiant weapon."),
+            data: serde_json::json!({
+                "range": "5 ft.",
+                "damage_parts": [{ "formula": "1d8+4", "damage_type": "radiant" }],
+                "damage_resistances": ["radiant"]
+            }),
+            sheet_patch: None,
+        };
+        let feat = CompendiumEntry {
+            id: String::from("second_wind"),
+            name: String::from("Second Wind"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::from("Self-restore burst."),
+            data: serde_json::json!({
+                "uses": 1,
+                "recharge": "short rest",
+                "effects": [{
+                    "name": "Second Wind",
+                    "healing_formula": "1d10+5",
+                    "uses": 1,
+                    "description": "Recover HP."
+                }]
+            }),
+            sheet_patch: None,
+        };
+
+        apply_entry_to_sheet(&mut sheet, "core", &spell);
+        apply_entry_to_sheet(&mut sheet, "core", &weapon);
+        apply_entry_to_sheet(&mut sheet, "core", &feat);
+
+        assert_eq!(sheet["sheet_spells"].as_array().unwrap().len(), 1);
+        assert_eq!(sheet["sheet_attacks"].as_array().unwrap().len(), 1);
+        assert_eq!(sheet["sheet_features"].as_array().unwrap().len(), 1);
+        assert_eq!(sheet["damage_resistances"].as_array().unwrap(), &vec![serde_json::json!("radiant")]);
+        assert_eq!(sheet["_compendium_refs"].as_array().unwrap().len(), 3);
     }
 }
