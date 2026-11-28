@@ -1,0 +1,905 @@
+use crate::campaign::{apply_hp_delta, extract_actor_hp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagePartSpec {
+    pub formula: String,
+    #[serde(default)]
+    pub damage_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagePacket {
+    pub amount: i64,
+    #[serde(default)]
+    pub damage_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSaveEffect {
+    pub action_name: String,
+    pub save_ability: String,
+    #[serde(default)]
+    pub save_half_on_success: bool,
+    #[serde(default)]
+    pub damage_packets: Vec<DamagePacket>,
+    #[serde(default)]
+    pub healing_amount: i64,
+}
+
+pub const DAMAGE_TYPES: &[(&str, &str)] = &[
+    ("acid", "Acid"),
+    ("bludgeoning", "Bludgeoning"),
+    ("cold", "Cold"),
+    ("fire", "Fire"),
+    ("force", "Force"),
+    ("lightning", "Lightning"),
+    ("necrotic", "Necrotic"),
+    ("piercing", "Piercing"),
+    ("poison", "Poison"),
+    ("psychic", "Psychic"),
+    ("radiant", "Radiant"),
+    ("slashing", "Slashing"),
+    ("thunder", "Thunder"),
+];
+
+pub const SAVE_ABILITIES: &[(&str, &str)] = &[
+    ("str", "STR"),
+    ("dex", "DEX"),
+    ("con", "CON"),
+    ("int", "INT"),
+    ("wis", "WIS"),
+    ("cha", "CHA"),
+];
+
+pub fn damage_type_label(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return String::from("Untyped");
+    }
+    DAMAGE_TYPES
+        .iter()
+        .find(|(id, _)| *id == norm)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetAction {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub activation: String,
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub attack_bonus: Option<i32>,
+    #[serde(default)]
+    pub attack_type: Option<String>,
+    #[serde(default)]
+    pub save_ability: Option<String>,
+    #[serde(default)]
+    pub save_dc: Option<i32>,
+    #[serde(default)]
+    pub save_half_on_success: bool,
+    #[serde(default)]
+    pub damage_parts: Vec<DamagePartSpec>,
+    #[serde(default)]
+    pub healing_formula: Option<String>,
+    #[serde(default)]
+    pub uses_max: Option<i32>,
+    #[serde(default)]
+    pub uses_remaining: Option<i32>,
+    #[serde(default)]
+    pub recharge: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_array_key: Option<String>,
+}
+
+impl SheetAction {
+    /// Enforces mutual exclusion: an action with an attack modifier cannot also carry a saving throw,
+    /// and a saving-throw action cannot carry an attack modifier.
+    pub fn normalize_resolution(&mut self) {
+        if self.attack_bonus.is_some() {
+            self.save_ability = None;
+            self.save_dc = None;
+            self.save_half_on_success = false;
+        } else if self
+            .save_ability
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            self.attack_bonus = None;
+            self.attack_type = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefenseProfile {
+    pub resistances: Vec<String>,
+    pub vulnerabilities: Vec<String>,
+    pub immunities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamageResolution {
+    pub raw_total: i64,
+    pub effective_total: i64,
+    pub temp_hp_absorbed: i64,
+    pub hp_damage: i64,
+    pub new_hp: i64,
+    pub max_hp: i64,
+    pub new_temp_hp: i64,
+    pub breakdown: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealingResolution {
+    pub raw_amount: i64,
+    pub actual_healed: i64,
+    pub new_hp: i64,
+    pub max_hp: i64,
+}
+
+fn normalize_damage_type_list(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(val) = val else {
+        return out;
+    };
+    let push_item = |raw: &str, dest: &mut Vec<String>| {
+        for part in raw.split([',', ';']) {
+            let norm = part.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !dest.contains(&norm) {
+                dest.push(norm);
+            }
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_item(s, &mut out);
+            }
+        }
+    } else if let Some(s) = val.as_str() {
+        push_item(s, &mut out);
+    }
+    out
+}
+
+pub fn extract_defense_profile(sheet_json: &str) -> DefenseProfile {
+    let Ok(obj) = serde_json::from_str::<Map<String, Value>>(sheet_json) else {
+        return DefenseProfile::default();
+    };
+    DefenseProfile {
+        resistances: normalize_damage_type_list(obj.get("damage_resistances")),
+        vulnerabilities: normalize_damage_type_list(obj.get("damage_vulnerabilities")),
+        immunities: normalize_damage_type_list(obj.get("damage_immunities")),
+    }
+}
+
+pub fn set_defense_profile(sheet_json: &str, profile: &DefenseProfile) -> Option<String> {
+    let mut obj = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let to_arr = |items: &[String]| {
+        Value::Array(
+            items
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .fold(Vec::<String>::new(), |mut acc, s| {
+                    if !acc.contains(&s) {
+                        acc.push(s);
+                    }
+                    acc
+                })
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        )
+    };
+    obj.insert(
+        String::from("damage_resistances"),
+        to_arr(&profile.resistances),
+    );
+    obj.insert(
+        String::from("damage_vulnerabilities"),
+        to_arr(&profile.vulnerabilities),
+    );
+    obj.insert(
+        String::from("damage_immunities"),
+        to_arr(&profile.immunities),
+    );
+    serde_json::to_string(&obj).ok()
+}
+
+pub fn resolve_damage_against_sheet(
+    sheet_json: &str,
+    packets: &[DamagePacket],
+    half_from_save: bool,
+) -> Option<(String, DamageResolution)> {
+    let (old_hp, _, old_temp) = extract_actor_hp(sheet_json)?;
+    let defenses = extract_defense_profile(sheet_json);
+    let mut raw_total = 0i64;
+    let mut effective_total = 0i64;
+    let mut breakdown = Vec::new();
+
+    for pkt in packets {
+        let mut amt = pkt.amount.max(0);
+        raw_total = raw_total.saturating_add(amt);
+        let dtype = pkt.damage_type.trim().to_ascii_lowercase();
+        let dtype_display = damage_type_label(&dtype);
+        let mut tags = Vec::new();
+        if half_from_save {
+            amt /= 2;
+            tags.push("save half");
+        }
+        let is_immune = !dtype.is_empty() && defenses.immunities.iter().any(|d| d == &dtype);
+        let is_res = !dtype.is_empty() && defenses.resistances.iter().any(|d| d == &dtype);
+        let is_vuln = !dtype.is_empty() && defenses.vulnerabilities.iter().any(|d| d == &dtype);
+        if is_immune {
+            amt = 0;
+            tags.push("immune");
+        } else if is_res && is_vuln {
+            tags.push("res+vuln");
+        } else if is_res {
+            amt /= 2;
+            tags.push("resisted");
+        } else if is_vuln {
+            amt = amt.saturating_mul(2);
+            tags.push("vulnerable");
+        }
+        effective_total = effective_total.saturating_add(amt);
+        if tags.is_empty() {
+            breakdown.push(format!("{amt} {dtype_display}"));
+        } else {
+            breakdown.push(format!("{amt} {dtype_display} ({})", tags.join(", ")));
+        }
+    }
+
+    let (updated_json, new_hp, max_hp, new_temp_hp) =
+        apply_hp_delta(sheet_json, -effective_total)?;
+    let temp_hp_absorbed = (old_temp - new_temp_hp).max(0);
+    let hp_damage = (old_hp - new_hp).max(0);
+    Some((
+        updated_json,
+        DamageResolution {
+            raw_total,
+            effective_total,
+            temp_hp_absorbed,
+            hp_damage,
+            new_hp,
+            max_hp,
+            new_temp_hp,
+            breakdown,
+        },
+    ))
+}
+
+pub fn resolve_healing_against_sheet(
+    sheet_json: &str,
+    amount: i64,
+) -> Option<(String, HealingResolution)> {
+    let raw_amount = amount.max(0);
+    let (old_hp, _, _) = extract_actor_hp(sheet_json)?;
+    let (updated_json, new_hp, max_hp, _) = apply_hp_delta(sheet_json, raw_amount)?;
+    Some((
+        updated_json,
+        HealingResolution {
+            raw_amount,
+            actual_healed: (new_hp - old_hp).max(0),
+            new_hp,
+            max_hp,
+        },
+    ))
+}
+
+pub fn double_damage_dice_formula(formula: &str) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'd' || bytes[i] == b'D') {
+                let is_boundary = start == 0 || !(bytes[start - 1] as char).is_ascii_alphanumeric();
+                let next_is_digit = i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit();
+                if is_boundary && next_is_digit {
+                    let count: usize = formula[start..i].parse().unwrap_or(1);
+                    out.push_str(&(count.saturating_mul(2)).to_string());
+                    out.push('d');
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push_str(&formula[start..i]);
+        } else if (ch == 'd' || ch == 'D')
+            && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_digit()
+        {
+            out.push_str("2d");
+            i += 1;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn extract_actor_ac(sheet: &Map<String, Value>, derived: &Map<String, Value>) -> Option<i32> {
+    let as_i32 = |v: &Value| v.as_i64().map(|n| n as i32);
+    derived
+        .get("effective_ac")
+        .and_then(as_i32)
+        .or_else(|| sheet.get("effective_ac").and_then(as_i32))
+        .or_else(|| sheet.get("ac").and_then(as_i32))
+}
+
+fn value_as_i32(v: &Value) -> Option<i32> {
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+        .map(|n| n as i32)
+}
+
+fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_action_entry(
+    val: &Value,
+    default_category: &str,
+    array_key: &str,
+    index: usize,
+    derived: &Map<String, Value>,
+    sheet: &Map<String, Value>,
+) -> Option<SheetAction> {
+    let obj = val.as_object()?;
+    let name = str_field(obj, "name")?;
+    let category = str_field(obj, "category")
+        .or_else(|| str_field(obj, "kind"))
+        .unwrap_or_else(|| default_category.to_string());
+    let id = str_field(obj, "id").unwrap_or_else(|| {
+        format!(
+            "{}:{}:{index}",
+            array_key,
+            name.to_ascii_lowercase().replace(' ', "_")
+        )
+    });
+    let activation = str_field(obj, "activation").unwrap_or_default();
+    let range = str_field(obj, "range")
+        .or_else(|| str_field(obj, "reach_or_range"))
+        .unwrap_or_default();
+    let attack_type = str_field(obj, "attack_type");
+    let mut attack_bonus = obj.get("attack_bonus").and_then(value_as_i32);
+    if attack_bonus.is_none() {
+        if let Some(atype) = attack_type.as_deref() {
+            let lower = atype.to_ascii_lowercase();
+            let key = if lower.contains("spell") {
+                Some("spell_attack_bonus")
+            } else if lower.contains("ranged") {
+                Some("ranged_attack_bonus")
+            } else if lower.contains("melee") {
+                Some("melee_attack_bonus")
+            } else {
+                None
+            };
+            if let Some(k) = key {
+                attack_bonus = derived
+                    .get(k)
+                    .or_else(|| sheet.get(k))
+                    .and_then(value_as_i32);
+            }
+        }
+    }
+    let save_ability = str_field(obj, "save_ability");
+    let mut save_dc = obj.get("save_dc").and_then(value_as_i32);
+    if save_dc.is_none() && save_ability.is_some() {
+        save_dc = derived
+            .get("spell_save_dc")
+            .or_else(|| sheet.get("spell_save_dc"))
+            .and_then(value_as_i32);
+    }
+    let save_half_on_success = obj
+        .get("save_half_on_success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut damage_parts = Vec::new();
+    if let Some(parts) = obj.get("damage_parts").and_then(Value::as_array) {
+        for part in parts {
+            if let Some(pobj) = part.as_object() {
+                if let Some(formula) = str_field(pobj, "formula") {
+                    damage_parts.push(DamagePartSpec {
+                        formula,
+                        damage_type: str_field(pobj, "damage_type").unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
+    let healing_formula = str_field(obj, "healing_formula");
+    let uses_max = obj
+        .get("uses_max")
+        .or_else(|| obj.get("uses"))
+        .and_then(value_as_i32)
+        .filter(|&n| n > 0);
+    let uses_remaining = obj
+        .get("uses_remaining")
+        .and_then(value_as_i32)
+        .or(uses_max);
+    let recharge = str_field(obj, "recharge");
+    let description = str_field(obj, "description").unwrap_or_default();
+
+    let mut action = SheetAction {
+        id,
+        name,
+        category,
+        activation,
+        range,
+        attack_bonus,
+        attack_type,
+        save_ability,
+        save_dc,
+        save_half_on_success,
+        damage_parts,
+        healing_formula,
+        uses_max,
+        uses_remaining,
+        recharge,
+        description,
+        source_array_key: Some(array_key.to_string()),
+    };
+    action.normalize_resolution();
+    Some(action)
+}
+
+pub fn extract_actor_actions(
+    sheet: &Map<String, Value>,
+    derived: &Map<String, Value>,
+) -> Vec<SheetAction> {
+    const SOURCES: [(&str, &str); 8] = [
+        ("sheet_attacks", "attack"),
+        ("sheet_spells", "spell"),
+        ("sheet_features", "feature"),
+        ("actions", "action"),
+        ("bonus_actions", "bonus_action"),
+        ("reactions", "reaction"),
+        ("legendary_actions", "legendary_action"),
+        ("traits", "trait"),
+    ];
+    let mut actions = Vec::new();
+    for (array_key, default_cat) in SOURCES {
+        if let Some(arr) = sheet.get(array_key).and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(action) =
+                    parse_action_entry(item, default_cat, array_key, idx, derived, sheet)
+                {
+                    actions.push(action);
+                }
+            }
+        }
+    }
+    actions
+}
+
+fn matches_action_key(item: &Value, action_id_or_name: &str) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    obj.get("id").and_then(Value::as_str) == Some(action_id_or_name)
+        || obj.get("name").and_then(Value::as_str) == Some(action_id_or_name)
+}
+
+pub fn decrement_action_use(
+    sheet_json: &str,
+    source_array_key: &str,
+    action_id_or_name: &str,
+) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let arr = sheet.get_mut(source_array_key)?.as_array_mut()?;
+    let item = arr
+        .iter_mut()
+        .find(|v| matches_action_key(v, action_id_or_name))?;
+    let obj = item.as_object_mut()?;
+    let max_uses = obj
+        .get("uses_max")
+        .or_else(|| obj.get("uses"))
+        .and_then(value_as_i32)?;
+    let rem = obj
+        .get("uses_remaining")
+        .and_then(value_as_i32)
+        .unwrap_or(max_uses);
+    if rem <= 0 {
+        return None;
+    }
+    obj.insert(String::from("uses_remaining"), Value::from(rem - 1));
+    serde_json::to_string(&sheet).ok()
+}
+
+pub fn reset_action_uses(
+    sheet_json: &str,
+    source_array_key: &str,
+    action_id_or_name: &str,
+) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let arr = sheet.get_mut(source_array_key)?.as_array_mut()?;
+    let item = arr
+        .iter_mut()
+        .find(|v| matches_action_key(v, action_id_or_name))?;
+    let obj = item.as_object_mut()?;
+    let max_uses = obj
+        .get("uses_max")
+        .or_else(|| obj.get("uses"))
+        .and_then(value_as_i32)?;
+    obj.insert(String::from("uses_remaining"), Value::from(max_uses));
+    serde_json::to_string(&sheet).ok()
+}
+
+pub fn upsert_custom_sheet_action(
+    sheet_json: &str,
+    array_key: &str,
+    action: &SheetAction,
+) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let mut stored = action.clone();
+    stored.normalize_resolution();
+    stored.source_array_key = Some(array_key.to_string());
+    let encoded = serde_json::to_value(&stored).ok()?;
+    let arr = sheet
+        .entry(array_key.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()?;
+    if let Some(pos) = arr.iter().position(|v| {
+        v.get("id").and_then(Value::as_str) == Some(stored.id.as_str())
+            || v.get("name").and_then(Value::as_str) == Some(stored.name.as_str())
+    }) {
+        arr[pos] = encoded;
+    } else {
+        arr.push(encoded);
+    }
+    serde_json::to_string(&sheet).ok()
+}
+
+pub fn remove_sheet_action(
+    sheet_json: &str,
+    array_key: &str,
+    action_id_or_name: &str,
+) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let arr = sheet.get_mut(array_key)?.as_array_mut()?;
+    let prev_len = arr.len();
+    arr.retain(|v| !matches_action_key(v, action_id_or_name));
+    if arr.len() == prev_len {
+        return None;
+    }
+    serde_json::to_string(&sheet).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombatLogRow {
+    pub subject: String,
+    pub badge: String,
+    pub roll_detail: Option<String>,
+    pub headline: Option<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCombatLog {
+    pub action_name: String,
+    pub rows: Vec<CombatLogRow>,
+}
+
+fn sanitize_combat_log_segment(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace(" | ", " · ")
+        .trim()
+        .to_string()
+}
+
+pub fn format_combat_log_entry(action_name: &str, rows: &[CombatLogRow]) -> String {
+    let header = sanitize_combat_log_segment(action_name);
+    let mut lines = vec![format!("[{header}]")];
+    for row in rows {
+        let mut parts = vec![
+            sanitize_combat_log_segment(&row.subject),
+            sanitize_combat_log_segment(&row.badge),
+        ];
+        if let Some(roll) = row.roll_detail.as_deref().map(sanitize_combat_log_segment) {
+            if !roll.is_empty() {
+                parts.push(roll);
+            }
+        }
+        if let Some(head) = row.headline.as_deref().map(sanitize_combat_log_segment) {
+            if !head.is_empty() {
+                parts.push(head);
+            }
+        }
+        for note in &row.notes {
+            let clean = sanitize_combat_log_segment(note);
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+        lines.push(parts.join(" | "));
+    }
+    lines.join("\n")
+}
+
+fn is_valid_combat_badge(badge: &str) -> bool {
+    matches!(
+        badge,
+        "HIT" | "CRIT" | "MISS" | "SAVED" | "FAILED" | "DMG" | "HEAL" | "ROLL" | "USED"
+    ) || badge.starts_with("DC ")
+}
+
+pub fn parse_combat_log_content(content: &str) -> Option<ParsedCombatLog> {
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let action_name = first.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if action_name.is_empty() || action_name.contains(']') {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for line in lines {
+        let parts: Vec<&str> = line.split(" | ").map(str::trim).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let badge = parts[1];
+        if !is_valid_combat_badge(badge) {
+            return None;
+        }
+        let mut roll_detail = None;
+        let mut headline = None;
+        let mut notes = Vec::new();
+        for &part in parts.iter().skip(2) {
+            if part.is_empty() {
+                continue;
+            }
+            if roll_detail.is_none() && (part.contains(" vs ") || part.starts_with("Roll ")) {
+                roll_detail = Some(part.to_string());
+            } else if headline.is_none()
+                && (part.ends_with(" dmg")
+                    || part.contains(" dmg (")
+                    || (part.starts_with('+') && part.ends_with(" HP")))
+            {
+                headline = Some(part.to_string());
+            } else {
+                notes.push(part.to_string());
+            }
+        }
+        rows.push(CombatLogRow {
+            subject: parts[0].to_string(),
+            badge: badge.to_string(),
+            roll_detail,
+            headline,
+            notes,
+        });
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(ParsedCombatLog {
+        action_name: action_name.to_string(),
+        rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn damage_math_applies_save_half_defenses_and_temp_hp_absorption() {
+        let sheet = json!({
+            "hp": 25,
+            "max_hp": 30,
+            "temp_hp": 6,
+            "damage_resistances": ["fire", "slashing"],
+            "damage_vulnerabilities": ["cold", "slashing"],
+            "damage_immunities": ["poison"],
+        })
+        .to_string();
+
+        // Mixed packets without save half:
+        // - 11 fire (resisted -> 5)
+        // - 4 cold (vulnerable -> 8)
+        // - 9 slashing (res + vuln cancel -> 9)
+        // - 20 poison (immune -> 0)
+        // Effective = 22 -> 6 temp_hp absorbed + 16 hp damage -> hp = 9, temp_hp = 0.
+        let packets = vec![
+            DamagePacket {
+                amount: 11,
+                damage_type: String::from("Fire"),
+            },
+            DamagePacket {
+                amount: 4,
+                damage_type: String::from("cold"),
+            },
+            DamagePacket {
+                amount: 9,
+                damage_type: String::from("slashing"),
+            },
+            DamagePacket {
+                amount: 20,
+                damage_type: String::from("poison"),
+            },
+        ];
+        let (updated, res) = resolve_damage_against_sheet(&sheet, &packets, false).unwrap();
+        assert_eq!(res.raw_total, 44);
+        assert_eq!(res.effective_total, 22);
+        assert_eq!(res.temp_hp_absorbed, 6);
+        assert_eq!(res.hp_damage, 16);
+        assert_eq!((res.new_hp, res.max_hp, res.new_temp_hp), (9, 30, 0));
+        assert_eq!(res.breakdown.len(), 4);
+
+        // Save half + resistance stacks cleanly: 25 fire -> save half (12) -> resisted (6).
+        let (updated2, res2) = resolve_damage_against_sheet(
+            &updated,
+            &[DamagePacket {
+                amount: 25,
+                damage_type: String::from("fire"),
+            }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(res2.effective_total, 6);
+        assert_eq!(res2.new_hp, 3);
+
+        // Healing clamps to max_hp.
+        let (_, heal) = resolve_healing_against_sheet(&updated2, 50).unwrap();
+        assert_eq!(heal.raw_amount, 50);
+        assert_eq!(heal.actual_healed, 27);
+        assert_eq!((heal.new_hp, heal.max_hp), (30, 30));
+    }
+
+    #[test]
+    fn double_damage_dice_formula_and_action_use_tracking_work() {
+        assert_eq!(double_damage_dice_formula("1d8+3"), "2d8+3");
+        assert_eq!(double_damage_dice_formula("2d6 + 1d4 + 2"), "4d6 + 2d4 + 2");
+        assert_eq!(double_damage_dice_formula("d10+4"), "2d10+4");
+        assert_eq!(damage_type_label("fire"), "Fire");
+        assert_eq!(damage_type_label(""), "Untyped");
+
+        let mut sheet = Map::new();
+        sheet.insert(
+            String::from("sheet_spells"),
+            json!([
+                {
+                    "id": "arc_bolt",
+                    "name": "Arcane Bolt",
+                    "attack_type": "ranged_spell",
+                    "save_ability": "dex",
+                    "save_half_on_success": true,
+                    "damage_parts": [{ "formula": "3d6", "damage_type": "force" }],
+                    "uses_max": 2
+                },
+                {
+                    "id": "frost_wave",
+                    "name": "Frost Wave",
+                    "save_ability": "con",
+                    "save_half_on_success": true,
+                    "damage_parts": [{ "formula": "2d8", "damage_type": "cold" }],
+                    "uses_max": 1
+                },
+                {
+                    "id": "mixed_save",
+                    "name": "Mixed Save",
+                    "attack_type": "spell",
+                    "save_ability": "wis"
+                }
+            ]),
+        );
+        let mut derived = Map::new();
+        derived.insert(String::from("spell_attack_bonus"), json!(7));
+        derived.insert(String::from("spell_save_dc"), json!(15));
+
+        let actions = extract_actor_actions(&sheet, &derived);
+        assert_eq!(actions.len(), 3);
+        // Attack modifier clears any conflicting save fields.
+        assert_eq!(actions[0].attack_bonus, Some(7));
+        assert_eq!(actions[0].save_ability, None);
+        assert_eq!(actions[0].save_dc, None);
+        assert!(!actions[0].save_half_on_success);
+        assert_eq!(actions[0].uses_remaining, Some(2));
+        // Save spell derives spell_save_dc and keeps attack fields None.
+        assert_eq!(actions[1].attack_bonus, None);
+        assert_eq!(actions[1].save_ability.as_deref(), Some("con"));
+        assert_eq!(actions[1].save_dc, Some(15));
+        assert!(actions[1].save_half_on_success);
+        // Mixed attack_type + save_ability with derived spell_attack_bonus resolves to attack-only.
+        assert_eq!(actions[2].attack_bonus, Some(7));
+        assert_eq!(actions[2].save_ability, None);
+
+        // Saving-throw action with no attack bonus strips stray attack_type on upsert.
+        let save_only = SheetAction {
+            id: String::from("pure_save"),
+            name: String::from("Pure Save"),
+            category: String::from("spell"),
+            activation: String::new(),
+            range: String::new(),
+            attack_bonus: None,
+            attack_type: Some(String::from("spell")),
+            save_ability: Some(String::from("dex")),
+            save_dc: Some(14),
+            save_half_on_success: true,
+            damage_parts: vec![],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: None,
+        };
+        let mut norm = save_only.clone();
+        norm.normalize_resolution();
+        assert_eq!(norm.attack_type, None);
+        assert_eq!(norm.save_ability.as_deref(), Some("dex"));
+
+        let raw = Value::Object(sheet).to_string();
+        let after_one = decrement_action_use(&raw, "sheet_spells", "arc_bolt").unwrap();
+        let after_two = decrement_action_use(&after_one, "sheet_spells", "arc_bolt").unwrap();
+        assert!(decrement_action_use(&after_two, "sheet_spells", "arc_bolt").is_none());
+
+        let reset = reset_action_uses(&after_two, "sheet_spells", "arc_bolt").unwrap();
+        let parsed: Map<String, Value> = serde_json::from_str(&reset).unwrap();
+        let actions_reset = extract_actor_actions(&parsed, &derived);
+        assert_eq!(actions_reset[0].uses_remaining, Some(2));
+    }
+
+    #[test]
+    fn parses_structured_combat_log_entries() {
+        let rows = vec![
+            CombatLogRow {
+                subject: String::from("Goblin 1"),
+                badge: String::from("HIT"),
+                roll_detail: Some(String::from("19 vs AC 15")),
+                headline: Some(String::from("10 dmg")),
+                notes: vec![
+                    String::from("Dice: d20:14 (+5)"),
+                    String::from("2 Fire (resisted), 8 Cold (vulnerable)"),
+                ],
+            },
+            CombatLogRow {
+                subject: String::from("Goblin 2"),
+                badge: String::from("MISS"),
+                roll_detail: Some(String::from("8 vs AC 15")),
+                headline: None,
+                notes: vec![String::from("Dice: d20:3 (+5)")],
+            },
+            CombatLogRow {
+                subject: String::from("Aria"),
+                badge: String::from("HEAL"),
+                roll_detail: None,
+                headline: Some(String::from("+7 HP")),
+                notes: vec![],
+            },
+        ];
+        let encoded = format_combat_log_entry("Sun Blade", &rows);
+        let decoded = parse_combat_log_content(&encoded).expect("expected valid combat log");
+        assert_eq!(decoded.action_name, "Sun Blade");
+        assert_eq!(decoded.rows, rows);
+
+        // Plain roll log lines must not match combat log parser.
+        assert!(parse_combat_log_content("[Stealth] 15 | Kept: d20:15").is_none());
+    }
+}
