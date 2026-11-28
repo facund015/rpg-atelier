@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -76,6 +76,23 @@ pub struct SceneRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenHealthBar {
+    pub ratio: f32,
+    #[serde(default)]
+    pub has_temp_hp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<i64>,
+}
+
+fn default_token_visible() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenRecord {
     pub id: i64,
     pub scene_id: i64,
@@ -86,6 +103,12 @@ pub struct TokenRecord {
     pub color: String,
     #[serde(default)]
     pub actor_id: Option<i64>,
+    #[serde(default)]
+    pub image_asset_hash: Option<String>,
+    #[serde(default = "default_token_visible")]
+    pub visible_to_players: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_bar: Option<TokenHealthBar>,
 }
 
 fn default_actor_rev() -> i64 {
@@ -117,6 +140,110 @@ pub fn actor_accessible_to(actor: &ActorRecord, peer_id: &str) -> bool {
         actor.owner_peer_id.as_deref(),
         Some(id) if id == peer_id || id == EVERYONE_OWNER_ID
     )
+}
+
+fn json_value_as_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))
+}
+
+/// Extracts `(hp, max_hp, temp_hp)` from a character/creature `sheet_json` when positive `max_hp` is present.
+pub fn extract_actor_hp(sheet_json: &str) -> Option<(i64, i64, i64)> {
+    let obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sheet_json).ok()?;
+    let max_hp = obj
+        .get("max_hp")
+        .or_else(|| obj.get("effective_max_hp"))
+        .and_then(json_value_as_i64)?;
+    if max_hp <= 0 {
+        return None;
+    }
+    let hp = obj
+        .get("hp")
+        .and_then(json_value_as_i64)
+        .unwrap_or(max_hp)
+        .clamp(0, max_hp);
+    let temp_hp = obj
+        .get("temp_hp")
+        .and_then(json_value_as_i64)
+        .unwrap_or(0)
+        .max(0);
+    Some((hp, max_hp, temp_hp))
+}
+
+/// Returns `"monster"`, `"npc"`, or `"pc"` from `sheet_json`, defaulting to `"pc"`.
+pub fn extract_actor_kind(sheet_json: &str) -> String {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sheet_json)
+        .ok()
+        .and_then(|obj| {
+            obj.get("actor_kind")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .filter(|s| matches!(s.as_str(), "monster" | "npc" | "pc"))
+        .unwrap_or_else(|| String::from("pc"))
+}
+
+/// Computes viewer-scoped token health bar metadata for `token`.
+/// Exact numbers (`current`/`max`/`temp`) are included only for GM (`viewer_peer_id == None`) or accessible owners.
+pub fn compute_token_health_bar(
+    token: &TokenRecord,
+    actors: &[ActorRecord],
+    viewer_peer_id: Option<&str>,
+) -> Option<TokenHealthBar> {
+    let actor_id = token.actor_id?;
+    let actor = actors.iter().find(|a| a.id == actor_id)?;
+    let (cur, max, temp) = extract_actor_hp(&actor.sheet_json)?;
+    let ratio = ((cur.max(0) as f32) / (max.max(1) as f32)).clamp(0.0, 1.0);
+    let show_exact = viewer_peer_id.is_none_or(|pid| actor_accessible_to(actor, pid));
+    Some(TokenHealthBar {
+        ratio,
+        has_temp_hp: temp > 0,
+        current: show_exact.then_some(cur),
+        max: show_exact.then_some(max),
+        temp: show_exact.then_some(temp),
+    })
+}
+
+/// Applies an HP delta (negative absorbs `temp_hp` first, then `hp`; positive heals up to `max_hp`).
+pub fn apply_hp_delta(sheet_json: &str, delta: i64) -> Option<(String, i64, i64, i64)> {
+    let mut obj =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sheet_json).ok()?;
+    let (mut hp, max_hp, mut temp_hp) = extract_actor_hp(sheet_json)?;
+    if delta < 0 {
+        let dmg = delta.saturating_neg();
+        let absorbed = dmg.min(temp_hp);
+        temp_hp -= absorbed;
+        hp = (hp - (dmg - absorbed)).max(0);
+    } else if delta > 0 {
+        hp = hp.saturating_add(delta).min(max_hp);
+    }
+    obj.insert(String::from("hp"), serde_json::Value::from(hp));
+    obj.insert(String::from("temp_hp"), serde_json::Value::from(temp_hp));
+    let updated = serde_json::to_string(&obj).ok()?;
+    Some((updated, hp, max_hp, temp_hp))
+}
+
+/// Updates `temp_hp` (clamped >= 0) inside `sheet_json`.
+pub fn set_actor_temp_hp(sheet_json: &str, temp_hp: i64) -> Option<String> {
+    let mut obj =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sheet_json).ok()?;
+    obj.insert(String::from("temp_hp"), serde_json::Value::from(temp_hp.max(0)));
+    serde_json::to_string(&obj).ok()
+}
+
+/// Maps creature size descriptors to grid token diameter in cells.
+pub fn creature_size_to_token_cells(size: &str) -> f32 {
+    let s = size.trim().to_ascii_lowercase();
+    if s.contains("gargantuan") {
+        4.0
+    } else if s.contains("huge") {
+        3.0
+    } else if s.contains("large") {
+        2.0
+    } else if s.contains("tiny") {
+        0.5
+    } else {
+        1.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +445,8 @@ impl CampaignStore {
                 size REAL NOT NULL DEFAULT 1.0,
                 color TEXT NOT NULL DEFAULT '#3b82f6',
                 actor_id INTEGER,
+                image_asset_hash TEXT,
+                visible_to_players INTEGER NOT NULL DEFAULT 1,
                 FOREIGN KEY (scene_id) REFERENCES scenes(id)
             );
             CREATE TABLE IF NOT EXISTS actors (
@@ -474,6 +603,9 @@ impl CampaignStore {
         if version < 11 {
             migrate_v10_to_v11(&mut conn)?;
         }
+        if version < 12 {
+            migrate_v11_to_v12(&mut conn)?;
+        }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
@@ -560,7 +692,7 @@ impl CampaignStore {
             .or_else(|| scenes.first().map(|s| s.id));
 
         let mut token_stmt = self.conn.prepare(
-            "SELECT id, scene_id, label, x, y, size, color, actor_id FROM tokens ORDER BY id ASC",
+            "SELECT id, scene_id, label, x, y, size, color, actor_id, image_asset_hash, visible_to_players FROM tokens ORDER BY id ASC",
         )?;
         let tokens = token_stmt
             .query_map([], |r| {
@@ -573,6 +705,9 @@ impl CampaignStore {
                     size: r.get(5)?,
                     color: r.get(6)?,
                     actor_id: r.get(7)?,
+                    image_asset_hash: r.get(8)?,
+                    visible_to_players: r.get::<_, i64>(9)? != 0,
+                    health_bar: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -909,7 +1044,7 @@ impl CampaignStore {
         }
         let clamped_size = size.max(MIN_TOKEN_SIZE);
         self.conn.execute(
-            "INSERT INTO tokens (scene_id, label, x, y, size, color, actor_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            "INSERT INTO tokens (scene_id, label, x, y, size, color, actor_id, image_asset_hash, visible_to_players) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, 1)",
             params![scene_id, trimmed, x, y, clamped_size, color],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -922,6 +1057,9 @@ impl CampaignStore {
             size: clamped_size,
             color: color.to_string(),
             actor_id: None,
+            image_asset_hash: None,
+            visible_to_players: true,
+            health_bar: None,
         })
     }
 
@@ -939,7 +1077,7 @@ impl CampaignStore {
             return Err(StorageError::BlankTokenLabel);
         }
         self.conn.execute(
-            "UPDATE tokens SET label = ?1, x = ?2, y = ?3, size = ?4, color = ?5, actor_id = ?6 WHERE id = ?7",
+            "UPDATE tokens SET label = ?1, x = ?2, y = ?3, size = ?4, color = ?5, actor_id = ?6, image_asset_hash = ?7, visible_to_players = ?8 WHERE id = ?9",
             params![
                 trimmed,
                 token.x,
@@ -947,6 +1085,8 @@ impl CampaignStore {
                 token.size.max(MIN_TOKEN_SIZE),
                 token.color,
                 token.actor_id,
+                token.image_asset_hash,
+                i64::from(token.visible_to_players),
                 token.id
             ],
         )?;
@@ -1493,6 +1633,30 @@ fn migrate_v10_to_v11(conn: &mut Connection) -> Result<(), StorageError> {
         INSERT INTO schema_meta (version) VALUES (11);
         ",
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    let existing_cols: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(tokens)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols
+    };
+    if !existing_cols.iter().any(|c| c == "image_asset_hash") {
+        tx.execute("ALTER TABLE tokens ADD COLUMN image_asset_hash TEXT", [])?;
+    }
+    if !existing_cols.iter().any(|c| c == "visible_to_players") {
+        tx.execute(
+            "ALTER TABLE tokens ADD COLUMN visible_to_players INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    tx.execute("DELETE FROM schema_meta", [])?;
+    tx.execute("INSERT INTO schema_meta (version) VALUES (12)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -3043,5 +3207,215 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&v10_path);
+    }
+
+    #[test]
+    fn token_health_bar_respects_viewer_privacy_and_hp_deltas_and_size_mapping() {
+        let monster = ActorRecord {
+            id: 1,
+            name: String::from("Synthetic Beast"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(
+                r#"{"actor_kind":"monster","hp":30,"max_hp":30,"temp_hp":5}"#,
+            ),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let ally_pc = ActorRecord {
+            id: 2,
+            name: String::from("Hero Ally"),
+            owner_peer_id: Some(String::from("peer_ally")),
+            owner_name: Some(String::from("Ally")),
+            sheet_json: String::from(r#"{"actor_kind":"pc","hp":12,"max_hp":24,"temp_hp":0}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let shared_npc = ActorRecord {
+            id: 3,
+            name: String::from("Hireling"),
+            owner_peer_id: Some(String::from(EVERYONE_OWNER_ID)),
+            owner_name: None,
+            sheet_json: String::from(r#"{"actor_kind":"npc","hp":8,"max_hp":16,"temp_hp":0}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let actors = vec![monster.clone(), ally_pc, shared_npc];
+
+        let mk_token = |id, actor_id| TokenRecord {
+            id,
+            scene_id: 1,
+            label: format!("T{id}"),
+            x: 0.0,
+            y: 0.0,
+            size: 1.0,
+            color: String::from("#ef4444"),
+            actor_id,
+            image_asset_hash: None,
+            visible_to_players: true,
+            health_bar: None,
+        };
+        let mon_tok = mk_token(10, Some(1));
+        let pc_tok = mk_token(11, Some(2));
+        let shared_tok = mk_token(12, Some(3));
+        let unlinked_tok = mk_token(13, None);
+
+        // GM (viewer_peer_id == None) sees exact numbers on all linked tokens.
+        let gm_mon = compute_token_health_bar(&mon_tok, &actors, None).unwrap();
+        assert_eq!(gm_mon.current, Some(30));
+        assert_eq!(gm_mon.max, Some(30));
+        assert_eq!(gm_mon.temp, Some(5));
+        assert!(gm_mon.has_temp_hp);
+        assert!((gm_mon.ratio - 1.0).abs() < 1e-4);
+
+        // Owning player sees exact on own PC & shared NPC, but bar-only on GM monster.
+        let peer_mon = compute_token_health_bar(&mon_tok, &actors, Some("peer_ally")).unwrap();
+        assert_eq!(peer_mon.current, None);
+        assert_eq!(peer_mon.max, None);
+        assert_eq!(peer_mon.temp, None);
+        assert!(peer_mon.has_temp_hp);
+        assert!((peer_mon.ratio - 1.0).abs() < 1e-4);
+
+        let peer_pc = compute_token_health_bar(&pc_tok, &actors, Some("peer_ally")).unwrap();
+        assert_eq!(peer_pc.current, Some(12));
+        assert_eq!(peer_pc.max, Some(24));
+        assert!((peer_pc.ratio - 0.5).abs() < 1e-4);
+
+        let other_pc = compute_token_health_bar(&pc_tok, &actors, Some("peer_other")).unwrap();
+        assert_eq!(other_pc.current, None);
+        assert_eq!(other_pc.max, None);
+        assert!((other_pc.ratio - 0.5).abs() < 1e-4);
+
+        let peer_shared = compute_token_health_bar(&shared_tok, &actors, Some("peer_other")).unwrap();
+        assert_eq!(peer_shared.current, Some(8));
+        assert_eq!(peer_shared.max, Some(16));
+
+        assert!(compute_token_health_bar(&unlinked_tok, &actors, None).is_none());
+
+        // HP delta absorbs temp HP first and clamps to [0, max_hp].
+        let (dmg_json, hp1, max1, tmp1) = apply_hp_delta(&monster.sheet_json, -8).unwrap();
+        assert_eq!((hp1, max1, tmp1), (27, 30, 0));
+        let (heal_json, hp2, _, tmp2) = apply_hp_delta(&dmg_json, 50).unwrap();
+        assert_eq!((hp2, tmp2), (30, 0));
+        let tmp_json = set_actor_temp_hp(&heal_json, 7).unwrap();
+        assert_eq!(extract_actor_hp(&tmp_json), Some((30, 30, 7)));
+        assert_eq!(extract_actor_kind(&monster.sheet_json), "monster");
+        assert_eq!(extract_actor_kind("{}"), "pc");
+
+        assert_eq!(creature_size_to_token_cells("Tiny"), 0.5);
+        assert_eq!(creature_size_to_token_cells("Medium"), 1.0);
+        assert_eq!(creature_size_to_token_cells("Large"), 2.0);
+        assert_eq!(creature_size_to_token_cells("Huge"), 3.0);
+        assert_eq!(creature_size_to_token_cells("Gargantuan"), 4.0);
+    }
+
+    #[test]
+    fn migrates_v11_to_v12_and_persists_token_image_and_visibility() {
+        let dir = temp_db_path("migrate_v11_v12");
+        let _ = fs::remove_file(&dir);
+        let conn = Connection::open(&dir).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (11);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e',
+                active_scene_id INTEGER
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 5.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                owner_name TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                vault_linked INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE compendium_snapshots (
+                id TEXT PRIMARY KEY,
+                source_pack_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+                VALUES (1, 'Legacy V11', 1, zeroblob(32), 'dnd5e', 1);
+            INSERT INTO scenes (id, name) VALUES (1, 'Room');
+            INSERT INTO tokens (id, scene_id, label, x, y, size, color)
+                VALUES (1, 1, 'Scout', 32.0, 32.0, 1.0, '#3b82f6');
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = CampaignStore::open(&dir).unwrap();
+        let snap1 = store.load_snapshot().unwrap();
+        assert_eq!(snap1.tokens.len(), 1);
+        assert_eq!(snap1.tokens[0].image_asset_hash, None);
+        assert!(snap1.tokens[0].visible_to_players);
+
+        let mut updated = snap1.tokens[0].clone();
+        updated.image_asset_hash = Some(String::from("deadbeef"));
+        updated.visible_to_players = false;
+        store.update_token(&updated).unwrap();
+        drop(store);
+
+        let reopened = CampaignStore::open(&dir).unwrap();
+        let snap2 = reopened.load_snapshot().unwrap();
+        assert_eq!(snap2.tokens[0].image_asset_hash.as_deref(), Some("deadbeef"));
+        assert!(!snap2.tokens[0].visible_to_players);
+        let ver: i64 = reopened
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        drop(reopened);
+        let _ = fs::remove_file(&dir);
     }
 }

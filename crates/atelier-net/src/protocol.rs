@@ -186,6 +186,7 @@ pub enum ServerBroadcast {
         scene: SceneRecord,
         active_asset: Option<AssetRef>,
     },
+    AssetAvailable { asset: AssetRef },
     TokenCreated { token: TokenRecord },
     TokenMoved { token_id: i64, x: f32, y: f32 },
     TokenUpdated { token: TokenRecord },
@@ -212,6 +213,8 @@ pub enum WireMessage {
         snapshot: Box<CampaignSnapshot>,
         peers: Vec<PeerInfo>,
         active_asset: Option<AssetRef>,
+        #[serde(default)]
+        token_assets: Vec<AssetRef>,
     },
     Request(ClientRequest),
     Broadcast(ServerBroadcast),
