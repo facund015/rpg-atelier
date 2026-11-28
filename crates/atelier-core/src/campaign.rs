@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -353,6 +353,228 @@ impl CompendiumSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitiativeEntry {
+    pub id: i64,
+    #[serde(default)]
+    pub actor_id: Option<i64>,
+    #[serde(default)]
+    pub token_id: Option<i64>,
+    pub name: String,
+    pub initiative: i32,
+    #[serde(default)]
+    pub tiebreaker: i32,
+    #[serde(default)]
+    pub actor_kind: String,
+    #[serde(default)]
+    pub hidden_from_players: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitiativeState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default = "default_initiative_round")]
+    pub round: u32,
+    #[serde(default)]
+    pub active_entry_id: Option<i64>,
+    #[serde(default)]
+    pub entries: Vec<InitiativeEntry>,
+}
+
+fn default_initiative_round() -> u32 {
+    1
+}
+
+impl Default for InitiativeState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            round: 1,
+            active_entry_id: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl InitiativeState {
+    pub fn sort_entries(&mut self) {
+        self.entries.sort_by(|a, b| {
+            b.initiative
+                .cmp(&a.initiative)
+                .then_with(|| b.tiebreaker.cmp(&a.tiebreaker))
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            entry.sort_order = idx as i32;
+        }
+    }
+
+    pub fn start_encounter(&mut self) {
+        self.sort_entries();
+        self.active = true;
+        self.round = self.round.max(1);
+        self.active_entry_id = self.entries.first().map(|e| e.id);
+    }
+
+    pub fn step_next_turn(&mut self) -> Option<&InitiativeEntry> {
+        if self.entries.is_empty() {
+            self.active_entry_id = None;
+            return None;
+        }
+        if !self.active {
+            self.start_encounter();
+            return self.active_entry();
+        }
+        let cur_idx = self
+            .active_entry_id
+            .and_then(|aid| self.entries.iter().position(|e| e.id == aid));
+        let next_idx = match cur_idx {
+            Some(idx) if idx + 1 < self.entries.len() => idx + 1,
+            Some(_) => {
+                self.round = self.round.saturating_add(1).max(1);
+                0
+            }
+            None => 0,
+        };
+        self.active_entry_id = Some(self.entries[next_idx].id);
+        self.entries.get(next_idx)
+    }
+
+    pub fn step_prev_turn(&mut self) -> Option<&InitiativeEntry> {
+        if self.entries.is_empty() {
+            self.active_entry_id = None;
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.round = self.round.max(1);
+            let idx = self.entries.len() - 1;
+            self.active_entry_id = Some(self.entries[idx].id);
+            return self.entries.get(idx);
+        }
+        let cur_idx = self
+            .active_entry_id
+            .and_then(|aid| self.entries.iter().position(|e| e.id == aid))
+            .unwrap_or(0);
+        if cur_idx > 0 {
+            let prev_idx = cur_idx - 1;
+            self.active_entry_id = Some(self.entries[prev_idx].id);
+            self.entries.get(prev_idx)
+        } else if self.round > 1 {
+            self.round -= 1;
+            let prev_idx = self.entries.len() - 1;
+            self.active_entry_id = Some(self.entries[prev_idx].id);
+            self.entries.get(prev_idx)
+        } else {
+            self.active_entry_id = Some(self.entries[0].id);
+            self.entries.first()
+        }
+    }
+
+    pub fn end_encounter(&mut self) {
+        self.active = false;
+        self.round = 1;
+        self.active_entry_id = None;
+    }
+
+    pub fn active_entry(&self) -> Option<&InitiativeEntry> {
+        if !self.active {
+            return None;
+        }
+        let aid = self.active_entry_id?;
+        self.entries.iter().find(|e| e.id == aid)
+    }
+
+    pub fn active_token_id(
+        &self,
+        tokens: &[TokenRecord],
+        scene_id: Option<i64>,
+    ) -> Option<i64> {
+        let sid = scene_id?;
+        let entry = self.active_entry()?;
+        if let Some(tid) = entry.token_id {
+            if tokens.iter().any(|t| t.id == tid && t.scene_id == sid) {
+                return Some(tid);
+            }
+        }
+        entry.actor_id.and_then(|aid| {
+            tokens
+                .iter()
+                .find(|t| t.scene_id == sid && t.actor_id == Some(aid))
+                .map(|t| t.id)
+        })
+    }
+
+    pub fn reconcile_active_entry(&mut self) {
+        if self.entries.is_empty() {
+            self.active_entry_id = None;
+            return;
+        }
+        if self.active {
+            if !self
+                .active_entry_id
+                .is_some_and(|aid| self.entries.iter().any(|e| e.id == aid))
+            {
+                self.active_entry_id = self.entries.first().map(|e| e.id);
+            }
+        } else {
+            self.active_entry_id = None;
+        }
+    }
+
+    /// Returns a player-safe copy omitting hidden combatants and hidden active-scene tokens.
+    pub fn sanitize_for_players(
+        &self,
+        tokens: &[TokenRecord],
+        active_scene_id: Option<i64>,
+    ) -> InitiativeState {
+        let filtered_entries: Vec<InitiativeEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                if entry.hidden_from_players {
+                    return false;
+                }
+                if let Some(tid) = entry.token_id {
+                    if tokens
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| !t.visible_to_players)
+                    {
+                        return false;
+                    }
+                }
+                if let (Some(aid), Some(sid)) = (entry.actor_id, active_scene_id) {
+                    if tokens
+                        .iter()
+                        .any(|t| t.scene_id == sid && t.actor_id == Some(aid) && !t.visible_to_players)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        let active_entry_id = if self.active {
+            self.active_entry_id
+                .filter(|aid| filtered_entries.iter().any(|e| e.id == *aid))
+        } else {
+            None
+        };
+        InitiativeState {
+            active: self.active,
+            round: self.round.max(1),
+            active_entry_id,
+            entries: filtered_entries,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
@@ -371,6 +593,8 @@ pub struct CampaignSnapshot {
     pub compendium_snapshots: Vec<CompendiumSnapshot>,
     #[serde(default)]
     pub public_targets: Vec<PublicTarget>,
+    #[serde(default)]
+    pub initiative: InitiativeState,
 }
 
 impl CampaignSnapshot {
@@ -512,6 +736,24 @@ impl CampaignStore {
                 payload_json TEXT NOT NULL,
                 added_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS initiative_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                active INTEGER NOT NULL DEFAULT 0,
+                round INTEGER NOT NULL DEFAULT 1,
+                active_entry_id INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS initiative_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                token_id INTEGER,
+                name TEXT NOT NULL,
+                initiative INTEGER NOT NULL DEFAULT 0,
+                tiebreaker INTEGER NOT NULL DEFAULT 0,
+                actor_kind TEXT NOT NULL DEFAULT 'pc',
+                hidden_from_players INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO initiative_state (id, active, round, active_entry_id) VALUES (1, 0, 1, NULL);
             ",
         )?;
         conn.execute_batch(&sheet_ddl)?;
@@ -642,6 +884,9 @@ impl CampaignStore {
         }
         if version < 12 {
             migrate_v11_to_v12(&mut conn)?;
+        }
+        if version < 13 {
+            migrate_v12_to_v13(&mut conn)?;
         }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
@@ -802,6 +1047,40 @@ impl CampaignStore {
 
         let compendium_snapshots = read_compendium_snapshots(&self.conn)?;
 
+        let (init_active, init_round, init_active_id) = self
+            .conn
+            .query_row(
+                "SELECT active, round, active_entry_id FROM initiative_state WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)),
+            )
+            .unwrap_or((false, 1, None));
+        let mut init_stmt = self.conn.prepare(
+            "SELECT id, actor_id, token_id, name, initiative, tiebreaker, actor_kind, hidden_from_players, sort_order FROM initiative_entries ORDER BY sort_order ASC, id ASC",
+        )?;
+        let init_entries = init_stmt
+            .query_map([], |r| {
+                Ok(InitiativeEntry {
+                    id: r.get(0)?,
+                    actor_id: r.get(1)?,
+                    token_id: r.get(2)?,
+                    name: r.get(3)?,
+                    initiative: r.get::<_, i64>(4)? as i32,
+                    tiebreaker: r.get::<_, i64>(5)? as i32,
+                    actor_kind: r.get(6)?,
+                    hidden_from_players: r.get::<_, i64>(7)? != 0,
+                    sort_order: r.get::<_, i64>(8)? as i32,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let initiative = InitiativeState {
+            active: init_active,
+            round: init_round.max(1) as u32,
+            active_entry_id: init_active_id
+                .filter(|aid| init_entries.iter().any(|e| e.id == *aid)),
+            entries: init_entries,
+        };
+
         Ok(CampaignSnapshot {
             metadata,
             active_scene_id,
@@ -813,6 +1092,7 @@ impl CampaignStore {
             opposition_queue: Vec::new(),
             compendium_snapshots,
             public_targets: Vec::new(),
+            initiative,
         })
     }
 
@@ -1132,8 +1412,13 @@ impl CampaignStore {
     }
 
     pub fn delete_token(&self, token_id: i64) -> Result<(), StorageError> {
-        self.conn
-            .execute("DELETE FROM tokens WHERE id = ?1", params![token_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM tokens WHERE id = ?1", params![token_id])?;
+        tx.execute(
+            "UPDATE initiative_entries SET token_id = NULL WHERE token_id = ?1",
+            params![token_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1303,9 +1588,78 @@ impl CampaignStore {
             &format!("DELETE FROM \"{table}\" WHERE actor_id = ?1"),
             params![actor_id],
         )?;
+        tx.execute(
+            "DELETE FROM initiative_entries WHERE actor_id = ?1",
+            params![actor_id],
+        )?;
+        tx.execute(
+            "UPDATE initiative_state SET active_entry_id = NULL WHERE active_entry_id IS NOT NULL AND active_entry_id NOT IN (SELECT id FROM initiative_entries)",
+            [],
+        )?;
         tx.execute("DELETE FROM actors WHERE id = ?1", params![actor_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn save_initiative(&self, state: &InitiativeState) -> Result<InitiativeState, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let db_max_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM initiative_entries",
+            [],
+            |r| r.get(0),
+        )?;
+        let mem_max_id = state.entries.iter().map(|e| e.id).max().unwrap_or(0);
+        let mut next_id = db_max_id.max(mem_max_id).saturating_add(1).max(1);
+
+        let mut saved_entries = Vec::with_capacity(state.entries.len());
+        for (idx, raw) in state.entries.iter().enumerate() {
+            let mut entry = raw.clone();
+            if entry.id <= 0 {
+                entry.id = next_id;
+                next_id += 1;
+            }
+            entry.sort_order = idx as i32;
+            saved_entries.push(entry);
+        }
+
+        tx.execute("DELETE FROM initiative_entries", [])?;
+        for entry in &saved_entries {
+            tx.execute(
+                "INSERT INTO initiative_entries (id, actor_id, token_id, name, initiative, tiebreaker, actor_kind, hidden_from_players, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.id,
+                    entry.actor_id,
+                    entry.token_id,
+                    entry.name,
+                    entry.initiative as i64,
+                    entry.tiebreaker as i64,
+                    entry.actor_kind,
+                    if entry.hidden_from_players { 1i64 } else { 0i64 },
+                    entry.sort_order as i64,
+                ],
+            )?;
+        }
+
+        let round = state.round.max(1);
+        let active_entry_id = state
+            .active_entry_id
+            .filter(|aid| saved_entries.iter().any(|e| e.id == *aid));
+        tx.execute(
+            "INSERT OR REPLACE INTO initiative_state (id, active, round, active_entry_id) VALUES (1, ?1, ?2, ?3)",
+            params![
+                if state.active { 1i64 } else { 0i64 },
+                round as i64,
+                active_entry_id
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(InitiativeState {
+            active: state.active,
+            round,
+            active_entry_id,
+            entries: saved_entries,
+        })
     }
 
     fn active_pack(&self) -> Result<SystemPack, StorageError> {
@@ -1695,6 +2049,36 @@ fn migrate_v11_to_v12(conn: &mut Connection) -> Result<(), StorageError> {
     }
     tx.execute("DELETE FROM schema_meta", [])?;
     tx.execute("INSERT INTO schema_meta (version) VALUES (12)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v12_to_v13(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS initiative_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            active INTEGER NOT NULL DEFAULT 0,
+            round INTEGER NOT NULL DEFAULT 1,
+            active_entry_id INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS initiative_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_id INTEGER,
+            token_id INTEGER,
+            name TEXT NOT NULL,
+            initiative INTEGER NOT NULL DEFAULT 0,
+            tiebreaker INTEGER NOT NULL DEFAULT 0,
+            actor_kind TEXT NOT NULL DEFAULT 'pc',
+            hidden_from_players INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO initiative_state (id, active, round, active_entry_id) VALUES (1, 0, 1, NULL);
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (13);
+        ",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -3550,6 +3934,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
         let targets = compute_public_targets(&snap);
         assert_eq!(targets.len(), 2);
@@ -3557,5 +3942,149 @@ mod tests {
         assert_eq!(targets[0].actor_kind, "pc");
         assert_eq!(targets[1].actor_id, 2);
         assert_eq!(targets[1].actor_kind, "monster");
+    }
+
+    #[test]
+    fn migrates_v12_to_v13_and_persists_initiative_tracker() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("rpg_atelier_v12_v13_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // Seed a minimal v12 database and downgrade schema_meta back to 12.
+        {
+            let store = CampaignStore::create(&path, "V12 Migrate Test", "dnd5e").unwrap();
+            let actor = store
+                .create_actor("Aria", Some("peer_1"), r#"{"actor_kind":"pc","dex":16}"#)
+                .unwrap();
+            let snap = store.load_snapshot().unwrap();
+            let sid = snap.active_scene_id.unwrap();
+            let mut tok = store
+                .create_token(sid, "Aria", 64.0, 64.0, 1.0, "#3b82f6")
+                .unwrap();
+            tok.actor_id = Some(actor.id);
+            store.update_token(&tok).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS initiative_entries;
+                     DROP TABLE IF EXISTS initiative_state;
+                     DELETE FROM schema_meta;
+                     INSERT INTO schema_meta (version) VALUES (12);",
+                )
+                .unwrap();
+        }
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let ver: i64 = reopened
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 13);
+
+        let snap0 = reopened.load_snapshot().unwrap();
+        assert!(!snap0.initiative.active);
+        assert_eq!(snap0.initiative.round, 1);
+        let aria_actor = &snap0.actors[0];
+        let aria_tok = &snap0.tokens[0];
+        let hidden_mon = reopened
+            .create_actor("Stalker", None, r#"{"actor_kind":"monster","dex":14}"#)
+            .unwrap();
+        let mut hidden_tok = reopened
+            .create_token(
+                snap0.active_scene_id.unwrap(),
+                "Stalker",
+                128.0,
+                64.0,
+                1.0,
+                "#ef4444",
+            )
+            .unwrap();
+        hidden_tok.actor_id = Some(hidden_mon.id);
+        hidden_tok.visible_to_players = false;
+        reopened.update_token(&hidden_tok).unwrap();
+
+        let mut init = InitiativeState {
+            active: false,
+            round: 1,
+            active_entry_id: None,
+            entries: vec![
+                InitiativeEntry {
+                    id: 0,
+                    actor_id: Some(aria_actor.id),
+                    token_id: Some(aria_tok.id),
+                    name: String::from("Aria"),
+                    initiative: 15,
+                    tiebreaker: 3,
+                    actor_kind: String::from("pc"),
+                    hidden_from_players: false,
+                    sort_order: 0,
+                },
+                InitiativeEntry {
+                    id: 0,
+                    actor_id: Some(hidden_mon.id),
+                    token_id: Some(hidden_tok.id),
+                    name: String::from("Stalker"),
+                    initiative: 15,
+                    tiebreaker: 2,
+                    actor_kind: String::from("monster"),
+                    hidden_from_players: true,
+                    sort_order: 1,
+                },
+            ],
+        };
+        let saved = reopened.save_initiative(&init).unwrap();
+        assert!(saved.entries.iter().all(|e| e.id > 0));
+        init = saved;
+        init.start_encounter();
+        assert!(init.active);
+        assert_eq!(init.round, 1);
+        assert_eq!(init.active_entry().map(|e| e.name.as_str()), Some("Aria"));
+
+        // Stepping past last wraps to round 2; stepping into hidden monster hides turn from players.
+        init.step_next_turn();
+        assert_eq!(init.active_entry().map(|e| e.name.as_str()), Some("Stalker"));
+        let persisted = reopened.save_initiative(&init).unwrap();
+        drop(reopened);
+
+        let reopened2 = CampaignStore::open(&path).unwrap();
+        let mut snap2 = reopened2.load_snapshot().unwrap();
+        assert_eq!(snap2.initiative, persisted);
+
+        let player_init = snap2
+            .initiative
+            .sanitize_for_players(&snap2.tokens, snap2.active_scene_id);
+        assert!(player_init.active);
+        assert_eq!(player_init.round, 1);
+        assert_eq!(player_init.entries.len(), 1);
+        assert_eq!(player_init.entries[0].name, "Aria");
+        assert_eq!(player_init.active_entry_id, None);
+
+        snap2.initiative.step_next_turn();
+        assert_eq!(snap2.initiative.round, 2);
+        assert_eq!(
+            snap2.initiative.active_entry().map(|e| e.name.as_str()),
+            Some("Aria")
+        );
+        assert_eq!(
+            snap2
+                .initiative
+                .active_token_id(&snap2.tokens, snap2.active_scene_id),
+            Some(aria_tok.id)
+        );
+        snap2.initiative.step_prev_turn();
+        assert_eq!(snap2.initiative.round, 1);
+        assert_eq!(
+            snap2.initiative.active_entry().map(|e| e.name.as_str()),
+            Some("Stalker")
+        );
+
+        // Deleting actor clears its initiative entry and dangling active_entry_id.
+        reopened2.delete_actor(hidden_mon.id).unwrap();
+        let snap3 = reopened2.load_snapshot().unwrap();
+        assert_eq!(snap3.initiative.entries.len(), 1);
+        assert_eq!(snap3.initiative.active_entry_id, None);
+
+        drop(reopened2);
+        let _ = std::fs::remove_file(&path);
     }
 }

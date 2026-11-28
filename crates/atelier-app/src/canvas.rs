@@ -104,6 +104,7 @@ pub struct CanvasState {
     pub ruler_snap_mode: RulerSnapMode,
     pub selected_token_id: Option<i64>,
     pub selected_token_ids: Vec<i64>,
+    pub active_turn_token_id: Option<i64>,
     pub hovered_token_id: Option<i64>,
     pub dragging_token_id: Option<i64>,
     pub drag_grab_offset: Vec2,
@@ -130,6 +131,7 @@ impl Default for CanvasState {
             ruler_snap_mode: RulerSnapMode::default(),
             selected_token_id: None,
             selected_token_ids: Vec::new(),
+            active_turn_token_id: None,
             hovered_token_id: None,
             dragging_token_id: None,
             drag_grab_offset: Vec2::ZERO,
@@ -462,6 +464,7 @@ impl CanvasState {
             tokens,
             &selected_ids,
             self.hovered_token_id,
+            self.active_turn_token_id,
             &self.token_textures,
         );
 
@@ -1031,6 +1034,7 @@ fn draw_tokens(
     tokens: &[TokenRecord],
     selected_ids: &[i64],
     hovered_id: Option<i64>,
+    active_turn_id: Option<i64>,
     token_textures: &HashMap<String, CachedMapTexture>,
 ) {
     let cell = scene.grid_size.max(8.0);
@@ -1045,6 +1049,28 @@ fn draw_tokens(
         };
         let is_selected = selected_ids.contains(&token.id);
         let is_hovered = hovered_id == Some(token.id);
+        let is_active_turn = active_turn_id == Some(token.id);
+
+        if is_active_turn {
+            painter.circle_stroke(
+                center,
+                radius + 6.5,
+                Stroke::new(
+                    4.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        theme::STATUS_OK.r(),
+                        theme::STATUS_OK.g(),
+                        theme::STATUS_OK.b(),
+                        70,
+                    ),
+                ),
+            );
+            painter.circle_stroke(
+                center,
+                radius + 5.0,
+                Stroke::new(2.5_f32, theme::STATUS_OK),
+            );
+        }
 
         if is_selected {
             painter.circle_stroke(
@@ -1206,6 +1232,40 @@ fn draw_tokens(
                     );
                 }
             }
+        }
+
+        if is_active_turn && radius >= 8.0 {
+            let badge_galley = painter.layout_no_wrap(
+                String::from("TURN"),
+                FontId::proportional(10.0),
+                theme::STATUS_OK,
+            );
+            let bar_offset = if token.health_bar.is_some() && radius >= 10.0 {
+                24.0
+            } else {
+                0.0
+            };
+            let badge_center = center - Vec2::new(0.0, radius + 12.0 + bar_offset);
+            let badge_rect = Rect::from_center_size(
+                badge_center,
+                badge_galley.size() + Vec2::new(10.0, 4.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(theme::RADIUS_CONTROL),
+                theme::RULER_LABEL_BG,
+            );
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(theme::RADIUS_CONTROL),
+                Stroke::new(1.0_f32, theme::STATUS_OK),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                badge_center - badge_galley.size() * 0.5,
+                badge_galley,
+                theme::STATUS_OK,
+            );
         }
     }
 }
@@ -1666,6 +1726,7 @@ mod tests {
                 &tokens,
                 &[],
                 None,
+                None,
                 &empty_textures,
             );
         });
@@ -1678,6 +1739,7 @@ mod tests {
                 &scene,
                 &tokens,
                 &[],
+                None,
                 None,
                 &empty_textures,
             );
@@ -1824,6 +1886,7 @@ mod tests {
                 &tokens,
                 &[],
                 None,
+                None,
                 &canvas.token_textures,
             );
         });
@@ -1836,6 +1899,7 @@ mod tests {
                 &scene,
                 &tokens,
                 &[],
+                None,
                 None,
                 &canvas.token_textures,
             );
@@ -1858,5 +1922,117 @@ mod tests {
         }
         assert!(texts.iter().any(|t| t == egui_phosphor::regular::EYE_SLASH));
         assert!(!texts.iter().any(|t| t == "S"));
+    }
+
+    #[test]
+    fn draw_tokens_renders_active_turn_highlight_and_badge() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+        };
+        let tokens = vec![
+            TokenRecord {
+                id: 1,
+                scene_id: 1,
+                label: String::from("Hero"),
+                x: 100.0,
+                y: 100.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+                actor_id: Some(1),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+            TokenRecord {
+                id: 2,
+                scene_id: 1,
+                label: String::from("Goblin"),
+                x: 200.0,
+                y: 100.0,
+                size: 1.0,
+                color: String::from("#ef4444"),
+                actor_id: Some(2),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+        ];
+        let camera = Camera2D {
+            center: Vec2::new(150.0, 100.0),
+            zoom: 1.0,
+        };
+        let empty_textures = HashMap::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                Some(1),
+                &empty_textures,
+            );
+        });
+        let out = ctx.run_ui(input, |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                Some(1),
+                &empty_textures,
+            );
+        });
+
+        fn collect_texts_and_green_circles(
+            shape: &egui::epaint::Shape,
+            texts: &mut Vec<String>,
+            green_strokes: &mut usize,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Circle(c) if c.stroke.color == theme::STATUS_OK => {
+                    *green_strokes += 1;
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_texts_and_green_circles(child, texts, green_strokes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        let mut green_strokes = 0;
+        for c in &out.shapes {
+            collect_texts_and_green_circles(&c.shape, &mut texts, &mut green_strokes);
+        }
+        assert!(texts.iter().any(|t| t == "TURN"));
+        assert!(green_strokes >= 1);
     }
 }
