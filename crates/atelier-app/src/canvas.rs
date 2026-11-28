@@ -7,11 +7,13 @@ use std::collections::HashMap;
 const MIN_TOKEN_HIT_RADIUS_PX: f32 = 14.0;
 const INPUT_GESTURE_LATCH_SECS: f64 = 0.25;
 pub const MAP_THUMBNAIL_MAX_DIMENSION: u32 = 160;
+pub const TOKEN_TEXTURE_MAX_DIMENSION: u32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
     #[default]
     Select,
+    AreaSelect,
     Ruler,
 }
 
@@ -101,14 +103,19 @@ pub struct CanvasState {
     pub snap_to_grid: bool,
     pub ruler_snap_mode: RulerSnapMode,
     pub selected_token_id: Option<i64>,
+    pub selected_token_ids: Vec<i64>,
     pub hovered_token_id: Option<i64>,
     pub dragging_token_id: Option<i64>,
     pub drag_grab_offset: Vec2,
+    pub drag_group_offsets: Vec<(i64, Vec2)>,
     pub drag_moved: bool,
     pub ruler_start: Option<Pos2>,
     pub ruler_end: Option<Pos2>,
+    pub marquee_start: Option<Pos2>,
+    pub marquee_end: Option<Pos2>,
     pub map_texture: Option<CachedMapTexture>,
     pub map_thumbnails: HashMap<String, CachedMapTexture>,
+    pub token_textures: HashMap<String, CachedMapTexture>,
 }
 
 impl Default for CanvasState {
@@ -122,14 +129,19 @@ impl Default for CanvasState {
             snap_to_grid: true,
             ruler_snap_mode: RulerSnapMode::default(),
             selected_token_id: None,
+            selected_token_ids: Vec::new(),
             hovered_token_id: None,
             dragging_token_id: None,
             drag_grab_offset: Vec2::ZERO,
+            drag_group_offsets: Vec::new(),
             drag_moved: false,
             ruler_start: None,
             ruler_end: None,
+            marquee_start: None,
+            marquee_end: None,
             map_texture: None,
             map_thumbnails: HashMap::new(),
+            token_textures: HashMap::new(),
         }
     }
 }
@@ -187,7 +199,95 @@ pub fn decoded_map_and_thumbnail_from_image(
     (full, thumb)
 }
 
+/// Decodes token image bytes, center-crops to square, resizes to `<= TOKEN_TEXTURE_MAX_DIMENSION`,
+/// and applies a smooth circular alpha mask.
+pub fn decode_circular_token_image(hash: &str, bytes: &[u8]) -> Result<DecodedMapImage, String> {
+    let decoded =
+        atelier_core::assets::decode_map_dynamic_image(bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let side = w.min(h).max(1);
+    let mut square = decoded.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    if side > TOKEN_TEXTURE_MAX_DIMENSION {
+        square = square.resize_exact(
+            TOKEN_TEXTURE_MAX_DIMENSION,
+            TOKEN_TEXTURE_MAX_DIMENSION,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let mut rgba = square.to_rgba8();
+    let (rw, rh) = (rgba.width() as f32, rgba.height() as f32);
+    let cx = rw * 0.5;
+    let cy = rh * 0.5;
+    let radius = cx.min(cy) - 0.5;
+    for (px, py, pixel) in rgba.enumerate_pixels_mut() {
+        let dx = px as f32 + 0.5 - cx;
+        let dy = py as f32 + 0.5 - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let mask = (radius + 0.5 - dist).clamp(0.0, 1.0);
+        pixel.0[3] = ((pixel.0[3] as f32) * mask).round() as u8;
+    }
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Ok(DecodedMapImage {
+        hash: hash.to_string(),
+        size: [rgba.width(), rgba.height()],
+        color_image,
+    })
+}
+
 impl CanvasState {
+    pub fn set_single_selected_token(&mut self, id: Option<i64>) {
+        self.selected_token_id = id;
+        self.selected_token_ids = id.into_iter().collect();
+    }
+
+    pub fn set_selected_tokens(&mut self, ids: Vec<i64>) {
+        let mut unique = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        self.selected_token_id = (unique.len() == 1).then(|| unique[0]);
+        self.selected_token_ids = unique;
+    }
+
+    pub fn clear_token_selection(&mut self) {
+        self.selected_token_id = None;
+        self.selected_token_ids.clear();
+    }
+
+    pub fn is_token_selected(&self, id: i64) -> bool {
+        self.selected_token_id == Some(id) || self.selected_token_ids.contains(&id)
+    }
+
+    pub fn effective_selected_token_ids(&self) -> Vec<i64> {
+        if self.selected_token_ids.len() > 1 {
+            self.selected_token_ids.clone()
+        } else if let Some(id) = self.selected_token_id {
+            vec![id]
+        } else {
+            self.selected_token_ids.clone()
+        }
+    }
+
+    pub fn upload_decoded_token_image(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
+        let hash = decoded.hash.clone();
+        let texture = ctx.load_texture(
+            format!("token_img_{hash}"),
+            decoded.color_image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.token_textures.insert(
+            hash.clone(),
+            CachedMapTexture {
+                hash,
+                texture,
+                size: decoded.size,
+            },
+        );
+    }
+
     pub fn upload_decoded_map(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
         let texture = ctx.load_texture(
             format!("battlemap_{}", decoded.hash),
@@ -289,7 +389,11 @@ impl CanvasState {
         if self.tool != CanvasTool::Ruler || space_held {
             self.clear_ruler();
         }
-        if space_held || self.tool != CanvasTool::Select {
+        if self.tool != CanvasTool::AreaSelect || space_held {
+            self.marquee_start = None;
+            self.marquee_end = None;
+        }
+        if space_held || !matches!(self.tool, CanvasTool::Select | CanvasTool::AreaSelect) {
             self.hovered_token_id = None;
         }
         if !space_held {
@@ -312,6 +416,26 @@ impl CanvasState {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
                 }
+                CanvasTool::AreaSelect => {
+                    self.handle_area_select_input(
+                        &response,
+                        rect,
+                        scene,
+                        tokens,
+                        primary_down,
+                        primary_pressed,
+                        press_origin,
+                        pointer_latest,
+                        &mut actions,
+                    );
+                    if self.dragging_token_id.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if self.marquee_start.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if self.hovered_token_id.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
                 CanvasTool::Ruler => {
                     let (alt_held, shift_held) =
                         ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
@@ -329,15 +453,39 @@ impl CanvasState {
             }
         }
 
+        let selected_ids = self.effective_selected_token_ids();
         draw_tokens(
             &painter,
             rect,
             &self.camera,
             scene,
             tokens,
-            self.selected_token_id,
+            &selected_ids,
             self.hovered_token_id,
+            &self.token_textures,
         );
+
+        if let (Some(a), Some(b)) = (self.marquee_start, self.marquee_end) {
+            let screen_a = self.camera.world_to_screen(a, rect);
+            let screen_b = self.camera.world_to_screen(b, rect);
+            let marquee_rect = Rect::from_two_pos(screen_a, screen_b);
+            painter.rect_filled(
+                marquee_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT_SAPPHIRE.r(),
+                    theme::ACCENT_SAPPHIRE.g(),
+                    theme::ACCENT_SAPPHIRE.b(),
+                    40,
+                ),
+            );
+            painter.rect_stroke(
+                marquee_rect,
+                0.0,
+                Stroke::new(1.5_f32, theme::ACCENT_SAPPHIRE),
+                StrokeKind::Inside,
+            );
+        }
 
         if let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end) {
             draw_ruler(&painter, rect, &self.camera, scene, a, b);
@@ -502,10 +650,10 @@ impl CanvasState {
         }
 
         if primary_down {
-            if let Some(drag_id) = self.dragging_token_id {
+            if self.dragging_token_id.is_some() {
                 if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
                     let world = self.camera.screen_to_world(screen_pos, rect);
-                    if self.update_dragged_token(drag_id, world, tokens) {
+                    if self.update_dragged_tokens(world, tokens) {
                         self.drag_moved = true;
                     }
                 }
@@ -517,9 +665,100 @@ impl CanvasState {
         if response.clicked_by(egui::PointerButton::Primary) && !self.drag_moved {
             if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(pos, rect);
-                self.selected_token_id =
+                let hit =
                     hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world);
+                self.set_single_selected_token(hit);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_area_select_input(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        scene: &SceneRecord,
+        tokens: &mut [TokenRecord],
+        primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        self.hovered_token_id = response.hover_pos().and_then(|pos| {
+            let world = self.camera.screen_to_world(pos, rect);
+            hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
+        });
+
+        if (primary_pressed && response.hovered())
+            || (response.drag_started_by(egui::PointerButton::Primary)
+                && self.dragging_token_id.is_none()
+                && self.marquee_start.is_none())
+        {
+            if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                let world = self.camera.screen_to_world(screen_pos, rect);
+                if let Some(hit_id) =
+                    hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
+                {
+                    if self.is_token_selected(hit_id) {
+                        self.latch_token_grab(hit_id, world, tokens);
+                    } else {
+                        self.marquee_start = Some(world);
+                        self.marquee_end = Some(world);
+                    }
+                } else {
+                    self.marquee_start = Some(world);
+                    self.marquee_end = Some(world);
+                }
+            }
+        }
+
+        if primary_down {
+            if self.dragging_token_id.is_some() {
+                if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(screen_pos, rect);
+                    if self.update_dragged_tokens(world, tokens) {
+                        self.drag_moved = true;
+                    }
+                }
+            } else if self.marquee_start.is_some() {
+                if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(screen_pos, rect);
+                    self.marquee_end = Some(world);
+                }
+            }
+        } else if self.dragging_token_id.is_some() {
+            self.finish_token_grab(scene, tokens, actions);
+        } else if let (Some(a), Some(b)) = (self.marquee_start.take(), self.marquee_end.take()) {
+            self.apply_marquee_selection(scene, tokens, a, b);
+        }
+    }
+
+    fn apply_marquee_selection(
+        &mut self,
+        scene: &SceneRecord,
+        tokens: &[TokenRecord],
+        world_a: Pos2,
+        world_b: Pos2,
+    ) {
+        let dist_px = (world_b - world_a).length() * self.camera.zoom;
+        if dist_px > 4.0 {
+            let marquee = Rect::from_two_pos(world_a, world_b);
+            let ids = tokens
+                .iter()
+                .filter(|t| t.scene_id == scene.id && marquee.contains(Pos2::new(t.x, t.y)))
+                .map(|t| t.id)
+                .collect();
+            self.set_selected_tokens(ids);
+        } else {
+            let hit = hit_test_scene_token(
+                tokens,
+                scene.id,
+                scene.grid_size,
+                self.camera.zoom,
+                world_b,
+            );
+            self.set_single_selected_token(hit);
         }
     }
 
@@ -552,13 +791,34 @@ impl CanvasState {
         tokens: &[TokenRecord],
     ) -> Option<i64> {
         let token = tokens.iter().find(|t| t.id == hit_id)?;
-        self.selected_token_id = Some(hit_id);
+        let selected = self.effective_selected_token_ids();
+        let drag_ids: Vec<i64> = if selected.len() > 1 && selected.contains(&hit_id) {
+            tokens
+                .iter()
+                .filter(|t| t.scene_id == token.scene_id && selected.contains(&t.id))
+                .map(|t| t.id)
+                .collect()
+        } else {
+            self.set_single_selected_token(Some(hit_id));
+            vec![hit_id]
+        };
+
         self.dragging_token_id = Some(hit_id);
         self.drag_grab_offset = world - Pos2::new(token.x, token.y);
+        self.drag_group_offsets = drag_ids
+            .into_iter()
+            .filter_map(|id| {
+                tokens
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (id, world - Pos2::new(t.x, t.y)))
+            })
+            .collect();
         self.drag_moved = false;
         Some(hit_id)
     }
 
+    #[cfg(test)]
     fn update_dragged_token(
         &self,
         drag_id: i64,
@@ -577,6 +837,37 @@ impl CanvasState {
         false
     }
 
+    fn update_dragged_tokens(&self, pointer_world: Pos2, tokens: &mut [TokenRecord]) -> bool {
+        if self.drag_group_offsets.is_empty() {
+            let Some(drag_id) = self.dragging_token_id else {
+                return false;
+            };
+            let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) else {
+                return false;
+            };
+            let target = pointer_world - self.drag_grab_offset;
+            if (token.x - target.x).abs() > 0.25 || (token.y - target.y).abs() > 0.25 {
+                token.x = target.x;
+                token.y = target.y;
+                return true;
+            }
+            return false;
+        }
+
+        let mut any_moved = false;
+        for &(tid, offset) in &self.drag_group_offsets {
+            if let Some(token) = tokens.iter_mut().find(|t| t.id == tid) {
+                let target = pointer_world - offset;
+                if (token.x - target.x).abs() > 0.25 || (token.y - target.y).abs() > 0.25 {
+                    token.x = target.x;
+                    token.y = target.y;
+                    any_moved = true;
+                }
+            }
+        }
+        any_moved
+    }
+
     fn finish_token_grab(
         &mut self,
         scene: &SceneRecord,
@@ -587,28 +878,36 @@ impl CanvasState {
             return;
         };
         let moved = std::mem::take(&mut self.drag_moved);
+        let group = std::mem::take(&mut self.drag_group_offsets);
         self.drag_grab_offset = Vec2::ZERO;
         if !moved {
             return;
         }
-        if let Some(token) = tokens.iter_mut().find(|t| t.id == drag_id) {
-            if self.snap_to_grid && !scene_is_gridless(scene) {
-                let (sx, sy) = snap_to_cell_center(
-                    token.x,
-                    token.y,
-                    scene.grid_kind,
-                    scene.grid_size,
-                    scene.grid_offset_x,
-                    scene.grid_offset_y,
-                );
-                token.x = sx;
-                token.y = sy;
+        let ids: Vec<i64> = if group.is_empty() {
+            vec![drag_id]
+        } else {
+            group.into_iter().map(|(id, _)| id).collect()
+        };
+        for tid in ids {
+            if let Some(token) = tokens.iter_mut().find(|t| t.id == tid) {
+                if self.snap_to_grid && !scene_is_gridless(scene) {
+                    let (sx, sy) = snap_to_cell_center(
+                        token.x,
+                        token.y,
+                        scene.grid_kind,
+                        scene.grid_size,
+                        scene.grid_offset_x,
+                        scene.grid_offset_y,
+                    );
+                    token.x = sx;
+                    token.y = sy;
+                }
+                actions.push(CanvasAction::TokenMoved {
+                    token_id: token.id,
+                    x: token.x,
+                    y: token.y,
+                });
             }
-            actions.push(CanvasAction::TokenMoved {
-                token_id: token.id,
-                x: token.x,
-                y: token.y,
-            });
         }
     }
 }
@@ -723,21 +1022,28 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, camera: &Camera2D, scene: &Sce
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tokens(
     painter: &egui::Painter,
     rect: Rect,
     camera: &Camera2D,
     scene: &SceneRecord,
     tokens: &[TokenRecord],
-    selected_id: Option<i64>,
+    selected_ids: &[i64],
     hovered_id: Option<i64>,
+    token_textures: &HashMap<String, CachedMapTexture>,
 ) {
     let cell = scene.grid_size.max(8.0);
     for token in tokens.iter().filter(|t| t.scene_id == scene.id) {
         let center = camera.world_to_screen(Pos2::new(token.x, token.y), rect);
         let radius = token.size.max(MIN_TOKEN_SIZE) * cell * 0.45 * camera.zoom;
-        let fill = parse_hex_color(&token.color);
-        let is_selected = selected_id == Some(token.id);
+        let base_fill = parse_hex_color(&token.color);
+        let fill = if token.visible_to_players {
+            base_fill
+        } else {
+            Color32::from_rgba_unmultiplied(base_fill.r(), base_fill.g(), base_fill.b(), 145)
+        };
+        let is_selected = selected_ids.contains(&token.id);
         let is_hovered = hovered_id == Some(token.id);
 
         if is_selected {
@@ -759,7 +1065,27 @@ fn draw_tokens(
             radius,
             Color32::from_rgba_premultiplied(0, 0, 0, 95),
         );
-        painter.circle_filled(center, radius, fill);
+        let token_tex = token
+            .image_asset_hash
+            .as_deref()
+            .and_then(|hash| token_textures.get(hash));
+        if let Some(tex) = token_tex {
+            painter.circle_filled(center, radius, fill);
+            let tint = if token.visible_to_players {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+            };
+            let img_rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+            painter.image(
+                tex.texture.id(),
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        } else {
+            painter.circle_filled(center, radius, fill);
+        }
         painter.circle_stroke(
             center,
             radius,
@@ -767,13 +1093,15 @@ fn draw_tokens(
                 if is_selected { 2.0_f32 } else { 1.5_f32 },
                 if is_selected {
                     theme::ACCENT_BRASS
+                } else if !token.visible_to_players {
+                    theme::TEXT_MUTED
                 } else {
                     theme::TEXT_PRIMARY
                 },
             ),
         );
 
-        if radius >= 12.0 {
+        if token_tex.is_none() && radius >= 12.0 {
             let initials = token_initials(&token.label);
             if !initials.is_empty() {
                 painter.text(
@@ -786,6 +1114,32 @@ fn draw_tokens(
             }
         }
 
+        if !token.visible_to_players && radius >= 8.0 {
+            let badge_r = (radius * 0.34).clamp(8.0, 13.0);
+            let badge_center = if radius >= 18.0 {
+                center + Vec2::new(radius * 0.62, -radius * 0.62)
+            } else {
+                center
+            };
+            painter.circle_filled(
+                badge_center,
+                badge_r,
+                Color32::from_rgba_premultiplied(15, 19, 25, 230),
+            );
+            painter.circle_stroke(
+                badge_center,
+                badge_r,
+                Stroke::new(1.25_f32, theme::ACCENT_BRASS),
+            );
+            painter.text(
+                badge_center,
+                egui::Align2::CENTER_CENTER,
+                egui_phosphor::regular::EYE_SLASH,
+                FontId::proportional((badge_r * 1.2).clamp(9.0, 15.0)),
+                theme::ACCENT_BRASS,
+            );
+        }
+
         let label_galley = painter.layout_no_wrap(
             token.label.clone(),
             FontId::proportional(12.0),
@@ -796,6 +1150,63 @@ fn draw_tokens(
         let pill = Rect::from_min_size(label_pos, label_galley.size()).expand2(Vec2::new(6.0, 2.0));
         painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::RULER_LABEL_BG);
         painter.galley(label_pos, label_galley, theme::TEXT_PRIMARY);
+
+        if let Some(bar) = &token.health_bar {
+            if radius >= 10.0 {
+                let ratio = bar.ratio.clamp(0.0, 1.0);
+                let show_numbers = bar.current.is_some() && bar.max.is_some();
+                let bar_w = (radius * 2.1).clamp(40.0, 96.0);
+                let bar_h = if show_numbers { 14.0 } else { 7.0 };
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(center.x - bar_w * 0.5, center.y - radius - 6.0 - bar_h),
+                    Vec2::new(bar_w, bar_h),
+                );
+                let bar_radius = CornerRadius::same(3);
+                painter.rect_filled(bar_rect, bar_radius, theme::RULER_LABEL_BG);
+
+                let fill_w = (bar_rect.width() * ratio).max(0.0);
+                if fill_w > 0.5 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(fill_w, bar_rect.height()),
+                    );
+                    let fill_color = if ratio > 0.5 {
+                        theme::STATUS_OK
+                    } else if ratio > 0.25 {
+                        theme::ACCENT_BRASS
+                    } else {
+                        theme::STATUS_DANGER
+                    };
+                    painter.rect_filled(fill_rect, bar_radius, fill_color);
+                }
+
+                let border_color = if bar.has_temp_hp {
+                    theme::ACCENT_SAPPHIRE
+                } else {
+                    theme::BORDER_STRONG
+                };
+                painter.rect_stroke(
+                    bar_rect,
+                    bar_radius,
+                    Stroke::new(1.0_f32, border_color),
+                    StrokeKind::Inside,
+                );
+
+                if let (Some(cur), Some(max)) = (bar.current, bar.max) {
+                    let label = match bar.temp {
+                        Some(tmp) if tmp > 0 => format!("{cur}/{max} (+{tmp})"),
+                        _ => format!("{cur}/{max}"),
+                    };
+                    painter.text(
+                        bar_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(10.5),
+                        theme::TEXT_PRIMARY,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -965,6 +1376,9 @@ mod tests {
             size: 1.0,
             color: String::from("#3b82f6"),
             actor_id: None,
+            image_asset_hash: None,
+            visible_to_players: true,
+            health_bar: None,
         }];
 
         // At zoom 0.2x, world radius (~28.8) expands to at least 14px / 0.2 = 70 world units.
@@ -1172,5 +1586,277 @@ mod tests {
             false,
         );
         assert!(state.camera.zoom > zoom_before_mouse);
+    }
+
+    #[test]
+    fn draw_tokens_renders_numbers_only_when_health_bar_has_exact_values() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+        };
+        let tokens = vec![
+            TokenRecord {
+                id: 1,
+                scene_id: 1,
+                label: String::from("Ally"),
+                x: 100.0,
+                y: 100.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+                actor_id: Some(1),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: Some(atelier_core::campaign::TokenHealthBar {
+                    ratio: 0.75,
+                    has_temp_hp: false,
+                    current: Some(18),
+                    max: Some(24),
+                    temp: Some(0),
+                }),
+            },
+            TokenRecord {
+                id: 2,
+                scene_id: 1,
+                label: String::from("Foe"),
+                x: 240.0,
+                y: 100.0,
+                size: 1.0,
+                color: String::from("#ef4444"),
+                actor_id: Some(2),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: Some(atelier_core::campaign::TokenHealthBar {
+                    ratio: 0.4,
+                    has_temp_hp: false,
+                    current: None,
+                    max: None,
+                    temp: None,
+                }),
+            },
+        ];
+        let camera = Camera2D {
+            center: Vec2::new(170.0, 100.0),
+            zoom: 1.0,
+        };
+        let empty_textures = HashMap::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                &empty_textures,
+            );
+        });
+        let out = ctx.run_ui(input, |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                &empty_textures,
+            );
+        });
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_texts(child, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "18/24"));
+        assert!(!texts.iter().any(|t| t.contains('/') && t != "18/24"));
+    }
+
+    #[test]
+    fn area_select_marquee_selects_and_moves_multiple_tokens_together() {
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+        };
+        let mk = |id, x, y| TokenRecord {
+            id,
+            scene_id: 1,
+            label: format!("T{id}"),
+            x,
+            y,
+            size: 1.0,
+            color: String::from("#3b82f6"),
+            actor_id: None,
+            image_asset_hash: None,
+            visible_to_players: true,
+            health_bar: None,
+        };
+        let mut tokens = vec![mk(1, 100.0, 100.0), mk(2, 160.0, 140.0), mk(3, 500.0, 500.0)];
+        let mut state = CanvasState {
+            snap_to_grid: false,
+            tool: CanvasTool::AreaSelect,
+            ..Default::default()
+        };
+
+        state.apply_marquee_selection(
+            &scene,
+            &tokens,
+            Pos2::new(60.0, 60.0),
+            Pos2::new(220.0, 220.0),
+        );
+        assert_eq!(state.effective_selected_token_ids(), vec![1, 2]);
+        assert_eq!(state.selected_token_id, None);
+
+        // Grabbing token 1 drags both token 1 and token 2 by the same delta.
+        let grabbed =
+            state.begin_scene_token_grab(Pos2::new(105.0, 105.0), 1, scene.grid_size, &tokens);
+        assert_eq!(grabbed, Some(1));
+        assert!(state.update_dragged_tokens(Pos2::new(155.0, 165.0), &mut tokens));
+        state.drag_moved = true;
+        let mut actions = Vec::new();
+        state.finish_token_grab(&scene, &mut tokens, &mut actions);
+        assert_eq!(actions.len(), 2);
+        assert!((tokens[0].x - 150.0).abs() < 1e-4 && (tokens[0].y - 160.0).abs() < 1e-4);
+        assert!((tokens[1].x - 210.0).abs() < 1e-4 && (tokens[1].y - 200.0).abs() < 1e-4);
+        assert!((tokens[2].x - 500.0).abs() < 1e-4 && (tokens[2].y - 500.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn draw_tokens_renders_hidden_indicator_and_circular_token_texture() {
+        let img = image::ImageBuffer::from_pixel(16, 16, image::Rgba([200u8, 80, 60, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let decoded = decode_circular_token_image("hash_tok", &png).unwrap();
+        assert_eq!(decoded.color_image.pixels[0].a(), 0);
+        let center_px = decoded.color_image.pixels[8 * 16 + 8];
+        assert!(center_px.a() > 200);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut canvas = CanvasState::default();
+        canvas.upload_decoded_token_image(&ctx, decoded);
+
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Crypt"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            map_asset_hash: None,
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+        };
+        let tokens = vec![TokenRecord {
+            id: 1,
+            scene_id: 1,
+            label: String::from("Sneaky"),
+            x: 100.0,
+            y: 100.0,
+            size: 1.0,
+            color: String::from("#ef4444"),
+            actor_id: None,
+            image_asset_hash: Some(String::from("hash_tok")),
+            visible_to_players: false,
+            health_bar: None,
+        }];
+        let camera = Camera2D {
+            center: Vec2::new(100.0, 100.0),
+            zoom: 1.0,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                &canvas.token_textures,
+            );
+        });
+        let out = ctx.run_ui(input, |ui| {
+            let rect = ui.max_rect();
+            draw_tokens(
+                ui.painter(),
+                rect,
+                &camera,
+                &scene,
+                &tokens,
+                &[],
+                None,
+                &canvas.token_textures,
+            );
+        });
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_texts(child, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == egui_phosphor::regular::EYE_SLASH));
+        assert!(!texts.iter().any(|t| t == "S"));
     }
 }

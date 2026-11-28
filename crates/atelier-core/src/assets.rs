@@ -4,6 +4,7 @@ use std::io::Cursor;
 use thiserror::Error;
 
 pub const MAX_MAP_DIMENSION: u32 = 8192;
+pub const MAX_TOKEN_IMAGE_DIMENSION: u32 = 512;
 pub const MAX_SOURCE_MAP_DIMENSION: u32 = 32_768;
 pub const MAX_SOURCE_MAP_ALLOC_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -158,6 +159,68 @@ pub fn prepare_map_image(raw_bytes: &[u8]) -> Result<PreparedImage, AssetError> 
     prepare_map_image_with_decoded(raw_bytes).map(|item| item.prepared)
 }
 
+/// Validates PNG/JPEG/WebP bytes for a token portrait, center-crops to square,
+/// downscales above `MAX_TOKEN_IMAGE_DIMENSION`, and computes a BLAKE3 hash.
+pub fn prepare_token_image(raw_bytes: &[u8]) -> Result<PreparedImage, AssetError> {
+    let format =
+        image::guess_format(raw_bytes).map_err(|e| AssetError::Decode(e.to_string()))?;
+    let mime = match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::WebP => "image/webp",
+        other => {
+            return Err(AssetError::Decode(format!(
+                "unsupported image format: {other:?}"
+            )));
+        }
+    };
+    let img = decode_map_dynamic_image_with_format(raw_bytes, format)?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err(AssetError::Decode("image has zero dimensions".into()));
+    }
+    if w == h && w <= MAX_TOKEN_IMAGE_DIMENSION {
+        let hash = blake3::hash(raw_bytes).to_hex().to_string();
+        return Ok(PreparedImage {
+            hash,
+            mime: mime.to_string(),
+            width: w,
+            height: h,
+            data: raw_bytes.to_vec(),
+        });
+    }
+
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let mut normalized = image::DynamicImage::ImageRgba8(img.to_rgba8()).crop_imm(x, y, side, side);
+    if side > MAX_TOKEN_IMAGE_DIMENSION {
+        normalized = normalized.resize_exact(
+            MAX_TOKEN_IMAGE_DIMENSION,
+            MAX_TOKEN_IMAGE_DIMENSION,
+            FilterType::Triangle,
+        );
+    }
+
+    let mut encoded = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    normalized
+        .write_with_encoder(encoder)
+        .map_err(|e| AssetError::Encode(e.to_string()))?;
+    let hash = blake3::hash(&encoded).to_hex().to_string();
+    Ok(PreparedImage {
+        hash,
+        mime: String::from("image/png"),
+        width: normalized.width(),
+        height: normalized.height(),
+        data: encoded,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +317,39 @@ mod tests {
     fn rejects_corrupt_image_bytes() {
         let err = prepare_map_image(b"not an image at all").unwrap_err();
         assert!(matches!(err, AssetError::Decode(_)));
+    }
+
+    #[test]
+    fn prepare_token_image_center_crops_downscales_and_rejects_corrupt() {
+        let rect: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(64, 32, Rgba([200, 40, 40, 255]));
+        let mut rect_png = Vec::new();
+        rect.write_to(&mut Cursor::new(&mut rect_png), ImageFormat::Png)
+            .unwrap();
+        let cropped = prepare_token_image(&rect_png).unwrap();
+        assert_eq!(cropped.width, 32);
+        assert_eq!(cropped.height, 32);
+        assert_eq!(cropped.mime, "image/png");
+
+        let large: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(
+            MAX_TOKEN_IMAGE_DIMENSION + 128,
+            MAX_TOKEN_IMAGE_DIMENSION + 64,
+            Rgba([40, 140, 220, 255]),
+        );
+        let mut large_png = Vec::new();
+        large
+            .write_to(&mut Cursor::new(&mut large_png), ImageFormat::Png)
+            .unwrap();
+        let scaled = prepare_token_image(&large_png).unwrap();
+        assert_eq!(scaled.width, MAX_TOKEN_IMAGE_DIMENSION);
+        assert_eq!(scaled.height, MAX_TOKEN_IMAGE_DIMENSION);
+        let decoded = decode_map_dynamic_image(&scaled.data).unwrap();
+        assert_eq!(decoded.width(), MAX_TOKEN_IMAGE_DIMENSION);
+        assert_eq!(decoded.height(), MAX_TOKEN_IMAGE_DIMENSION);
+
+        assert!(matches!(
+            prepare_token_image(b"not valid"),
+            Err(AssetError::Decode(_))
+        ));
     }
 }

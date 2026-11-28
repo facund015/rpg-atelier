@@ -5,17 +5,19 @@ use atelier_core::assets::{
     prepare_map_image_with_decoded_progress, MapPrepareStage, PreparedImage,
 };
 use atelier_core::campaign::{
-    actor_accessible_to, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
-    CompendiumSnapshot, OppositionChallenge, SystemConfigRecord, EVERYONE_OWNER_ID,
+    actor_accessible_to, apply_hp_delta, compute_token_health_bar, creature_size_to_token_cells,
+    extract_actor_hp, extract_actor_kind, set_actor_temp_hp, ActorRecord, AssetRecord,
+    CampaignSnapshot, CampaignStore, CompendiumSnapshot, OppositionChallenge, SceneRecord,
+    SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::compendium::{
-    apply_entry_to_sheet, default_compendiums_dir, import_compendium_sources,
-    remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
-    CompendiumQuery, CompendiumRegistry,
+    apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
+    import_compendium_sources, remove_compendium_item, CompendiumEntry, CompendiumImportReport,
+    CompendiumItemStatus, CompendiumQuery, CompendiumRegistry,
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
@@ -80,6 +82,27 @@ enum DrawerTab {
     #[default]
     Play,
     Characters,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActorKindFilter {
+    #[default]
+    All,
+    Pcs,
+    Npcs,
+    Monsters,
+}
+
+impl ActorKindFilter {
+    fn matches_sheet(self, sheet_json: &str) -> bool {
+        let kind = extract_actor_kind(sheet_json);
+        match self {
+            Self::All => true,
+            Self::Pcs => kind == "pc",
+            Self::Npcs => kind == "npc",
+            Self::Monsters => kind == "monster",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +270,18 @@ struct CompendiumBrowserCache {
     valid: bool,
 }
 
+#[derive(Debug, Default)]
+struct QuickMonsterCache {
+    registry_rev: u64,
+    total_entries: usize,
+    system_id: Option<String>,
+    edition: Option<String>,
+    search_query: String,
+    total_for_context: usize,
+    matched_indices: Vec<usize>,
+    valid: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CachedCompendiumPreview {
     registry_rev: u64,
@@ -342,6 +377,8 @@ enum PendingDeleteAction {
     },
 }
 
+type PendingTokenImagePickRx = std::sync::mpsc::Receiver<(i64, Result<Option<PathBuf>, String>)>;
+
 struct AtelierApp {
     repaint: RepaintFn,
     campaign_load_gen: u64,
@@ -389,6 +426,9 @@ struct AtelierApp {
     active_pack: Option<SystemPack>,
     gm_sheet: serde_json::Map<String, serde_json::Value>,
     selected_actor_id: Option<i64>,
+    actor_kind_filter: ActorKindFilter,
+    actor_search_input: String,
+    token_hp_delta_input: i64,
     pending_draft_conflicts: Vec<PendingDraftConflict>,
     opposition_target_actor_id: Option<i64>,
     opposition_action_id: String,
@@ -445,6 +485,10 @@ struct AtelierApp {
     compendium_browser_cache: CompendiumBrowserCache,
     compendium_preview_cache: Option<CachedCompendiumPreview>,
     compendium_snapshot_preview_cache: Option<(String, i64, CompendiumEntry)>,
+    quick_monster_search: String,
+    quick_monster_count: usize,
+    quick_monster_list_open: bool,
+    quick_monster_cache: QuickMonsterCache,
     profile_modal_open: bool,
     profile_editing_id: Option<String>,
     profile_name_input: String,
@@ -458,6 +502,8 @@ struct AtelierApp {
     hud_show_status: bool,
     pending_delete: Option<PendingDeleteAction>,
     pending_return_to_launcher: bool,
+    pending_token_image_pick: Option<PendingTokenImagePickRx>,
+    failed_token_image_hashes: std::collections::HashSet<String>,
     camera_dirty_since: Option<f64>,
     last_synced_camera: Option<(i64, egui::Vec2, f32)>,
     pending_camera_center_scene_id: Option<i64>,
@@ -593,6 +639,9 @@ impl AtelierApp {
             active_pack: None,
             gm_sheet: serde_json::Map::new(),
             selected_actor_id: None,
+            actor_kind_filter: ActorKindFilter::All,
+            actor_search_input: String::new(),
+            token_hp_delta_input: 5,
             pending_draft_conflicts: Vec::new(),
             opposition_target_actor_id: None,
             opposition_action_id: String::new(),
@@ -649,6 +698,10 @@ impl AtelierApp {
             compendium_browser_cache: CompendiumBrowserCache::default(),
             compendium_preview_cache: None,
             compendium_snapshot_preview_cache: None,
+            quick_monster_search: String::new(),
+            quick_monster_count: 1,
+            quick_monster_list_open: false,
+            quick_monster_cache: QuickMonsterCache::default(),
             profile_modal_open: false,
             profile_editing_id: None,
             profile_name_input: String::new(),
@@ -662,6 +715,8 @@ impl AtelierApp {
             hud_show_status: true,
             pending_delete: None,
             pending_return_to_launcher: false,
+            pending_token_image_pick: None,
+            failed_token_image_hashes: std::collections::HashSet::new(),
             camera_dirty_since: None,
             last_synced_camera: None,
             pending_camera_center_scene_id: None,
@@ -687,6 +742,8 @@ impl AtelierApp {
         self.ready_decoded_thumbnails.clear();
         self.failed_map_hash = None;
         self.failed_thumbnail_hashes.clear();
+        self.pending_token_image_pick = None;
+        self.failed_token_image_hashes.clear();
         self.maps_popup_open = false;
         self.map_rename_drafts.clear();
         self.camera_dirty_since = None;
@@ -981,6 +1038,26 @@ impl AtelierApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending_map_file_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.pending_token_image_pick.as_ref() {
+            match rx.try_recv() {
+                Ok((token_id, Ok(Some(path)))) => {
+                    self.pending_token_image_pick = None;
+                    self.set_token_image_from_path(token_id, &path);
+                }
+                Ok((_, Ok(None))) => {
+                    self.pending_token_image_pick = None;
+                    self.status_message = String::from("Token image selection cancelled.");
+                }
+                Ok((_, Err(err))) => {
+                    self.pending_token_image_pick = None;
+                    self.status_message = format!("Token image picker error: {err}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_token_image_pick = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1370,9 +1447,25 @@ impl AtelierApp {
             .and_then(|hash| store.load_asset(hash).ok().flatten())
             .map(|asset| (asset.hash, asset.data));
 
+        let mut token_assets = Vec::new();
+        let mut seen_hashes = std::collections::HashSet::new();
+        for tok in &snap.tokens {
+            if let Some(hash) = tok.image_asset_hash.as_deref() {
+                if seen_hashes.insert(hash.to_string()) {
+                    if let Ok(Some(asset)) = store.load_asset(hash) {
+                        token_assets.push((asset.hash, asset.data));
+                    }
+                }
+            }
+        }
+
         self.pending_join_id = None;
         self.status_message = String::from("Starting P2P lobby...");
         self.net.start_host(host_key, snap.clone(), initial_asset);
+        for (asset_hash, data) in token_assets {
+            self.net
+                .send_host(HostCommand::PublishAsset { asset_hash, data });
+        }
     }
 
     fn stop_hosting(&mut self) {
@@ -1614,6 +1707,8 @@ impl AtelierApp {
     }
 
     fn save_and_broadcast_actor_update(&mut self, actor: &ActorRecord) -> Option<ActorRecord> {
+        let local_peer = self.local_peer_id();
+        let is_remote = self.is_remote_player;
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return None;
         };
@@ -1623,6 +1718,7 @@ impl AtelierApp {
                     *existing = saved.clone();
                 }
                 sync_linked_token_labels(snap, &saved);
+                sync_local_token_health_bars(snap, is_remote, &local_peer);
                 if self.net.is_hosting() {
                     self.net
                         .send_host(HostCommand::UpdateSnapshot(snap.clone()));
@@ -1838,9 +1934,13 @@ impl AtelierApp {
         }
         if let Some(snap) = &mut self.snapshot {
             snap.tokens.retain(|t| t.id != token_id);
-            if self.canvas.selected_token_id == Some(token_id) {
-                self.canvas.selected_token_id = None;
-            }
+            let remaining: Vec<i64> = self
+                .canvas
+                .effective_selected_token_ids()
+                .into_iter()
+                .filter(|id| *id != token_id)
+                .collect();
+            self.canvas.set_selected_tokens(remaining);
             if self.net.is_hosting() {
                 self.net
                     .send_host(HostCommand::UpdateSnapshot(snap.clone()));
@@ -3537,7 +3637,7 @@ impl AtelierApp {
                         let scene_name = scene.name.clone();
                         snap.scenes.push(scene);
                         snap.active_scene_id = Some(scene_id);
-                        self.canvas.selected_token_id = None;
+                        self.canvas.clear_token_selection();
                         self.canvas.clear_ruler();
                         self.stage_ready_map_textures(
                             ready.prepared.width,
@@ -3773,14 +3873,13 @@ impl AtelierApp {
             return;
         }
         snap.active_scene_id = Some(scene_id);
-        let keep_selected = self.canvas.selected_token_id.is_some_and(|tid| {
-            snap.tokens
-                .iter()
-                .any(|t| t.id == tid && t.scene_id == scene_id)
-        });
-        if !keep_selected {
-            self.canvas.selected_token_id = None;
-        }
+        let retained: Vec<i64> = self
+            .canvas
+            .effective_selected_token_ids()
+            .into_iter()
+            .filter(|tid| snap.tokens.iter().any(|t| t.id == *tid && t.scene_id == scene_id))
+            .collect();
+        self.canvas.set_selected_tokens(retained);
         self.canvas.clear_ruler();
         self.map_decode_gen += 1;
         self.pending_map_decode = None;
@@ -3858,13 +3957,13 @@ impl AtelierApp {
         snap.active_scene_id = Some(next_active_id);
         self.map_rename_drafts.remove(&scene_id);
 
-        if self
+        let remaining: Vec<i64> = self
             .canvas
-            .selected_token_id
-            .is_some_and(|tid| removed_token_ids.contains(&tid))
-        {
-            self.canvas.selected_token_id = None;
-        }
+            .effective_selected_token_ids()
+            .into_iter()
+            .filter(|tid| !removed_token_ids.contains(tid))
+            .collect();
+        self.canvas.set_selected_tokens(remaining);
         if was_active {
             self.canvas.clear_ruler();
             self.map_decode_gen += 1;
@@ -4059,7 +4158,7 @@ impl AtelierApp {
 
         match store.create_token(scene.id, label, x, y, 1.0, "#3b82f6") {
             Ok(token) => {
-                self.canvas.selected_token_id = Some(token.id);
+                self.canvas.set_single_selected_token(Some(token.id));
                 snap.tokens.push(token.clone());
                 self.status_message = format!("Spawned token '{label}'");
                 if self.net.is_hosting() {
@@ -4071,6 +4170,311 @@ impl AtelierApp {
             }
             Err(err) => self.status_message = format!("Token error: {err}"),
         }
+    }
+
+    fn spawn_actor_token(&mut self, actor_id: i64, size: f32, color: &str) -> Option<TokenRecord> {
+        if self.is_remote_player {
+            return None;
+        }
+        let local_peer = self.local_peer_id();
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            self.status_message = String::from("Open a campaign before spawning tokens.");
+            return None;
+        };
+        let Some(scene) = snap.active_scene().cloned() else {
+            self.status_message = String::from("Create a scene before spawning tokens.");
+            return None;
+        };
+        let actor = snap.actors.iter().find(|a| a.id == actor_id).cloned()?;
+        if let Some(existing) = snap
+            .tokens
+            .iter()
+            .find(|t| t.scene_id == scene.id && t.actor_id == Some(actor_id))
+        {
+            self.canvas.set_single_selected_token(Some(existing.id));
+            self.status_message = format!("'{}' already has a token on this scene.", actor.name);
+            return None;
+        }
+        let (x, y) = next_open_token_position(
+            self.canvas.camera.center.x,
+            self.canvas.camera.center.y,
+            &scene,
+            &snap.tokens,
+            self.canvas.snap_to_grid,
+        );
+        let mut token = match store.create_token(scene.id, &actor.name, x, y, size, color) {
+            Ok(tok) => tok,
+            Err(err) => {
+                self.status_message = format!("Token error: {err}");
+                return None;
+            }
+        };
+        token.actor_id = Some(actor.id);
+        token.size = size.max(atelier_core::campaign::MIN_TOKEN_SIZE);
+        if let Err(err) = store.update_token(&token) {
+            self.status_message = format!("Token link error: {err}");
+            return None;
+        }
+        token.health_bar = compute_token_health_bar(&token, &snap.actors, None);
+        self.canvas.set_single_selected_token(Some(token.id));
+        snap.tokens.push(token.clone());
+        sync_local_token_health_bars(snap, false, &local_peer);
+        if self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            self.net.send_host(HostCommand::Broadcast(
+                ServerBroadcast::TokenCreated {
+                    token: token.clone(),
+                },
+            ));
+        }
+        Some(token)
+    }
+
+    fn open_token_image_picker(&mut self, token_id: i64) {
+        if self.is_remote_player || self.pending_token_image_pick.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        std::thread::spawn(move || {
+            let outcome = pick_image_file_native("Select Token Image");
+            let _ = tx.send((token_id, outcome));
+            (repaint)();
+        });
+        self.pending_token_image_pick = Some(rx);
+    }
+
+    fn set_token_image_from_path(&mut self, token_id: i64, path: &Path) -> bool {
+        match std::fs::read(path) {
+            Ok(bytes) => self.set_token_image_from_bytes(token_id, &bytes),
+            Err(err) => {
+                self.status_message = format!("Failed to read token image: {err}");
+                false
+            }
+        }
+    }
+
+    fn set_token_image_from_bytes(&mut self, token_id: i64, raw_bytes: &[u8]) -> bool {
+        if self.is_remote_player {
+            return false;
+        }
+        let prepared = match atelier_core::assets::prepare_token_image(raw_bytes) {
+            Ok(img) => img,
+            Err(err) => {
+                self.status_message = format!("Invalid token image: {err}");
+                return false;
+            }
+        };
+        let hash = prepared.hash.clone();
+        let blob_bytes = prepared.data.clone();
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return false;
+        };
+        if let Err(err) = store.store_asset(&prepared) {
+            self.status_message = format!("Failed to store token image: {err}");
+            return false;
+        }
+        let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) else {
+            return false;
+        };
+        token.image_asset_hash = Some(hash.clone());
+        let updated = token.clone();
+        if let Err(err) = store.update_token(&updated) {
+            self.status_message = format!("Token update error: {err}");
+            return false;
+        }
+        self.failed_token_image_hashes.remove(&hash);
+        if self.net.is_hosting() {
+            self.net.send_host(HostCommand::PublishAsset {
+                asset_hash: hash,
+                data: blob_bytes,
+            });
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            self.net
+                .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
+                    token: updated,
+                }));
+        }
+        self.status_message = String::from("Updated token image.");
+        true
+    }
+
+    fn clear_token_image(&mut self, token_id: i64) -> bool {
+        if self.is_remote_player {
+            return false;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return false;
+        };
+        let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) else {
+            return false;
+        };
+        if token.image_asset_hash.is_none() {
+            return false;
+        }
+        token.image_asset_hash = None;
+        let updated = token.clone();
+        if let Err(err) = store.update_token(&updated) {
+            self.status_message = format!("Token update error: {err}");
+            return false;
+        }
+        if self.net.is_hosting() {
+            self.net
+                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            self.net
+                .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
+                    token: updated,
+                }));
+        }
+        self.status_message = String::from("Cleared token image.");
+        true
+    }
+
+    fn set_tokens_visibility(&mut self, token_ids: &[i64], visible: bool) -> usize {
+        if self.is_remote_player || token_ids.is_empty() {
+            return 0;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return 0;
+        };
+        let mut updated_tokens = Vec::new();
+        for tok in &mut snap.tokens {
+            if token_ids.contains(&tok.id) && tok.visible_to_players != visible {
+                tok.visible_to_players = visible;
+                if let Err(err) = store.update_token(tok) {
+                    self.status_message = format!("Token visibility error: {err}");
+                    return updated_tokens.len();
+                }
+                updated_tokens.push(tok.clone());
+            }
+        }
+        let count = updated_tokens.len();
+        if count > 0 {
+            if self.net.is_hosting() {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                for token in updated_tokens {
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
+                            token,
+                        }));
+                }
+            }
+            let verb = if visible { "Shown" } else { "Hidden" };
+            self.status_message = format!("{verb} {count} token(s).");
+        }
+        count
+    }
+
+    fn spawn_monster_from_compendium(
+        &mut self,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> Option<(ActorRecord, TokenRecord)> {
+        if self.is_remote_player {
+            return None;
+        }
+        if self.store.is_none() || self.snapshot.is_none() {
+            self.status_message = String::from("Open a campaign before spawning creatures.");
+            return None;
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .is_none()
+        {
+            self.status_message = String::from("Create a scene before spawning creatures.");
+            return None;
+        }
+
+        let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+        let sheet = build_creature_sheet_from_compendium(pack_id, entry);
+        let token_size = sheet
+            .get("size")
+            .and_then(serde_json::Value::as_str)
+            .map(creature_size_to_token_cells)
+            .unwrap_or(1.0);
+        let sheet_json = serde_json::to_string(&sheet).ok()?;
+
+        let actor_name = {
+            let snap = self.snapshot.as_ref()?;
+            next_numbered_actor_name(&snap.actors, &entry.name)
+        };
+        let actor = {
+            let store = self.store.as_ref()?;
+            match store.create_actor_with_owner(&actor_name, None, None, &sheet_json) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.status_message = format!("Spawn error: {err}");
+                    return None;
+                }
+            }
+        };
+
+        if let Some(snap) = &mut self.snapshot {
+            snap.actors.push(actor.clone());
+            if self.net.is_hosting() {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                self.net.send_host(HostCommand::Broadcast(
+                    ServerBroadcast::ActorUpserted {
+                        actor: actor.clone(),
+                    },
+                ));
+            }
+        }
+
+        let token = self.spawn_actor_token(actor.id, token_size, "#ef4444")?;
+        self.status_message = format!("Spawned '{}' onto scene.", actor.name);
+        Some((actor, token))
+    }
+
+    fn adjust_actor_hp(&mut self, actor_id: i64, delta: i64) -> bool {
+        let Some(mut actor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+        else {
+            return false;
+        };
+        if !self.can_edit_actor(&actor) {
+            return false;
+        }
+        let Some((updated_json, hp, max_hp, temp_hp)) = apply_hp_delta(&actor.sheet_json, delta)
+        else {
+            return false;
+        };
+        actor.sheet_json = updated_json;
+        if self.save_and_broadcast_actor_update(&actor).is_some() {
+            if temp_hp > 0 {
+                self.status_message = format!("{}: {hp}/{max_hp} HP (+{temp_hp} temp)", actor.name);
+            } else {
+                self.status_message = format!("{}: {hp}/{max_hp} HP", actor.name);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn update_actor_temp_hp(&mut self, actor_id: i64, temp_hp: i64) -> bool {
+        let Some(mut actor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+        else {
+            return false;
+        };
+        if !self.can_edit_actor(&actor) {
+            return false;
+        }
+        let Some(updated_json) = set_actor_temp_hp(&actor.sheet_json, temp_hp) else {
+            return false;
+        };
+        actor.sheet_json = updated_json;
+        self.save_and_broadcast_actor_update(&actor).is_some()
     }
 
     fn submit_roll(&mut self) {
@@ -4609,14 +5013,17 @@ impl AtelierApp {
                             } else {
                                 snap.scenes.push(scene);
                             }
-                            let keep_selected = self.canvas.selected_token_id.is_some_and(|tid| {
-                                snap.tokens
-                                    .iter()
-                                    .any(|t| t.id == tid && t.scene_id == active_id)
-                            });
-                            if !keep_selected {
-                                self.canvas.selected_token_id = None;
-                            }
+                            let retained: Vec<i64> = self
+                                .canvas
+                                .effective_selected_token_ids()
+                                .into_iter()
+                                .filter(|tid| {
+                                    snap.tokens
+                                        .iter()
+                                        .any(|t| t.id == *tid && t.scene_id == active_id)
+                                })
+                                .collect();
+                            self.canvas.set_selected_tokens(retained);
                             should_restore_camera =
                                 prev_active_id != Some(active_id) || prev_map_hash != new_map_hash;
                         }
@@ -4624,6 +5031,7 @@ impl AtelierApp {
                             self.restore_active_scene_camera();
                         }
                     }
+                    ServerBroadcast::AssetAvailable { .. } => {}
                     ServerBroadcast::TokenCreated { token } => {
                         if let Some(snap) = &mut self.snapshot {
                             if !snap.tokens.iter().any(|t| t.id == token.id) {
@@ -4645,6 +5053,8 @@ impl AtelierApp {
                                 snap.tokens.iter_mut().find(|t| t.id == token.id)
                             {
                                 *existing = token;
+                            } else {
+                                snap.tokens.push(token);
                             }
                         }
                     }
@@ -4652,9 +5062,13 @@ impl AtelierApp {
                         if let Some(snap) = &mut self.snapshot {
                             snap.tokens.retain(|t| t.id != token_id);
                         }
-                        if self.canvas.selected_token_id == Some(token_id) {
-                            self.canvas.selected_token_id = None;
-                        }
+                        let remaining: Vec<i64> = self
+                            .canvas
+                            .effective_selected_token_ids()
+                            .into_iter()
+                            .filter(|id| *id != token_id)
+                            .collect();
+                        self.canvas.set_selected_tokens(remaining);
                     }
                     ServerBroadcast::ActorUpserted { actor } => {
                         if let Some(lobby_id) = self.connected_lobby_id.clone() {
@@ -5096,6 +5510,45 @@ impl eframe::App for AtelierApp {
 }
 
 impl AtelierApp {
+    fn sync_token_textures(&mut self, ctx: &egui::Context) {
+        let Some(snap) = &self.snapshot else {
+            self.canvas.token_textures.clear();
+            return;
+        };
+        let Some(active_scene_id) = snap.active_scene_id else {
+            return;
+        };
+        let mut needed_hashes = Vec::new();
+        for tok in snap.tokens.iter().filter(|t| t.scene_id == active_scene_id) {
+            if let Some(hash) = tok.image_asset_hash.as_deref() {
+                if !self.canvas.token_textures.contains_key(hash)
+                    && !self.failed_token_image_hashes.contains(hash)
+                    && !needed_hashes.iter().any(|h: &String| h == hash)
+                {
+                    needed_hashes.push(hash.to_string());
+                }
+            }
+        }
+        for hash in needed_hashes {
+            let bytes = if self.is_remote_player {
+                self.remote_assets.get(&hash).map(|a| a.data.clone())
+            } else {
+                self.store
+                    .as_ref()
+                    .and_then(|s| s.load_asset(&hash).ok().flatten().map(|a| a.data))
+            };
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            match canvas::decode_circular_token_image(&hash, &bytes) {
+                Ok(decoded) => self.canvas.upload_decoded_token_image(ctx, decoded),
+                Err(_) => {
+                    self.failed_token_image_hashes.insert(hash);
+                }
+            }
+        }
+    }
+
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.process_net_events();
@@ -5112,6 +5565,7 @@ impl AtelierApp {
 
         self.handle_dropped_files(&ctx);
         self.sync_active_map_texture(&ctx);
+        self.sync_token_textures(&ctx);
 
         if self.snapshot.is_none() {
             egui::CentralPanel::default()
@@ -5147,12 +5601,15 @@ impl AtelierApp {
                 });
         }
 
+        let is_remote = self.is_remote_player;
+        let local_peer = self.local_peer_id();
         let canvas_rect = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
             .show_inside(ui, |ui| {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
                 };
+                sync_local_token_health_bars(snap, is_remote, &local_peer);
                 let Some(scene) = snap.active_scene().cloned() else {
                     return ui.max_rect();
                 };
@@ -8757,6 +9214,60 @@ impl AtelierApp {
         };
     }
 
+    fn ensure_quick_monster_cache(&mut self, system_id: Option<&str>, edition: Option<&str>) {
+        let rev = self.compendium_registry_rev;
+        let total_entries = self.compendium_registry.total_entries();
+        let valid = self.quick_monster_cache.valid
+            && self.quick_monster_cache.registry_rev == rev
+            && self.quick_monster_cache.total_entries == total_entries
+            && self.quick_monster_cache.system_id.as_deref() == system_id
+            && self.quick_monster_cache.edition.as_deref() == edition
+            && self.quick_monster_cache.search_query == self.quick_monster_search;
+        if valid {
+            return;
+        }
+
+        let mut matched_indices = self.compendium_registry.query_indices(&CompendiumQuery {
+            system_id,
+            edition,
+            category: Some("monsters"),
+            search: &self.quick_monster_search,
+        });
+        let entries = self.compendium_registry.entries();
+        matched_indices.sort_by(|&a, &b| {
+            entries[a]
+                .entry
+                .name
+                .to_ascii_lowercase()
+                .cmp(&entries[b].entry.name.to_ascii_lowercase())
+                .then_with(|| entries[a].entry.id.cmp(&entries[b].entry.id))
+        });
+
+        let total_for_context = if self.quick_monster_search.trim().is_empty() {
+            matched_indices.len()
+        } else {
+            self.compendium_registry
+                .query_indices(&CompendiumQuery {
+                    system_id,
+                    edition,
+                    category: Some("monsters"),
+                    search: "",
+                })
+                .len()
+        };
+
+        self.quick_monster_cache = QuickMonsterCache {
+            registry_rev: rev,
+            total_entries,
+            system_id: system_id.map(str::to_string),
+            edition: edition.map(str::to_string),
+            search_query: self.quick_monster_search.clone(),
+            total_for_context,
+            matched_indices,
+            valid: true,
+        };
+    }
+
     fn resolve_cached_compendium_preview(&mut self, registry_index: usize) -> CompendiumEntry {
         let rev = self.compendium_registry_rev;
         let indexed = &self.compendium_registry.entries()[registry_index];
@@ -8940,6 +9451,7 @@ impl AtelierApp {
         let mut open_manager = false;
         let mut add_campaign_target: Option<(String, CompendiumEntry)> = None;
         let mut add_character_target: Option<(String, CompendiumEntry)> = None;
+        let mut spawn_monster_target: Option<(String, CompendiumEntry)> = None;
         let mut remove_snapshot_id: Option<String> = None;
 
         let screen_rect = ctx.content_rect();
@@ -9251,7 +9763,7 @@ impl AtelierApp {
                                         }
                                     });
                             };
-                            let draw_snapshot_preview = |ui: &mut egui::Ui, add_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
+                            let draw_snapshot_preview = |ui: &mut egui::Ui, add_target: &mut Option<(String, CompendiumEntry)>, spawn_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
                                 if let Some((snap_id, source_pack_id, entry)) = &resolved_snapshot_entry {
                                     render_compendium_entry_preview(
                                         ui,
@@ -9262,7 +9774,21 @@ impl AtelierApp {
                                         preview_max_h,
                                     );
                                     ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !self.is_remote_player
+                                            && entry.category.eq_ignore_ascii_case("monsters")
+                                            && ui
+                                                .add(theme::primary_button(
+                                                    icons::PLUS,
+                                                    "Spawn Monster",
+                                                ))
+                                                .clicked()
+                                        {
+                                            *spawn_target = Some((
+                                                source_pack_id.clone(),
+                                                entry.clone(),
+                                            ));
+                                        }
                                         if let Some(char_name) = &writable_actor_name {
                                             if ui
                                                 .add(theme::primary_button(
@@ -9302,6 +9828,7 @@ impl AtelierApp {
                                     draw_snapshot_preview(
                                         &mut cols[1],
                                         &mut add_character_target,
+                                        &mut spawn_monster_target,
                                         &mut remove_snapshot_id,
                                     );
                                 });
@@ -9313,6 +9840,7 @@ impl AtelierApp {
                                 draw_snapshot_preview(
                                     ui,
                                     &mut add_character_target,
+                                    &mut spawn_monster_target,
                                     &mut remove_snapshot_id,
                                 );
                             }
@@ -9381,7 +9909,7 @@ impl AtelierApp {
                                         }
                                     });
                             };
-                            let draw_entry_preview = |ui: &mut egui::Ui, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>| {
+                            let draw_entry_preview = |ui: &mut egui::Ui, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>, spawn_mon: &mut Option<(String, CompendiumEntry)>| {
                                 if let Some(active) = &active_entry_meta {
                                     render_compendium_entry_preview(
                                         ui,
@@ -9393,7 +9921,22 @@ impl AtelierApp {
                                     );
                                     if has_campaign || writable_vault_char_name.is_some() {
                                         ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if !self.is_remote_player
+                                                && has_campaign
+                                                && active.entry.category.eq_ignore_ascii_case("monsters")
+                                                && ui
+                                                    .add(theme::primary_button(
+                                                        icons::PLUS,
+                                                        "Spawn Monster",
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                *spawn_mon = Some((
+                                                    active.pack_id.clone(),
+                                                    active.entry.clone(),
+                                                ));
+                                            }
                                             if has_campaign
                                                 && ui
                                                     .add(theme::secondary_accent_button(
@@ -9443,6 +9986,7 @@ impl AtelierApp {
                                         &mut cols[1],
                                         &mut add_campaign_target,
                                         &mut add_character_target,
+                                        &mut spawn_monster_target,
                                     );
                                 });
                             } else {
@@ -9454,6 +9998,7 @@ impl AtelierApp {
                                     ui,
                                     &mut add_campaign_target,
                                     &mut add_character_target,
+                                    &mut spawn_monster_target,
                                 );
                             }
                         }
@@ -9467,6 +10012,9 @@ impl AtelierApp {
         }
         if let Some((pack_id, entry)) = add_campaign_target {
             let _ = self.add_compendium_entry_to_campaign(&pack_id, &entry);
+        }
+        if let Some((pack_id, entry)) = spawn_monster_target {
+            let _ = self.spawn_monster_from_compendium(&pack_id, &entry);
         }
         if let Some((pack_id, entry)) = add_character_target {
             if has_campaign {
@@ -9740,6 +10288,12 @@ impl AtelierApp {
                             CanvasTool::Select,
                             theme::icon_text(icons::CURSOR, "Select"),
                         );
+                        ui.selectable_value(
+                            &mut self.canvas.tool,
+                            CanvasTool::AreaSelect,
+                            theme::icon_text(icons::SELECTION, "Area"),
+                        )
+                        .on_hover_text("Drag a box to select multiple tokens and move them together");
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::Ruler,
@@ -10690,6 +11244,299 @@ impl AtelierApp {
         }
     }
 
+    fn render_gm_add_monster_subcard(&mut self, ui: &mut egui::Ui) {
+        fn format_xp_commas(xp: u64) -> String {
+            let raw = xp.to_string();
+            let mut rev_out = String::with_capacity(raw.len() + raw.len() / 3);
+            for (idx, ch) in raw.chars().rev().enumerate() {
+                if idx > 0 && idx % 3 == 0 {
+                    rev_out.push(',');
+                }
+                rev_out.push(ch);
+            }
+            rev_out.chars().rev().collect()
+        }
+
+        fn format_monster_cr_xp(cr: Option<&str>, xp: Option<u64>) -> String {
+            match (cr, xp) {
+                (Some(cr), Some(xp)) => format!("CR {cr} · {} XP", format_xp_commas(xp)),
+                (Some(cr), None) => format!("CR {cr}"),
+                (None, Some(xp)) => format!("{} XP", format_xp_commas(xp)),
+                (None, None) => String::new(),
+            }
+        }
+
+        fn render_quick_monster_row(
+            ui: &mut egui::Ui,
+            name: &str,
+            cr_xp: &str,
+            hover_text: &str,
+            has_active_scene: bool,
+        ) -> bool {
+            theme::action_row(ui, |ui| {
+                let mut spawned = false;
+                ui.add_space(ui.spacing().scroll.bar_width + 4.0);
+                let btn = ui
+                    .add_enabled(has_active_scene, egui::Button::new("Spawn").small())
+                    .on_disabled_hover_text("Create a scene first");
+                if btn.clicked() {
+                    spawned = true;
+                }
+                if !cr_xp.is_empty() {
+                    ui.label(theme::muted(cr_xp));
+                }
+                let rem_w = ui.available_width().max(0.0);
+                let row_h = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(rem_w, row_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(rem_w);
+                        let resp = ui.add(egui::Label::new(name).truncate());
+                        if !hover_text.is_empty() {
+                            resp.on_hover_text(hover_text);
+                        }
+                    },
+                );
+                spawned
+            })
+        }
+
+        let (active_sys, active_ed) = self.active_compendium_context();
+        let effective_ed = active_sys
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dnd5e"))
+            .then_some(active_ed)
+            .flatten();
+        self.ensure_quick_monster_cache(active_sys.as_deref(), effective_ed.as_deref());
+
+        let use_registry = self.quick_monster_cache.total_for_context > 0;
+        let mut snapshot_total = 0usize;
+        let mut snapshot_rows: Vec<(String, String, String, String)> = Vec::new();
+        if !use_registry {
+            let tokens: Vec<String> = self
+                .quick_monster_search
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .filter(|t| !t.is_empty())
+                .collect();
+            if let Some(snap) = &self.snapshot {
+                for s in &snap.compendium_snapshots {
+                    if !s.category.eq_ignore_ascii_case("monsters") {
+                        continue;
+                    }
+                    snapshot_total += 1;
+                    let hay = s.name.to_ascii_lowercase();
+                    if tokens.iter().all(|tok| hay.contains(tok.as_str())) {
+                        let (cr, xp) = s
+                            .parse_entry()
+                            .ok()
+                            .map(|e| atelier_core::compendium::extract_creature_cr_xp(&e.data))
+                            .unwrap_or((None, None));
+                        let cr_xp = format_monster_cr_xp(cr.as_deref(), xp);
+                        snapshot_rows.push((
+                            s.id.clone(),
+                            s.name.clone(),
+                            cr_xp,
+                            s.source_pack_id.clone(),
+                        ));
+                    }
+                }
+                snapshot_rows.sort_by(|a, b| {
+                    a.1.to_ascii_lowercase()
+                        .cmp(&b.1.to_ascii_lowercase())
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+        }
+
+        let total_available = if use_registry {
+            self.quick_monster_cache.total_for_context
+        } else {
+            snapshot_total
+        };
+        let has_active_scene = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .is_some();
+
+        let mut spawn_registry_index: Option<usize> = None;
+        let mut spawn_snapshot_id: Option<String> = None;
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(icons::PLUS, "Add Monster"));
+                if total_available == 0 {
+                    let hint = match effective_ed.as_deref() {
+                        Some(ed) => format!("{ed} · None indexed"),
+                        None => String::from("None indexed"),
+                    };
+                    ui.label(theme::muted(hint))
+                        .on_hover_text("Use Manage Packs to import a monster compendium.");
+                } else {
+                    let count_label = match effective_ed.as_deref() {
+                        Some(ed) => format!("{ed} · {total_available}"),
+                        None => format!("{total_available}"),
+                    };
+                    ui.label(theme::muted(count_label));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_label = if self.quick_monster_list_open {
+                            theme::icon_text(icons::CARET_UP, "Hide")
+                        } else {
+                            theme::icon_text(icons::CARET_DOWN, "List")
+                        };
+                        if ui.small_button(toggle_label).clicked() {
+                            self.quick_monster_list_open = !self.quick_monster_list_open;
+                        }
+                    });
+                }
+            });
+
+            if total_available > 0 {
+                ui.add_space(4.0);
+                theme::action_row(ui, |ui| {
+                    let has_query = !self.quick_monster_search.is_empty();
+                    ui.add(
+                        egui::DragValue::new(&mut self.quick_monster_count)
+                            .range(1..=10)
+                            .prefix("×"),
+                    )
+                    .on_hover_text("Copies to spawn");
+                    if has_query
+                        && ui
+                            .small_button(icons::X)
+                            .on_hover_text("Clear search")
+                            .clicked()
+                    {
+                        self.quick_monster_search.clear();
+                    }
+                    let rem_w = ui.available_width().max(40.0);
+                    let row_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rem_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_sized(
+                                [rem_w, row_h],
+                                egui::TextEdit::singleline(&mut self.quick_monster_search)
+                                    .id(egui::Id::new("quick_monster_search_input"))
+                                    .hint_text("Search monsters...")
+                                    .desired_width(rem_w)
+                                    .vertical_align(egui::Align::Center),
+                            );
+                        },
+                    );
+                });
+
+                let show_results =
+                    self.quick_monster_list_open || !self.quick_monster_search.trim().is_empty();
+                if show_results {
+                    ui.add_space(4.0);
+                    let row_count = if use_registry {
+                        self.quick_monster_cache.matched_indices.len()
+                    } else {
+                        snapshot_rows.len()
+                    };
+                    if row_count == 0 {
+                        ui.label(theme::muted("No matching monsters."));
+                    } else {
+                        let entries = self.compendium_registry.entries();
+                        let row_h = ui.spacing().interact_size.y;
+                        egui::ScrollArea::vertical()
+                            .id_salt("quick_monster_scroll")
+                            .auto_shrink([false, true])
+                            .max_height(180.0)
+                            .show_rows(ui, row_h, row_count, |ui, range| {
+                                for row_idx in range {
+                                    if use_registry {
+                                        let reg_idx =
+                                            self.quick_monster_cache.matched_indices[row_idx];
+                                        let item = &entries[reg_idx];
+                                        let cr_xp = format_monster_cr_xp(
+                                            item.challenge_rating.as_deref(),
+                                            item.xp,
+                                        );
+                                        let hover = if item.entry.summary.is_empty() {
+                                            item.entry.name.clone()
+                                        } else {
+                                            format!("{}\n{}", item.entry.name, item.entry.summary)
+                                        };
+                                        if render_quick_monster_row(
+                                            ui,
+                                            &item.entry.name,
+                                            &cr_xp,
+                                            &hover,
+                                            has_active_scene,
+                                        ) {
+                                            spawn_registry_index = Some(reg_idx);
+                                        }
+                                    } else {
+                                        let (snap_id, name, cr_xp, pack_id) =
+                                            &snapshot_rows[row_idx];
+                                        let hover = if pack_id.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("{name}\n{pack_id}")
+                                        };
+                                        if render_quick_monster_row(
+                                            ui,
+                                            name,
+                                            cr_xp,
+                                            &hover,
+                                            has_active_scene,
+                                        ) {
+                                            spawn_snapshot_id = Some(snap_id.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+        });
+
+        let count = self.quick_monster_count.clamp(1, 10);
+        if let Some(reg_idx) = spawn_registry_index {
+            let (pack_id, fallback_entry) = {
+                let item = &self.compendium_registry.entries()[reg_idx];
+                (item.pack_id.clone(), item.entry.clone())
+            };
+            let entry = self
+                .compendium_registry
+                .resolve_entry_at(reg_idx)
+                .unwrap_or(fallback_entry);
+            let mut spawned = 0usize;
+            for _ in 0..count {
+                if self.spawn_monster_from_compendium(&pack_id, &entry).is_some() {
+                    spawned += 1;
+                }
+            }
+            if spawned > 1 {
+                self.status_message =
+                    format!("Spawned {spawned}x '{}' onto scene.", entry.name);
+            }
+        } else if let Some(snap_id) = spawn_snapshot_id {
+            if let Some((pack_id, entry)) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.compendium_snapshots.iter().find(|cs| cs.id == snap_id))
+                .and_then(|cs| cs.parse_entry().ok().map(|e| (cs.source_pack_id.clone(), e)))
+            {
+                let mut spawned = 0usize;
+                for _ in 0..count {
+                    if self.spawn_monster_from_compendium(&pack_id, &entry).is_some() {
+                        spawned += 1;
+                    }
+                }
+                if spawned > 1 {
+                    self.status_message =
+                        format!("Spawned {spawned}x '{}' onto scene.", entry.name);
+                }
+            }
+        }
+    }
+
     fn render_play_tab(&mut self, ui: &mut egui::Ui) {
         self.render_scene_controls(ui);
         if !self.is_remote_player {
@@ -10724,12 +11571,95 @@ impl AtelierApp {
                 });
             });
             ui.add_space(8.0);
+            self.render_gm_add_monster_subcard(ui);
+            ui.add_space(8.0);
         }
 
         if !self.is_remote_player {
-            if let Some(selected_id) = self.canvas.selected_token_id {
+            let selected_scene_token_ids: Vec<i64> = {
+                let raw = self.canvas.effective_selected_token_ids();
+                if let Some(snap) = &self.snapshot {
+                    if let Some(scene_id) = snap.active_scene_id {
+                        raw.into_iter()
+                            .filter(|tid| {
+                                snap.tokens
+                                    .iter()
+                                    .any(|t| t.id == *tid && t.scene_id == scene_id)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+
+            if selected_scene_token_ids.len() > 1 {
+                let (vis_count, hid_count) = self
+                    .snapshot
+                    .as_ref()
+                    .map(|snap| {
+                        let mut vis = 0usize;
+                        let mut hid = 0usize;
+                        for tok in snap
+                            .tokens
+                            .iter()
+                            .filter(|t| selected_scene_token_ids.contains(&t.id))
+                        {
+                            if tok.visible_to_players {
+                                vis += 1;
+                            } else {
+                                hid += 1;
+                            }
+                        }
+                        (vis, hid)
+                    })
+                    .unwrap_or((0, 0));
+                let mut batch_visible: Option<bool> = None;
+                theme::show_full_width_subcard(ui, |ui| {
+                    ui.label(theme::section_icon_title(
+                        icons::SELECTION,
+                        &format!("Selected Tokens ({})", selected_scene_token_ids.len()),
+                    ));
+                    ui.add_space(4.0);
+                    let status_text = match (vis_count, hid_count) {
+                        (v, 0) => format!("All {v} visible to players"),
+                        (0, h) => format!("All {h} hidden from players"),
+                        (v, h) => format!("{v} visible · {h} hidden"),
+                    };
+                    ui.label(theme::muted(status_text));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if hid_count > 0
+                            && ui
+                                .button(theme::icon_text(icons::EYE, "Show to Players"))
+                                .clicked()
+                        {
+                            batch_visible = Some(true);
+                        }
+                        if vis_count > 0
+                            && ui
+                                .button(theme::icon_text(icons::EYE_SLASH, "Hide from Players"))
+                                .clicked()
+                        {
+                            batch_visible = Some(false);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                if let Some(vis) = batch_visible {
+                    self.set_tokens_visibility(&selected_scene_token_ids, vis);
+                }
+            } else if let Some(&selected_id) = selected_scene_token_ids.first() {
                 let mut token_updated = false;
                 let mut delete_requested = false;
+                let mut set_image_requested = false;
+                let mut clear_image_requested = false;
+                let mut hp_delta_action: Option<(i64, i64)> = None;
+                let mut set_temp_hp_action: Option<(i64, i64)> = None;
+                let mut open_sheet_actor_id: Option<i64> = None;
+                let mut delta_amount = self.token_hp_delta_input.max(1);
                 let actors: Vec<ActorRecord> = self
                     .snapshot
                     .as_ref()
@@ -10741,6 +11671,21 @@ impl AtelierApp {
                     .as_ref()
                     .and_then(|s| s.active_scene())
                     .is_some_and(|scene| scene.map_kind == MapKind::World);
+                let linked_other_actor_ids: std::collections::HashSet<i64> = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| {
+                        let scene_id = s.tokens.iter().find(|t| t.id == selected_id)?.scene_id;
+                        Some(
+                            s.tokens
+                                .iter()
+                                .filter(|t| t.scene_id == scene_id && t.id != selected_id)
+                                .filter_map(|t| t.actor_id)
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let picking_token_image = self.pending_token_image_pick.is_some();
                 theme::show_full_width_subcard(ui, |ui| {
                     if let Some(token) = self
                         .snapshot
@@ -10802,7 +11747,20 @@ impl AtelierApp {
                                             token_updated = true;
                                         }
                                         for actor in &actors {
-                                            if ui
+                                            if linked_other_actor_ids.contains(&actor.id)
+                                                && token.actor_id != Some(actor.id)
+                                            {
+                                                ui.add_enabled_ui(false, |ui| {
+                                                    let _ = ui
+                                                        .selectable_label(
+                                                            false,
+                                                            format!("{} (on scene)", actor.name),
+                                                        )
+                                                        .on_disabled_hover_text(
+                                                            "Already linked to another token on this scene",
+                                                        );
+                                                });
+                                            } else if ui
                                                 .selectable_value(
                                                     &mut token.actor_id,
                                                     Some(actor.id),
@@ -10816,6 +11774,51 @@ impl AtelierApp {
                                         }
                                     });
                             });
+                        }
+                        if let Some(aid) = token.actor_id {
+                            if let Some(linked_actor) = actors.iter().find(|a| a.id == aid) {
+                                if let Some((cur_hp, max_hp, mut temp_hp)) =
+                                    extract_actor_hp(&linked_actor.sheet_json)
+                                {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let hp_text = if temp_hp > 0 {
+                                            format!("HP: {cur_hp} / {max_hp} (+{temp_hp} temp)")
+                                        } else {
+                                            format!("HP: {cur_hp} / {max_hp}")
+                                        };
+                                        ui.strong(hp_text);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(theme::small_button("Open Sheet"))
+                                                    .clicked()
+                                                {
+                                                    open_sheet_actor_id = Some(aid);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    let (hp_delta, temp_changed) = render_quick_hp_controls(
+                                        ui,
+                                        &mut delta_amount,
+                                        &mut temp_hp,
+                                    );
+                                    if let Some(d) = hp_delta {
+                                        hp_delta_action = Some((aid, d));
+                                    }
+                                    if temp_changed {
+                                        set_temp_hp_action = Some((aid, temp_hp));
+                                    }
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        if ui.add(theme::small_button("Open Sheet")).clicked() {
+                                            open_sheet_actor_id = Some(aid);
+                                        }
+                                    });
+                                }
+                            }
                         }
                         ui.horizontal(|ui| {
                             ui.label(theme::muted("Color"));
@@ -10838,6 +11841,43 @@ impl AtelierApp {
                                 }
                             }
                         });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Image"));
+                            let img_btn_label = if picking_token_image {
+                                "Choosing..."
+                            } else {
+                                "Set Image"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !picking_token_image,
+                                    egui::Button::new(theme::icon_text(icons::IMAGE, img_btn_label)),
+                                )
+                                .on_disabled_hover_text(
+                                    "Finish or cancel the open file picker dialog",
+                                )
+                                .clicked()
+                            {
+                                set_image_requested = true;
+                            }
+                            if token.image_asset_hash.is_some()
+                                && ui.add(theme::small_button("Clear")).clicked()
+                            {
+                                clear_image_requested = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Visibility"));
+                            let vis_label = if token.visible_to_players {
+                                theme::icon_text(icons::EYE, "Visible to players")
+                            } else {
+                                theme::icon_text(icons::EYE_SLASH, "Hidden from players")
+                            };
+                            if ui.button(vis_label).clicked() {
+                                token.visible_to_players = !token.visible_to_players;
+                                token_updated = true;
+                            }
+                        });
                         ui.add_space(4.0);
                         if ui
                             .add(theme::danger_button(icons::TRASH, "Delete Token"))
@@ -10847,10 +11887,19 @@ impl AtelierApp {
                         }
                     }
                 });
+                self.token_hp_delta_input = delta_amount;
                 ui.add_space(8.0);
 
+                if set_image_requested {
+                    self.open_token_image_picker(selected_id);
+                }
+                if clear_image_requested {
+                    self.clear_token_image(selected_id);
+                }
                 if token_updated {
-                    if let (Some(store), Some(snap)) = (&self.store, &self.snapshot) {
+                    let local_peer = self.local_peer_id();
+                    if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                        sync_local_token_health_bars(snap, false, &local_peer);
                         if let Some(token) = snap.tokens.iter().find(|t| t.id == selected_id) {
                             if let Err(err) = store.update_token(token) {
                                 self.status_message = format!("Token update error: {err}");
@@ -10865,6 +11914,18 @@ impl AtelierApp {
                             }
                         }
                     }
+                }
+                if let Some((aid, delta)) = hp_delta_action {
+                    self.adjust_actor_hp(aid, delta);
+                }
+                if let Some((aid, tmp)) = set_temp_hp_action {
+                    self.update_actor_temp_hp(aid, tmp);
+                }
+                if let Some(aid) = open_sheet_actor_id {
+                    self.actor_kind_filter = ActorKindFilter::All;
+                    self.actor_search_input.clear();
+                    self.selected_actor_id = Some(aid);
+                    self.drawer_tab = DrawerTab::Characters;
                 }
 
                 if delete_requested {
@@ -11468,24 +12529,159 @@ impl AtelierApp {
                     "Create a character sheet above to assign and roll checks."
                 }));
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    for actor in &actors {
-                        let selected = self.selected_actor_id == Some(actor.id);
-                        let is_linked = actor.vault_linked
-                            || lobby_id_opt.as_deref().is_some_and(|lid| {
-                                vault_chars.iter().any(|c| c.link_for(lid, actor.id).is_some())
-                            });
-                        let resp = if is_linked {
-                            ui.selectable_label(selected, theme::icon_text(icons::LINK, &actor.name))
-                                .on_hover_text("Linked to Character Vault")
-                        } else {
-                            ui.selectable_label(selected, &actor.name)
-                        };
-                        if resp.clicked() {
-                            self.selected_actor_id = Some(actor.id);
-                        }
+                let mut pc_count = 0usize;
+                let mut npc_count = 0usize;
+                let mut monster_count = 0usize;
+                for a in &actors {
+                    match extract_actor_kind(&a.sheet_json).as_str() {
+                        "npc" => npc_count += 1,
+                        "monster" => monster_count += 1,
+                        _ => pc_count += 1,
                     }
+                }
+                if !self.is_remote_player {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Filter"));
+                        let filter_label = match self.actor_kind_filter {
+                            ActorKindFilter::All => format!("All ({})", actors.len()),
+                            ActorKindFilter::Pcs => format!("PCs ({pc_count})"),
+                            ActorKindFilter::Npcs => format!("NPCs ({npc_count})"),
+                            ActorKindFilter::Monsters => format!("Monsters ({monster_count})"),
+                        };
+                        egui::ComboBox::from_id_salt("actor_kind_filter_combo")
+                            .selected_text(filter_label)
+                            .width(ui.available_width().max(80.0))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.actor_kind_filter,
+                                    ActorKindFilter::All,
+                                    format!("All ({})", actors.len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.actor_kind_filter,
+                                    ActorKindFilter::Pcs,
+                                    format!("PCs ({pc_count})"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.actor_kind_filter,
+                                    ActorKindFilter::Npcs,
+                                    format!("NPCs ({npc_count})"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.actor_kind_filter,
+                                    ActorKindFilter::Monsters,
+                                    format!("Monsters ({monster_count})"),
+                                );
+                            });
+                    });
+                    ui.add_space(4.0);
+                }
+
+                theme::action_row(ui, |ui| {
+                    let has_query = !self.actor_search_input.is_empty();
+                    if has_query
+                        && ui
+                            .small_button(icons::X)
+                            .on_hover_text("Clear search")
+                            .clicked()
+                    {
+                        self.actor_search_input.clear();
+                    }
+                    let rem_w = ui.available_width().max(60.0);
+                    let row_h = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rem_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_sized(
+                                [rem_w, row_h],
+                                egui::TextEdit::singleline(&mut self.actor_search_input)
+                                    .id(egui::Id::new("actor_list_search_input"))
+                                    .hint_text("Search entities...")
+                                    .desired_width(rem_w)
+                                    .vertical_align(egui::Align::Center),
+                            );
+                        },
+                    );
                 });
+                ui.add_space(4.0);
+
+                let active_filter = if self.is_remote_player {
+                    ActorKindFilter::All
+                } else {
+                    self.actor_kind_filter
+                };
+                let search_tokens: Vec<String> = self
+                    .actor_search_input
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let filtered_actors: Vec<&ActorRecord> = actors
+                    .iter()
+                    .filter(|a| active_filter.matches_sheet(&a.sheet_json))
+                    .filter(|a| {
+                        if search_tokens.is_empty() {
+                            return true;
+                        }
+                        let hay = a.name.to_ascii_lowercase();
+                        search_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                    })
+                    .collect();
+                if filtered_actors.is_empty() {
+                    ui.label(theme::muted("No entities match active filter or search."));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("characters_actor_list_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for actor in filtered_actors {
+                                let selected = self.selected_actor_id == Some(actor.id);
+                                let is_linked = actor.vault_linked
+                                    || lobby_id_opt.as_deref().is_some_and(|lid| {
+                                        vault_chars
+                                            .iter()
+                                            .any(|c| c.link_for(lid, actor.id).is_some())
+                                    });
+                                let kind = extract_actor_kind(&actor.sheet_json);
+                                let kind_badge = match kind.as_str() {
+                                    "monster" => "Monster",
+                                    "npc" => "NPC",
+                                    _ => "PC",
+                                };
+                                let clicked = theme::action_row(ui, |ui| {
+                                    ui.add_space(ui.spacing().scroll.bar_width + 4.0);
+                                    ui.label(theme::muted(kind_badge));
+                                    let rem_w = ui.available_width().max(40.0);
+                                    let row_h = ui.spacing().interact_size.y;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(rem_w, row_h),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(rem_w);
+                                            let label: egui::WidgetText = if is_linked {
+                                                theme::icon_text(icons::LINK, &actor.name)
+                                            } else {
+                                                actor.name.as_str().into()
+                                            };
+                                            let resp = ui.selectable_label(selected, label);
+                                            if is_linked {
+                                                resp.clone()
+                                                    .on_hover_text("Linked to Character Vault");
+                                            }
+                                            resp.clicked()
+                                        },
+                                    )
+                                    .inner
+                                });
+                                if clicked {
+                                    self.selected_actor_id = Some(actor.id);
+                                }
+                            }
+                        });
+                }
             }
         });
 
@@ -11502,9 +12698,20 @@ impl AtelierApp {
             return;
         }
 
+        let active_filter = if self.is_remote_player {
+            ActorKindFilter::All
+        } else {
+            self.actor_kind_filter
+        };
         let Some(selected_actor) = self
             .selected_actor_id
             .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
+            .or_else(|| {
+                actors
+                    .iter()
+                    .find(|a| active_filter.matches_sheet(&a.sheet_json))
+                    .cloned()
+            })
             .or_else(|| actors.first().cloned())
         else {
             return;
@@ -11518,8 +12725,26 @@ impl AtelierApp {
         let mut delete_actor_id: Option<i64> = None;
         let mut pending_trait_remove: Option<(String, usize, String)> = None;
         let mut trigger_check: Option<(String, String)> = None;
+        let mut spawn_token_for: Option<(i64, f32, String)> = None;
+        let mut focus_token_id: Option<i64> = None;
+        let mut char_hp_delta: Option<(i64, i64)> = None;
+        let mut char_temp_hp: Option<(i64, i64)> = None;
+        let existing_scene_token_id = self.snapshot.as_ref().and_then(|snap| {
+            let sid = snap.active_scene().map(|sc| sc.id)?;
+            snap.tokens
+                .iter()
+                .find(|t| t.scene_id == sid && t.actor_id == Some(updated_actor.id))
+                .map(|t| t.id)
+        });
+        let has_active_scene = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .is_some();
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .id_salt("characters_sheet_scroll")
             .auto_shrink([false, false])
@@ -11681,6 +12906,53 @@ impl AtelierApp {
                                 });
                         });
                         ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(META_LABEL_W, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(theme::muted("Type"));
+                                },
+                            );
+                            let current_kind = extract_actor_kind(&updated_actor.sheet_json);
+                            let kind_display = match current_kind.as_str() {
+                                "monster" => "Monster",
+                                "npc" => "NPC",
+                                _ => "PC",
+                            };
+                            let mut chosen_kind = current_kind.clone();
+                            egui::ComboBox::from_id_salt(("actor_kind_selector", updated_actor.id))
+                                .selected_text(kind_display)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut chosen_kind,
+                                        String::from("pc"),
+                                        "PC",
+                                    );
+                                    ui.selectable_value(
+                                        &mut chosen_kind,
+                                        String::from("npc"),
+                                        "NPC",
+                                    );
+                                    ui.selectable_value(
+                                        &mut chosen_kind,
+                                        String::from("monster"),
+                                        "Monster",
+                                    );
+                                });
+                            if chosen_kind != current_kind {
+                                if let Ok(patched) = atelier_core::character_vault::patch_sheet_value(
+                                    &updated_actor.sheet_json,
+                                    "actor_kind",
+                                    serde_json::Value::String(chosen_kind),
+                                ) {
+                                    updated_actor.sheet_json = patched;
+                                    actor_changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
                         let local_gm_link_name = lobby_id_opt.as_deref().and_then(|lid| {
                             vault_chars
                                 .iter()
@@ -11722,6 +12994,50 @@ impl AtelierApp {
                                 );
                             } else {
                                 ui.add(egui::Label::new(theme::muted("Not linked")).truncate());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let can_spawn_token =
+                                existing_scene_token_id.is_none() && has_active_scene;
+                            let disabled_reason = if existing_scene_token_id.is_some() {
+                                "Already has a token on this scene"
+                            } else {
+                                "Create a scene first"
+                            };
+                            if ui
+                                .add_enabled(
+                                    can_spawn_token,
+                                    theme::secondary_accent_button(icons::PLUS, "Spawn Token"),
+                                )
+                                .on_disabled_hover_text(disabled_reason)
+                                .clicked()
+                            {
+                                let sheet_map = serde_json::from_str::<
+                                    serde_json::Map<String, serde_json::Value>,
+                                >(&updated_actor.sheet_json)
+                                .unwrap_or_default();
+                                let tok_size = sheet_map
+                                    .get("size")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(creature_size_to_token_cells)
+                                    .unwrap_or(1.0);
+                                let effective_kind = extract_actor_kind(&updated_actor.sheet_json);
+                                let color = match effective_kind.as_str() {
+                                    "monster" => "#ef4444",
+                                    "npc" => "#f59e0b",
+                                    _ => "#3b82f6",
+                                };
+                                spawn_token_for = Some((
+                                    updated_actor.id,
+                                    tok_size,
+                                    color.to_string(),
+                                ));
+                            }
+                            if let Some(tid) = existing_scene_token_id {
+                                if ui.add(theme::small_button("Focus Token")).clicked() {
+                                    focus_token_id = Some(tid);
+                                }
                             }
                         });
                     } else if !can_edit {
@@ -12148,6 +13464,60 @@ impl AtelierApp {
                         }
                     });
 
+                    let effective_kind = extract_actor_kind(&updated_actor.sheet_json);
+                    let parsed_stat_map = serde_json::from_str::<
+                        serde_json::Map<String, serde_json::Value>,
+                    >(&updated_actor.sheet_json)
+                    .ok();
+                    let has_creature_statblock = parsed_stat_map.as_ref().is_some_and(|m| {
+                        m.contains_key("actions")
+                            || m.contains_key("cr")
+                            || m.contains_key("compendium_source")
+                    });
+                    if effective_kind == "monster"
+                        || (effective_kind == "npc" && has_creature_statblock)
+                    {
+                        if let Some((cur_hp, max_hp, mut temp_hp)) =
+                            extract_actor_hp(&updated_actor.sheet_json)
+                        {
+                            let mut delta_amount = self.token_hp_delta_input.max(1);
+                            ui.add_space(6.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let hp_str = if temp_hp > 0 {
+                                        format!("Creature HP: {cur_hp} / {max_hp} (+{temp_hp} temp)")
+                                    } else {
+                                        format!("Creature HP: {cur_hp} / {max_hp}")
+                                    };
+                                    ui.strong(hp_str);
+                                });
+                                let (hp_delta, temp_changed) = render_quick_hp_controls(
+                                    ui,
+                                    &mut delta_amount,
+                                    &mut temp_hp,
+                                );
+                                if let Some(d) = hp_delta {
+                                    char_hp_delta = Some((updated_actor.id, d));
+                                }
+                                if temp_changed {
+                                    char_temp_hp = Some((updated_actor.id, temp_hp));
+                                }
+                            });
+                            self.token_hp_delta_input = delta_amount;
+                        }
+                        if let Some(stat_map) = parsed_stat_map {
+                            ui.add_space(6.0);
+                            theme::show_full_width_subcard(ui, |ui| {
+                                egui::CollapsingHeader::new("Creature Statblock")
+                                    .id_salt(("monster_statblock", updated_actor.id))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        render_creature_preview(ui, &stat_map);
+                                    });
+                            });
+                        }
+                    }
+
                     render_pack_sections(
                         ui,
                         "live",
@@ -12166,6 +13536,26 @@ impl AtelierApp {
                     }
                 }
             });
+
+        if let Some((aid, tok_size, color)) = spawn_token_for {
+            if self.spawn_actor_token(aid, tok_size, &color).is_some() {
+                self.drawer_tab = DrawerTab::Play;
+            }
+            return;
+        }
+        if let Some(tid) = focus_token_id {
+            self.canvas.set_single_selected_token(Some(tid));
+            self.drawer_tab = DrawerTab::Play;
+            return;
+        }
+        if let Some((aid, delta)) = char_hp_delta {
+            self.adjust_actor_hp(aid, delta);
+            return;
+        }
+        if let Some((aid, tmp)) = char_temp_hp {
+            self.update_actor_temp_hp(aid, tmp);
+            return;
+        }
 
         if let Some((field_id, index, item_label)) = pending_trait_remove {
             self.pending_delete = Some(PendingDeleteAction::TraitListItem {
@@ -14209,12 +15599,173 @@ fn format_local_log_datetime(utc_secs: i64) -> String {
         .unwrap_or_else(|| String::from("Unknown timestamp"))
 }
 
+fn render_quick_hp_controls(
+    ui: &mut egui::Ui,
+    delta_amount: &mut i64,
+    temp_hp: &mut i64,
+) -> (Option<i64>, bool) {
+    let mut hp_delta = None;
+    let mut temp_changed = false;
+    let avail = ui.available_width().max(180.0);
+
+    ui.add_space(4.0);
+    let r1_btn_w = 64.0_f32;
+    let r1_val_w = 54.0_f32;
+    let r1_gap = 6.0_f32;
+    let r1_total = r1_btn_w * 2.0 + r1_val_w + r1_gap * 2.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = r1_gap;
+        ui.add_space(((avail - r1_total) * 0.5).max(0.0));
+        if ui
+            .add_sized([r1_btn_w, 24.0], theme::small_button("Damage"))
+            .clicked()
+        {
+            hp_delta = Some(-(*delta_amount).max(1));
+        }
+        ui.add_sized(
+            [r1_val_w, 24.0],
+            egui::DragValue::new(delta_amount).speed(0.5).range(1..=999),
+        );
+        if ui
+            .add_sized([r1_btn_w, 24.0], theme::small_button("Heal"))
+            .clicked()
+        {
+            hp_delta = Some((*delta_amount).max(1));
+        }
+    });
+
+    ui.add_space(2.0);
+    let r2_gap = 4.0_f32;
+    let r2_btn_w = ((avail - r2_gap * 5.0) / 6.0).clamp(28.0, 38.0);
+    let r2_total = r2_btn_w * 6.0 + r2_gap * 5.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = r2_gap;
+        ui.add_space(((avail - r2_total) * 0.5).max(0.0));
+        for (delta, label) in [
+            (-10, "-10"),
+            (-5, "-5"),
+            (-1, "-1"),
+            (1, "+1"),
+            (5, "+5"),
+            (10, "+10"),
+        ] {
+            if ui
+                .add_sized([r2_btn_w, 22.0], theme::small_button(label))
+                .clicked()
+            {
+                hp_delta = Some(delta);
+            }
+        }
+    });
+
+    ui.add_space(2.0);
+    let r3_lbl_w = 58.0_f32;
+    let r3_val_w = 54.0_f32;
+    let r3_gap = 6.0_f32;
+    let r3_total = r3_lbl_w + r3_val_w + r3_gap;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = r3_gap;
+        ui.add_space(((avail - r3_total) * 0.5).max(0.0));
+        ui.add_sized([r3_lbl_w, 22.0], egui::Label::new(theme::muted("Temp HP")));
+        if ui
+            .add_sized(
+                [r3_val_w, 22.0],
+                egui::DragValue::new(temp_hp).speed(0.5).range(0..=999),
+            )
+            .changed()
+        {
+            temp_changed = true;
+        }
+    });
+
+    (hp_delta, temp_changed)
+}
+
 fn sync_linked_token_labels(snap: &mut CampaignSnapshot, actor: &ActorRecord) {
     for token in &mut snap.tokens {
         if token.actor_id == Some(actor.id) {
             token.label = actor.name.clone();
         }
     }
+}
+
+fn sync_local_token_health_bars(
+    snap: &mut CampaignSnapshot,
+    is_remote_player: bool,
+    local_peer_id: &str,
+) {
+    for token in &mut snap.tokens {
+        let Some(actor_id) = token.actor_id else {
+            token.health_bar = None;
+            continue;
+        };
+        if !is_remote_player {
+            token.health_bar = compute_token_health_bar(token, &snap.actors, None);
+        } else if snap.actors.iter().any(|a| a.id == actor_id) {
+            token.health_bar = compute_token_health_bar(token, &snap.actors, Some(local_peer_id));
+        }
+    }
+}
+
+fn next_numbered_actor_name(actors: &[ActorRecord], base_name: &str) -> String {
+    let trimmed = base_name.trim();
+    let base = if trimmed.is_empty() { "Creature" } else { trimmed };
+    if !actors.iter().any(|a| a.name.trim().eq_ignore_ascii_case(base)) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base} {n}");
+        if !actors.iter().any(|a| a.name.trim().eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn next_open_token_position(
+    raw_x: f32,
+    raw_y: f32,
+    scene: &SceneRecord,
+    existing_tokens: &[TokenRecord],
+    snap_to_grid: bool,
+) -> (f32, f32) {
+    let step = scene.grid_size.max(32.0);
+    let snap_pos = |px: f32, py: f32| {
+        if snap_to_grid && scene.map_kind != MapKind::World {
+            snap_to_cell_center(
+                px,
+                py,
+                scene.grid_kind,
+                scene.grid_size,
+                scene.grid_offset_x,
+                scene.grid_offset_y,
+            )
+        } else {
+            (px, py)
+        }
+    };
+    let occupied = |cx: f32, cy: f32| {
+        existing_tokens.iter().any(|t| {
+            t.scene_id == scene.id
+                && (t.x - cx).hypot(t.y - cy) < step * 0.4
+        })
+    };
+
+    for idx in 0..16 {
+        let ring = idx / 4;
+        let offset = match idx % 4 {
+            0 => (ring as f32 * step, 0.0),
+            1 => (0.0, (ring as f32 + 1.0) * step),
+            2 => (-(ring as f32 + 1.0) * step, 0.0),
+            _ => ((ring as f32 + 1.0) * step, (ring as f32 + 1.0) * step),
+        };
+        let (cx, cy) = snap_pos(raw_x + offset.0, raw_y + offset.1);
+        if !occupied(cx, cy) {
+            return (cx, cy);
+        }
+    }
+    snap_pos(raw_x, raw_y)
 }
 
 fn current_unix_seconds() -> u64 {
@@ -16102,11 +17653,18 @@ fn upsert_snapshot_in_memory(
     });
 }
 
-#[cfg(target_os = "macos")]
 fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
-    let script = r#"POSIX path of (choose file of type {"png", "jpg", "jpeg", "webp", "public.image"} with prompt "Select Map Image")"#;
+    pick_image_file_native("Select Map Image")
+}
+
+#[cfg(target_os = "macos")]
+fn pick_image_file_native(title: &str) -> Result<Option<PathBuf>, String> {
+    let clean_title = title.replace('"', "");
+    let script = format!(
+        r#"POSIX path of (choose file of type {{"png", "jpg", "jpeg", "webp", "public.image"}} with prompt "{clean_title}")"#
+    );
     let output = std::process::Command::new("osascript")
-        .args(["-e", script])
+        .args(["-e", &script])
         .output()
         .map_err(|e| format!("failed to launch Finder file picker: {e}"))?;
     if output.status.success() {
@@ -16122,20 +17680,55 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
-    let ps_script = concat!(
-        "Add-Type -AssemblyName System.Windows.Forms; ",
-        "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
-        "$d.Title = 'Select Map Image'; ",
-        "$d.Filter = 'Map Images|*.png;*.jpg;*.jpeg;*.webp|All Files|*.*'; ",
-        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
-        "Write-Output $d.FileName ",
-        "}"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Sta", "-Command", ps_script])
+fn build_windows_picker_script(dialog_body: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         Add-Type -AssemblyName System.Drawing; \
+         [System.Windows.Forms.Application]::EnableVisualStyles(); \
+         $owner = New-Object System.Windows.Forms.Form; \
+         $owner.TopMost = $true; \
+         $owner.ShowInTaskbar = $false; \
+         $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None; \
+         $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen; \
+         $owner.Size = New-Object System.Drawing.Size(1, 1); \
+         $owner.Opacity = 0; \
+         try {{ \
+         $owner.Show(); \
+         $owner.Activate(); \
+         {dialog_body} \
+         }} finally {{ \
+         $owner.Close(); \
+         $owner.Dispose(); \
+         }}"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_picker_powershell(dialog_body: &str) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps_script = build_windows_picker_script(dialog_body);
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+        .map_err(|e| format!("failed to launch Windows file picker: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn pick_image_file_native(title: &str) -> Result<Option<PathBuf>, String> {
+    let clean_title = title.replace('\'', "''");
+    let dialog_body = format!(
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = '{clean_title}'; \
+         $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp|All Files|*.*'; \
+         $d.RestoreDirectory = $true; \
+         if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+         Write-Output $d.FileName \
+         }}"
+    );
+    let output = run_windows_picker_powershell(&dialog_body)?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -16144,12 +17737,13 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+fn pick_image_file_native(title: &str) -> Result<Option<PathBuf>, String> {
+    let title_arg = format!("--title={title}");
     if let Ok(output) = std::process::Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Select Map Image",
-            "--file-filter=Map Images | *.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP",
+            &title_arg,
+            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP",
         ])
         .output()
     {
@@ -16165,7 +17759,7 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
         .args([
             "--getopenfilename",
             ".",
-            "*.png *.jpg *.jpeg *.webp | Map Images",
+            "*.png *.jpg *.jpeg *.webp | Images",
         ])
         .output()
     {
@@ -16183,7 +17777,7 @@ fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn pick_map_file_native() -> Result<Option<PathBuf>, String> {
+fn pick_image_file_native(_title: &str) -> Result<Option<PathBuf>, String> {
     Err(String::from(
         "native file picker is not supported on this OS; enter a path or drop an image file",
     ))
@@ -16210,19 +17804,16 @@ fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
 
 #[cfg(target_os = "windows")]
 fn pick_json_file_native() -> Result<Option<PathBuf>, String> {
-    let ps_script = concat!(
-        "Add-Type -AssemblyName System.Windows.Forms; ",
+    let dialog_body = concat!(
         "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
         "$d.Title = 'Select D&D Beyond Character JSON'; ",
         "$d.Filter = 'JSON Files|*.json|All Files|*.*'; ",
-        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+        "$d.RestoreDirectory = $true; ",
+        "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
         "Write-Output $d.FileName ",
         "}"
     );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Sta", "-Command", ps_script])
-        .output()
-        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+    let output = run_windows_picker_powershell(dialog_body)?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -16726,31 +18317,27 @@ fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>
 
 #[cfg(target_os = "windows")]
 fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
-    let ps_script = match kind {
+    let dialog_body = match kind {
         CompendiumPickKind::Folder => concat!(
-            "Add-Type -AssemblyName System.Windows.Forms; ",
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
             "$d.Description = 'Select Compendium Pack Folder'; ",
             "$d.UseDescriptionForTitle = $true; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
             "Write-Output $d.SelectedPath ",
             "}"
         ),
         CompendiumPickKind::ZipFile => concat!(
-            "Add-Type -AssemblyName System.Windows.Forms; ",
             "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
             "$d.Title = 'Select Compendium Pack Archive(s) (.zip)'; ",
             "$d.Filter = 'Compendium Archives|*.zip|All Files|*.*'; ",
             "$d.Multiselect = $true; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+            "$d.RestoreDirectory = $true; ",
+            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
             "foreach ($f in $d.FileNames) { Write-Output $f } ",
             "}"
         ),
     };
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Sta", "-Command", ps_script])
-        .output()
-        .map_err(|e| format!("failed to launch Windows file picker: {e}"))?;
+    let output = run_windows_picker_powershell(dialog_body)?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -16893,6 +18480,9 @@ mod tests {
                 size: 1.0,
                 color: String::from("#3b82f6"),
                 actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
             }],
             actors: vec![],
             log_entries: vec![],
@@ -23257,6 +24847,864 @@ mod tests {
             .list()
             .iter()
             .any(|l| l.lobby_id == "atelier1:demo_lobby_0001"));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_monster_creates_numbered_actors_sized_tokens_and_independent_health_bars() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_phase2_monsters_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Bestiary Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        let monster_entry = CompendiumEntry {
+            id: String::from("syn_colossus"),
+            name: String::from("Synthetic Colossus"),
+            category: String::from("monsters"),
+            tags: vec![String::from("construct")],
+            summary: String::from("Large clockwork guardian."),
+            data: serde_json::json!({
+                "size": "Large",
+                "creature_type": "Construct",
+                "alignment": "Unaligned",
+                "ac": 16,
+                "hp": 45,
+                "speed": { "walk": 30 },
+                "abilities": { "str": 18, "dex": 10, "con": 16, "int": 6, "wis": 10, "cha": 5 },
+                "challenge_rating": "3",
+                "actions": [
+                    { "name": "Heavy Strike", "attack_bonus": 6, "description": "Melee attack." }
+                ]
+            }),
+            sheet_patch: None,
+        };
+
+        let (a1, t1) = app
+            .spawn_monster_from_compendium("syn-mm", &monster_entry)
+            .expect("first monster spawn");
+        let (a2, t2) = app
+            .spawn_monster_from_compendium("syn-mm", &monster_entry)
+            .expect("second monster spawn");
+
+        assert_eq!(a1.name, "Synthetic Colossus");
+        assert_eq!(a2.name, "Synthetic Colossus 2");
+        assert_eq!(a1.owner_peer_id, None);
+        assert_eq!(a2.owner_peer_id, None);
+        assert_eq!(t1.size, 2.0);
+        assert_eq!(t2.size, 2.0);
+        assert_ne!((t1.x, t1.y), (t2.x, t2.y));
+
+        // Damaging instance 1 leaves instance 2 untouched.
+        assert!(app.adjust_actor_hp(a1.id, -15));
+        let snap = app.snapshot.as_ref().unwrap();
+        let tok1 = snap.tokens.iter().find(|t| t.id == t1.id).unwrap();
+        let tok2 = snap.tokens.iter().find(|t| t.id == t2.id).unwrap();
+        let b1 = tok1.health_bar.as_ref().unwrap();
+        let b2 = tok2.health_bar.as_ref().unwrap();
+        assert_eq!((b1.current, b1.max), (Some(30), Some(45)));
+        assert_eq!((b2.current, b2.max), (Some(45), Some(45)));
+
+        // Play tab inspector shows exact HP numbers for selected monster token.
+        app.canvas.set_single_selected_token(Some(t1.id));
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Play;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let play_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let play_texts = collect_rendered_texts(&play_out);
+        assert!(play_texts.iter().any(|t| t.contains("HP: 30 / 45")));
+        assert!(play_texts.iter().any(|t| t == "30/45"));
+        let play_rects = collect_shape_text_rects(&play_out.shapes);
+        let dmg_rect = play_rects
+            .iter()
+            .find(|(t, _)| t == "Damage")
+            .map(|(_, r)| *r)
+            .expect("Damage button");
+        let heal_rect = play_rects
+            .iter()
+            .find(|(t, _)| t == "Heal")
+            .map(|(_, r)| *r)
+            .expect("Heal button");
+        let minus10_rect = play_rects
+            .iter()
+            .find(|(t, _)| t == "-10")
+            .map(|(_, r)| *r)
+            .expect("-10 button");
+        let plus10_rect = play_rects
+            .iter()
+            .find(|(t, _)| t == "+10")
+            .map(|(_, r)| *r)
+            .expect("+10 button");
+        assert!(play_rects.iter().any(|(t, _)| t == "Temp HP"));
+        assert!(dmg_rect.center().x < heal_rect.center().x);
+        assert!(dmg_rect.max.y < minus10_rect.min.y);
+        assert!(minus10_rect.center().x < plus10_rect.center().x);
+
+        // Characters tab shows Monsters filter and Creature Statblock.
+        app.actor_kind_filter = ActorKindFilter::Monsters;
+        app.selected_actor_id = Some(a1.id);
+        app.drawer_tab = DrawerTab::Characters;
+        let tall_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let char_out = ctx.run_ui(tall_input, |ui| app.render_ui(ui));
+        let char_texts = collect_rendered_texts(&char_out);
+        assert!(char_texts.iter().any(|t| t.contains("Monsters (2)")));
+        assert!(char_texts.iter().any(|t| t == "Creature Statblock"));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gm_add_monster_menu_filters_to_campaign_monsters_and_spawns_directly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_gm_add_monster_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let source_dir = dir.join("sources");
+        let pack_2014 = source_dir.join("syn-mm-2014");
+        fs::create_dir_all(&pack_2014).unwrap();
+        fs::write(
+            pack_2014.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-mm-2014","name":"Synthetic 2014 Monsters","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2014.join("monsters.json"),
+            r#"[
+                {"id":"mon_drake","name":"Synthetic Drake","tags":["dragon"],"summary":"Medium drake.","data":{"size":"Medium","ac":15,"hp":28}},
+                {"id":"mon_sentinel","name":"Clockwork Sentinel","tags":["construct"],"summary":"Large automaton.","data":{"size":"Large","ac":16,"hp":40,"challenge_rating":"3","xp":1100}}
+            ]"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2014.join("items.json"),
+            r#"[{"id":"item_blade","name":"Clockwork Blade","tags":["weapon"],"summary":"Synthetic item.","data":{"weight":3}}]"#,
+        )
+        .unwrap();
+
+        let pack_2024 = source_dir.join("syn-mm-2024");
+        fs::create_dir_all(&pack_2024).unwrap();
+        fs::write(
+            pack_2024.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-mm-2024","name":"Synthetic 2024 Monsters","system_id":"dnd5e","edition":"2024","categories":{"monsters":"monsters.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_2024.join("monsters.json"),
+            r#"[{"id":"mon_phantom","name":"Clockwork Phantom","tags":["undead"],"summary":"Other edition monster.","data":{"size":"Medium","ac":13,"hp":22}}]"#,
+        )
+        .unwrap();
+
+        let pack_pf = source_dir.join("syn-pf-monsters");
+        fs::create_dir_all(&pack_pf).unwrap();
+        fs::write(
+            pack_pf.join("pack.json"),
+            r#"{"schema_version":1,"id":"syn-pf-monsters","name":"Synthetic PF Monsters","system_id":"pathfinder","categories":{"monsters":"monsters.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_pf.join("monsters.json"),
+            r#"[{"id":"mon_stalker","name":"Starlight Stalker","tags":["aberration"],"summary":"Other system monster.","data":{"size":"Medium","hp":30}}]"#,
+        )
+        .unwrap();
+
+        let db_path = dir.join("campaign.sqlite");
+        let mut app = AtelierApp {
+            compendiums_dir: dir.join("installed_compendiums"),
+            campaign_name_input: String::from("Quick Monster Test"),
+            campaign_system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+            campaign_pack_selection: default_pack_selection(DEFAULT_SYSTEM_ID).unwrap(),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.import_compendium_paths(vec![pack_2014, pack_2024, pack_pf]);
+        app.wait_for_compendium_load();
+        assert_eq!(app.compendium_registry.total_entries(), 5);
+
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Play;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        fn find_right_panel_width(shapes: &[egui::epaint::ClippedShape]) -> Option<f32> {
+            fn visit(shape: &egui::epaint::Shape) -> Option<f32> {
+                match shape {
+                    egui::epaint::Shape::Rect(r)
+                        if r.fill == theme::BG_PANEL && r.rect.height() >= 800.0 =>
+                    {
+                        Some(r.rect.width())
+                    }
+                    egui::epaint::Shape::Vec(inner) => inner.iter().find_map(visit),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| visit(&cs.shape))
+        }
+
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let idle_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let panel_w_before =
+            find_right_panel_width(&idle_out.shapes).expect("right sidebar panel rect before search");
+        let idle_texts = collect_rendered_texts(&idle_out);
+        assert!(idle_texts.iter().any(|t| t.contains("Add Monster")));
+        assert!(idle_texts.iter().any(|t| t == "2014 · 2"));
+        assert!(!idle_texts.iter().any(|t| t.contains("Clockwork Blade")));
+        assert!(!idle_texts.iter().any(|t| t.contains("Clockwork Phantom")));
+        assert!(!idle_texts.iter().any(|t| t.contains("Starlight Stalker")));
+
+        // Clicking search input and typing the first character keeps keyboard focus when the clear button appears.
+        let search_pos = collect_shape_text_rects(&idle_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t == "Search monsters...")
+            .map(|(_, rect)| rect.center())
+            .expect("expected Search monsters... placeholder rect");
+        let search_click = |pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(search_pos),
+                egui::Event::PointerButton {
+                    pos: search_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(search_click(true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(search_click(false), |ui| app.render_ui(ui));
+
+        let type_char = |ch: &str| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            events: vec![egui::Event::Text(String::from(ch))],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(type_char("c"), |ui| app.render_ui(ui));
+        assert_eq!(app.quick_monster_search, "c");
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("quick_monster_search_input"))),
+            "search input must retain focus after clear button mounts"
+        );
+        let _ = ctx.run_ui(type_char("l"), |ui| app.render_ui(ui));
+        assert_eq!(app.quick_monster_search, "cl");
+
+        app.quick_monster_search = String::from("clockwork");
+        app.quick_monster_count = 2;
+        for step in 0..8 {
+            let move_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(
+                    1100.0 + step as f32 * 5.0,
+                    240.0 + step as f32 * 4.0,
+                ))],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(move_input, |ui| app.render_ui(ui));
+        }
+        let search_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let panel_w_after = find_right_panel_width(&search_out.shapes)
+            .expect("right sidebar panel rect during search");
+        assert!(
+            (panel_w_after - panel_w_before).abs() <= 1.0,
+            "sidebar must not grow when searching (before={panel_w_before}, after={panel_w_after})"
+        );
+        let search_texts = collect_rendered_texts(&search_out);
+        assert!(search_texts.iter().any(|t| t.starts_with("Clockwork")));
+        assert!(search_texts.iter().any(|t| t == "CR 3 · 1,100 XP"));
+        assert!(search_texts.iter().any(|t| t == "Spawn"));
+        assert!(!search_texts.iter().any(|t| t.contains("Synthetic Drake")));
+        assert!(!search_texts.iter().any(|t| t.contains("Clockwork Blade")));
+        assert!(!search_texts.iter().any(|t| t.contains("Clockwork Phantom")));
+
+        let search_rects = collect_shape_text_rects(&search_out.shapes);
+        let name_rect = search_rects
+            .iter()
+            .find(|(t, _)| t.starts_with("Clockwork"))
+            .map(|(_, rect)| *rect)
+            .expect("expected monster name rect in Add Monster menu");
+        let cr_xp_rect = search_rects
+            .iter()
+            .find(|(t, _)| t == "CR 3 · 1,100 XP")
+            .map(|(_, rect)| *rect)
+            .expect("expected CR/XP label rect in Add Monster menu");
+        let spawn_rect = search_rects
+            .iter()
+            .find(|(t, _)| t == "Spawn")
+            .map(|(_, rect)| *rect)
+            .expect("expected Spawn button rect in Add Monster menu");
+        assert!(
+            name_rect.max.x <= cr_xp_rect.min.x && cr_xp_rect.max.x <= spawn_rect.min.x,
+            "CR/XP must appear to the right of monster name and left of Spawn: name={name_rect:?} cr_xp={cr_xp_rect:?} spawn={spawn_rect:?}"
+        );
+        let spawn_pos = spawn_rect.center();
+        let click_input = |pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(spawn_pos),
+                egui::Event::PointerButton {
+                    pos: spawn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_input(true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_input(false), |ui| app.render_ui(ui));
+
+        assert!(!app.compendium_browser_open);
+        let snap = app.snapshot.as_ref().unwrap();
+        let names: Vec<&str> = snap.actors.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Clockwork Sentinel", "Clockwork Sentinel 2"]);
+        assert!(snap.actors.iter().all(|a| a.owner_peer_id.is_none()));
+        assert_eq!(snap.tokens.len(), 2);
+        assert!(snap.tokens.iter().all(|t| (t.size - 2.0).abs() < f32::EPSILON));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn characters_tab_uses_selector_search_straight_list_and_blocks_duplicate_scene_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_chars_list_unique_tok_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Characters List Test"),
+            campaign_system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_actor_name = String::from("Aria");
+        app.create_actor();
+        let aria_id = app.snapshot.as_ref().unwrap().actors[0].id;
+
+        let monster_entry = CompendiumEntry {
+            id: String::from("syn_colossus"),
+            name: String::from("Synthetic Colossus"),
+            category: String::from("monsters"),
+            tags: vec![String::from("construct")],
+            summary: String::from("Large automaton."),
+            data: serde_json::json!({
+                "size": "Large",
+                "ac": 16,
+                "hp": 45,
+                "challenge_rating": "3",
+                "xp": 700
+            }),
+            sheet_patch: None,
+        };
+        let (c1, t1) = app
+            .spawn_monster_from_compendium("syn-mm", &monster_entry)
+            .expect("first monster spawn");
+        let _ = app
+            .spawn_monster_from_compendium("syn-mm", &monster_entry)
+            .expect("second monster spawn");
+
+        let scene1_id = app.snapshot.as_ref().unwrap().active_scene().unwrap().id;
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 2);
+
+        // Blocking duplicate token for monster already on active scene.
+        app.canvas.selected_token_id = None;
+        assert!(app.spawn_actor_token(c1.id, 2.0, "#ef4444").is_none());
+        assert_eq!(app.canvas.selected_token_id, Some(t1.id));
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 2);
+
+        // PC can spawn once on scene 1, and a second attempt on scene 1 is blocked.
+        let aria_tok = app
+            .spawn_actor_token(aria_id, 1.0, "#3b82f6")
+            .expect("initial PC token");
+        assert!(app.spawn_actor_token(aria_id, 1.0, "#3b82f6").is_none());
+        assert_eq!(app.canvas.selected_token_id, Some(aria_tok.id));
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 3);
+
+        // Switching to a second scene permits spawning Aria there too.
+        let scene2 = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_scene("Arena", MapKind::Zone, None)
+            .unwrap();
+        let scene2_id = scene2.id;
+        {
+            let snap = app.snapshot.as_mut().unwrap();
+            snap.scenes.push(scene2);
+            snap.active_scene_id = Some(scene2_id);
+        }
+        assert!(app.spawn_actor_token(aria_id, 1.0, "#3b82f6").is_some());
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 4);
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .filter(|t| t.scene_id == scene1_id)
+                .count(),
+            3
+        );
+        app.snapshot.as_mut().unwrap().active_scene_id = Some(scene1_id);
+
+        // Characters tab renders filter selector, search bar, straight vertical list, and disabled Spawn Token for Aria.
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Characters;
+        app.actor_kind_filter = ActorKindFilter::All;
+        app.selected_actor_id = Some(aria_id);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let tall_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let char_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let char_texts = collect_rendered_texts(&char_out);
+        assert!(char_texts.iter().any(|t| t == "Filter"));
+        assert!(char_texts.iter().any(|t| t == "All (3)"));
+        assert!(char_texts.iter().any(|t| t == "Search entities..."));
+
+        let rects = collect_shape_text_rects(&char_out.shapes);
+        let aria_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Aria")
+            .map(|(_, r)| *r)
+            .expect("Aria row");
+        let c1_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Synthetic Colossus")
+            .map(|(_, r)| *r)
+            .expect("Synthetic Colossus row");
+        let c2_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Synthetic Colossus 2")
+            .map(|(_, r)| *r)
+            .expect("Synthetic Colossus 2 row");
+        assert!(
+            aria_rect.max.y <= c1_rect.min.y && c1_rect.max.y <= c2_rect.min.y,
+            "entities must render in a straight vertical list: aria={aria_rect:?} c1={c1_rect:?} c2={c2_rect:?}"
+        );
+
+        // Clicking disabled Spawn Token does nothing when Aria already has a token on scene 1.
+        let spawn_btn_pos = rects
+            .iter()
+            .find(|(t, _)| t.contains("Spawn Token"))
+            .map(|(_, r)| r.center())
+            .expect("Spawn Token button");
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1200.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_at(spawn_btn_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(spawn_btn_pos, false), |ui| app.render_ui(ui));
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 4);
+
+        // Searching entity list retains focus after first character and filters rows.
+        let search_pos = rects
+            .iter()
+            .find(|(t, _)| t == "Search entities...")
+            .map(|(_, r)| r.center())
+            .expect("Search entities... input");
+        let _ = ctx.run_ui(click_at(search_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(search_pos, false), |ui| app.render_ui(ui));
+        let type_char = |ch: &str| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1200.0),
+            )),
+            events: vec![egui::Event::Text(String::from(ch))],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(type_char("c"), |ui| app.render_ui(ui));
+        let filtered_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        assert_eq!(app.actor_search_input, "c");
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("actor_list_search_input"))));
+        let filtered_rects = collect_shape_text_rects(&filtered_out.shapes);
+        assert!(filtered_rects.iter().any(|(t, _)| t == "Synthetic Colossus"));
+        assert!(
+            !filtered_rects
+                .iter()
+                .any(|(t, r)| t == "Aria" && r.max.y <= c2_rect.max.y + 4.0),
+            "Aria list row must be filtered out when searching 'c'"
+        );
+
+        // NPCs and Monsters filter options remain separate, and GM Type selector renders.
+        app.actor_search_input.clear();
+        app.new_actor_name = String::from("Town Archivist");
+        app.create_actor();
+        let mut npc_actor = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.name == "Town Archivist")
+            .unwrap()
+            .clone();
+        npc_actor.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &npc_actor.sheet_json,
+            "actor_kind",
+            serde_json::Value::String(String::from("npc")),
+        )
+        .unwrap();
+        let npc_id = npc_actor.id;
+        app.apply_actor_update(npc_actor);
+
+        let list_has = |out: &egui::FullOutput, needle: &str| {
+            let list_left = aria_rect.min.x - 40.0;
+            let list_bottom = c2_rect.max.y + 4.0;
+            collect_shape_text_rects(&out.shapes)
+                .into_iter()
+                .any(|(t, r)| t == needle && r.min.x >= list_left && r.max.y <= list_bottom)
+        };
+
+        app.actor_kind_filter = ActorKindFilter::Npcs;
+        app.selected_actor_id = Some(npc_id);
+        let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let npc_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let npc_texts = collect_rendered_texts(&npc_out);
+        assert!(npc_texts.iter().any(|t| t == "Type"));
+        assert!(npc_texts.iter().any(|t| t == "NPCs (1)"));
+        assert!(list_has(&npc_out, "Town Archivist"));
+        assert!(!list_has(&npc_out, "Synthetic Colossus"));
+        assert!(!list_has(&npc_out, "Aria"));
+
+        app.actor_kind_filter = ActorKindFilter::Monsters;
+        let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let mon_out = ctx.run_ui(tall_input, |ui| app.render_ui(ui));
+        let mon_texts = collect_rendered_texts(&mon_out);
+        assert!(mon_texts.iter().any(|t| t == "Monsters (2)"));
+        assert!(list_has(&mon_out, "Synthetic Colossus"));
+        assert!(!list_has(&mon_out, "Town Archivist"));
+        assert!(!list_has(&mon_out, "Aria"));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_image_visibility_and_multi_select_inspector_only_toggles_visibility() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_tok_img_vis_multi_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Token Img Vis Test"),
+            campaign_system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        app.new_token_label = String::from("Alpha");
+        app.spawn_token();
+        app.new_token_label = String::from("Beta");
+        app.spawn_token();
+        let t1_id = app.snapshot.as_ref().unwrap().tokens[0].id;
+        let t2_id = app.snapshot.as_ref().unwrap().tokens[1].id;
+
+        // Encode a small valid PNG portrait and apply it to token 1.
+        let img = image::ImageBuffer::from_pixel(24, 16, image::Rgba([220u8, 70, 50, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(app.set_token_image_from_bytes(t1_id, &png_bytes));
+        let hash = app.snapshot.as_ref().unwrap().tokens[0]
+            .image_asset_hash
+            .clone()
+            .expect("expected token image hash persisted");
+
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Play;
+        app.canvas.set_single_selected_token(Some(t1_id));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let single_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert!(app.canvas.token_textures.contains_key(&hash));
+        let single_texts = collect_rendered_texts(&single_out);
+        assert!(single_texts.iter().any(|t| t.contains("Area")));
+        assert!(single_texts.iter().any(|t| t.contains("Set Image")));
+        assert!(single_texts.iter().any(|t| t == "Clear"));
+        assert!(single_texts.iter().any(|t| t.contains("Visible to players")));
+
+        // Multi-selecting 2 tokens replaces single-token inspector with visibility-only controls.
+        app.canvas.set_selected_tokens(vec![t1_id, t2_id]);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let multi_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let multi_rects = collect_shape_text_rects(&multi_out.shapes);
+        let multi_y = multi_rects
+            .iter()
+            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Selected Tokens (2)"))
+            .map(|(_, r)| r.min.y)
+            .expect("Selected Tokens (2) heading");
+        let below_y = multi_rects
+            .iter()
+            .find(|(t, r)| r.min.x >= 900.0 && r.min.y > multi_y && t.contains("Opposition"))
+            .map(|(_, r)| r.min.y)
+            .unwrap_or(f32::INFINITY);
+        let panel_has = |needle: &str| {
+            multi_rects.iter().any(|(t, r)| {
+                r.min.x >= 900.0 && r.min.y >= multi_y && r.max.y <= below_y && t.contains(needle)
+            })
+        };
+        assert!(panel_has("Selected Tokens (2)"));
+        assert!(panel_has("Hide from Players"));
+        assert!(!panel_has("Label"));
+        assert!(!panel_has("Size"));
+        assert!(!panel_has("Set Image"));
+        assert!(!panel_has("Actor"));
+        assert!(!panel_has("Damage"));
+        assert!(!panel_has("Heal"));
+        assert!(!panel_has("Delete Token"));
+
+        let hide_pos = multi_rects
+            .iter()
+            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Hide from Players"))
+            .map(|(_, r)| r.center())
+            .expect("expected Hide from Players button");
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_at(hide_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(hide_pos, false), |ui| app.render_ui(ui));
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .all(|t| !t.visible_to_players));
+
+        let hidden_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let hidden_rects = collect_shape_text_rects(&hidden_out.shapes);
+        let show_pos = hidden_rects
+            .iter()
+            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Show to Players"))
+            .map(|(_, r)| r.center())
+            .expect("expected Show to Players button");
+        let _ = ctx.run_ui(click_at(show_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(show_pos, false), |ui| app.render_ui(ui));
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .all(|t| t.visible_to_players));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_image_picker_recovers_and_repeats_across_multiple_uses() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_tok_img_picker_repeat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let write_png = |name: &str, rgba: [u8; 4]| -> PathBuf {
+            let path = dir.join(name);
+            let img = image::ImageBuffer::from_pixel(16, 16, image::Rgba(rgba));
+            img.save_with_format(&path, image::ImageFormat::Png).unwrap();
+            path
+        };
+        let img1_path = write_png("img1.png", [220, 40, 40, 255]);
+        let img2_path = write_png("img2.png", [40, 200, 90, 255]);
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Token Img Picker Test"),
+            campaign_system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_token_label = String::from("Hero");
+        app.spawn_token();
+        app.new_token_label = String::from("Ally");
+        app.spawn_token();
+        let t1_id = app.snapshot.as_ref().unwrap().tokens[0].id;
+        let t2_id = app.snapshot.as_ref().unwrap().tokens[1].id;
+
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Play;
+        app.canvas.set_single_selected_token(Some(t1_id));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Unanswered picker shows "Choosing..." and prevents duplicate launch.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        app.pending_token_image_pick = Some(rx1);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let busy_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let busy_texts = collect_rendered_texts(&busy_out);
+        assert!(busy_texts.iter().any(|t| t.contains("Choosing...")));
+        assert!(!busy_texts.iter().any(|t| t.contains("Set Image")));
+
+        // Completing pick clears pending state, applies texture/hash, and restores "Set Image".
+        tx1.send((t1_id, Ok(Some(img1_path)))).unwrap();
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let ready_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let ready_texts = collect_rendered_texts(&ready_out);
+        assert!(app.pending_token_image_pick.is_none());
+        let h1 = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .find(|t| t.id == t1_id)
+            .and_then(|t| t.image_asset_hash.clone())
+            .expect("expected first token image hash");
+        assert!(ready_texts.iter().any(|t| t.contains("Set Image")));
+        assert!(!ready_texts.iter().any(|t| t.contains("Choosing...")));
+
+        // 2. Cancelled pick clears pending state without losing existing image.
+        let (tx_cancel, rx_cancel) = std::sync::mpsc::channel();
+        app.pending_token_image_pick = Some(rx_cancel);
+        tx_cancel.send((t1_id, Ok(None))).unwrap();
+        app.poll_async_loads();
+        assert!(app.pending_token_image_pick.is_none());
+        assert_eq!(app.status_message, "Token image selection cancelled.");
+
+        // 3. Subsequent pick on second token succeeds cleanly.
+        app.canvas.set_single_selected_token(Some(t2_id));
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app.pending_token_image_pick = Some(rx2);
+        tx2.send((t2_id, Ok(Some(img2_path)))).unwrap();
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let second_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let second_texts = collect_rendered_texts(&second_out);
+        assert!(app.pending_token_image_pick.is_none());
+        let h2 = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .find(|t| t.id == t2_id)
+            .and_then(|t| t.image_asset_hash.clone())
+            .expect("expected second token image hash");
+        assert_ne!(h1, h2);
+        assert!(second_texts.iter().any(|t| t.contains("Set Image")));
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = build_windows_picker_script("Write-Output $d.ShowDialog($owner)");
+            assert!(script.contains("TopMost = $true"));
+            assert!(script.contains("ShowDialog($owner)"));
+            assert!(script.contains("OutputEncoding"));
+            assert!(script.contains("finally"));
+        }
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
