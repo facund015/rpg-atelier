@@ -7,8 +7,9 @@ use atelier_core::assets::{
 use atelier_core::campaign::{
     actor_accessible_to, apply_hp_delta, compute_public_targets, compute_token_health_bar,
     creature_size_to_token_cells, extract_actor_hp, extract_actor_kind, set_actor_temp_hp,
-    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CompendiumSnapshot,
-    OppositionChallenge, SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
+    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CompendiumSnapshot, InitiativeEntry,
+    InitiativeState, OppositionChallenge, SceneRecord, SystemConfigRecord, TokenRecord,
+    EVERYONE_OWNER_ID,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
@@ -100,6 +101,7 @@ enum LauncherRole {
 enum DrawerTab {
     #[default]
     Play,
+    Initiative,
     Characters,
 }
 
@@ -472,6 +474,9 @@ struct AtelierApp {
     next_challenge_id: i64,
     action_target_actor_ids: Vec<i64>,
     gm_contest_responder_id: HashMap<i64, Option<i64>>,
+    initiative_enroll_actor_id: Option<i64>,
+    initiative_custom_name: String,
+    initiative_custom_score: i32,
     custom_action_open: bool,
     custom_action_name: String,
     custom_action_category: String,
@@ -701,6 +706,9 @@ impl AtelierApp {
             next_challenge_id: 1,
             action_target_actor_ids: Vec::new(),
             gm_contest_responder_id: HashMap::new(),
+            initiative_enroll_actor_id: None,
+            initiative_custom_name: String::new(),
+            initiative_custom_score: 10,
             custom_action_open: false,
             custom_action_name: String::new(),
             custom_action_category: String::from("attack"),
@@ -1789,7 +1797,7 @@ impl AtelierApp {
                 sync_local_token_health_bars(snap, is_remote, &local_peer);
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net.send_host(HostCommand::Broadcast(
                         ServerBroadcast::ActorUpserted {
                             actor: saved.clone(),
@@ -1929,7 +1937,7 @@ impl AtelierApp {
                 self.status_message = format!("Created character '{}'", actor.name);
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net.send_host(HostCommand::Broadcast(
                         ServerBroadcast::ActorUpserted { actor },
                     ));
@@ -1983,12 +1991,24 @@ impl AtelierApp {
         if self.selected_actor_id == Some(actor_id) {
             self.selected_actor_id = snap.actors.first().map(|a| a.id);
         }
+        let prev_len = snap.initiative.entries.len();
+        snap.initiative.entries.retain(|e| e.actor_id != Some(actor_id));
+        snap.initiative.reconcile_active_entry();
+        let init_changed = snap.initiative.entries.len() != prev_len;
+        let updated_init = snap.initiative.clone();
         if self.net.is_hosting() {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net.send_host(HostCommand::Broadcast(
                 ServerBroadcast::ActorDeleted { actor_id },
             ));
+            if init_changed {
+                self.net.send_host(HostCommand::Broadcast(
+                    ServerBroadcast::InitiativeUpdated {
+                        initiative: updated_init,
+                    },
+                ));
+            }
         }
     }
 
@@ -2002,6 +2022,11 @@ impl AtelierApp {
         }
         if let Some(snap) = &mut self.snapshot {
             snap.tokens.retain(|t| t.id != token_id);
+            for entry in &mut snap.initiative.entries {
+                if entry.token_id == Some(token_id) {
+                    entry.token_id = None;
+                }
+            }
             let remaining: Vec<i64> = self
                 .canvas
                 .effective_selected_token_ids()
@@ -2011,7 +2036,7 @@ impl AtelierApp {
             self.canvas.set_selected_tokens(remaining);
             if self.net.is_hosting() {
                 self.net
-                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                 self.net.send_host(HostCommand::Broadcast(
                     ServerBroadcast::TokenDeleted { token_id },
                 ));
@@ -2440,7 +2465,7 @@ impl AtelierApp {
                 upsert_snapshot_in_memory(&mut snap.compendium_snapshots, saved.clone());
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net.send_host(HostCommand::Broadcast(
                         ServerBroadcast::CompendiumSnapshotUpserted {
                             snapshot: saved.clone(),
@@ -2490,7 +2515,7 @@ impl AtelierApp {
                 snap.compendium_snapshots.retain(|s| s.id != snapshot_id);
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net.send_host(HostCommand::Broadcast(
                         ServerBroadcast::CompendiumSnapshotDeleted {
                             snapshot_id: snapshot_id.to_string(),
@@ -2707,7 +2732,7 @@ impl AtelierApp {
                     snap.actors.push(actor.clone());
                     if self.net.is_hosting() {
                         self.net
-                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                         self.net.send_host(HostCommand::Broadcast(
                             ServerBroadcast::ActorUpserted {
                                 actor: actor.clone(),
@@ -2956,7 +2981,7 @@ impl AtelierApp {
             }
             if self.net.is_hosting() {
                 self.net
-                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                 self.net
                     .send_host(HostCommand::Broadcast(ServerBroadcast::ActorUpserted {
                         actor: saved,
@@ -3215,7 +3240,7 @@ impl AtelierApp {
         }
         if let Some(snap) = &self.snapshot {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net.send_host(HostCommand::Broadcast(
                 ServerBroadcast::ChallengeQueueUpdated {
                     queue: snap.opposition_queue.clone(),
@@ -3432,7 +3457,7 @@ impl AtelierApp {
                             self.status_message = format!("{} rolled {content}", actor.name);
                             if self.net.is_hosting() {
                                 self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                 self.net.send_host(HostCommand::Broadcast(
                                     ServerBroadcast::LogAppended { entry },
                                 ));
@@ -3464,6 +3489,15 @@ impl AtelierApp {
             if queue_changed {
                 self.broadcast_challenge_queue();
             }
+            if action_id == "initiative" && !self.is_remote_player {
+                let should_sync = self.snapshot.as_ref().is_some_and(|s| {
+                    s.initiative.active || s.initiative.entries.iter().any(|e| e.actor_id == Some(actor.id))
+                });
+                if should_sync {
+                    let tiebreaker = outcome.total - outcome.rolls.iter().filter(|r| r.kept).map(|r| r.value).sum::<i32>();
+                    self.sync_rolled_actor_initiative(actor, outcome.total, tiebreaker, None, false);
+                }
+            }
         }
     }
 
@@ -3473,13 +3507,427 @@ impl AtelierApp {
                 snap.log_entries.push(entry.clone());
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net.send_host(HostCommand::Broadcast(
                         ServerBroadcast::LogAppended { entry },
                     ));
                 }
             }
         }
+    }
+
+    fn roll_actor_initiative_values(&self, actor: &ActorRecord, roll_mode_id: &str) -> (i32, i32, String) {
+        let (sheet, derived) = if let Some(pack) = &self.active_pack {
+            let s = pack.parse_sheet(&actor.sheet_json);
+            let d = derived_json_map(pack, &s);
+            (s, d)
+        } else {
+            let s = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &actor.sheet_json,
+            )
+            .unwrap_or_default();
+            (s, serde_json::Map::new())
+        };
+        let tiebreaker = derived
+            .get("init_bonus")
+            .or_else(|| derived.get("initiative_bonus"))
+            .or_else(|| derived.get("dex_mod"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| {
+                let dex = sheet
+                    .get("abilities")
+                    .and_then(|v| v.as_object())
+                    .and_then(|ab| ab.get("dex"))
+                    .or_else(|| sheet.get("dex"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(10);
+                (dex - 10).div_euclid(2)
+            }) as i32;
+        let expr = self
+            .active_pack
+            .as_ref()
+            .and_then(|pack| {
+                if pack.manifest.roll_actions.iter().any(|a| a.id == "initiative") {
+                    pack.build_roll_expression(&sheet, "initiative", roll_mode_id)
+                        .ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                let d20 = match roll_mode_id {
+                    "advantage" => "2d20kh1",
+                    "disadvantage" => "2d20kl1",
+                    _ => "1d20",
+                };
+                if tiebreaker >= 0 {
+                    format!("{d20}+{tiebreaker}")
+                } else {
+                    format!("{d20}{tiebreaker}")
+                }
+            });
+        match dice::evaluate(&expr) {
+            Ok(out) => (out.total, tiebreaker, Self::format_compact_dice_note(&out)),
+            Err(_) => (10 + tiebreaker, tiebreaker, String::from("10")),
+        }
+    }
+
+    fn save_and_broadcast_initiative(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        snap.initiative.reconcile_active_entry();
+        match store.save_initiative(&snap.initiative) {
+            Ok(saved) => {
+                snap.initiative = saved.clone();
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::InitiativeUpdated { initiative: saved },
+                    ));
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("Initiative save error: {err}");
+            }
+        }
+    }
+
+    fn sync_rolled_actor_initiative(
+        &mut self,
+        actor: &ActorRecord,
+        total: i32,
+        tiebreaker: i32,
+        dice_note: Option<&str>,
+        log_roll: bool,
+    ) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(snap) = &mut self.snapshot else {
+            return;
+        };
+        let active_scene_id = snap.active_scene().map(|s| s.id);
+        let linked_tok = active_scene_id.and_then(|sid| {
+            snap.tokens
+                .iter()
+                .find(|t| t.scene_id == sid && t.actor_id == Some(actor.id))
+                .cloned()
+        });
+        let kind = extract_actor_kind(&actor.sheet_json);
+        if let Some(existing) = snap
+            .initiative
+            .entries
+            .iter_mut()
+            .find(|e| e.actor_id == Some(actor.id))
+        {
+            existing.name = actor.name.clone();
+            existing.initiative = total;
+            existing.tiebreaker = tiebreaker;
+            existing.actor_kind = kind;
+            if let Some(tok) = &linked_tok {
+                existing.token_id = Some(tok.id);
+                existing.hidden_from_players = !tok.visible_to_players;
+            }
+        } else {
+            snap.initiative.entries.push(InitiativeEntry {
+                id: 0,
+                actor_id: Some(actor.id),
+                token_id: linked_tok.as_ref().map(|t| t.id),
+                name: actor.name.clone(),
+                initiative: total,
+                tiebreaker,
+                actor_kind: kind,
+                hidden_from_players: linked_tok.as_ref().is_some_and(|t| !t.visible_to_players),
+                sort_order: snap.initiative.entries.len() as i32,
+            });
+        }
+        snap.initiative.sort_entries();
+        self.save_and_broadcast_initiative();
+        if log_roll {
+            let mut notes = Vec::new();
+            if let Some(note) = dice_note.filter(|s| !s.is_empty()) {
+                notes.push(note.to_string());
+            }
+            let content = format_combat_log_entry(
+                "Initiative",
+                &[CombatLogRow {
+                    subject: actor.name.clone(),
+                    badge: String::from("ROLL"),
+                    roll_detail: Some(format!("Init {total}")),
+                    headline: None,
+                    notes,
+                }],
+            );
+            self.append_combat_log("combat", &actor.name, &content);
+            self.status_message = format!("{} rolled Initiative {total}", actor.name);
+        }
+    }
+
+    fn enroll_actor_in_initiative(&mut self, actor_id: i64, roll_mode_id: &str, log_roll: bool) {
+        if self.is_remote_player {
+            return;
+        }
+        let actor = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned());
+        let Some(actor) = actor else {
+            return;
+        };
+        let (total, tiebreaker, dice_note) =
+            self.roll_actor_initiative_values(&actor, roll_mode_id);
+        self.sync_rolled_actor_initiative(&actor, total, tiebreaker, Some(&dice_note), log_roll);
+    }
+
+    fn enroll_scene_tokens_in_initiative(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let Some(scene_id) = snap.active_scene().map(|s| s.id) else {
+            self.status_message = String::from("No active scene.");
+            return;
+        };
+        let scene_tokens: Vec<TokenRecord> = snap
+            .tokens
+            .iter()
+            .filter(|t| t.scene_id == scene_id)
+            .cloned()
+            .collect();
+        let actors = snap.actors.clone();
+        let roll_mode = self.actor_roll_mode_id.clone();
+
+        let mut added = 0usize;
+        let mut new_entries = Vec::new();
+        for tok in scene_tokens {
+            let already = snap.initiative.entries.iter().any(|e| {
+                e.token_id == Some(tok.id)
+                    || (tok.actor_id.is_some() && e.actor_id == tok.actor_id)
+            }) || new_entries.iter().any(|e: &InitiativeEntry| {
+                e.token_id == Some(tok.id)
+                    || (tok.actor_id.is_some() && e.actor_id == tok.actor_id)
+            });
+            if already {
+                continue;
+            }
+            if let Some(actor) = tok.actor_id.and_then(|aid| actors.iter().find(|a| a.id == aid)) {
+                let (total, tiebreaker, _) = self.roll_actor_initiative_values(actor, &roll_mode);
+                new_entries.push(InitiativeEntry {
+                    id: 0,
+                    actor_id: Some(actor.id),
+                    token_id: Some(tok.id),
+                    name: actor.name.clone(),
+                    initiative: total,
+                    tiebreaker,
+                    actor_kind: extract_actor_kind(&actor.sheet_json),
+                    hidden_from_players: !tok.visible_to_players,
+                    sort_order: 0,
+                });
+            } else {
+                let total = dice::evaluate("1d20").map(|o| o.total).unwrap_or(10);
+                new_entries.push(InitiativeEntry {
+                    id: 0,
+                    actor_id: None,
+                    token_id: Some(tok.id),
+                    name: tok.label.clone(),
+                    initiative: total,
+                    tiebreaker: 0,
+                    actor_kind: String::from("npc"),
+                    hidden_from_players: !tok.visible_to_players,
+                    sort_order: 0,
+                });
+            }
+            added += 1;
+        }
+        if added == 0 {
+            self.status_message = String::from("All scene tokens are already in initiative.");
+            return;
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.initiative.entries.extend(new_entries);
+            snap.initiative.sort_entries();
+        }
+        self.save_and_broadcast_initiative();
+        self.status_message = format!("Added {added} scene token(s) to initiative.");
+    }
+
+    fn enroll_all_pcs_in_initiative(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let active_scene_id = snap.active_scene().map(|s| s.id);
+        let tokens = snap.tokens.clone();
+        let roll_mode = self.actor_roll_mode_id.clone();
+        let pcs: Vec<ActorRecord> = snap
+            .actors
+            .iter()
+            .filter(|a| extract_actor_kind(&a.sheet_json) == "pc")
+            .filter(|a| !snap.initiative.entries.iter().any(|e| e.actor_id == Some(a.id)))
+            .cloned()
+            .collect();
+        if pcs.is_empty() {
+            self.status_message = String::from("All PCs are already in initiative.");
+            return;
+        }
+        let mut new_entries = Vec::new();
+        for pc in &pcs {
+            let (total, tiebreaker, _) = self.roll_actor_initiative_values(pc, &roll_mode);
+            let linked_tok = active_scene_id.and_then(|sid| {
+                tokens
+                    .iter()
+                    .find(|t| t.scene_id == sid && t.actor_id == Some(pc.id))
+            });
+            new_entries.push(InitiativeEntry {
+                id: 0,
+                actor_id: Some(pc.id),
+                token_id: linked_tok.map(|t| t.id),
+                name: pc.name.clone(),
+                initiative: total,
+                tiebreaker,
+                actor_kind: String::from("pc"),
+                hidden_from_players: linked_tok.is_some_and(|t| !t.visible_to_players),
+                sort_order: 0,
+            });
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.initiative.entries.extend(new_entries);
+            snap.initiative.sort_entries();
+        }
+        self.save_and_broadcast_initiative();
+        self.status_message = format!("Added {} PC(s) to initiative.", pcs.len());
+    }
+
+    fn roll_all_initiative(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let actors = snap.actors.clone();
+        let tokens = snap.tokens.clone();
+        let active_scene_id = snap.active_scene().map(|s| s.id);
+        let roll_mode = self.actor_roll_mode_id.clone();
+
+        let mut updated_entries = snap.initiative.entries.clone();
+        for entry in &mut updated_entries {
+            if let Some(actor) = entry
+                .actor_id
+                .and_then(|aid| actors.iter().find(|a| a.id == aid))
+            {
+                let (total, tiebreaker, _) = self.roll_actor_initiative_values(actor, &roll_mode);
+                entry.name = actor.name.clone();
+                entry.initiative = total;
+                entry.tiebreaker = tiebreaker;
+                entry.actor_kind = extract_actor_kind(&actor.sheet_json);
+                if let Some(sid) = active_scene_id {
+                    if let Some(tok) = tokens
+                        .iter()
+                        .find(|t| t.scene_id == sid && t.actor_id == Some(actor.id))
+                    {
+                        entry.token_id = Some(tok.id);
+                        entry.hidden_from_players = !tok.visible_to_players;
+                    }
+                }
+            }
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.initiative.entries = updated_entries;
+            snap.initiative.sort_entries();
+        }
+        self.save_and_broadcast_initiative();
+        self.status_message = String::from("Rolled initiative for encounter combatants.");
+    }
+
+    fn start_initiative_encounter(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let first_name = {
+            let Some(snap) = &mut self.snapshot else {
+                return;
+            };
+            if snap.initiative.entries.is_empty() {
+                return;
+            }
+            snap.initiative.start_encounter();
+            snap.initiative.active_entry().map(|e| e.name.clone())
+        };
+        self.save_and_broadcast_initiative();
+        if let Some(name) = first_name {
+            let is_hidden = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.initiative.active_entry())
+                .is_some_and(|e| e.hidden_from_players);
+            if !is_hidden {
+                let content = format_combat_log_entry(
+                    "Encounter Started",
+                    &[CombatLogRow {
+                        subject: name,
+                        badge: String::from("ROLL"),
+                        roll_detail: Some(String::from("Round 1")),
+                        headline: None,
+                        notes: vec![],
+                    }],
+                );
+                self.append_combat_log("combat", "GM", &content);
+            }
+        }
+    }
+
+    fn step_initiative_turn(&mut self, forward: bool) {
+        if self.is_remote_player {
+            return;
+        }
+        let status = {
+            let Some(snap) = &mut self.snapshot else {
+                return;
+            };
+            let round_before = snap.initiative.round;
+            let entry_name = if forward {
+                snap.initiative.step_next_turn().map(|e| e.name.clone())
+            } else {
+                snap.initiative.step_prev_turn().map(|e| e.name.clone())
+            };
+            entry_name.map(|name| (snap.initiative.round, round_before, name))
+        };
+        self.save_and_broadcast_initiative();
+        if let Some((round_now, _round_before, name)) = status {
+            self.status_message = format!("Round {round_now}: {name}'s turn");
+        }
+    }
+
+    fn end_initiative_encounter(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.initiative.end_encounter();
+        }
+        self.save_and_broadcast_initiative();
+        self.status_message = String::from("Encounter ended.");
+    }
+
+    fn clear_initiative_encounter(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        if let Some(snap) = &mut self.snapshot {
+            snap.initiative = InitiativeState::default();
+        }
+        self.save_and_broadcast_initiative();
+        self.status_message = String::from("Cleared initiative tracker.");
     }
 
     fn evaluate_formula_amount(formula: &str) -> i64 {
@@ -4315,7 +4763,7 @@ impl AtelierApp {
             return;
         };
         self.net
-            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
         if let Some(asset) = scene
             .map_asset_hash
             .as_deref()
@@ -4709,7 +5157,7 @@ impl AtelierApp {
         let _ = store.update_scene_camera(scene.id, cam.center.x, cam.center.y, zoom);
         if self.net.is_hosting() {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
         }
     }
 
@@ -4851,7 +5299,7 @@ impl AtelierApp {
             self.sync_active_scene_to_net();
         } else if self.net.is_hosting() {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
         }
     }
 
@@ -4912,7 +5360,7 @@ impl AtelierApp {
                 self.sync_active_scene_to_net();
             } else {
                 self.net
-                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             }
         }
         if was_active {
@@ -5093,7 +5541,7 @@ impl AtelierApp {
                 self.status_message = format!("Spawned token '{label}'");
                 if self.net.is_hosting() {
                     self.net
-                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                     self.net
                         .send_host(HostCommand::Broadcast(ServerBroadcast::TokenCreated { token }));
                 }
@@ -5151,7 +5599,7 @@ impl AtelierApp {
         sync_local_token_health_bars(snap, false, &local_peer);
         if self.net.is_hosting() {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net.send_host(HostCommand::Broadcast(
                 ServerBroadcast::TokenCreated {
                     token: token.clone(),
@@ -5221,7 +5669,7 @@ impl AtelierApp {
                 data: blob_bytes,
             });
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net
                 .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
                     token: updated,
@@ -5252,7 +5700,7 @@ impl AtelierApp {
         }
         if self.net.is_hosting() {
             self.net
-                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net
                 .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
                     token: updated,
@@ -5282,15 +5730,32 @@ impl AtelierApp {
         }
         let count = updated_tokens.len();
         if count > 0 {
+            let mut init_dirty = false;
+            let active_scene_id = snap.active_scene().map(|s| s.id);
+            for tok in &updated_tokens {
+                for entry in &mut snap.initiative.entries {
+                    let matches_tok = entry.token_id == Some(tok.id)
+                        || (active_scene_id == Some(tok.scene_id)
+                            && tok.actor_id.is_some()
+                            && entry.actor_id == tok.actor_id);
+                    if matches_tok && entry.hidden_from_players != !tok.visible_to_players {
+                        entry.hidden_from_players = !tok.visible_to_players;
+                        init_dirty = true;
+                    }
+                }
+            }
             if self.net.is_hosting() {
                 self.net
-                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                 for token in updated_tokens {
                     self.net
                         .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
                             token,
                         }));
                 }
+            }
+            if init_dirty {
+                self.save_and_broadcast_initiative();
             }
             let verb = if visible { "Shown" } else { "Hidden" };
             self.status_message = format!("{verb} {count} token(s).");
@@ -5348,7 +5813,7 @@ impl AtelierApp {
             snap.actors.push(actor.clone());
             if self.net.is_hosting() {
                 self.net
-                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                 self.net.send_host(HostCommand::Broadcast(
                     ServerBroadcast::ActorUpserted {
                         actor: actor.clone(),
@@ -5445,7 +5910,7 @@ impl AtelierApp {
                             snap.log_entries.push(entry.clone());
                             if self.net.is_hosting() {
                                 self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                 self.net.send_host(HostCommand::Broadcast(
                                     ServerBroadcast::LogAppended { entry },
                                 ));
@@ -5505,7 +5970,7 @@ impl AtelierApp {
                             }
                         }
                         if changed && self.net.is_hosting() {
-                            self.net.send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            self.net.send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                         }
                     }
                 }
@@ -5527,7 +5992,7 @@ impl AtelierApp {
                             token.x = x;
                             token.y = y;
                             self.net
-                                .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                             self.net.send_host(HostCommand::Broadcast(
                                 ServerBroadcast::TokenMoved { token_id, x, y },
                             ));
@@ -5550,7 +6015,7 @@ impl AtelierApp {
                             if let Ok(entry) = store.append_log("roll", &nickname, &summary) {
                                 snap.log_entries.push(entry.clone());
                                 self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                 self.net.send_host(HostCommand::Broadcast(
                                     ServerBroadcast::LogAppended { entry },
                                 ));
@@ -5609,7 +6074,7 @@ impl AtelierApp {
                         }
                         snap.actors.push(actor.clone());
                         self.net
-                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                         self.net.send_host(HostCommand::Broadcast(
                             ServerBroadcast::ActorUpserted { actor },
                         ));
@@ -5790,7 +6255,7 @@ impl AtelierApp {
                                 if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
                                     snap.log_entries.push(entry.clone());
                                     self.net
-                                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                     self.net.send_host(HostCommand::Broadcast(
                                         ServerBroadcast::LogAppended { entry },
                                     ));
@@ -5863,6 +6328,42 @@ impl AtelierApp {
                         &targets,
                         &roll_mode_id,
                     );
+                }
+            }
+            NetEvent::RemoteRollActorInitiative {
+                peer_id,
+                actor_id,
+                roll_mode_id,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let allowed = self.snapshot.as_ref().is_some_and(|snap| {
+                    snap.actors
+                        .iter()
+                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                });
+                if allowed {
+                    self.enroll_actor_in_initiative(actor_id, &roll_mode_id, true);
+                }
+            }
+            NetEvent::RemoteEndActorTurn { peer_id, actor_id } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let can_end = self.snapshot.as_ref().is_some_and(|snap| {
+                    let owner_ok = snap
+                        .actors
+                        .iter()
+                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id));
+                    let is_active_turn = snap
+                        .initiative
+                        .active_entry()
+                        .is_some_and(|e| e.actor_id == Some(actor_id));
+                    owner_ok && is_active_turn
+                });
+                if can_end {
+                    self.step_initiative_turn(true);
                 }
             }
             NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
@@ -6174,6 +6675,11 @@ impl AtelierApp {
                     ServerBroadcast::PublicTargetsUpdated { targets } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.public_targets = targets;
+                        }
+                    }
+                    ServerBroadcast::InitiativeUpdated { initiative } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.initiative = initiative;
                         }
                     }
                     ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
@@ -6595,6 +7101,9 @@ impl AtelierApp {
                 let Some(scene) = snap.active_scene().cloned() else {
                     return ui.max_rect();
                 };
+                self.canvas.active_turn_token_id = snap
+                    .initiative
+                    .active_token_id(&snap.tokens, Some(scene.id));
                 let rect = ui.max_rect();
                 let actions = self.canvas.show(ui, &scene, &mut snap.tokens);
                 for action in actions {
@@ -6609,7 +7118,7 @@ impl AtelierApp {
                                     self.status_message = format!("Token move save error: {err}");
                                 } else if self.net.is_hosting() {
                                     self.net
-                                        .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                     self.net.send_host(HostCommand::Broadcast(
                                         ServerBroadcast::TokenMoved { token_id, x, y },
                                     ));
@@ -11621,7 +12130,7 @@ impl AtelierApp {
                         self.status_message = format!("Scene save error: {err}");
                     } else if self.net.is_hosting() {
                         self.net
-                            .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                         self.net.send_host(HostCommand::Broadcast(
                             ServerBroadcast::SceneUpdated {
                                 scene: scene.clone(),
@@ -12226,11 +12735,141 @@ impl AtelierApp {
             ui.add_space(8.0);
         }
 
-        if self.is_remote_player {
-            self.render_characters_tab(ui);
+        if let Some((round, active_name, active_owned_actor_id)) =
+            self.snapshot.as_ref().and_then(|s| {
+                s.initiative.active.then(|| {
+                    let active_entry = s.initiative.active_entry();
+                    let name = active_entry
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| String::from("Hidden Turn"));
+                    let owned_actor_id = active_entry
+                        .and_then(|e| e.actor_id)
+                        .filter(|aid| {
+                            s.actors
+                                .iter()
+                                .any(|a| a.id == *aid && self.can_edit_actor(a))
+                        });
+                    (s.initiative.round.max(1), name, owned_actor_id)
+                })
+            })
+        {
+            let mut step_dir: Option<bool> = None;
+            let mut open_init_tab = false;
+            let mut player_end_turn_actor_id: Option<i64> = None;
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("●").size(10.0).color(theme::STATUS_OK));
+                    ui.label(
+                        egui::RichText::new(format!("R{round}"))
+                            .size(11.5)
+                            .strong()
+                            .color(theme::STATUS_OK),
+                    );
+                    if ui
+                        .selectable_label(false, egui::RichText::new(&active_name).strong())
+                        .on_hover_text("Open Initiative tab")
+                        .clicked()
+                    {
+                        open_init_tab = true;
+                    }
+                    if !self.is_remote_player {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::small_button(">"))
+                                .on_hover_text("Next turn")
+                                .clicked()
+                            {
+                                step_dir = Some(true);
+                            }
+                            if ui
+                                .add(theme::small_button("<"))
+                                .on_hover_text("Previous turn")
+                                .clicked()
+                            {
+                                step_dir = Some(false);
+                            }
+                        });
+                    } else if let Some(aid) = active_owned_actor_id {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::small_button(theme::icon_text(
+                                    icons::CARET_RIGHT,
+                                    "End Turn",
+                                )))
+                                .on_hover_text("Finish your character's turn")
+                                .clicked()
+                            {
+                                player_end_turn_actor_id = Some(aid);
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if open_init_tab {
+                self.drawer_tab = DrawerTab::Initiative;
+            }
+            if let Some(forward) = step_dir {
+                self.step_initiative_turn(forward);
+            }
+            if let Some(aid) = player_end_turn_actor_id {
+                self.net
+                    .send_client(ClientCommand::SendRequest(ClientRequest::EndActorTurn {
+                        actor_id: aid,
+                    }));
+            }
+        }
+
+        let init_count = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.initiative.entries.len())
+            .unwrap_or(0);
+        let init_tab_label = if init_count == 0 {
+            String::from("Init")
         } else {
+            format!("Init ({init_count})")
+        };
+
+        if self.is_remote_player {
             theme::show_full_width_subcard(ui, |ui| {
                 ui.columns(2, |cols| {
+                    if cols[0]
+                        .selectable_label(
+                            self.drawer_tab != DrawerTab::Initiative,
+                            theme::icon_text(icons::USERS, "Chars"),
+                        )
+                        .clicked()
+                    {
+                        self.drawer_tab = DrawerTab::Characters;
+                    }
+                    if cols[1]
+                        .selectable_label(
+                            self.drawer_tab == DrawerTab::Initiative,
+                            theme::icon_text(icons::SHIELD, &init_tab_label),
+                        )
+                        .clicked()
+                    {
+                        self.drawer_tab = DrawerTab::Initiative;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            match self.drawer_tab {
+                DrawerTab::Initiative => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("init_tab_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_initiative_tab(ui);
+                        });
+                }
+                _ => self.render_characters_tab(ui),
+            }
+        } else {
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.columns(3, |cols| {
                     if cols[0]
                         .selectable_label(
                             self.drawer_tab == DrawerTab::Play,
@@ -12240,12 +12879,21 @@ impl AtelierApp {
                     {
                         self.drawer_tab = DrawerTab::Play;
                     }
+                    if cols[1]
+                        .selectable_label(
+                            self.drawer_tab == DrawerTab::Initiative,
+                            theme::icon_text(icons::SHIELD, &init_tab_label),
+                        )
+                        .clicked()
+                    {
+                        self.drawer_tab = DrawerTab::Initiative;
+                    }
                     let char_count = self
                         .snapshot
                         .as_ref()
                         .map(|s| s.actors.len())
                         .unwrap_or(0);
-                    if cols[1]
+                    if cols[2]
                         .selectable_label(
                             self.drawer_tab == DrawerTab::Characters,
                             theme::icon_text(icons::USERS, &format!("Chars ({char_count})")),
@@ -12267,7 +12915,506 @@ impl AtelierApp {
                             self.render_play_tab(ui);
                         });
                 }
+                DrawerTab::Initiative => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("init_tab_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_initiative_tab(ui);
+                        });
+                }
                 DrawerTab::Characters => self.render_characters_tab(ui),
+            }
+        }
+    }
+
+    fn render_initiative_tab(&mut self, ui: &mut egui::Ui) {
+        let is_gm = !self.is_remote_player;
+        let local_peer = self.local_peer_id();
+        let Some(snap_ro) = self.snapshot.as_ref() else {
+            ui.label(theme::muted("Open or join a campaign to track initiative."));
+            return;
+        };
+        let active = snap_ro.initiative.active;
+        let round = snap_ro.initiative.round.max(1);
+        let active_entry_id = snap_ro.initiative.active_entry_id;
+        let entry_count = snap_ro.initiative.entries.len();
+        let active_scene_id = snap_ro.active_scene().map(|s| s.id);
+        let entries_snapshot = snap_ro.initiative.entries.clone();
+        let actors_snapshot = snap_ro.actors.clone();
+        let tokens_snapshot = snap_ro.tokens.clone();
+
+        let mut start_clicked = false;
+        let mut end_clicked = false;
+        let mut step_dir: Option<bool> = None;
+        let mut roll_all_clicked = false;
+        let mut sort_clicked = false;
+        let mut clear_clicked = false;
+        let mut player_roll_actor_id: Option<i64> = None;
+        let mut player_end_turn_actor_id: Option<i64> = None;
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_icon_title(icons::SHIELD, "Encounter"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if active {
+                        ui.label(
+                            egui::RichText::new(format!("Active · Round {round}"))
+                                .size(12.0)
+                                .strong()
+                                .color(theme::STATUS_OK),
+                        );
+                    } else {
+                        ui.label(theme::muted(format!("Standby · {entry_count} ready")));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if is_gm {
+                ui.horizontal_wrapped(|ui| {
+                    if active {
+                        if ui
+                            .add(theme::danger_button(icons::STOP, "End"))
+                            .clicked()
+                        {
+                            end_clicked = true;
+                        }
+                        if ui.button(theme::icon_text(icons::CARET_LEFT, "Prev")).clicked() {
+                            step_dir = Some(false);
+                        }
+                        if ui
+                            .add(theme::primary_button(icons::CARET_RIGHT, "Next"))
+                            .clicked()
+                        {
+                            step_dir = Some(true);
+                        }
+                    } else if ui
+                        .add_enabled(
+                            entry_count > 0,
+                            theme::primary_button(icons::PLAY, "Start"),
+                        )
+                        .clicked()
+                    {
+                        start_clicked = true;
+                    }
+                });
+                if entry_count > 0 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(theme::small_button(theme::icon_text(
+                                icons::DICE_FIVE,
+                                "Roll All",
+                            )))
+                            .clicked()
+                        {
+                            roll_all_clicked = true;
+                        }
+                        if ui.add(theme::small_button("Sort")).clicked() {
+                            sort_clicked = true;
+                        }
+                        if ui.add(theme::small_button("Clear")).clicked() {
+                            clear_clicked = true;
+                        }
+                    });
+                }
+            } else {
+                let editable_pc = self
+                    .selected_actor_id
+                    .and_then(|aid| actors_snapshot.iter().find(|a| a.id == aid))
+                    .filter(|a| self.can_edit_actor(a));
+                let active_owned_pc = if active {
+                    active_entry_id
+                        .and_then(|eid| entries_snapshot.iter().find(|e| e.id == eid))
+                        .and_then(|e| e.actor_id)
+                        .and_then(|aid| actors_snapshot.iter().find(|a| a.id == aid))
+                        .filter(|a| self.can_edit_actor(a))
+                } else {
+                    None
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(actor) = active_owned_pc {
+                        if ui
+                            .add(theme::primary_button(icons::CARET_RIGHT, "End Turn"))
+                            .on_hover_text("Finish your character's turn")
+                            .clicked()
+                        {
+                            player_end_turn_actor_id = Some(actor.id);
+                        }
+                    }
+                    if let Some(actor) = editable_pc {
+                        if ui
+                            .add(theme::secondary_accent_button(
+                                icons::DICE_FIVE,
+                                &format!("Roll Initiative ({})", actor.name),
+                            ))
+                            .clicked()
+                        {
+                            player_roll_actor_id = Some(actor.id);
+                        }
+                    } else if active_owned_pc.is_none() {
+                        ui.label(theme::muted("Select an owned character to roll initiative."));
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+
+        if start_clicked {
+            self.start_initiative_encounter();
+        } else if end_clicked {
+            self.end_initiative_encounter();
+        } else if let Some(forward) = step_dir {
+            self.step_initiative_turn(forward);
+        } else if roll_all_clicked {
+            self.roll_all_initiative();
+        } else if sort_clicked {
+            if let Some(snap) = &mut self.snapshot {
+                snap.initiative.sort_entries();
+            }
+            self.save_and_broadcast_initiative();
+        } else if clear_clicked {
+            self.clear_initiative_encounter();
+        }
+        if let Some(aid) = player_end_turn_actor_id {
+            self.net
+                .send_client(ClientCommand::SendRequest(ClientRequest::EndActorTurn {
+                    actor_id: aid,
+                }));
+        }
+        if let Some(aid) = player_roll_actor_id {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::RollActorInitiative {
+                    actor_id: aid,
+                    roll_mode_id: self.actor_roll_mode_id.clone(),
+                },
+            ));
+        }
+
+        if is_gm {
+            let mut enroll_scene = false;
+            let mut enroll_pcs = false;
+            let mut enroll_single_actor: Option<i64> = None;
+            let mut add_custom = false;
+
+            let un_enrolled_actors: Vec<ActorRecord> = actors_snapshot
+                .iter()
+                .filter(|a| !entries_snapshot.iter().any(|e| e.actor_id == Some(a.id)))
+                .cloned()
+                .collect();
+            if self
+                .initiative_enroll_actor_id
+                .is_none_or(|aid| !un_enrolled_actors.iter().any(|a| a.id == aid))
+            {
+                self.initiative_enroll_actor_id = un_enrolled_actors.first().map(|a| a.id);
+            }
+
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.label(theme::section_icon_title(icons::PLUS, "Add Combatants"));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("+ Scene Tokens").clicked() {
+                        enroll_scene = true;
+                    }
+                    if ui.button("+ All PCs").clicked() {
+                        enroll_pcs = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let selected_label = self
+                        .initiative_enroll_actor_id
+                        .and_then(|aid| un_enrolled_actors.iter().find(|a| a.id == aid))
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("All actors enrolled");
+                    egui::ComboBox::from_id_salt("init_enroll_actor_combo")
+                        .selected_text(selected_label)
+                        .width(ui.available_width() - 72.0)
+                        .show_ui(ui, |ui| {
+                            for actor in &un_enrolled_actors {
+                                ui.selectable_value(
+                                    &mut self.initiative_enroll_actor_id,
+                                    Some(actor.id),
+                                    &actor.name,
+                                );
+                            }
+                        });
+                    if ui
+                        .add_enabled(
+                            self.initiative_enroll_actor_id.is_some(),
+                            egui::Button::new("+ Roll"),
+                        )
+                        .clicked()
+                    {
+                        enroll_single_actor = self.initiative_enroll_actor_id;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.initiative_custom_name)
+                            .hint_text("Custom (e.g. Lair Action)")
+                            .desired_width((ui.available_width() - 122.0).max(90.0)),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.initiative_custom_score)
+                            .speed(0.2)
+                            .range(-20..=99),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.initiative_custom_name.trim().is_empty(),
+                            egui::Button::new("+ Add"),
+                        )
+                        .clicked()
+                    {
+                        add_custom = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            if enroll_scene {
+                self.enroll_scene_tokens_in_initiative();
+            } else if enroll_pcs {
+                self.enroll_all_pcs_in_initiative();
+            } else if let Some(aid) = enroll_single_actor {
+                let mode = self.actor_roll_mode_id.clone();
+                self.enroll_actor_in_initiative(aid, &mode, true);
+            } else if add_custom {
+                let name = self.initiative_custom_name.trim().to_string();
+                let score = self.initiative_custom_score;
+                if let Some(snap) = &mut self.snapshot {
+                    snap.initiative.entries.push(InitiativeEntry {
+                        id: 0,
+                        actor_id: None,
+                        token_id: None,
+                        name,
+                        initiative: score,
+                        tiebreaker: 0,
+                        actor_kind: String::from("npc"),
+                        hidden_from_players: false,
+                        sort_order: snap.initiative.entries.len() as i32,
+                    });
+                    snap.initiative.sort_entries();
+                }
+                self.initiative_custom_name.clear();
+                self.save_and_broadcast_initiative();
+            }
+        }
+
+        let Some(current_entries) = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.initiative.entries.clone())
+        else {
+            return;
+        };
+
+        let mut score_edits: Vec<(i64, i32)> = Vec::new();
+        let mut toggle_hidden_id: Option<i64> = None;
+        let mut reroll_actor: Option<i64> = None;
+        let mut remove_entry_id: Option<i64> = None;
+        let mut select_entry: Option<(Option<i64>, Option<i64>)> = None;
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.label(theme::section_icon_title(
+                icons::LIST_BULLETS,
+                &format!("Turn Order ({})", current_entries.len()),
+            ));
+            ui.add_space(4.0);
+            if current_entries.is_empty() {
+                ui.label(theme::muted("No combatants in initiative yet."));
+            } else {
+                for entry in &current_entries {
+                    let is_current = active && active_entry_id == Some(entry.id);
+                    let row_frame = egui::Frame::NONE
+                        .fill(if is_current {
+                            LOG_STATUS_OK_BG
+                        } else {
+                            theme::BG_CARD
+                        })
+                        .stroke(egui::Stroke::new(
+                            if is_current { 1.5_f32 } else { 1.0_f32 },
+                            if is_current {
+                                theme::STATUS_OK
+                            } else {
+                                theme::BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                        .inner_margin(egui::Margin::symmetric(8, 6));
+
+                    let inner_w = (ui.available_width() - row_frame.total_margin().sum().x)
+                        .floor()
+                        .max(40.0);
+                    row_frame.show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            if is_current {
+                                ui.label(
+                                    egui::RichText::new(icons::PLAY)
+                                        .size(12.0)
+                                        .color(theme::STATUS_OK),
+                                );
+                            }
+                            let kind_tag = match entry.actor_kind.as_str() {
+                                "monster" => "MON",
+                                "npc" => "NPC",
+                                _ => "PC",
+                            };
+                            let resolved_token = entry.token_id.or_else(|| {
+                                active_scene_id.and_then(|sid| {
+                                    entry.actor_id.and_then(|aid| {
+                                        tokens_snapshot
+                                            .iter()
+                                            .find(|t| t.scene_id == sid && t.actor_id == Some(aid))
+                                            .map(|t| t.id)
+                                    })
+                                })
+                            });
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(&entry.name).strong().color(
+                                        if entry.hidden_from_players {
+                                            theme::TEXT_MUTED
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        },
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                select_entry = Some((resolved_token, entry.actor_id));
+                            }
+                            ui.label(egui::RichText::new(kind_tag).size(10.5).color(theme::TEXT_MUTED));
+
+                            if let Some(actor) = entry
+                                .actor_id
+                                .and_then(|aid| actors_snapshot.iter().find(|a| a.id == aid))
+                            {
+                                let can_see_exact_hp =
+                                    is_gm || actor_accessible_to(actor, &local_peer);
+                                if can_see_exact_hp {
+                                    if let Some((hp, max_hp, _)) = extract_actor_hp(&actor.sheet_json)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!("{hp}/{max_hp}"))
+                                                .size(11.0)
+                                                .family(egui::FontFamily::Monospace)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if is_gm {
+                                    if ui
+                                        .add(theme::small_button(theme::icon_text(icons::X, "")))
+                                        .on_hover_text("Remove from initiative")
+                                        .clicked()
+                                    {
+                                        remove_entry_id = Some(entry.id);
+                                    }
+                                    let vis_icon = if entry.hidden_from_players {
+                                        icons::EYE_SLASH
+                                    } else {
+                                        icons::EYE
+                                    };
+                                    let vis_hint = if entry.hidden_from_players {
+                                        "Hidden from players (click to reveal in tracker)"
+                                    } else {
+                                        "Visible to players (click to hide in tracker)"
+                                    };
+                                    if ui
+                                        .add(theme::small_button(theme::icon_text(vis_icon, "")))
+                                        .on_hover_text(vis_hint)
+                                        .clicked()
+                                    {
+                                        toggle_hidden_id = Some(entry.id);
+                                    }
+                                    if let Some(aid) = entry.actor_id {
+                                        if ui
+                                            .add(theme::small_button(theme::icon_text(
+                                                icons::DICE_FIVE,
+                                                "",
+                                            )))
+                                            .on_hover_text("Reroll initiative from stats")
+                                            .clicked()
+                                        {
+                                            reroll_actor = Some(aid);
+                                        }
+                                    }
+                                    let mut score = entry.initiative;
+                                    let drag = ui.add(
+                                        egui::DragValue::new(&mut score)
+                                            .speed(0.2)
+                                            .range(-20..=99),
+                                    );
+                                    if drag.changed() {
+                                        score_edits.push((entry.id, score));
+                                    }
+                                } else {
+                                    render_log_pill(
+                                        ui,
+                                        entry.initiative.to_string(),
+                                        theme::ACCENT_BRASS,
+                                        theme::ACCENT_BRASS_BG,
+                                        theme::ACCENT_BRASS,
+                                        true,
+                                    );
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+        if !score_edits.is_empty() {
+            if let Some(snap) = &mut self.snapshot {
+                for (eid, new_score) in score_edits {
+                    if let Some(entry) = snap.initiative.entries.iter_mut().find(|e| e.id == eid) {
+                        entry.initiative = new_score;
+                    }
+                }
+            }
+            self.save_and_broadcast_initiative();
+        }
+        if let Some(eid) = toggle_hidden_id {
+            if let Some(snap) = &mut self.snapshot {
+                if let Some(entry) = snap.initiative.entries.iter_mut().find(|e| e.id == eid) {
+                    entry.hidden_from_players = !entry.hidden_from_players;
+                }
+            }
+            self.save_and_broadcast_initiative();
+        }
+        if let Some(aid) = reroll_actor {
+            let mode = self.actor_roll_mode_id.clone();
+            self.enroll_actor_in_initiative(aid, &mode, true);
+        }
+        if let Some(eid) = remove_entry_id {
+            if let Some(snap) = &mut self.snapshot {
+                snap.initiative.entries.retain(|e| e.id != eid);
+                snap.initiative.reconcile_active_entry();
+            }
+            self.save_and_broadcast_initiative();
+        }
+        if let Some((tok_opt, aid_opt)) = select_entry {
+            if let Some(tid) = tok_opt {
+                self.canvas.set_selected_tokens(vec![tid]);
+            }
+            if let Some(aid) = aid_opt {
+                if is_gm
+                    || actors_snapshot
+                        .iter()
+                        .any(|a| a.id == aid && self.can_edit_actor(a))
+                {
+                    self.selected_actor_id = Some(aid);
+                }
             }
         }
     }
@@ -12926,21 +14073,36 @@ impl AtelierApp {
                 }
                 if token_updated {
                     let local_peer = self.local_peer_id();
+                    let mut init_sync_needed = false;
                     if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                         sync_local_token_health_bars(snap, false, &local_peer);
-                        if let Some(token) = snap.tokens.iter().find(|t| t.id == selected_id) {
-                            if let Err(err) = store.update_token(token) {
+                        if let Some(token) = snap.tokens.iter().find(|t| t.id == selected_id).cloned()
+                        {
+                            let active_scene_id = snap.active_scene().map(|s| s.id);
+                            for entry in &mut snap.initiative.entries {
+                                let matches_tok = entry.token_id == Some(token.id)
+                                    || (active_scene_id == Some(token.scene_id)
+                                        && token.actor_id.is_some()
+                                        && entry.actor_id == token.actor_id);
+                                if matches_tok && entry.hidden_from_players != !token.visible_to_players
+                                {
+                                    entry.hidden_from_players = !token.visible_to_players;
+                                    init_sync_needed = true;
+                                }
+                            }
+                            if let Err(err) = store.update_token(&token) {
                                 self.status_message = format!("Token update error: {err}");
                             } else if self.net.is_hosting() {
                                 self.net
-                                    .send_host(HostCommand::UpdateSnapshot(snap.clone()));
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
                                 self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::TokenUpdated {
-                                        token: token.clone(),
-                                    },
+                                    ServerBroadcast::TokenUpdated { token },
                                 ));
                             }
                         }
+                    }
+                    if init_sync_needed {
+                        self.save_and_broadcast_initiative();
                     }
                 }
                 if let Some((aid, delta)) = hp_delta_action {
@@ -20375,6 +21537,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         app.handle_net_event(NetEvent::ClientConnected {
@@ -20445,6 +21608,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: Box::new(snap),
@@ -26319,6 +27483,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         // 1. Joining via ClientConnected restores active scene camera position and zoom.
@@ -26390,6 +27555,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
         app.handle_net_event(NetEvent::ClientConnected {
             snapshot: Box::new(snap_no_cam),
@@ -28265,6 +29431,219 @@ mod tests {
         assert!(!narrow_rect.intersects(narrow_right));
 
         drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn initiative_tracker_enrolls_rolls_steps_turns_highlights_token_and_sanitizes_for_players() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_initiative_ui_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Initiative Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        // Create two PCs and one hidden Monster token on the active scene.
+        let store = app.store.as_ref().unwrap();
+        let scene_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+        let hero_a = store
+            .create_actor("Kael", Some("peer_kael"), r#"{"actor_kind":"pc","dex":18,"hp":30,"max_hp":30}"#)
+            .unwrap();
+        let hero_b = store
+            .create_actor("Lyra", Some("peer_lyra"), r#"{"actor_kind":"pc","dex":12,"hp":22,"max_hp":22}"#)
+            .unwrap();
+        let goblin = store
+            .create_actor(
+                "Ambush Stalker",
+                None,
+                r#"{"actor_kind":"monster","dex":16,"hp":15,"max_hp":15}"#,
+            )
+            .unwrap();
+        let mut tok_a = store
+            .create_token(scene_id, "Kael", 64.0, 64.0, 1.0, "#3b82f6")
+            .unwrap();
+        tok_a.actor_id = Some(hero_a.id);
+        store.update_token(&tok_a).unwrap();
+        let mut tok_g = store
+            .create_token(scene_id, "Ambush Stalker", 192.0, 64.0, 1.0, "#ef4444")
+            .unwrap();
+        tok_g.actor_id = Some(goblin.id);
+        tok_g.visible_to_players = false;
+        store.update_token(&tok_g).unwrap();
+        app.snapshot = Some(store.load_snapshot().unwrap());
+
+        // Enroll active scene tokens (Kael + hidden Ambush Stalker), then enroll all PCs (adds Lyra).
+        app.enroll_scene_tokens_in_initiative();
+        assert_eq!(app.snapshot.as_ref().unwrap().initiative.entries.len(), 2);
+        app.enroll_all_pcs_in_initiative();
+        assert_eq!(app.snapshot.as_ref().unwrap().initiative.entries.len(), 3);
+
+        // Set deterministic scores to test tiebreakers, wrapping, battlemap highlighting, and player privacy.
+        {
+            let snap = app.snapshot.as_mut().unwrap();
+            for entry in &mut snap.initiative.entries {
+                if entry.actor_id == Some(hero_a.id) {
+                    entry.initiative = 18;
+                    entry.tiebreaker = 4;
+                } else if entry.actor_id == Some(goblin.id) {
+                    entry.initiative = 15;
+                    entry.tiebreaker = 3;
+                } else if entry.actor_id == Some(hero_b.id) {
+                    entry.initiative = 15;
+                    entry.tiebreaker = 1;
+                }
+            }
+            snap.initiative.sort_entries();
+        }
+        app.start_initiative_encounter();
+
+        {
+            let snap = app.snapshot.as_ref().unwrap();
+            assert!(snap.initiative.active);
+            assert_eq!(snap.initiative.round, 1);
+            assert_eq!(
+                snap.initiative.active_entry().map(|e| e.name.as_str()),
+                Some("Kael")
+            );
+            assert_eq!(
+                snap.initiative
+                    .active_token_id(&snap.tokens, Some(scene_id)),
+                Some(tok_a.id)
+            );
+        }
+
+        // Render full UI frame: active turn token highlight syncs to canvas & Initiative tab renders cleanly.
+        app.drawer_tab = DrawerTab::Initiative;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let gm_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert_eq!(app.canvas.active_turn_token_id, Some(tok_a.id));
+        let gm_texts = collect_rendered_texts(&gm_out);
+        assert!(gm_texts.iter().any(|t| t == "TURN"));
+        assert!(gm_texts.iter().any(|t| t.contains("R1")));
+        assert!(gm_texts.iter().any(|t| t == "Ambush Stalker"));
+
+        // Step to hidden monster turn -> GM canvas highlights monster token; player view hides name and shows Hidden Turn.
+        app.step_initiative_turn(true);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert_eq!(app.canvas.active_turn_token_id, Some(tok_g.id));
+
+        let snap_now = app.snapshot.as_ref().unwrap();
+        let player_init = snap_now
+            .initiative
+            .sanitize_for_players(&snap_now.tokens, Some(scene_id));
+        assert_eq!(player_init.entries.len(), 2);
+        assert!(player_init
+            .entries
+            .iter()
+            .all(|e| e.name != "Ambush Stalker"));
+        assert_eq!(player_init.active_entry_id, None);
+
+        // Remote player view renders pinned banner as "Hidden Turn" and hides monster from turn order.
+        let mut player_app = AtelierApp::default();
+        let mut player_hero_a = hero_a.clone();
+        player_hero_a.owner_peer_id = Some(player_app.local_peer_id());
+        let mut player_snap = snap_now.clone();
+        player_snap.initiative = player_init;
+        player_snap.tokens.retain(|t| t.visible_to_players);
+        player_snap.actors = vec![player_hero_a];
+        player_app.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(player_snap),
+            peers: vec![],
+            active_asset: None,
+        });
+        assert_eq!(player_app.drawer_tab, DrawerTab::Characters);
+        player_app.drawer_tab = DrawerTab::Initiative;
+        let _ = ctx.run_ui(input.clone(), |ui| player_app.render_ui(ui));
+        let pl_out = ctx.run_ui(input.clone(), |ui| player_app.render_ui(ui));
+        let pl_texts = collect_rendered_texts(&pl_out);
+        assert!(pl_texts.iter().any(|t| t.contains("Hidden Turn")));
+        assert!(!pl_texts.iter().any(|t| t.contains("Ambush Stalker")));
+        assert!(!pl_texts.iter().any(|t| t.contains("End Turn")));
+
+        // Step host into round 2 (Kael's turn), mirror sanitized state to player, and verify End Turn appears and works.
+        app.step_initiative_turn(true);
+        app.step_initiative_turn(true);
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .initiative
+                .active_entry()
+                .map(|e| e.name.as_str()),
+            Some("Kael")
+        );
+        let kael_player_init = {
+            let s = app.snapshot.as_ref().unwrap();
+            s.initiative.sanitize_for_players(&s.tokens, Some(scene_id))
+        };
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::InitiativeUpdated {
+                initiative: kael_player_init,
+            },
+        ));
+        let _ = ctx.run_ui(input.clone(), |ui| player_app.render_ui(ui));
+        let kael_pl_out = ctx.run_ui(input, |ui| player_app.render_ui(ui));
+        let kael_pl_texts = collect_rendered_texts(&kael_pl_out);
+        assert!(kael_pl_texts.iter().any(|t| t.contains("End Turn")));
+
+        // Host accepts RemoteEndActorTurn for Kael once, then ignores duplicate out-of-turn EndActorTurn.
+        app.handle_net_event(NetEvent::RemoteEndActorTurn {
+            peer_id: String::from("peer_kael"),
+            actor_id: hero_a.id,
+        });
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .initiative
+                .active_entry()
+                .map(|e| e.name.as_str()),
+            Some("Ambush Stalker")
+        );
+        app.handle_net_event(NetEvent::RemoteEndActorTurn {
+            peer_id: String::from("peer_kael"),
+            actor_id: hero_a.id,
+        });
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .initiative
+                .active_entry()
+                .map(|e| e.name.as_str()),
+            Some("Ambush Stalker")
+        );
+
+        // Reopen campaign verifies SQLite v13 roundtrip persistence.
+        drop(player_app);
+        drop(app);
+        let reopened = CampaignStore::open(&path).unwrap();
+        let rs = reopened.load_snapshot().unwrap();
+        assert!(rs.initiative.active);
+        assert_eq!(
+            rs.initiative.active_entry().map(|e| e.name.as_str()),
+            Some("Ambush Stalker")
+        );
+
+        drop(reopened);
         let _ = fs::remove_file(&path);
     }
 }

@@ -1,6 +1,6 @@
 use atelier_core::campaign::{
-    ActorRecord, CampaignSnapshot, CompendiumSnapshot, LogEntry, OppositionChallenge, SceneRecord,
-    TokenRecord,
+    ActorRecord, CampaignSnapshot, CompendiumSnapshot, InitiativeState, LogEntry,
+    OppositionChallenge, SceneRecord, TokenRecord,
 };
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -177,6 +177,14 @@ pub enum ClientRequest {
         #[serde(default)]
         roll_mode_id: String,
     },
+    RollActorInitiative {
+        actor_id: i64,
+        #[serde(default)]
+        roll_mode_id: String,
+    },
+    EndActorTurn {
+        actor_id: i64,
+    },
     UpsertCompendiumSnapshot {
         snapshot: CompendiumSnapshot,
     },
@@ -204,6 +212,9 @@ pub enum ServerBroadcast {
     ChallengeQueueUpdated { queue: Vec<OppositionChallenge> },
     PublicTargetsUpdated {
         targets: Vec<atelier_core::campaign::PublicTarget>,
+    },
+    InitiativeUpdated {
+        initiative: InitiativeState,
     },
     CompendiumSnapshotUpserted { snapshot: CompendiumSnapshot },
     CompendiumSnapshotDeleted { snapshot_id: String },
