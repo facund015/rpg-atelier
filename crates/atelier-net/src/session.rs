@@ -20,7 +20,7 @@ use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum HostCommand {
-    UpdateSnapshot(CampaignSnapshot),
+    UpdateSnapshot(Box<CampaignSnapshot>),
     PublishAsset {
         asset_hash: String,
         data: Vec<u8>,
@@ -103,6 +103,15 @@ pub enum NetEvent {
         action: Box<SheetAction>,
         target_actor_ids: Vec<i64>,
         roll_mode_id: String,
+    },
+    RemoteRollActorInitiative {
+        peer_id: String,
+        actor_id: i64,
+        roll_mode_id: String,
+    },
+    RemoteEndActorTurn {
+        peer_id: String,
+        actor_id: i64,
     },
     RemoteUpsertCompendiumSnapshot {
         peer_id: String,
@@ -595,6 +604,18 @@ impl HostShared {
                 ))
                 .await;
             }
+            ServerBroadcast::InitiativeUpdated { initiative } => {
+                let player_init = {
+                    let mut snap = self.snapshot.write().await;
+                    snap.initiative = initiative;
+                    snap.initiative
+                        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id))
+                };
+                self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::InitiativeUpdated {
+                    initiative: player_init,
+                }))
+                .await;
+            }
             other => {
                 self.broadcast_all(WireMessage::Broadcast(other)).await;
             }
@@ -679,9 +700,10 @@ fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot
     filtered
         .actors
         .retain(|a| atelier_core::campaign::actor_accessible_to(a, peer_id));
-    filtered
-        .opposition_queue
-        .retain(|c| challenge_visible_to(c, &filtered.actors, peer_id));
+    filtered.opposition_queue.retain(|c| challenge_visible_to(c, &filtered.actors, peer_id));
+    filtered.initiative = snap
+        .initiative
+        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id));
     filtered
 }
 
@@ -946,6 +968,50 @@ impl ProtocolHandler for AtelierProtocol {
                             }));
                         }
                     }
+                    ClientRequest::RollActorInitiative {
+                        actor_id,
+                        roll_mode_id,
+                    } => {
+                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                            self.shared.emit(NetEvent::RemoteRollActorInitiative {
+                                peer_id: peer_id.clone(),
+                                actor_id,
+                                roll_mode_id,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        }
+                    }
+                    ClientRequest::EndActorTurn { actor_id } => {
+                        if !self.shared.is_actor_owner(actor_id, &peer_id).await {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("you do not own this character"),
+                            }));
+                        } else {
+                            let is_active_turn = self
+                                .shared
+                                .snapshot
+                                .read()
+                                .await
+                                .initiative
+                                .active_entry()
+                                .is_some_and(|e| e.actor_id == Some(actor_id));
+                            if is_active_turn {
+                                self.shared.emit(NetEvent::RemoteEndActorTurn {
+                                    peer_id: peer_id.clone(),
+                                    actor_id,
+                                });
+                            } else {
+                                let _ = peer_tx.send(WireMessage::Broadcast(
+                                    ServerBroadcast::Rejected {
+                                        reason: String::from("it is not this character's turn"),
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     ClientRequest::UpsertCompendiumSnapshot { snapshot } => {
                         if snapshot.id.trim().is_empty() || snapshot.name.trim().is_empty() {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -1094,7 +1160,7 @@ async fn run_host(
                 let targets_changed = {
                     let mut guard = handle.shared.snapshot.write().await;
                     let old_targets = atelier_core::campaign::compute_public_targets(&guard);
-                    *guard = snap;
+                    *guard = *snap;
                     old_targets != new_targets
                 };
                 if targets_changed {
@@ -1514,7 +1580,7 @@ fn spawn_asset_fetch(
 mod tests {
     use super::*;
     use atelier_core::campaign::{
-        ActorRecord, CampaignMetadata, LogEntry, SceneRecord, TokenRecord,
+        ActorRecord, CampaignMetadata, InitiativeState, LogEntry, SceneRecord, TokenRecord,
     };
     use atelier_core::grid::{GridKind, MapKind};
     use atelier_core::system_pack::DEFAULT_SYSTEM_ID;
@@ -1577,6 +1643,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -1723,6 +1790,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1795,6 +1863,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
         let key = [42u8; 32];
         let repaint: RepaintFn = Arc::new(|| {});
@@ -1838,6 +1907,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -1950,6 +2020,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2392,6 +2463,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![existing_snap.clone()],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2563,6 +2635,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -2845,6 +2918,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -3001,6 +3075,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -3128,6 +3203,7 @@ mod tests {
             opposition_queue: vec![],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
@@ -3391,6 +3467,7 @@ mod tests {
             opposition_queue: vec![ch_gm_only.clone(), ch_alice.clone()],
             compendium_snapshots: vec![],
             public_targets: vec![],
+            initiative: InitiativeState::default(),
         };
 
         let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
@@ -3496,6 +3573,289 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(got_reject && got_exec);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initiative_tracker_syncs_and_hides_hidden_enemies_from_peers() {
+        use atelier_core::campaign::{extract_actor_kind, InitiativeEntry, InitiativeState};
+
+        let alice_secret = [84u8; 32];
+        let alice_peer_id = crate::protocol::peer_id_for_secret_key(&alice_secret);
+        let alice_pc = ActorRecord {
+            id: 1,
+            name: String::from("Aria"),
+            owner_peer_id: Some(alice_peer_id.clone()),
+            owner_name: Some(String::from("Alice")),
+            sheet_json: String::from(r#"{"actor_kind":"pc","dex":16}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let hidden_mon = ActorRecord {
+            id: 2,
+            name: String::from("Shadow Lurker"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(r#"{"actor_kind":"monster","dex":18}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_init_sync_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let initial_init = InitiativeState {
+            active: true,
+            round: 1,
+            active_entry_id: Some(20),
+            entries: vec![
+                InitiativeEntry {
+                    id: 20,
+                    actor_id: Some(2),
+                    token_id: Some(11),
+                    name: String::from("Shadow Lurker"),
+                    initiative: 19,
+                    tiebreaker: 4,
+                    actor_kind: extract_actor_kind(&hidden_mon.sheet_json),
+                    hidden_from_players: false,
+                    sort_order: 0,
+                },
+                InitiativeEntry {
+                    id: 10,
+                    actor_id: Some(1),
+                    token_id: Some(10),
+                    name: String::from("Aria"),
+                    initiative: 14,
+                    tiebreaker: 3,
+                    actor_kind: extract_actor_kind(&alice_pc.sheet_json),
+                    hidden_from_players: false,
+                    sort_order: 1,
+                },
+            ],
+        };
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Initiative Sync Host"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+            },
+            active_scene_id: Some(1),
+            scenes: vec![SceneRecord {
+                id: 1,
+                name: String::from("Crypt"),
+                map_kind: MapKind::Zone,
+                grid_kind: GridKind::Square,
+                grid_size: 64.0,
+                grid_offset_x: 0.0,
+                grid_offset_y: 0.0,
+                unit_per_cell: 5.0,
+                unit_label: String::from("ft"),
+                map_asset_hash: None,
+                camera_center_x: None,
+                camera_center_y: None,
+                camera_zoom: None,
+            }],
+            tokens: vec![
+                TokenRecord {
+                    id: 10,
+                    scene_id: 1,
+                    label: String::from("Aria"),
+                    x: 64.0,
+                    y: 64.0,
+                    size: 1.0,
+                    color: String::from("#3b82f6"),
+                    actor_id: Some(1),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                TokenRecord {
+                    id: 11,
+                    scene_id: 1,
+                    label: String::from("Shadow Lurker"),
+                    x: 128.0,
+                    y: 64.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(2),
+                    image_asset_hash: None,
+                    visible_to_players: false,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![alice_pc, hidden_mon],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: initial_init,
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [85u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_task = tokio::spawn({
+            let cache_dir = cache_dir.clone();
+            async move {
+                run_client_with_preset(
+                    String::from("Alice"),
+                    String::from("#22c55e"),
+                    alice_secret,
+                    InviteTarget::Addr(host_addr),
+                    cache_dir,
+                    1024 * 1024,
+                    &mut client_cmd_rx,
+                    client_ev_tx,
+                    repaint,
+                    false,
+                )
+                .await
+            }
+        });
+
+        let mut welcome_init = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < dl && welcome_init.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_init = Some(snapshot.initiative);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let wi = welcome_init.expect("client must receive Welcome initiative");
+        assert!(wi.active);
+        assert_eq!(wi.round, 1);
+        assert_eq!(wi.active_entry_id, None);
+        assert_eq!(wi.entries.len(), 1);
+        assert_eq!(wi.entries[0].name, "Aria");
+
+        // Player rolls initiative for own PC (allowed) and unowned monster (rejected).
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::RollActorInitiative {
+                actor_id: 2,
+                roll_mode_id: String::from("normal"),
+            },
+        ));
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::RollActorInitiative {
+                actor_id: 1,
+                roll_mode_id: String::from("advantage"),
+            },
+        ));
+
+        let mut got_reject = false;
+        let mut got_roll = false;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && !(got_reject && got_roll) {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
+                    got_reject = true;
+                }
+            }
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteRollActorInitiative {
+                    actor_id,
+                    roll_mode_id,
+                    ..
+                } = ev
+                {
+                    assert_eq!(actor_id, 1);
+                    assert_eq!(roll_mode_id, "advantage");
+                    got_roll = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(got_reject && got_roll);
+
+        // Ending turn out of turn or for unowned actor is rejected while hidden monster holds turn.
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::EndActorTurn { actor_id: 2 },
+        ));
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::EndActorTurn { actor_id: 1 },
+        ));
+        let mut early_rejects = 0usize;
+        let dl_early = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl_early && early_rejects < 2 {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. }) = ev {
+                    early_rejects += 1;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(early_rejects, 2);
+
+        // Host broadcasts stepped turn onto Aria -> client receives active_entry_id == Some(10) and still no hidden entry.
+        let mut stepped = host.shared.snapshot.read().await.initiative.clone();
+        stepped.step_next_turn();
+        assert_eq!(stepped.round, 1);
+        assert_eq!(stepped.active_entry_id, Some(10));
+        host.shared
+            .broadcast_server_message(ServerBroadcast::InitiativeUpdated {
+                initiative: stepped,
+            })
+            .await;
+
+        let mut got_broadcast = None;
+        let dl3 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl3 && got_broadcast.is_none() {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::InitiativeUpdated { initiative }) =
+                    ev
+                {
+                    got_broadcast = Some(initiative);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let bi = got_broadcast.expect("client must receive InitiativeUpdated");
+        assert_eq!(bi.active_entry_id, Some(10));
+        assert_eq!(bi.entries.len(), 1);
+
+        // Now Aria holds the active turn -> player EndActorTurn succeeds and notifies host.
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::EndActorTurn { actor_id: 1 },
+        ));
+        let mut got_end_turn = false;
+        let dl4 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl4 && !got_end_turn {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteEndActorTurn { actor_id, .. } = ev {
+                    assert_eq!(actor_id, 1);
+                    got_end_turn = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(got_end_turn);
 
         let _ = client_cmd_tx.send(ClientCommand::Disconnect);
         let _ = client_task.await;
