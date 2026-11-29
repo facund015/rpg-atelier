@@ -85,6 +85,7 @@ fn main() -> eframe::Result<()> {
 
 const OPP_ACTION_CUSTOM_DICE: &str = "custom_dice";
 const OPP_ACTION_CUSTOM_TARGET: &str = "custom_target";
+const TWO_COL_DRAWER_MIN_WIDTH: f32 = 580.0;
 
 fn derived_json_map(
     pack: &SystemPack,
@@ -7363,9 +7364,12 @@ impl AtelierApp {
         }
 
         if self.drawer_open {
+            let max_drawer_w = (ctx.content_rect().width() * 0.72).clamp(360.0, 960.0);
             egui::Panel::right("session_panel")
+                .resizable(true)
                 .default_size(340.0)
                 .min_size(280.0)
+                .max_size(max_drawer_w)
                 .frame(
                     egui::Frame::side_top_panel(&ctx.global_style())
                         .fill(theme::BG_PANEL)
@@ -14057,6 +14061,21 @@ impl AtelierApp {
     }
 
     fn render_play_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.is_remote_player && ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH {
+            ui.columns(2, |cols| {
+                self.render_play_tab_left_cards(&mut cols[0]);
+                self.render_play_tab_right_cards(&mut cols[1]);
+            });
+        } else {
+            self.render_play_tab_left_cards(ui);
+            if !self.is_remote_player {
+                ui.add_space(8.0);
+            }
+            self.render_play_tab_right_cards(ui);
+        }
+    }
+
+    fn render_play_tab_left_cards(&mut self, ui: &mut egui::Ui) {
         self.render_scene_controls(ui);
         if !self.is_remote_player {
             ui.add_space(8.0);
@@ -14091,9 +14110,10 @@ impl AtelierApp {
             });
             ui.add_space(8.0);
             self.render_gm_add_monster_subcard(ui);
-            ui.add_space(8.0);
         }
+    }
 
+    fn render_play_tab_right_cards(&mut self, ui: &mut egui::Ui) {
         if !self.is_remote_player {
             let selected_scene_token_ids: Vec<i64> = {
                 let raw = self.canvas.effective_selected_token_ids();
@@ -14475,7 +14495,9 @@ impl AtelierApp {
                     });
                 }
             }
-            ui.add_space(8.0);
+            if !selected_scene_token_ids.is_empty() {
+                ui.add_space(8.0);
+            }
         }
         self.render_gm_opposition_card(ui);
         if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
@@ -14974,27 +14996,6 @@ impl AtelierApp {
     }
 
     fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
-        enum SessionVaultAction {
-            CreateOrImport(String),
-            Link {
-                local_id: String,
-                actor: ActorRecord,
-                push_after: bool,
-            },
-            Push {
-                local_id: String,
-                actor: ActorRecord,
-            },
-            Pull {
-                local_id: String,
-                actor: ActorRecord,
-            },
-            Unlink {
-                local_id: String,
-                actor_id: i64,
-            },
-        }
-
         let actors = self.visible_actors();
         if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
             self.render_draft_conflicts_card(ui);
@@ -15331,19 +15332,7 @@ impl AtelierApp {
         let mut updated_actor = selected_actor.clone();
         let actor_challenges = self.visible_challenges_for_actor(updated_actor.id);
         let mut actor_changed = false;
-        let mut delete_actor_id: Option<i64> = None;
-        let mut pending_trait_remove: Option<(String, usize, String)> = None;
-        let mut trigger_check: Option<(String, String)> = None;
-        let mut spawn_token_for: Option<(i64, f32, String)> = None;
-        let mut focus_token_id: Option<i64> = None;
-        let mut char_hp_delta: Option<(i64, i64)> = None;
-        let mut char_temp_hp: Option<(i64, i64)> = None;
-        let mut trigger_save: Option<(String, OppositionChallenge)> = None;
-        let mut exec_action: Option<SheetAction> = None;
-        let mut uses_reset_op: Option<(String, String)> = None;
-        let mut remove_action_op: Option<(String, String)> = None;
-        let mut inv_transfer_op: Option<(i64, Option<String>, u32, Option<CurrencyWallet>)> = None;
-        let mut gm_grant_coins_op: Option<(i64, CurrencyWallet)> = None;
+        let mut ops = CharSheetDeferredOps::default();
         let transfer_targets: Vec<(i64, String)> = self
             .snapshot
             .as_ref()
@@ -15376,13 +15365,284 @@ impl AtelierApp {
             .and_then(|s| s.active_scene())
             .is_some();
 
+        let sheet_ctx = CharSheetContext {
+            actors: &actors,
+            vault_chars: &vault_chars,
+            compatible_vault_chars: &compatible_vault_chars,
+            lobby_id_opt: lobby_id_opt.as_deref(),
+            local_peer_id: &local_peer_id,
+            campaign_manifest_json: campaign_manifest_json.as_deref(),
+            actor_challenges: &actor_challenges,
+            transfer_targets: &transfer_targets,
+            existing_scene_token_id,
+            has_active_scene,
+            can_edit,
+        };
+
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
+
+        let active_pack_guard = self.active_pack.take();
+        let mut sheet_opt = active_pack_guard
+            .as_ref()
+            .map(|pack| pack.parse_sheet(&updated_actor.sheet_json));
+
         egui::ScrollArea::vertical()
             .id_salt("characters_sheet_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let two_col = ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH;
+                if two_col {
+                    ui.columns(2, |cols| {
+                        self.render_char_identity_and_rolls(
+                            &mut cols[0],
+                            active_pack_guard.as_ref(),
+                            sheet_opt.as_mut(),
+                            &sheet_ctx,
+                            &mut updated_actor,
+                            &mut actor_changed,
+                            &mut ops,
+                        );
+                        if let (Some(pack), Some(sheet)) =
+                            (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                        {
+                            let derived_left = pack.evaluate_derived_values(sheet).unwrap_or_default();
+                            render_pack_sections_subset(
+                                &mut cols[0],
+                                "live",
+                                updated_actor.id,
+                                pack,
+                                &derived_left,
+                                sheet,
+                                can_edit,
+                                &mut actor_changed,
+                                &mut ops.pending_trait_remove,
+                                true,
+                                |i| i % 2 == 0,
+                            );
+                        }
+                        if actor_changed {
+                            if let Some(sheet) = sheet_opt.as_ref() {
+                                if let Ok(json) = serde_json::to_string(sheet) {
+                                    updated_actor.sheet_json = json;
+                                }
+                            }
+                        }
+
+                        self.render_char_opposition_card(
+                            &mut cols[1],
+                            &sheet_ctx,
+                            &mut ops.trigger_save,
+                        );
+                        if let (Some(pack), Some(sheet)) =
+                            (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                        {
+                            self.render_char_combat_and_inventory(
+                                &mut cols[1],
+                                pack,
+                                sheet,
+                                &sheet_ctx,
+                                &mut updated_actor,
+                                &mut actor_changed,
+                                &mut ops,
+                                false,
+                            );
+                            let derived_right =
+                                pack.evaluate_derived_values(sheet).unwrap_or_default();
+                            render_pack_sections_subset(
+                                &mut cols[1],
+                                "live",
+                                updated_actor.id,
+                                pack,
+                                &derived_right,
+                                sheet,
+                                can_edit,
+                                &mut actor_changed,
+                                &mut ops.pending_trait_remove,
+                                true,
+                                |i| i % 2 == 1,
+                            );
+                        }
+                    });
+                } else {
+                    self.render_char_opposition_card(ui, &sheet_ctx, &mut ops.trigger_save);
+                    self.render_char_identity_and_rolls(
+                        ui,
+                        active_pack_guard.as_ref(),
+                        sheet_opt.as_mut(),
+                        &sheet_ctx,
+                        &mut updated_actor,
+                        &mut actor_changed,
+                        &mut ops,
+                    );
+                    if let (Some(pack), Some(sheet)) =
+                        (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                    {
+                        self.render_char_combat_and_inventory(
+                            ui,
+                            pack,
+                            sheet,
+                            &sheet_ctx,
+                            &mut updated_actor,
+                            &mut actor_changed,
+                            &mut ops,
+                            true,
+                        );
+                        render_pack_sections(
+                            ui,
+                            "live",
+                            updated_actor.id,
+                            pack,
+                            sheet,
+                            can_edit,
+                            &mut actor_changed,
+                            &mut ops.pending_trait_remove,
+                        );
+                    }
+                }
+
+                if actor_changed {
+                    if let Some(sheet) = sheet_opt.as_ref() {
+                        if let Ok(json) = serde_json::to_string(sheet) {
+                            updated_actor.sheet_json = json;
+                        }
+                    }
+                }
+            });
+
+        self.active_pack = active_pack_guard;
+
+        if let Some((ability, ch)) = ops.trigger_save {
+            self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
+            return;
+        }
+        if let Some(action) = ops.exec_action {
+            let targets = self.action_target_actor_ids.clone();
+            self.execute_actor_action(&updated_actor, &action, &targets);
+            return;
+        }
+        if let Some((arr_key, act_id)) = ops.uses_reset_op {
+            if let Some(patched) = reset_action_uses(&updated_actor.sheet_json, &arr_key, &act_id) {
+                updated_actor.sheet_json = patched;
+                self.apply_actor_update(updated_actor);
+            }
+            return;
+        }
+        if let Some((arr_key, act_id)) = ops.remove_action_op {
+            if let Some(patched) = remove_sheet_action(&updated_actor.sheet_json, &arr_key, &act_id)
+            {
+                updated_actor.sheet_json = patched;
+                self.apply_actor_update(updated_actor);
+            }
+            return;
+        }
+        if let Some((to_actor_id, item_id, quantity, currency)) = ops.inv_transfer_op {
+            if self.is_remote_player {
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::TransferInventory {
+                        from_actor_id: updated_actor.id,
+                        to_actor_id,
+                        item_id,
+                        quantity,
+                        currency,
+                    },
+                ));
+            } else {
+                self.execute_inventory_transfer_authoritative(
+                    updated_actor.id,
+                    to_actor_id,
+                    item_id.as_deref(),
+                    quantity,
+                    currency,
+                    None,
+                );
+            }
+            return;
+        }
+        if let Some((to_actor_id, coins)) = ops.gm_grant_coins_op {
+            self.gm_grant_currency_to_actor(to_actor_id, coins);
+            return;
+        }
+        if let Some((aid, tok_size, color)) = ops.spawn_token_for {
+            if self.spawn_actor_token(aid, tok_size, &color).is_some() {
+                self.drawer_tab = DrawerTab::Play;
+            }
+            return;
+        }
+        if let Some(tid) = ops.focus_token_id {
+            self.canvas.set_single_selected_token(Some(tid));
+            self.drawer_tab = DrawerTab::Play;
+            return;
+        }
+        if let Some((aid, delta)) = ops.char_hp_delta {
+            self.adjust_actor_hp(aid, delta);
+            return;
+        }
+        if let Some((aid, tmp)) = ops.char_temp_hp {
+            self.update_actor_temp_hp(aid, tmp);
+            return;
+        }
+        if let Some((field_id, index, item_label)) = ops.pending_trait_remove {
+            self.pending_delete = Some(PendingDeleteAction::TraitListItem {
+                target: TraitRemoveTarget::CampaignActor(updated_actor.id),
+                field_id,
+                index,
+                item_label,
+            });
+            return;
+        }
+        if let Some(action) = ops.vault_action {
+            match action {
+                SessionVaultAction::CreateOrImport(local_id) => {
+                    if self.is_remote_player {
+                        let _ = self.request_create_actor_from_vault(&local_id);
+                    } else {
+                        let _ = self.import_vault_character_as_gm(&local_id);
+                    }
+                }
+                SessionVaultAction::Link {
+                    local_id,
+                    actor,
+                    push_after,
+                } => {
+                    let _ = self.link_vault_character_to_actor(&local_id, &actor, push_after);
+                }
+                SessionVaultAction::Push { local_id, actor } => {
+                    let _ = self.push_vault_character_to_campaign(&local_id, &actor);
+                }
+                SessionVaultAction::Pull { local_id, actor } => {
+                    let _ = self.pull_campaign_actor_to_vault(&local_id, &actor);
+                }
+                SessionVaultAction::Unlink { local_id, actor_id } => {
+                    let _ = self.unlink_vault_character(&local_id, actor_id);
+                }
+            }
+            return;
+        }
+        if let Some(id) = ops.delete_actor_id {
+            self.pending_delete = Some(PendingDeleteAction::CampaignActor {
+                actor_id: id,
+                name: updated_actor.name.clone(),
+            });
+            return;
+        }
+        if actor_changed && !updated_actor.name.trim().is_empty() {
+            self.apply_actor_update(updated_actor.clone());
+        }
+        if let Some((action_id, action_label)) = ops.trigger_check {
+            self.trigger_actor_check(&updated_actor, &action_id, &action_label);
+        }
+    }
+
+    fn render_char_opposition_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &CharSheetContext<'_>,
+        trigger_save: &mut Option<(String, OppositionChallenge)>,
+    ) {
+        let actor_challenges = ctx.actor_challenges;
+        let can_edit = ctx.can_edit;
                 if let Some(front) = actor_challenges.first() {
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -15416,7 +15676,7 @@ impl AtelierApp {
                                     ))
                                     .clicked()
                             {
-                                trigger_save = Some((save.save_ability.clone(), front.clone()));
+                                *trigger_save = Some((save.save_ability.clone(), front.clone()));
                             }
                         }
                         ui.checkbox(&mut self.apply_queued_challenge, "Apply next roll to #1");
@@ -15434,6 +15694,29 @@ impl AtelierApp {
                     });
                     ui.add_space(6.0);
                 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_char_identity_and_rolls(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack_opt: Option<&SystemPack>,
+        sheet_opt: Option<&mut serde_json::Map<String, serde_json::Value>>,
+        ctx: &CharSheetContext<'_>,
+        updated_actor: &mut ActorRecord,
+        actor_changed: &mut bool,
+        ops: &mut CharSheetDeferredOps,
+    ) {
+        let can_edit = ctx.can_edit;
+        let actors = ctx.actors;
+        let vault_chars = ctx.vault_chars;
+        let compatible_vault_chars = ctx.compatible_vault_chars;
+        let lobby_id_opt = ctx.lobby_id_opt.map(str::to_string);
+        let local_peer_id = ctx.local_peer_id;
+        let campaign_manifest_json = ctx.campaign_manifest_json.map(str::to_string);
+        let actor_challenges = ctx.actor_challenges;
+        let existing_scene_token_id = ctx.existing_scene_token_id;
+        let has_active_scene = ctx.has_active_scene;
 
                 theme::show_full_width_subcard(ui, |ui| {
                     if !self.is_remote_player {
@@ -15443,7 +15726,7 @@ impl AtelierApp {
                                 .on_hover_text("Delete character")
                                 .clicked()
                             {
-                                delete_actor_id = Some(updated_actor.id);
+                                ops.delete_actor_id = Some(updated_actor.id);
                             }
                             if can_edit {
                                 if ui
@@ -15453,7 +15736,7 @@ impl AtelierApp {
                                     )
                                     .changed()
                                 {
-                                    actor_changed = true;
+                                    *actor_changed = true;
                                 }
                             } else {
                                 ui.allocate_ui_with_layout(
@@ -15473,7 +15756,7 @@ impl AtelierApp {
                             )
                             .changed()
                         {
-                            actor_changed = true;
+                            *actor_changed = true;
                         }
                     } else {
                         ui.strong(&updated_actor.name);
@@ -15524,7 +15807,7 @@ impl AtelierApp {
                                     {
                                         updated_actor.owner_name = None;
                                         updated_actor.vault_linked = false;
-                                        actor_changed = true;
+                                        *actor_changed = true;
                                     }
                                     if ui
                                         .selectable_value(
@@ -15536,7 +15819,7 @@ impl AtelierApp {
                                     {
                                         updated_actor.owner_name = None;
                                         updated_actor.vault_linked = false;
-                                        actor_changed = true;
+                                        *actor_changed = true;
                                     }
                                     for peer in self.peers.iter().filter(|p| !p.is_gm) {
                                         if ui
@@ -15550,7 +15833,7 @@ impl AtelierApp {
                                             updated_actor.owner_name =
                                                 Some(peer.nickname.clone());
                                             updated_actor.vault_linked = false;
-                                            actor_changed = true;
+                                            *actor_changed = true;
                                         }
                                     }
                                 });
@@ -15598,7 +15881,7 @@ impl AtelierApp {
                                     serde_json::Value::String(chosen_kind),
                                 ) {
                                     updated_actor.sheet_json = patched;
-                                    actor_changed = true;
+                                    *actor_changed = true;
                                 }
                             }
                         });
@@ -15678,7 +15961,7 @@ impl AtelierApp {
                                     "npc" => "#f59e0b",
                                     _ => "#3b82f6",
                                 };
-                                spawn_token_for = Some((
+                                ops.spawn_token_for = Some((
                                     updated_actor.id,
                                     tok_size,
                                     color.to_string(),
@@ -15686,7 +15969,7 @@ impl AtelierApp {
                             }
                             if let Some(tid) = existing_scene_token_id {
                                 if ui.add(theme::small_button("Focus Token")).clicked() {
-                                    focus_token_id = Some(tid);
+                                    ops.focus_token_id = Some(tid);
                                 }
                             }
                         });
@@ -15701,8 +15984,7 @@ impl AtelierApp {
                             .iter()
                             .find(|c| c.link_for(lobby_id, updated_actor.id).is_some());
                         let strict_owner_or_gm = !self.is_remote_player
-                            || updated_actor.owner_peer_id.as_deref()
-                                == Some(local_peer_id.as_str());
+                            || updated_actor.owner_peer_id.as_deref() == Some(local_peer_id);
                         if let Some(linked) = linked_char {
                             let link = linked.link_for(lobby_id, updated_actor.id).unwrap();
                             let status = linked
@@ -15726,7 +16008,7 @@ impl AtelierApp {
                             theme::show_full_width_subcard(ui, |ui| {
                                 theme::action_row(ui, |ui| {
                                     if ui.add(theme::small_button("Unlink")).clicked() {
-                                        vault_action = Some(SessionVaultAction::Unlink {
+                                        ops.vault_action = Some(SessionVaultAction::Unlink {
                                             local_id: linked.id.clone(),
                                             actor_id: updated_actor.id,
                                         });
@@ -15780,7 +16062,7 @@ impl AtelierApp {
                                         )
                                         .clicked()
                                     {
-                                        vault_action = Some(SessionVaultAction::Push {
+                                        ops.vault_action = Some(SessionVaultAction::Push {
                                             local_id: linked.id.clone(),
                                             actor: updated_actor.clone(),
                                         });
@@ -15798,7 +16080,7 @@ impl AtelierApp {
                                         )
                                         .clicked()
                                     {
-                                        vault_action = Some(SessionVaultAction::Pull {
+                                        ops.vault_action = Some(SessionVaultAction::Pull {
                                             local_id: linked.id.clone(),
                                             actor: updated_actor.clone(),
                                         });
@@ -15837,7 +16119,7 @@ impl AtelierApp {
                                     .truncate()
                                     .width(ui.available_width())
                                     .show_ui(ui, |ui| {
-                                        for c in &compatible_vault_chars {
+                                        for c in compatible_vault_chars {
                                             ui.selectable_value(
                                                 &mut self.vault_link_picker_id,
                                                 Some(c.id.clone()),
@@ -15860,14 +16142,14 @@ impl AtelierApp {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             if ui.add(theme::small_button("Link & Push")).clicked() {
-                                                vault_action = Some(SessionVaultAction::Link {
+                                                ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
                                                     push_after: true,
                                                 });
                                             }
                                             if ui.add(theme::small_button("Link & Pull")).clicked() {
-                                                vault_action = Some(SessionVaultAction::Link {
+                                                ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
                                                     push_after: false,
@@ -15881,8 +16163,7 @@ impl AtelierApp {
                     }
                 }
 
-                if let Some(pack) = &self.active_pack {
-                    let mut sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                if let (Some(pack), Some(sheet)) = (pack_opt, sheet_opt) {
                     ui.add_space(6.0);
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
@@ -15918,7 +16199,7 @@ impl AtelierApp {
                             });
                         }
                         if pack_supports_pool_preview(pack) {
-                            let entries = collect_selected_pool_entries(pack, &sheet);
+                            let entries = collect_selected_pool_entries(pack, sheet);
                             let mut pool_changed = false;
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -15934,7 +16215,7 @@ impl AtelierApp {
                                             .clicked()
                                         {
                                             pool_changed |=
-                                                clear_selected_pool_entries(&mut sheet, &entries, pack);
+                                                clear_selected_pool_entries(sheet, &entries, pack);
                                         }
                                     },
                                 );
@@ -15973,14 +16254,14 @@ impl AtelierApp {
                                             .on_hover_text("Click to remove from selected pool");
                                         if resp.clicked() {
                                             pool_changed |=
-                                                deselect_pool_entry(&mut sheet, &entry.key, pack);
+                                                deselect_pool_entry(sheet, &entry.key, pack);
                                         }
                                     }
                                 });
                             }
                             if pool_changed {
-                                actor_changed = true;
-                                if let Ok(json) = serde_json::to_string(&sheet) {
+                                *actor_changed = true;
+                                if let Ok(json) = serde_json::to_string(&*sheet) {
                                     updated_actor.sheet_json = json;
                                 }
                             }
@@ -16099,7 +16380,7 @@ impl AtelierApp {
                                             )
                                             .clicked()
                                         {
-                                            trigger_check = Some((
+                                            ops.trigger_check = Some((
                                                 selected_action.id.clone(),
                                                 selected_action.label.clone(),
                                             ));
@@ -16175,10 +16456,10 @@ impl AtelierApp {
                                     &mut temp_hp,
                                 );
                                 if let Some(d) = hp_delta {
-                                    char_hp_delta = Some((updated_actor.id, d));
+                                    ops.char_hp_delta = Some((updated_actor.id, d));
                                 }
                                 if temp_changed {
-                                    char_temp_hp = Some((updated_actor.id, temp_hp));
+                                    ops.char_temp_hp = Some((updated_actor.id, temp_hp));
                                 }
                             });
                             self.token_hp_delta_input = delta_amount;
@@ -16195,10 +16476,29 @@ impl AtelierApp {
                             });
                         }
                     }
+                }
+    }
 
-                    let derived = derived_json_map(pack, &sheet);
-                    let sheet_actions = extract_actor_actions(&sheet, &derived);
-                    ui.add_space(6.0);
+    #[allow(clippy::too_many_arguments)]
+    fn render_char_combat_and_inventory(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack: &SystemPack,
+        sheet: &mut serde_json::Map<String, serde_json::Value>,
+        ctx: &CharSheetContext<'_>,
+        updated_actor: &mut ActorRecord,
+        actor_changed: &mut bool,
+        ops: &mut CharSheetDeferredOps,
+        leading_space: bool,
+    ) {
+        let can_edit = ctx.can_edit;
+        let actors = ctx.actors;
+        let transfer_targets = ctx.transfer_targets;
+                    let derived = derived_json_map(pack, sheet);
+                    let sheet_actions = extract_actor_actions(sheet, &derived);
+                    if leading_space {
+                        ui.add_space(6.0);
+                    }
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(theme::section_icon_title(
@@ -16582,8 +16882,8 @@ impl AtelierApp {
                                         &action,
                                     ) {
                                         updated_actor.sheet_json = patched;
-                                        sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                                        actor_changed = true;
+                                        *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                        *actor_changed = true;
                                         self.custom_action_name.clear();
                                         self.custom_action_attack_bonus.clear();
                                         self.custom_action_save_ability.clear();
@@ -16665,7 +16965,7 @@ impl AtelierApp {
                                                 )
                                                 && ui.add(theme::small_button("×")).clicked()
                                             {
-                                                remove_action_op = Some((
+                                                ops.remove_action_op = Some((
                                                     act.source_array_key
                                                         .clone()
                                                         .unwrap_or_default(),
@@ -16689,7 +16989,7 @@ impl AtelierApp {
                                                 && ui.add(theme::small_button("Reset")).clicked()
                                             {
                                                 if let Some(key) = &act.source_array_key {
-                                                    uses_reset_op =
+                                                    ops.uses_reset_op =
                                                         Some((key.clone(), act.id.clone()));
                                                 }
                                             }
@@ -16704,7 +17004,7 @@ impl AtelierApp {
                                                     )
                                                     .clicked()
                                             {
-                                                exec_action = Some(act.clone());
+                                                ops.exec_action = Some(act.clone());
                                             }
                                         },
                                     );
@@ -16794,8 +17094,8 @@ impl AtelierApp {
                                         set_defense_profile(&updated_actor.sheet_json, &profile)
                                     {
                                         updated_actor.sheet_json = patched;
-                                        sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                                        actor_changed = true;
+                                        *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                        *actor_changed = true;
                                     }
                                 }
                             });
@@ -16932,7 +17232,7 @@ impl AtelierApp {
                                             )
                                             .clicked()
                                         {
-                                            gm_grant_coins_op = Some((
+                                            ops.gm_grant_coins_op = Some((
                                                 updated_actor.id,
                                                 self.inventory_grant_coins,
                                             ));
@@ -17021,8 +17321,8 @@ impl AtelierApp {
                                             {
                                                 updated_actor.sheet_json = patched;
                                                 inv_items = extract_inventory(&updated_actor.sheet_json);
-                                                sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                                                actor_changed = true;
+                                                *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                                *actor_changed = true;
                                                 self.inventory_new_name.clear();
                                                 self.inventory_new_desc.clear();
                                                 self.inventory_new_qty = 1;
@@ -17060,7 +17360,7 @@ impl AtelierApp {
                                         .selected_text(target_label)
                                         .width(ui.available_width())
                                         .show_ui(ui, |ui| {
-                                            for (tid, tname) in &transfer_targets {
+                                            for (tid, tname) in transfer_targets {
                                                 ui.selectable_value(
                                                     &mut self.inventory_transfer_target_id,
                                                     Some(*tid),
@@ -17148,7 +17448,7 @@ impl AtelierApp {
                                                 } else {
                                                     None
                                                 };
-                                                inv_transfer_op = Some((tid, iid, qty, coins));
+                                                ops.inv_transfer_op = Some((tid, iid, qty, coins));
                                                 self.inventory_transfer_currency =
                                                     CurrencyWallet::default();
                                                 self.inventory_transfer_qty = 1;
@@ -17272,8 +17572,8 @@ impl AtelierApp {
                                         {
                                             updated_actor.sheet_json = patched;
                                             inv_items = extract_inventory(&updated_actor.sheet_json);
-                                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                                            actor_changed = true;
+                                            *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                                            *actor_changed = true;
                                             inv_changed = false;
                                         }
                                     }
@@ -17284,162 +17584,71 @@ impl AtelierApp {
                     if inv_changed {
                         if let Some(patched) = set_inventory(&updated_actor.sheet_json, &inv_items) {
                             updated_actor.sheet_json = patched;
-                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                            actor_changed = true;
+                            *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                            *actor_changed = true;
                         }
                     }
                     if wallet_changed {
                         if let Some(patched) = set_currency(&updated_actor.sheet_json, wallet) {
                             updated_actor.sheet_json = patched;
-                            sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                            actor_changed = true;
+                            *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                            *actor_changed = true;
                         }
                     }
-
-                    render_pack_sections(
-                        ui,
-                        "live",
-                        updated_actor.id,
-                        pack,
-                        &mut sheet,
-                        can_edit,
-                        &mut actor_changed,
-                        &mut pending_trait_remove,
-                    );
-
-                    if actor_changed {
-                        if let Ok(json) = serde_json::to_string(&sheet) {
-                            updated_actor.sheet_json = json;
-                        }
-                    }
-                }
-            });
-
-        if let Some((ability, ch)) = trigger_save {
-            self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
-            return;
-        }
-        if let Some(action) = exec_action {
-            let targets = self.action_target_actor_ids.clone();
-            self.execute_actor_action(&updated_actor, &action, &targets);
-            return;
-        }
-        if let Some((arr_key, act_id)) = uses_reset_op {
-            if let Some(patched) = reset_action_uses(&updated_actor.sheet_json, &arr_key, &act_id) {
-                updated_actor.sheet_json = patched;
-                self.apply_actor_update(updated_actor);
-            }
-            return;
-        }
-        if let Some((arr_key, act_id)) = remove_action_op {
-            if let Some(patched) = remove_sheet_action(&updated_actor.sheet_json, &arr_key, &act_id) {
-                updated_actor.sheet_json = patched;
-                self.apply_actor_update(updated_actor);
-            }
-            return;
-        }
-        if let Some((to_actor_id, item_id, quantity, currency)) = inv_transfer_op {
-            if self.is_remote_player {
-                self.net.send_client(ClientCommand::SendRequest(
-                    ClientRequest::TransferInventory {
-                        from_actor_id: updated_actor.id,
-                        to_actor_id,
-                        item_id,
-                        quantity,
-                        currency,
-                    },
-                ));
-            } else {
-                self.execute_inventory_transfer_authoritative(
-                    updated_actor.id,
-                    to_actor_id,
-                    item_id.as_deref(),
-                    quantity,
-                    currency,
-                    None,
-                );
-            }
-            return;
-        }
-        if let Some((to_actor_id, coins)) = gm_grant_coins_op {
-            self.gm_grant_currency_to_actor(to_actor_id, coins);
-            return;
-        }
-
-        if let Some((aid, tok_size, color)) = spawn_token_for {
-            if self.spawn_actor_token(aid, tok_size, &color).is_some() {
-                self.drawer_tab = DrawerTab::Play;
-            }
-            return;
-        }
-        if let Some(tid) = focus_token_id {
-            self.canvas.set_single_selected_token(Some(tid));
-            self.drawer_tab = DrawerTab::Play;
-            return;
-        }
-        if let Some((aid, delta)) = char_hp_delta {
-            self.adjust_actor_hp(aid, delta);
-            return;
-        }
-        if let Some((aid, tmp)) = char_temp_hp {
-            self.update_actor_temp_hp(aid, tmp);
-            return;
-        }
-
-        if let Some((field_id, index, item_label)) = pending_trait_remove {
-            self.pending_delete = Some(PendingDeleteAction::TraitListItem {
-                target: TraitRemoveTarget::CampaignActor(updated_actor.id),
-                field_id,
-                index,
-                item_label,
-            });
-            return;
-        }
-        if let Some(action) = vault_action {
-            match action {
-                SessionVaultAction::CreateOrImport(local_id) => {
-                    if self.is_remote_player {
-                        let _ = self.request_create_actor_from_vault(&local_id);
-                    } else {
-                        let _ = self.import_vault_character_as_gm(&local_id);
-                    }
-                }
-                SessionVaultAction::Link {
-                    local_id,
-                    actor,
-                    push_after,
-                } => {
-                    let _ = self.link_vault_character_to_actor(&local_id, &actor, push_after);
-                }
-                SessionVaultAction::Push { local_id, actor } => {
-                    let _ = self.push_vault_character_to_campaign(&local_id, &actor);
-                }
-                SessionVaultAction::Pull { local_id, actor } => {
-                    let _ = self.pull_campaign_actor_to_vault(&local_id, &actor);
-                }
-                SessionVaultAction::Unlink {
-                    local_id,
-                    actor_id,
-                } => {
-                    let _ = self.unlink_vault_character(&local_id, actor_id);
-                }
-            }
-            return;
-        }
-        if let Some(id) = delete_actor_id {
-            self.pending_delete = Some(PendingDeleteAction::CampaignActor {
-                actor_id: id,
-                name: updated_actor.name.clone(),
-            });
-            return;
-        }
-        if actor_changed && !updated_actor.name.trim().is_empty() {
-            self.apply_actor_update(updated_actor.clone());
-        }
-        if let Some((action_id, action_label)) = trigger_check {
-            self.trigger_actor_check(&updated_actor, &action_id, &action_label);
-        }
     }
+}
+
+enum SessionVaultAction {
+    CreateOrImport(String),
+    Link {
+        local_id: String,
+        actor: ActorRecord,
+        push_after: bool,
+    },
+    Push {
+        local_id: String,
+        actor: ActorRecord,
+    },
+    Pull {
+        local_id: String,
+        actor: ActorRecord,
+    },
+    Unlink {
+        local_id: String,
+        actor_id: i64,
+    },
+}
+
+#[derive(Default)]
+struct CharSheetDeferredOps {
+    vault_action: Option<SessionVaultAction>,
+    delete_actor_id: Option<i64>,
+    pending_trait_remove: Option<(String, usize, String)>,
+    trigger_check: Option<(String, String)>,
+    spawn_token_for: Option<(i64, f32, String)>,
+    focus_token_id: Option<i64>,
+    char_hp_delta: Option<(i64, i64)>,
+    char_temp_hp: Option<(i64, i64)>,
+    trigger_save: Option<(String, OppositionChallenge)>,
+    exec_action: Option<SheetAction>,
+    uses_reset_op: Option<(String, String)>,
+    remove_action_op: Option<(String, String)>,
+    inv_transfer_op: Option<(i64, Option<String>, u32, Option<CurrencyWallet>)>,
+    gm_grant_coins_op: Option<(i64, CurrencyWallet)>,
+}
+
+struct CharSheetContext<'a> {
+    actors: &'a [ActorRecord],
+    vault_chars: &'a [LocalCharacter],
+    compatible_vault_chars: &'a [&'a LocalCharacter],
+    lobby_id_opt: Option<&'a str>,
+    local_peer_id: &'a str,
+    campaign_manifest_json: Option<&'a str>,
+    actor_challenges: &'a [OppositionChallenge],
+    transfer_targets: &'a [(i64, String)],
+    existing_scene_token_id: Option<i64>,
+    has_active_scene: bool,
+    can_edit: bool,
 }
 
 fn render_pack_setup_ui(
@@ -17922,7 +18131,70 @@ fn render_pack_sections(
     pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
     let derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
+    let visible_count = pack.manifest.sections.iter().filter(|s| !s.gm_only).count();
 
+    if ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH && visible_count >= 2 {
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            render_pack_sections_subset(
+                &mut cols[0],
+                id_scope,
+                actor_id,
+                pack,
+                &derived,
+                sheet,
+                can_edit,
+                actor_changed,
+                pending_trait_remove,
+                false,
+                |i| i % 2 == 0,
+            );
+            render_pack_sections_subset(
+                &mut cols[1],
+                id_scope,
+                actor_id,
+                pack,
+                &derived,
+                sheet,
+                can_edit,
+                actor_changed,
+                pending_trait_remove,
+                false,
+                |i| i % 2 == 1,
+            );
+        });
+    } else {
+        render_pack_sections_subset(
+            ui,
+            id_scope,
+            actor_id,
+            pack,
+            &derived,
+            sheet,
+            can_edit,
+            actor_changed,
+            pending_trait_remove,
+            true,
+            |_| true,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pack_sections_subset(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    pack: &SystemPack,
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+    pending_trait_remove: &mut Option<(String, usize, String)>,
+    leading_space_first: bool,
+    mut include_section: impl FnMut(usize) -> bool,
+) {
+    let mut rendered_any = false;
     for (sec_idx, section) in pack
         .manifest
         .sections
@@ -17930,7 +18202,13 @@ fn render_pack_sections(
         .filter(|s| !s.gm_only)
         .enumerate()
     {
-        ui.add_space(6.0);
+        if !include_section(sec_idx) {
+            continue;
+        }
+        if rendered_any || leading_space_first {
+            ui.add_space(6.0);
+        }
+        rendered_any = true;
         theme::show_full_width_subcard(ui, |ui| {
             egui::CollapsingHeader::new(theme::section_title(&section.label))
                 .id_salt((id_scope, "section", actor_id, &section.id))
@@ -17941,7 +18219,7 @@ fn render_pack_sections(
                         id_scope,
                         actor_id,
                         &section.fields,
-                        &derived,
+                        derived,
                         sheet,
                         can_edit,
                         actor_changed,
@@ -21925,6 +22203,46 @@ fn render_dndbeyond_stat_preview(ui: &mut egui::Ui, character: &LocalCharacter) 
         format!("Skills: {}", skills.join(", "))
     };
     ui.add(egui::Label::new(theme::muted(skills_line)).wrap());
+
+    let arr_len = |k: &str| sheet.get(k).and_then(|v| v.as_array()).map_or(0, Vec::len);
+    let atk_cnt = arr_len("sheet_attacks");
+    let spell_cnt = arr_len("sheet_spells");
+    let feat_cnt = arr_len("sheet_features");
+    let inv_cnt = extract_inventory(&character.sheet_json).len();
+    let wallet = extract_currency(&character.sheet_json);
+    let def_profile = extract_defense_profile(&character.sheet_json);
+    let def_cnt = def_profile.resistances.len()
+        + def_profile.vulnerabilities.len()
+        + def_profile.immunities.len();
+
+    let mut summary_parts = Vec::new();
+    if atk_cnt > 0 {
+        summary_parts.push(format!("{atk_cnt} atk"));
+    }
+    if spell_cnt > 0 {
+        summary_parts.push(format!("{spell_cnt} spells"));
+    }
+    if feat_cnt > 0 {
+        summary_parts.push(format!("{feat_cnt} features"));
+    }
+    if inv_cnt > 0 {
+        summary_parts.push(format!("{inv_cnt} items"));
+    }
+    if !wallet.is_zero() {
+        summary_parts.push(wallet.format_summary());
+    }
+    if def_cnt > 0 {
+        summary_parts.push(format!("{def_cnt} defenses"));
+    }
+    if !summary_parts.is_empty() {
+        ui.add(
+            egui::Label::new(theme::muted(format!(
+                "Imported: {}",
+                summary_parts.join(" · ")
+            )))
+            .wrap(),
+        );
+    }
 }
 
 fn collect_compendium_system_tabs<'a>(
@@ -30727,5 +31045,223 @@ mod tests {
 
         drop(gm_app);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wide_drawer_switches_play_and_characters_tabs_to_two_columns() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rpg_atelier_two_col_drawer_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Two Col Table"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: path.display().to_string(),
+            new_actor_name: String::from("Lyra"),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        let run_drawer = |app: &mut AtelierApp, drawer_w: f32, tab: DrawerTab| {
+            app.drawer_tab = tab;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 1600.0),
+                )),
+                ..Default::default()
+            };
+            let run = |app: &mut AtelierApp| {
+                ctx.run_ui(input.clone(), |ui| {
+                    egui::Panel::right("two_col_test_panel")
+                        .exact_size(drawer_w)
+                        .show_inside(ui, |ui| {
+                            app.render_side_panel(ui);
+                        });
+                })
+            };
+            let _ = run(app);
+            let out = run(app);
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if !t.galley.text().is_empty() => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let find_rect = |rects: &[(String, egui::Rect)], needle: &str| {
+            rects
+                .iter()
+                .find(|(text, _)| text.contains(needle))
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing rendered text '{needle}'"))
+        };
+
+        // 1. Narrow Play tab (340px) stacks Compendium and Opposition Queue in one column.
+        let narrow_play = run_drawer(&mut app, 340.0, DrawerTab::Play);
+        let narrow_comp = find_rect(&narrow_play, "Compendium");
+        let narrow_opp = find_rect(&narrow_play, "Opposition Queue (");
+        assert!(
+            (narrow_comp.left() - narrow_opp.left()).abs() < 24.0,
+            "narrow Play cards should align in 1 column: comp={narrow_comp:?}, opp={narrow_opp:?}"
+        );
+        assert!(narrow_opp.top() > narrow_comp.bottom());
+
+        // 2. Wide Play tab (720px) splits left cards and right cards into non-overlapping columns.
+        let wide_play = run_drawer(&mut app, 720.0, DrawerTab::Play);
+        let wide_comp = find_rect(&wide_play, "Compendium");
+        let wide_opp = find_rect(&wide_play, "Opposition Queue (");
+        assert!(
+            wide_opp.left() > wide_comp.right() + 20.0,
+            "wide Play Opposition Queue should sit in right column: comp={wide_comp:?}, opp={wide_opp:?}"
+        );
+
+        // 3. Narrow Characters tab (340px) stacks Checks & Rolls above Actions in one column.
+        let narrow_chars = run_drawer(&mut app, 340.0, DrawerTab::Characters);
+        let narrow_checks = find_rect(&narrow_chars, "Checks & Rolls");
+        let narrow_actions = find_rect(&narrow_chars, "Actions, Spells & Features");
+        assert!(
+            (narrow_checks.left() - narrow_actions.left()).abs() < 24.0,
+            "narrow Characters cards should share 1 column: checks={narrow_checks:?}, actions={narrow_actions:?}"
+        );
+        assert!(narrow_actions.top() > narrow_checks.bottom());
+
+        // 4. Wide Characters tab (720px) balances Checks/Vitals/Saving Throws left and Actions/Inventory/Abilities/Skills right.
+        let wide_chars = run_drawer(&mut app, 720.0, DrawerTab::Characters);
+        let wide_checks = find_rect(&wide_chars, "Checks & Rolls");
+        let wide_vitals = find_rect(&wide_chars, "Vitals");
+        let wide_saves = find_rect(&wide_chars, "Saving Throws");
+        let wide_actions = find_rect(&wide_chars, "Actions, Spells & Features");
+        let wide_inv = find_rect(&wide_chars, "Inventory & Currency");
+        let wide_abilities = find_rect(&wide_chars, "Abilities");
+        let wide_skills = find_rect(&wide_chars, "Skills");
+        assert!(
+            wide_actions.left() > wide_checks.right() + 20.0,
+            "wide Actions card should be in right column: checks={wide_checks:?}, actions={wide_actions:?}"
+        );
+        assert!(
+            wide_inv.left() > wide_vitals.right() + 20.0,
+            "wide Inventory card should be in right column: vitals={wide_vitals:?}, inv={wide_inv:?}"
+        );
+        assert!(
+            wide_abilities.left() > wide_vitals.right() + 20.0,
+            "wide Abilities section should be in right column: vitals={wide_vitals:?}, abilities={wide_abilities:?}"
+        );
+        assert!(
+            wide_skills.left() > wide_saves.right() + 20.0,
+            "wide Skills section should be in right column: saves={wide_saves:?}, skills={wide_skills:?}"
+        );
+
+        // 5. Standalone render_pack_sections (Vault / Offline Draft view) also splits into 2 columns when >= 580px.
+        let pack = app.active_pack.as_ref().unwrap();
+        let mut vault_sheet = pack.default_sheet();
+        let mut vault_changed = false;
+        let vault_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let render_vault_sections = |sheet: &mut serde_json::Map<String, serde_json::Value>, changed: &mut bool| {
+            ctx.run_ui(vault_input.clone(), |ui| {
+                render_pack_sections(ui, "vault_two_col", 99, pack, sheet, true, changed, &mut None);
+            })
+        };
+        let _ = render_vault_sections(&mut vault_sheet, &mut vault_changed);
+        let vault_out = render_vault_sections(&mut vault_sheet, &mut vault_changed);
+        let vault_rects: Vec<(String, egui::Rect)> = vault_out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::epaint::Shape::Text(t) if !t.galley.text().is_empty() => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let vault_vitals = find_rect(&vault_rects, "Vitals");
+        let vault_abilities = find_rect(&vault_rects, "Abilities");
+        assert!(
+            vault_abilities.left() > vault_vitals.right() + 20.0,
+            "standalone render_pack_sections should split Vitals left and Abilities right when wide: vitals={vault_vitals:?}, abilities={vault_abilities:?}"
+        );
+
+        drop(app);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dndbeyond_stat_preview_surfaces_imported_structured_counts() {
+        let payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "name": "Bryn",
+                "baseHitPoints": 18,
+                "currencies": { "cp": 0, "sp": 5, "ep": 0, "gp": 25, "pp": 0 },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Warden", "hitDice": 10, "spellCastingAbilityId": 5 } }],
+                "stats": [
+                    { "id": 1, "value": 14 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 16 },
+                    { "id": 6, "value": 10 }
+                ],
+                "inventory": [
+                    {
+                        "id": 1,
+                        "quantity": 1,
+                        "equipped": true,
+                        "definition": { "id": 11, "name": "Synthetic Spear", "filterType": "Weapon", "range": 5, "damage": { "diceString": "1d6" }, "damageType": "Piercing" }
+                    }
+                ],
+                "modifiers": { "race": [{ "type": "resistance", "subType": "poison" }] },
+                "classSpells": [
+                    {
+                        "spells": [
+                            { "definition": { "name": "Spark Bolt", "level": 1, "requiresAttackRoll": true, "attackType": 2 } }
+                        ]
+                    }
+                ],
+                "feats": [{ "definition": { "name": "Iron Will", "snippet": "Steady resolve." } }]
+            }
+        });
+        let parsed = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            render_dndbeyond_stat_preview(ui, &parsed.character);
+        });
+        let texts = collect_rendered_texts(&out);
+        let imported_line = texts
+            .iter()
+            .find(|t| t.starts_with("Imported:"))
+            .expect("expected Imported structured summary line");
+        assert!(imported_line.contains("1 atk"));
+        assert!(imported_line.contains("1 spells"));
+        assert!(imported_line.contains("1 features"));
+        assert!(imported_line.contains("1 items"));
+        assert!(imported_line.contains("25 gp, 5 sp"));
+        assert!(imported_line.contains("1 defenses"));
     }
 }
