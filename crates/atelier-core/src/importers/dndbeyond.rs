@@ -1,4 +1,6 @@
 use crate::character_vault::LocalCharacter;
+use crate::combat::{DamagePartSpec, SheetAction, DAMAGE_TYPES};
+use crate::inventory::{CurrencyWallet, InventoryItem};
 use crate::system_pack::{assemble_pack, PackError, PackSelection, DEFAULT_SYSTEM_ID};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -586,6 +588,55 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         sheet.insert(String::from("feats_notes"), Value::from(all_notes));
     }
 
+    // Structured v0.4 sheet data: currency, defenses, inventory, attacks, spells, and features.
+    let prof_bonus = 2 + ((level.max(1) - 1) / 4);
+    let mut ability_mods = [0_i64; 6];
+    for (idx, score) in ability_scores.iter().enumerate() {
+        ability_mods[idx] = ability_mod(*score);
+    }
+
+    let (item_def_defenses, item_magic_bonuses) = extract_item_grants(data_obj, &mut handled_mods);
+    extract_character_defenses(data_obj, &mut sheet, &mut handled_mods);
+    extract_currency(data_obj, &mut sheet);
+
+    let (inventory_items, mut sheet_attacks) = extract_inventory_and_weapons(
+        data_obj,
+        &active_mods,
+        &item_def_defenses,
+        &item_magic_bonuses,
+        &ability_mods,
+        prof_bonus,
+        &mut handled_mods,
+    );
+    if !inventory_items.is_empty() {
+        if let Ok(val) = serde_json::to_value(&inventory_items) {
+            sheet.insert(String::from("sheet_inventory"), val);
+        }
+    }
+
+    let (custom_attacks, mut sheet_features) =
+        extract_custom_actions(data_obj, &ability_mods, prof_bonus);
+    sheet_attacks.extend(custom_attacks);
+
+    let sheet_spells = extract_spells(data_obj, &ability_mods, prof_bonus);
+    extract_actions_and_traits(data_obj, &ability_mods, prof_bonus, &mut sheet_features);
+
+    if !sheet_attacks.is_empty() {
+        if let Ok(val) = serde_json::to_value(&sheet_attacks) {
+            sheet.insert(String::from("sheet_attacks"), val);
+        }
+    }
+    if !sheet_spells.is_empty() {
+        if let Ok(val) = serde_json::to_value(&sheet_spells) {
+            sheet.insert(String::from("sheet_spells"), val);
+        }
+    }
+    if !sheet_features.is_empty() {
+        if let Ok(val) = serde_json::to_value(&sheet_features) {
+            sheet.insert(String::from("sheet_features"), val);
+        }
+    }
+
     // Collect deduplicated warnings for any remaining unmapped modifiers.
     for m in &active_mods {
         let key = (m.mod_type.clone(), m.sub_type.clone());
@@ -651,8 +702,18 @@ pub fn set_imported_character_edition(
     let existing: Map<String, Value> =
         serde_json::from_str(&character.sheet_json).unwrap_or_default();
     let mut merged = pack.default_sheet();
+    const STRUCTURED_SHEET_KEYS: [&str; 8] = [
+        "sheet_attacks",
+        "sheet_spells",
+        "sheet_features",
+        "sheet_inventory",
+        "currency",
+        "damage_resistances",
+        "damage_vulnerabilities",
+        "damage_immunities",
+    ];
     for (k, v) in &existing {
-        if merged.contains_key(k) {
+        if merged.contains_key(k) || STRUCTURED_SHEET_KEYS.contains(&k.as_str()) {
             merged.insert(k.clone(), v.clone());
         }
     }
@@ -1492,6 +1553,1264 @@ fn is_modifier_noise(mod_type: &str) -> bool {
     )
 }
 
+fn strip_html_tags(raw: &str) -> String {
+    let mut no_tags = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !no_tags.ends_with(char::is_whitespace) && !no_tags.is_empty() {
+                    no_tags.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => no_tags.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = no_tags
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_clean_description(obj: &Map<String, Value>) -> String {
+    for key in ["snippet", "description"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let cleaned = strip_html_tags(raw);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    String::new()
+}
+
+fn match_canonical_damage_type(raw: &str) -> Option<&'static str> {
+    let slug = normalize_slug(raw);
+    let trimmed = slug.strip_suffix("-damage").unwrap_or(slug.as_str());
+    for &(id, _) in DAMAGE_TYPES {
+        if trimmed == id {
+            return Some(id);
+        }
+    }
+    for token in trimmed.split('-') {
+        for &(id, _) in DAMAGE_TYPES {
+            if token == id {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn damage_type_id_to_str(id: i64) -> Option<&'static str> {
+    match id {
+        1 => Some("bludgeoning"),
+        2 => Some("piercing"),
+        3 => Some("slashing"),
+        4 => Some("necrotic"),
+        5 => Some("acid"),
+        6 => Some("cold"),
+        7 => Some("fire"),
+        8 => Some("lightning"),
+        9 => Some("poison"),
+        10 => Some("psychic"),
+        11 => Some("radiant"),
+        12 => Some("thunder"),
+        13 => Some("force"),
+        _ => None,
+    }
+}
+
+fn stat_id_to_ability_short(id: i64) -> Option<&'static str> {
+    ABILITIES.iter().find(|a| a.id == id).map(|a| a.sheet_key)
+}
+
+fn mod_for_stat_id(ability_mods: &[i64; 6], stat_id: i64) -> i64 {
+    if (1..=6).contains(&stat_id) {
+        ability_mods[(stat_id - 1) as usize]
+    } else {
+        0
+    }
+}
+
+fn format_dndbeyond_dice(die_obj: &Map<String, Value>) -> Option<String> {
+    if let Some(s) = die_obj
+        .get("diceString")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    let fixed = die_obj
+        .get("fixedValue")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if let (Some(cnt), Some(val)) = (
+        die_obj.get("diceCount").and_then(Value::as_i64).filter(|&n| n > 0),
+        die_obj.get("diceValue").and_then(Value::as_i64).filter(|&n| n > 0),
+    ) {
+        return Some(match fixed {
+            0 => format!("{cnt}d{val}"),
+            f if f > 0 => format!("{cnt}d{val}+{f}"),
+            f => format!("{cnt}d{val}{f}"),
+        });
+    }
+    (fixed != 0).then(|| fixed.to_string())
+}
+
+fn append_flat_bonus_to_formula(formula: &str, bonus: i64) -> String {
+    if bonus == 0 {
+        return formula.to_string();
+    }
+    let trimmed = formula.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return (n + bonus).to_string();
+    }
+    if bonus > 0 {
+        format!("{trimmed}+{bonus}")
+    } else {
+        format!("{trimmed}{bonus}")
+    }
+}
+
+fn format_activation(act_obj: Option<&Map<String, Value>>) -> String {
+    let Some(obj) = act_obj else {
+        return String::from("Action");
+    };
+    let time = obj
+        .get("activationTime")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    match obj.get("activationType").and_then(Value::as_i64) {
+        Some(1) => String::from("Action"),
+        Some(2) => String::from("No Action"),
+        Some(3) => String::from("Bonus Action"),
+        Some(4) => String::from("Reaction"),
+        Some(5) => format!("{time}s"),
+        Some(6) => {
+            if time == 1 {
+                String::from("1 Minute")
+            } else {
+                format!("{time} Minutes")
+            }
+        }
+        Some(7) => {
+            if time == 1 {
+                String::from("1 Hour")
+            } else {
+                format!("{time} Hours")
+            }
+        }
+        Some(8) => String::from("Special"),
+        _ => String::from("Action"),
+    }
+}
+
+fn format_reset_type(reset_type: Option<i64>) -> Option<String> {
+    match reset_type {
+        Some(1) => Some(String::from("Short Rest")),
+        Some(2) => Some(String::from("Long Rest")),
+        Some(3) => Some(String::from("Dawn")),
+        _ => None,
+    }
+}
+
+type ItemDefenseMap = HashMap<i64, (Vec<String>, Vec<String>)>;
+
+fn extract_item_grants(
+    data: &Map<String, Value>,
+    handled_mods: &mut HashSet<(String, String)>,
+) -> (ItemDefenseMap, HashMap<i64, i64>) {
+    let mut defenses: ItemDefenseMap = HashMap::new();
+    let mut magic_bonuses: HashMap<i64, i64> = HashMap::new();
+
+    let mut apply_mod = |comp_id: i64, mod_obj: &Map<String, Value>| {
+        let mod_type = mod_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(normalize_slug)
+            .unwrap_or_default();
+        let sub_type = mod_obj
+            .get("subType")
+            .and_then(Value::as_str)
+            .or_else(|| mod_obj.get("friendlySubtypeName").and_then(Value::as_str))
+            .map(normalize_slug)
+            .unwrap_or_default();
+        if mod_type == "bonus" && sub_type == "magic" {
+            if let Some(v) = mod_obj
+                .get("value")
+                .and_then(Value::as_i64)
+                .or_else(|| mod_obj.get("fixedValue").and_then(Value::as_i64))
+            {
+                let entry = magic_bonuses.entry(comp_id).or_insert(0);
+                *entry = (*entry).max(v);
+                handled_mods.insert((mod_type, sub_type));
+            }
+            return;
+        }
+        if matches!(mod_type.as_str(), "resistance" | "immunity") {
+            if let Some(dtype) = match_canonical_damage_type(&sub_type) {
+                let entry = defenses.entry(comp_id).or_default();
+                let target = if mod_type == "immunity" {
+                    &mut entry.1
+                } else {
+                    &mut entry.0
+                };
+                if !target.iter().any(|existing| existing == dtype) {
+                    target.push(dtype.to_string());
+                }
+                handled_mods.insert((mod_type, sub_type));
+            }
+        }
+    };
+
+    if let Some(item_mods) = map_pointer(data, &["modifiers", "item"]).and_then(Value::as_array) {
+        for m in item_mods {
+            let Some(obj) = m.as_object() else {
+                continue;
+            };
+            let Some(comp_id) = obj.get("componentId").and_then(Value::as_i64) else {
+                continue;
+            };
+            apply_mod(comp_id, obj);
+        }
+    }
+
+    if let Some(items) = data.get("inventory").and_then(Value::as_array) {
+        for item in items {
+            let Some(def_id) = item.pointer("/definition/id").and_then(Value::as_i64) else {
+                continue;
+            };
+            if let Some(granted) = item
+                .pointer("/definition/grantedModifiers")
+                .and_then(Value::as_array)
+            {
+                for gm in granted {
+                    if let Some(gm_obj) = gm.as_object() {
+                        apply_mod(def_id, gm_obj);
+                    }
+                }
+            }
+        }
+    }
+
+    (defenses, magic_bonuses)
+}
+
+fn extract_character_defenses(
+    data: &Map<String, Value>,
+    sheet: &mut Map<String, Value>,
+    handled_mods: &mut HashSet<(String, String)>,
+) {
+    let inventory_def_ids: HashSet<i64> = data
+        .get("inventory")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| it.pointer("/definition/id").and_then(Value::as_i64))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut resistances: Vec<String> = Vec::new();
+    let mut immunities: Vec<String> = Vec::new();
+    let mut vulnerabilities: Vec<String> = Vec::new();
+
+    if let Some(mods_obj) = data.get("modifiers").and_then(Value::as_object) {
+        for (bucket, arr_val) in mods_obj {
+            let Some(arr) = arr_val.as_array() else {
+                continue;
+            };
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                if bucket == "item" {
+                    if obj.get("isGranted").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    if let Some(cid) = obj.get("componentId").and_then(Value::as_i64) {
+                        if inventory_def_ids.contains(&cid) {
+                            continue;
+                        }
+                    }
+                }
+                let mod_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(normalize_slug)
+                    .unwrap_or_default();
+                let raw_sub = obj
+                    .get("subType")
+                    .and_then(Value::as_str)
+                    .map(normalize_slug)
+                    .unwrap_or_default();
+                let friendly_sub = obj
+                    .get("friendlySubtypeName")
+                    .and_then(Value::as_str)
+                    .map(normalize_slug)
+                    .unwrap_or_default();
+                let dtype = match_canonical_damage_type(&raw_sub)
+                    .or_else(|| match_canonical_damage_type(&friendly_sub));
+                let Some(canonical) = dtype else {
+                    continue;
+                };
+                let dest = match mod_type.as_str() {
+                    "resistance" => &mut resistances,
+                    "immunity" => &mut immunities,
+                    "vulnerability" => &mut vulnerabilities,
+                    _ => continue,
+                };
+                if !dest.iter().any(|existing| existing == canonical) {
+                    dest.push(canonical.to_string());
+                }
+                let key_sub = if raw_sub.is_empty() {
+                    friendly_sub
+                } else {
+                    raw_sub
+                };
+                handled_mods.insert((mod_type, key_sub));
+            }
+        }
+    }
+
+    for (key, list) in [
+        ("damage_resistances", resistances),
+        ("damage_vulnerabilities", vulnerabilities),
+        ("damage_immunities", immunities),
+    ] {
+        if !list.is_empty() {
+            sheet.insert(
+                String::from(key),
+                Value::Array(list.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+}
+
+fn extract_currency(data: &Map<String, Value>, sheet: &mut Map<String, Value>) {
+    let Some(curr) = data.get("currencies").and_then(Value::as_object) else {
+        return;
+    };
+    let read_coin = |k: &str| curr.get(k).and_then(Value::as_i64).unwrap_or(0).max(0);
+    let wallet = CurrencyWallet {
+        cp: read_coin("cp"),
+        sp: read_coin("sp"),
+        ep: read_coin("ep"),
+        gp: read_coin("gp"),
+        pp: read_coin("pp"),
+    };
+    if let Ok(val) = serde_json::to_value(wallet) {
+        sheet.insert(String::from("currency"), val);
+    }
+}
+
+fn item_is_weapon_proficient(
+    def: &Map<String, Value>,
+    name: &str,
+    mods: &[RawModifier],
+    handled_mods: &mut HashSet<(String, String)>,
+) -> bool {
+    let mut has_simple = false;
+    let mut has_martial = false;
+    let mut specific_slugs: HashSet<String> = HashSet::new();
+
+    for m in mods {
+        if m.mod_type != "proficiency" {
+            continue;
+        }
+        let slug = if m.sub_type.is_empty() {
+            m.friendly_slug.clone().unwrap_or_default()
+        } else {
+            m.sub_type.clone()
+        };
+        if slug == "simple-weapons" || slug == "simple-weapon" {
+            has_simple = true;
+            handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
+        } else if slug == "martial-weapons" || slug == "martial-weapon" {
+            has_martial = true;
+            handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
+        } else if slug.contains("weapon") || slug == normalize_slug(name) {
+            specific_slugs.insert(slug.clone());
+        }
+    }
+
+    let item_type = def.get("type").and_then(Value::as_str).unwrap_or("");
+    let type_slug = normalize_slug(item_type);
+    let name_slug = normalize_slug(name);
+    for m in mods {
+        if m.mod_type == "proficiency"
+            && ((!type_slug.is_empty() && m.matches_slug(&type_slug))
+                || (!name_slug.is_empty() && m.matches_slug(&name_slug)))
+        {
+            handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
+            return true;
+        }
+    }
+
+    if !has_simple && !has_martial && specific_slugs.is_empty() {
+        return true;
+    }
+
+    let category_id = def.get("categoryId").and_then(Value::as_i64);
+    let lower_type = item_type.to_ascii_lowercase();
+    match category_id {
+        Some(1) => has_simple,
+        Some(2) => has_martial,
+        _ if lower_type.contains("simple") => has_simple,
+        _ if lower_type.contains("martial") => has_martial,
+        _ => has_simple || has_martial,
+    }
+}
+
+fn extract_inventory_and_weapons(
+    data: &Map<String, Value>,
+    active_mods: &[RawModifier],
+    item_def_defenses: &ItemDefenseMap,
+    item_magic_bonuses: &HashMap<i64, i64>,
+    ability_mods: &[i64; 6],
+    prof_bonus: i64,
+    handled_mods: &mut HashSet<(String, String)>,
+) -> (Vec<InventoryItem>, Vec<SheetAction>) {
+    let mut inv_items = Vec::new();
+    let mut weapon_attacks = Vec::new();
+    let Some(raw_items) = data.get("inventory").and_then(Value::as_array) else {
+        return (inv_items, weapon_attacks);
+    };
+
+    let str_mod = ability_mods[0];
+    let dex_mod = ability_mods[1];
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    for (idx, item) in raw_items.iter().enumerate() {
+        let Some(def) = item.get("definition").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(name) = def
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let def_id = def.get("id").and_then(Value::as_i64);
+        let raw_item_id = item
+            .get("id")
+            .and_then(Value::as_i64)
+            .or(def_id)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| (idx + 1).to_string());
+        let mut item_id = format!("ddb_item_{raw_item_id}");
+        if !used_ids.insert(item_id.clone()) {
+            item_id = format!("ddb_item_{raw_item_id}_{idx}");
+            used_ids.insert(item_id.clone());
+        }
+
+        let quantity = item
+            .get("quantity")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 9999) as u32;
+        let weight = def
+            .get("weight")
+            .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+            .unwrap_or(0.0)
+            .max(0.0) as f32;
+        let cost = def
+            .get("cost")
+            .and_then(|v| {
+                v.as_i64()
+                    .filter(|&n| n > 0)
+                    .map(|n| format!("{n} gp"))
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|&f| f > 0.0)
+                            .map(|f| format!("{f} gp"))
+                    })
+                    .or_else(|| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_default();
+        let category = def
+            .get("filterType")
+            .or_else(|| def.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let rarity = def
+            .get("rarity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let equipped = item.get("equipped").and_then(Value::as_bool).unwrap_or(false);
+        let requires_attunement = def
+            .get("canAttune")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let attuned = item.get("isAttuned").and_then(Value::as_bool).unwrap_or(false);
+        let (damage_resistances, damage_immunities) = def_id
+            .and_then(|id| item_def_defenses.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        let description = extract_clean_description(def);
+
+        inv_items.push(InventoryItem {
+            id: item_id.clone(),
+            name: name.to_string(),
+            quantity,
+            weight,
+            cost,
+            category: category.clone(),
+            rarity,
+            equipped,
+            attuned,
+            requires_attunement,
+            damage_resistances,
+            damage_immunities,
+            description: description.clone(),
+            compendium_ref: None,
+        });
+
+        let filter_is_weapon = category.eq_ignore_ascii_case("weapon");
+        let dmg_obj = def.get("damage").and_then(Value::as_object);
+        let base_formula = dmg_obj.and_then(format_dndbeyond_dice);
+        if filter_is_weapon || base_formula.is_some() {
+            let props: Vec<String> = def
+                .get("properties")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            p.get("name")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_ascii_lowercase())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_finesse = props.iter().any(|p| p == "finesse");
+            let is_thrown = props.iter().any(|p| p == "thrown");
+            let range_val = def.get("range").and_then(Value::as_i64).unwrap_or(5);
+            let long_range = def.get("longRange").and_then(Value::as_i64).unwrap_or(0);
+            let is_ranged = match def.get("attackType").and_then(Value::as_i64) {
+                Some(2) => true,
+                Some(1) => false,
+                _ => range_val > 5 && !is_thrown,
+            };
+
+            let ab_mod = if is_finesse {
+                str_mod.max(dex_mod)
+            } else if is_ranged {
+                dex_mod
+            } else {
+                str_mod
+            };
+            let magic_bonus = def_id
+                .and_then(|id| item_magic_bonuses.get(&id).copied())
+                .unwrap_or(0);
+            let prof = if item_is_weapon_proficient(def, name, active_mods, handled_mods) {
+                prof_bonus
+            } else {
+                0
+            };
+            let attack_bonus = (ab_mod + prof + magic_bonus) as i32;
+            let attack_type = if is_ranged {
+                String::from("ranged_weapon")
+            } else {
+                String::from("melee_weapon")
+            };
+
+            let range_str = if long_range > range_val {
+                format!("{range_val}/{long_range} ft")
+            } else {
+                format!("{range_val} ft")
+            };
+
+            let mut damage_parts = Vec::new();
+            if let Some(formula) = base_formula {
+                let total_dmg_bonus = ab_mod + magic_bonus;
+                let dtype = def
+                    .get("damageType")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        match_canonical_damage_type(s)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| s.trim().to_ascii_lowercase())
+                    })
+                    .unwrap_or_default();
+                damage_parts.push(DamagePartSpec {
+                    formula: append_flat_bonus_to_formula(&formula, total_dmg_bonus),
+                    damage_type: dtype,
+                });
+            }
+
+            let mut action = SheetAction {
+                id: format!("ddb_atk_{raw_item_id}_{idx}"),
+                name: name.to_string(),
+                category: String::from("attack"),
+                activation: String::from("Action"),
+                range: range_str,
+                attack_bonus: Some(attack_bonus),
+                attack_type: Some(attack_type),
+                save_ability: None,
+                save_dc: None,
+                save_half_on_success: false,
+                damage_parts,
+                healing_formula: None,
+                uses_max: None,
+                uses_remaining: None,
+                recharge: None,
+                description,
+                source_array_key: Some(String::from("sheet_attacks")),
+            };
+            action.normalize_resolution();
+            weapon_attacks.push(action);
+        }
+    }
+
+    (inv_items, weapon_attacks)
+}
+
+fn extract_custom_actions(
+    data: &Map<String, Value>,
+    ability_mods: &[i64; 6],
+    prof_bonus: i64,
+) -> (Vec<SheetAction>, Vec<SheetAction>) {
+    let mut attacks = Vec::new();
+    let mut features = Vec::new();
+    let Some(arr) = data.get("customActions").and_then(Value::as_array) else {
+        return (attacks, features);
+    };
+
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let dice_formula = obj
+            .get("dice")
+            .and_then(Value::as_object)
+            .and_then(format_dndbeyond_dice);
+        let damage_type = obj
+            .get("damageTypeId")
+            .and_then(Value::as_i64)
+            .and_then(damage_type_id_to_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let mut damage_parts = Vec::new();
+        if let Some(formula) = dice_formula {
+            let bonus = obj
+                .get("damageBonus")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            damage_parts.push(DamagePartSpec {
+                formula: append_flat_bonus_to_formula(&formula, bonus),
+                damage_type,
+            });
+        }
+        let stat_id = obj.get("statId").and_then(Value::as_i64).unwrap_or(0);
+        let stat_mod = mod_for_stat_id(ability_mods, stat_id);
+        let to_hit_bonus = obj.get("toHitBonus").and_then(Value::as_i64);
+        let is_proficient = obj
+            .get("isProficient")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let display_as_attack = obj
+            .get("displayAsAttack")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || to_hit_bonus.is_some();
+        let attack_bonus = if display_as_attack {
+            Some(
+                (to_hit_bonus.unwrap_or(0)
+                    + stat_mod
+                    + if is_proficient { prof_bonus } else { 0 }) as i32,
+            )
+        } else {
+            None
+        };
+        let save_ability = obj
+            .get("saveStatId")
+            .and_then(Value::as_i64)
+            .and_then(stat_id_to_ability_short)
+            .map(str::to_string);
+        let save_dc = obj
+            .get("fixedSaveDc")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let description = extract_clean_description(obj);
+        let range = obj
+            .get("range")
+            .and_then(Value::as_i64)
+            .filter(|&r| r > 0)
+            .map(|r| format!("{r} ft"))
+            .unwrap_or_default();
+
+        let is_attack = attack_bonus.is_some();
+        let mut action = SheetAction {
+            id: format!("ddb_custom_{idx}"),
+            name: name.to_string(),
+            category: if is_attack {
+                String::from("attack")
+            } else {
+                String::from("feature")
+            },
+            activation: format_activation(Some(obj)),
+            range,
+            attack_bonus,
+            attack_type: is_attack.then(|| String::from("melee_weapon")),
+            save_ability,
+            save_dc,
+            save_half_on_success: false,
+            damage_parts,
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description,
+            source_array_key: Some(if is_attack {
+                String::from("sheet_attacks")
+            } else {
+                String::from("sheet_features")
+            }),
+        };
+        action.normalize_resolution();
+        if is_attack {
+            attacks.push(action);
+        } else {
+            features.push(action);
+        }
+    }
+
+    (attacks, features)
+}
+
+fn format_spell_range(def: &Map<String, Value>) -> String {
+    let Some(r) = def.get("range").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let origin = r
+        .get("origin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let range_val = r.get("rangeValue").and_then(Value::as_i64).unwrap_or(0);
+    let aoe_val = r.get("aoeValue").and_then(Value::as_i64).unwrap_or(0);
+    let aoe_type = r
+        .get("aoeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let mut base = if range_val > 0 {
+        format!("{range_val} ft")
+    } else if !origin.is_empty() {
+        origin.to_string()
+    } else {
+        String::new()
+    };
+    if aoe_val > 0 {
+        let aoe = if aoe_type.is_empty() {
+            format!("({aoe_val} ft)")
+        } else {
+            format!("({aoe_val} ft {aoe_type})")
+        };
+        if base.is_empty() {
+            base = aoe;
+        } else {
+            base = format!("{base} {aoe}");
+        }
+    }
+    base
+}
+
+fn parse_spell_entry(
+    entry: &Value,
+    ability_mods: &[i64; 6],
+    default_cast_mod: i64,
+    prof_bonus: i64,
+    idx: usize,
+) -> Option<(i64, SheetAction)> {
+    let obj = entry.as_object()?;
+    let def = obj
+        .get("definition")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+    let name = def
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let level = def.get("level").and_then(Value::as_i64).unwrap_or(0);
+    let cast_mod = obj
+        .get("spellCastingAbilityId")
+        .and_then(Value::as_i64)
+        .filter(|id| (1..=6).contains(id))
+        .map(|id| mod_for_stat_id(ability_mods, id))
+        .unwrap_or(default_cast_mod);
+
+    let activation = format_activation(def.get("activation").and_then(Value::as_object));
+    let range = format_spell_range(def);
+    let description = extract_clean_description(def);
+
+    let atk_type_num = def.get("attackType").and_then(Value::as_i64);
+    let needs_attack = def.get("requiresAttackRoll").and_then(Value::as_bool) == Some(true)
+        || matches!(atk_type_num, Some(1 | 2));
+    let (attack_bonus, attack_type) = if needs_attack {
+        let kind = if atk_type_num == Some(1) {
+            String::from("melee_spell")
+        } else {
+            String::from("ranged_spell")
+        };
+        (Some((prof_bonus + cast_mod) as i32), Some(kind))
+    } else {
+        (None, None)
+    };
+
+    let save_ability = def
+        .get("saveDcAbilityId")
+        .and_then(Value::as_i64)
+        .and_then(stat_id_to_ability_short)
+        .map(str::to_string);
+    let needs_save = def.get("requiresSavingThrow").and_then(Value::as_bool) == Some(true)
+        || save_ability.is_some();
+    let save_dc = if needs_save && save_ability.is_some() {
+        Some((8 + prof_bonus + cast_mod) as i32)
+    } else {
+        None
+    };
+    let lower_desc = description.to_ascii_lowercase();
+    let save_half_on_success = lower_desc.contains("half as much damage")
+        || lower_desc.contains("half damage");
+
+    let mut damage_parts = Vec::new();
+    let mut healing_formula: Option<String> = None;
+    if let Some(mods) = def.get("modifiers").and_then(Value::as_array) {
+        for m in mods {
+            let Some(mobj) = m.as_object() else {
+                continue;
+            };
+            let mtype = mobj
+                .get("type")
+                .and_then(Value::as_str)
+                .map(normalize_slug)
+                .unwrap_or_default();
+            let sub = mobj
+                .get("subType")
+                .and_then(Value::as_str)
+                .or_else(|| mobj.get("friendlySubtypeName").and_then(Value::as_str))
+                .map(normalize_slug)
+                .unwrap_or_default();
+            let formula = mobj
+                .get("die")
+                .and_then(Value::as_object)
+                .and_then(format_dndbeyond_dice);
+            let Some(formula) = formula else {
+                continue;
+            };
+            if mtype == "damage" {
+                let dtype = match_canonical_damage_type(&sub)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| sub.clone());
+                damage_parts.push(DamagePartSpec {
+                    formula,
+                    damage_type: dtype,
+                });
+            } else if mtype == "bonus" && sub == "hit-points" && healing_formula.is_none() {
+                healing_formula = Some(formula);
+            }
+        }
+    }
+
+    let mut action = SheetAction {
+        id: format!("ddb_spell_{}_{idx}", normalize_slug(name)),
+        name: name.to_string(),
+        category: String::from("spell"),
+        activation,
+        range,
+        attack_bonus,
+        attack_type,
+        save_ability,
+        save_dc,
+        save_half_on_success,
+        damage_parts,
+        healing_formula,
+        uses_max: None,
+        uses_remaining: None,
+        recharge: None,
+        description,
+        source_array_key: Some(String::from("sheet_spells")),
+    };
+    action.normalize_resolution();
+    Some((level, action))
+}
+
+fn extract_spells(
+    data: &Map<String, Value>,
+    ability_mods: &[i64; 6],
+    prof_bonus: i64,
+) -> Vec<SheetAction> {
+    let mut class_cast_stat: HashMap<i64, i64> = HashMap::new();
+    let mut default_cast_stat: Option<i64> = None;
+
+    if let Some(classes) = data.get("classes").and_then(Value::as_array) {
+        for cls in classes {
+            let class_id = cls.get("id").and_then(Value::as_i64);
+            let cast_stat = cls
+                .pointer("/subclassDefinition/spellCastingAbilityId")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    cls.pointer("/definition/spellCastingAbilityId")
+                        .and_then(Value::as_i64)
+                });
+            if let Some(stat_id) = cast_stat.filter(|id| (1..=6).contains(id)) {
+                if let Some(cid) = class_id {
+                    class_cast_stat.insert(cid, stat_id);
+                }
+                if default_cast_stat.is_none() {
+                    default_cast_stat = Some(stat_id);
+                }
+            }
+        }
+    }
+
+    let fallback_cast_mod = default_cast_stat
+        .map(|id| mod_for_stat_id(ability_mods, id))
+        .unwrap_or_else(|| ability_mods[3].max(ability_mods[4]).max(ability_mods[5]));
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut push_spell = |entry: &Value, cast_mod: i64, idx: usize| {
+        if let Some((lvl, action)) = parse_spell_entry(entry, ability_mods, cast_mod, prof_bonus, idx)
+        {
+            let key = (action.name.to_ascii_lowercase(), lvl);
+            if seen.insert(key) {
+                out.push(action);
+            }
+        }
+    };
+
+    if let Some(class_buckets) = data.get("classSpells").and_then(Value::as_array) {
+        for bucket in class_buckets {
+            let cid = bucket.get("characterClassId").and_then(Value::as_i64);
+            let bucket_mod = cid
+                .and_then(|id| class_cast_stat.get(&id).copied())
+                .map(|sid| mod_for_stat_id(ability_mods, sid))
+                .unwrap_or(fallback_cast_mod);
+            if let Some(spells) = bucket.get("spells").and_then(Value::as_array) {
+                for (idx, sp) in spells.iter().enumerate() {
+                    push_spell(sp, bucket_mod, idx);
+                }
+            }
+        }
+    }
+
+    if let Some(spells_obj) = data.get("spells").and_then(Value::as_object) {
+        for arr_val in spells_obj.values() {
+            if let Some(spells) = arr_val.as_array() {
+                for (idx, sp) in spells.iter().enumerate() {
+                    push_spell(sp, fallback_cast_mod, idx + 1000);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn push_or_enrich_feature(
+    features: &mut Vec<SheetAction>,
+    seen_index: &mut HashMap<String, usize>,
+    mut candidate: SheetAction,
+) {
+    let key = normalize_slug(&candidate.name);
+    if key.is_empty() {
+        return;
+    }
+    if let Some(&existing_idx) = seen_index.get(&key) {
+        if features[existing_idx].description.is_empty() && !candidate.description.is_empty() {
+            features[existing_idx].description = candidate.description;
+        }
+        return;
+    }
+    candidate.normalize_resolution();
+    seen_index.insert(key, features.len());
+    features.push(candidate);
+}
+
+fn extract_actions_and_traits(
+    data: &Map<String, Value>,
+    ability_mods: &[i64; 6],
+    prof_bonus: i64,
+    features: &mut Vec<SheetAction>,
+) {
+    let mut seen_index: HashMap<String, usize> = HashMap::new();
+    for (idx, feat) in features.iter().enumerate() {
+        seen_index.insert(normalize_slug(&feat.name), idx);
+    }
+
+    if let Some(actions_obj) = data.get("actions").and_then(Value::as_object) {
+        for (bucket, arr_val) in actions_obj {
+            let Some(arr) = arr_val.as_array() else {
+                continue;
+            };
+            for (idx, entry) in arr.iter().enumerate() {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let Some(name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mut damage_parts = Vec::new();
+                if let Some(formula) = obj
+                    .get("dice")
+                    .and_then(Value::as_object)
+                    .and_then(format_dndbeyond_dice)
+                {
+                    let dtype = obj
+                        .get("damageTypeId")
+                        .and_then(Value::as_i64)
+                        .and_then(damage_type_id_to_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            obj.get("damageType")
+                                .and_then(Value::as_str)
+                                .and_then(match_canonical_damage_type)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    damage_parts.push(DamagePartSpec {
+                        formula,
+                        damage_type: dtype,
+                    });
+                }
+
+                let save_ability = obj
+                    .get("saveStatId")
+                    .and_then(Value::as_i64)
+                    .and_then(stat_id_to_ability_short)
+                    .map(str::to_string);
+                let save_dc = obj
+                    .get("fixedSaveDc")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .or_else(|| {
+                        save_ability.as_ref().and_then(|_| {
+                            obj.get("abilityModifierStatId")
+                                .and_then(Value::as_i64)
+                                .map(|sid| {
+                                    (8 + prof_bonus + mod_for_stat_id(ability_mods, sid)) as i32
+                                })
+                        })
+                    });
+
+                let lim = obj.get("limitedUse").and_then(Value::as_object);
+                let uses_max = lim
+                    .and_then(|l| l.get("maxUses").and_then(Value::as_i64))
+                    .filter(|&n| n > 0)
+                    .map(|n| n as i32);
+                let used = lim
+                    .and_then(|l| l.get("numberUsed").and_then(Value::as_i64))
+                    .unwrap_or(0)
+                    .max(0) as i32;
+                let uses_remaining = uses_max.map(|max| (max - used).clamp(0, max));
+                let recharge =
+                    format_reset_type(lim.and_then(|l| l.get("resetType").and_then(Value::as_i64)));
+
+                let description = extract_clean_description(obj);
+                let lower_desc = description.to_ascii_lowercase();
+                let save_half_on_success = lower_desc.contains("half as much damage")
+                    || lower_desc.contains("half damage");
+
+                let candidate = SheetAction {
+                    id: format!("ddb_act_{bucket}_{idx}"),
+                    name: name.to_string(),
+                    category: String::from("feature"),
+                    activation: format_activation(
+                        obj.get("activation").and_then(Value::as_object).or(Some(obj)),
+                    ),
+                    range: String::new(),
+                    attack_bonus: None,
+                    attack_type: None,
+                    save_ability,
+                    save_dc,
+                    save_half_on_success,
+                    damage_parts,
+                    healing_formula: None,
+                    uses_max,
+                    uses_remaining,
+                    recharge,
+                    description,
+                    source_array_key: Some(String::from("sheet_features")),
+                };
+                push_or_enrich_feature(features, &mut seen_index, candidate);
+            }
+        }
+    }
+
+    if let Some(classes) = data.get("classes").and_then(Value::as_array) {
+        for (cidx, cls) in classes.iter().enumerate() {
+            let class_lvl = cls.get("level").and_then(Value::as_i64).unwrap_or(1);
+            if let Some(class_feats) = cls.get("classFeatures").and_then(Value::as_array) {
+                for (fidx, cf) in class_feats.iter().enumerate() {
+                    let Some(def) = cf.get("definition").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    if def.get("hideInSheet").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    let req_lvl = def
+                        .get("requiredLevel")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
+                    if req_lvl > class_lvl {
+                        continue;
+                    }
+                    let Some(name) = def
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let candidate = SheetAction {
+                        id: format!("ddb_clsfeat_{cidx}_{fidx}"),
+                        name: name.to_string(),
+                        category: String::from("feature"),
+                        activation: String::from("Feature"),
+                        range: String::new(),
+                        attack_bonus: None,
+                        attack_type: None,
+                        save_ability: None,
+                        save_dc: None,
+                        save_half_on_success: false,
+                        damage_parts: Vec::new(),
+                        healing_formula: None,
+                        uses_max: None,
+                        uses_remaining: None,
+                        recharge: None,
+                        description: extract_clean_description(def),
+                        source_array_key: Some(String::from("sheet_features")),
+                    };
+                    push_or_enrich_feature(features, &mut seen_index, candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(racial) = map_pointer(data, &["race", "racialTraits"]).and_then(Value::as_array) {
+        for (idx, rt) in racial.iter().enumerate() {
+            let Some(def) = rt.get("definition").and_then(Value::as_object) else {
+                continue;
+            };
+            if def.get("hideInSheet").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(name) = def
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let candidate = SheetAction {
+                id: format!("ddb_trait_{idx}"),
+                name: name.to_string(),
+                category: String::from("feature"),
+                activation: String::from("Trait"),
+                range: String::new(),
+                attack_bonus: None,
+                attack_type: None,
+                save_ability: None,
+                save_dc: None,
+                save_half_on_success: false,
+                damage_parts: Vec::new(),
+                healing_formula: None,
+                uses_max: None,
+                uses_remaining: None,
+                recharge: None,
+                description: extract_clean_description(def),
+                source_array_key: Some(String::from("sheet_features")),
+            };
+            push_or_enrich_feature(features, &mut seen_index, candidate);
+        }
+    }
+
+    if let Some(feats) = data.get("feats").and_then(Value::as_array) {
+        for (idx, f) in feats.iter().enumerate() {
+            let def = f
+                .get("definition")
+                .and_then(Value::as_object)
+                .or_else(|| f.as_object());
+            let Some(def) = def else {
+                continue;
+            };
+            let Some(name) = def
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let candidate = SheetAction {
+                id: format!("ddb_feat_{idx}"),
+                name: name.to_string(),
+                category: String::from("feature"),
+                activation: String::from("Feat"),
+                range: String::new(),
+                attack_bonus: None,
+                attack_type: None,
+                save_ability: None,
+                save_dc: None,
+                save_half_on_success: false,
+                damage_parts: Vec::new(),
+                healing_formula: None,
+                uses_max: None,
+                uses_remaining: None,
+                recharge: None,
+                description: extract_clean_description(def),
+                source_array_key: Some(String::from("sheet_features")),
+            };
+            push_or_enrich_feature(features, &mut seen_index, candidate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1912,6 +3231,244 @@ mod tests {
                 .any(|w| w.contains("choose-a-class-skill")),
             "unexpected placeholder warning in {:?}",
             result.warnings
+        );
+    }
+
+    #[test]
+    fn parse_dndbeyond_extracts_structured_attacks_spells_features_defenses_inventory_and_currency()
+    {
+        use crate::combat::{extract_actor_actions, extract_defense_profile};
+        use crate::inventory::{extract_currency, extract_inventory};
+
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Talia",
+                "baseHitPoints": 22,
+                "currencies": { "cp": 15, "sp": 8, "ep": 1, "gp": 42, "pp": 2 },
+                "classes": [
+                    {
+                        "id": 9001,
+                        "level": 5,
+                        "isStartingClass": true,
+                        "definition": { "name": "Spellblade", "hitDice": 8, "spellCastingAbilityId": 4, "isLegacy": true },
+                        "classFeatures": [
+                            { "definition": { "name": "Arcane Surge", "requiredLevel": 2, "snippet": "Channel <strong>amber</strong> power." } },
+                            { "definition": { "name": "Capstone Ward", "requiredLevel": 10, "snippet": "Requires level 10." } }
+                        ]
+                    }
+                ],
+                "race": {
+                    "fullName": "Ashenborn",
+                    "racialTraits": [
+                        { "definition": { "name": "Ember Blood", "description": "<p>Resistant to heat.</p>", "hideInSheet": false } },
+                        { "definition": { "name": "Hidden Trait", "description": "<p>Hidden</p>", "hideInSheet": true } }
+                    ]
+                },
+                "stats": [
+                    { "id": 1, "value": 12 },
+                    { "id": 2, "value": 16 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 18 },
+                    { "id": 5, "value": 10 },
+                    { "id": 6, "value": 10 }
+                ],
+                "feats": [
+                    { "definition": { "name": "Battle Caster", "snippet": "Focus under pressure." } },
+                    { "definition": { "name": "Guard Stance", "description": "<p>Gain parry stance.</p>" } }
+                ],
+                "inventory": [
+                    {
+                        "id": 301,
+                        "quantity": 1,
+                        "equipped": true,
+                        "isAttuned": false,
+                        "definition": {
+                            "id": 501,
+                            "name": "Synthetic Blade",
+                            "filterType": "Weapon",
+                            "categoryId": 2,
+                            "weight": 3.0,
+                            "cost": 50,
+                            "rarity": "Uncommon",
+                            "attackType": 1,
+                            "range": 5,
+                            "damageType": "Slashing",
+                            "damage": { "diceString": "1d8" },
+                            "properties": [{ "name": "Finesse" }],
+                            "snippet": "<p>Gleaming <em>runed</em> edge.</p>"
+                        }
+                    },
+                    {
+                        "id": 302,
+                        "quantity": 1,
+                        "equipped": false,
+                        "isAttuned": false,
+                        "definition": {
+                            "id": 502,
+                            "name": "Aegis Amulet",
+                            "filterType": "Wondrous Item",
+                            "weight": 0.5,
+                            "canAttune": true,
+                            "rarity": "Rare",
+                            "snippet": "Shields the wearer."
+                        }
+                    }
+                ],
+                "modifiers": {
+                    "race": [
+                        { "type": "resistance", "subType": "cold" }
+                    ],
+                    "class": [
+                        { "type": "proficiency", "subType": "martial-weapons" }
+                    ],
+                    "item": [
+                        { "type": "bonus", "subType": "magic", "value": 1, "componentId": 501 },
+                        { "type": "resistance", "subType": "fire", "isGranted": false, "componentId": 502 }
+                    ]
+                },
+                "classSpells": [
+                    {
+                        "characterClassId": 9001,
+                        "spells": [
+                            {
+                                "definition": {
+                                    "name": "Arcane Bolt",
+                                    "level": 1,
+                                    "activation": { "activationType": 1, "activationTime": 1 },
+                                    "range": { "origin": "Ranged", "rangeValue": 120 },
+                                    "requiresAttackRoll": true,
+                                    "attackType": 2,
+                                    "requiresSavingThrow": true,
+                                    "saveDcAbilityId": 2,
+                                    "modifiers": [
+                                        { "type": "damage", "subType": "force", "die": { "diceCount": 2, "diceValue": 8 } }
+                                    ],
+                                    "description": "<p>Hurl condensed force.</p>"
+                                }
+                            },
+                            {
+                                "definition": {
+                                    "name": "Cinder Burst",
+                                    "level": 3,
+                                    "activation": { "activationType": 1, "activationTime": 1 },
+                                    "range": { "origin": "Ranged", "rangeValue": 150, "aoeValue": 20, "aoeType": "Sphere" },
+                                    "requiresSavingThrow": true,
+                                    "saveDcAbilityId": 2,
+                                    "modifiers": [
+                                        { "type": "damage", "subType": "fire", "die": { "diceCount": 6, "diceValue": 6 } }
+                                    ],
+                                    "description": "<p>Targets take <strong>half damage</strong> on a success.</p>"
+                                }
+                            },
+                            {
+                                "definition": {
+                                    "name": "Mending Pulse",
+                                    "level": 1,
+                                    "activation": { "activationType": 3, "activationTime": 1 },
+                                    "range": { "origin": "Ranged", "rangeValue": 60 },
+                                    "modifiers": [
+                                        { "type": "bonus", "subType": "hit-points", "die": { "diceCount": 1, "diceValue": 4, "fixedValue": 4 } }
+                                    ],
+                                    "description": "<p>Restores vitality.</p>"
+                                }
+                            }
+                        ]
+                    }
+                ],
+                "actions": {
+                    "feat": [
+                        {
+                            "name": "Guard Stance",
+                            "activationType": 4,
+                            "limitedUse": { "maxUses": 3, "numberUsed": 1, "resetType": 1 },
+                            "description": ""
+                        }
+                    ]
+                }
+            }
+        });
+
+        let mut res = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let sheet_str = &res.character.sheet_json;
+
+        // Currency
+        let wallet = extract_currency(sheet_str);
+        assert_eq!(wallet.cp, 15);
+        assert_eq!(wallet.sp, 8);
+        assert_eq!(wallet.ep, 1);
+        assert_eq!(wallet.gp, 42);
+        assert_eq!(wallet.pp, 2);
+
+        // Inventory & item-bound defense gating (Aegis Amulet fire resistance is stored on item but inactive until equipped+attuned)
+        let inv = extract_inventory(sheet_str);
+        assert_eq!(inv.len(), 2);
+        let blade = inv.iter().find(|i| i.name == "Synthetic Blade").unwrap();
+        assert!(blade.equipped);
+        assert_eq!(blade.description, "Gleaming runed edge.");
+        let amulet = inv.iter().find(|i| i.name == "Aegis Amulet").unwrap();
+        assert!(amulet.requires_attunement);
+        assert!(!amulet.attuned);
+        assert_eq!(amulet.damage_resistances, vec!["fire"]);
+
+        let defs_unequipped = extract_defense_profile(sheet_str);
+        assert_eq!(defs_unequipped.resistances, vec!["cold"]);
+
+        // Structured actions extracted
+        let sheet_map: Map<String, Value> = serde_json::from_str(sheet_str).unwrap();
+        let actions = extract_actor_actions(&sheet_map, &Map::new());
+        let atk = actions.iter().find(|a| a.name == "Synthetic Blade").unwrap();
+        // Level 5 prof (+3) + DEX (16 -> +3) + magic (+1) = +7; damage 1d8+4
+        assert_eq!(atk.attack_bonus, Some(7));
+        assert_eq!(atk.attack_type.as_deref(), Some("melee_weapon"));
+        assert_eq!(atk.damage_parts.len(), 1);
+        assert_eq!(atk.damage_parts[0].formula, "1d8+4");
+        assert_eq!(atk.damage_parts[0].damage_type, "slashing");
+
+        // Spell attack overrides redundant save per normalize_resolution; INT 18 (+4) + prof (+3) = +7
+        let bolt = actions.iter().find(|a| a.name == "Arcane Bolt").unwrap();
+        assert_eq!(bolt.attack_bonus, Some(7));
+        assert_eq!(bolt.attack_type.as_deref(), Some("ranged_spell"));
+        assert_eq!(bolt.save_ability, None);
+        assert_eq!(bolt.damage_parts[0].formula, "2d8");
+        assert_eq!(bolt.damage_parts[0].damage_type, "force");
+
+        // Save spell: DC 8 + 3 + 4 = 15, DEX save, half on success, HTML stripped
+        let burst = actions.iter().find(|a| a.name == "Cinder Burst").unwrap();
+        assert_eq!(burst.attack_bonus, None);
+        assert_eq!(burst.save_ability.as_deref(), Some("dex"));
+        assert_eq!(burst.save_dc, Some(15));
+        assert!(burst.save_half_on_success);
+        assert_eq!(burst.range, "150 ft (20 ft Sphere)");
+
+        // Healing spell
+        let mend = actions.iter().find(|a| a.name == "Mending Pulse").unwrap();
+        assert_eq!(mend.activation, "Bonus Action");
+        assert_eq!(mend.healing_formula.as_deref(), Some("1d4+4"));
+
+        // Features, racial traits & feats: level 10 feature filtered out, hidden trait filtered out, Guard Stance enriched instead of duplicated
+        assert!(actions.iter().any(|a| a.name == "Arcane Surge"));
+        assert!(!actions.iter().any(|a| a.name == "Capstone Ward"));
+        assert!(actions.iter().any(|a| a.name == "Ember Blood" && a.description == "Resistant to heat."));
+        assert!(!actions.iter().any(|a| a.name == "Hidden Trait"));
+        let stances: Vec<_> = actions.iter().filter(|a| a.name == "Guard Stance").collect();
+        assert_eq!(stances.len(), 1);
+        assert_eq!(stances[0].uses_max, Some(3));
+        assert_eq!(stances[0].uses_remaining, Some(2));
+        assert_eq!(stances[0].recharge.as_deref(), Some("Short Rest"));
+        assert_eq!(stances[0].description, "Gain parry stance.");
+
+        // Edition toggle must retain all structured arrays, defenses, inventory, and currency.
+        set_imported_character_edition(&mut res.character, "2024").unwrap();
+        assert_eq!(res.character.edition.as_deref(), Some("2024"));
+        let toggled_map: Map<String, Value> =
+            serde_json::from_str(&res.character.sheet_json).unwrap();
+        assert_eq!(extract_currency(&res.character.sheet_json).gp, 42);
+        assert_eq!(extract_inventory(&res.character.sheet_json).len(), 2);
+        assert!(!extract_actor_actions(&toggled_map, &Map::new()).is_empty());
+        assert_eq!(
+            extract_defense_profile(&res.character.sheet_json).resistances,
+            vec!["cold"]
         );
     }
 }

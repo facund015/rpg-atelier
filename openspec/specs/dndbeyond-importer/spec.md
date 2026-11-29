@@ -23,3 +23,10 @@ The system SHALL normalize D&D Beyond character sheet URLs and numeric IDs to `h
 #### Scenario: Normalizing a public character URL and canceling an in-flight fetch
 - **WHEN** a user pastes either `https://www.dndbeyond.com/characters/12345678` or `12345678` and starts a fetch, then activates `Cancel` before completion
 - **THEN** the client targets the canonical `character-service/v5` URL off the UI thread, aborts cleanly on cancel, and ignores any late response
+
+### Requirement: Import structured attacks, spells, features, defenses, inventory, and currency from D&D Beyond JSON
+The D&D Beyond importer SHALL populate `sheet_inventory`, `currency`, `sheet_attacks`, `sheet_spells`, `sheet_features`, `damage_resistances`, `damage_vulnerabilities`, and `damage_immunities` from `character-service/v5` JSON payloads, strip HTML markup from descriptions, enforce mutually exclusive attack/save resolution on `SheetAction`, and preserve all imported structured fields across `set_imported_character_edition`.
+
+#### Scenario: Importing a synthetic D&D Beyond payload preserves structured combat and inventory entries
+- **WHEN** a D&D Beyond JSON payload containing coins, weapons, magic gear with resistance modifiers, spells, features, racial traits, feats, and character defenses is parsed via `parse_dndbeyond_json` and toggled between editions via `set_imported_character_edition`
+- **THEN** the resulting character sheet contains the matching `currency`, `sheet_inventory`, `sheet_attacks`, `sheet_spells`, `sheet_features`, and defense arrays, and edition switching retains every structured field
