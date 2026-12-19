@@ -18,10 +18,6 @@ tags:
 - [[_Open-Questions-MOC|Open Questions]] — Ordered design queue (`OPEN-NNN`)
 
 ## Current Focus
-Map-first v0.1 core (`DEC-006`), UI polish (`DEC-012`), all three starter system packs (`"dnd5e"`, `"cortex"`, `"pathfinder"` per [[DEC-008 System Pack Depth and Rollout]]), and offline character drafts with GM conflict resolution ([[DEC-009 State Authority and Offline Drafts]]) are implemented (`v0-1-*`, `v0-2-*`).
+Map-first v0.1 core (`DEC-006`), UI polish (`DEC-012`), all three starter system packs (`"dnd5e"`, `"cortex"`, `"pathfinder"` per [[DEC-008 System Pack Depth and Rollout]]), offline character drafts with GM conflict resolution ([[DEC-009 State Authority and Offline Drafts]]), the `v0-3-*` roadmap ([[DEC-013 External Compendium Packs and Offline Character Import]]: edition presets, external compendium packs, offline character vault, and D&D Beyond importer), and the `v0-4-*` features (compendium replacement and schema, monsters and token health bars, actions/targeting/combat math, initiative tracker, inventory/currency/notifications, two-column drawer UI, and upgraded D&D Beyond importer) are implemented and archived.
 
-Next roadmap (`v0-3-*`, per [[DEC-013 External Compendium Packs and Offline Character Import]]):
-1. `v0-3-dnd5e-edition-presets` — Add `5e (2014)` / `5.5e (2024)` setup presets inside `"dnd5e"`.
-2. `v0-3-external-compendium-packs` — System-agnostic external JSON compendium schema, local loader, and snapshot-on-use storage (`rpg-atelier-source` contract).
-3. `v0-3-offline-character-vault` — Standalone offline character builder with persistent campaign actor linking.
-4. `v0-3-dndbeyond-importer` — D&D Beyond Public URL and local JSON import into the offline character vault.
+There are currently no active OpenSpec changes open; remaining backlog items are tracked as GitHub issues prior to scoping `v0.5`.

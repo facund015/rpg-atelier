@@ -273,6 +273,9 @@ pub struct SystemPack {
     pub manifest: PackManifest,
     engine: Engine,
     ast: AST,
+    default_sheet_template: serde_json::Map<String, Value>,
+    rhai_config: Dynamic,
+    rhai_fields: Dynamic,
 }
 
 impl std::fmt::Debug for SystemPack {
@@ -284,6 +287,74 @@ impl std::fmt::Debug for SystemPack {
     }
 }
 
+fn build_default_sheet_template(manifest: &PackManifest) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for section in &manifest.sections {
+        for field in &section.fields {
+            match &field.kind {
+                FieldKind::Int { default, .. } => {
+                    out.insert(field.id.clone(), Value::from(*default));
+                }
+                FieldKind::Bool { default } => {
+                    out.insert(field.id.clone(), Value::from(*default));
+                }
+                FieldKind::Text { default } => {
+                    out.insert(field.id.clone(), Value::from(default.clone()));
+                }
+                FieldKind::Die { default, .. } => {
+                    out.insert(field.id.clone(), Value::from(*default));
+                }
+                FieldKind::Choice { default, .. } => {
+                    out.insert(field.id.clone(), Value::from(default.clone()));
+                }
+                FieldKind::TraitList { default_items, .. } => {
+                    let val = serde_json::to_value(default_items)
+                        .unwrap_or_else(|_| Value::Array(Vec::new()));
+                    out.insert(field.id.clone(), val);
+                }
+                FieldKind::DerivedInt | FieldKind::DerivedText => {}
+            }
+            if let Some(toggle_id) = &field.pool_toggle_id {
+                out.insert(
+                    toggle_id.clone(),
+                    Value::from(field.pool_toggle_default.unwrap_or(false)),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn build_rhai_fields_metadata(manifest: &PackManifest) -> Dynamic {
+    let mut fields_arr: Vec<Dynamic> = Vec::new();
+    for section in &manifest.sections {
+        let group = section.pool_group.as_deref().unwrap_or("");
+        for field in &section.fields {
+            let kind_str = match field.kind {
+                FieldKind::Int { .. } => "int",
+                FieldKind::Bool { .. } => "bool",
+                FieldKind::Text { .. } => "text",
+                FieldKind::Die { .. } => "die",
+                FieldKind::Choice { .. } => "choice",
+                FieldKind::TraitList { .. } => "trait_list",
+                FieldKind::DerivedInt => "derived_int",
+                FieldKind::DerivedText => "derived_text",
+            };
+            let mut fm = Map::new();
+            fm.insert("id".into(), Dynamic::from(field.id.clone()));
+            fm.insert("section".into(), Dynamic::from(section.id.clone()));
+            fm.insert("pool_group".into(), Dynamic::from(group.to_string()));
+            fm.insert("kind".into(), Dynamic::from(kind_str.to_string()));
+            fm.insert(
+                "pool_toggle_id".into(),
+                Dynamic::from(field.pool_toggle_id.as_deref().unwrap_or("").to_string()),
+            );
+            fields_arr.push(Dynamic::from_map(fm));
+        }
+    }
+    Dynamic::from_array(fields_arr)
+}
+
 impl SystemPack {
     pub fn compile(manifest_json: &str, script_src: &str) -> Result<Self, PackError> {
         let manifest: PackManifest = serde_json::from_str(manifest_json)?;
@@ -293,10 +364,16 @@ impl SystemPack {
         let ast = engine
             .compile(script_src)
             .map_err(|e| PackError::ScriptCompile(e.to_string()))?;
+        let default_sheet_template = build_default_sheet_template(&manifest);
+        let rhai_config = json_value_to_rhai(&Value::Object(manifest.config.clone()));
+        let rhai_fields = build_rhai_fields_metadata(&manifest);
         Ok(Self {
             manifest,
             engine,
             ast,
+            default_sheet_template,
+            rhai_config,
+            rhai_fields,
         })
     }
 
@@ -318,41 +395,7 @@ impl SystemPack {
     }
 
     pub fn default_sheet(&self) -> serde_json::Map<String, Value> {
-        let mut out = serde_json::Map::new();
-        for section in &self.manifest.sections {
-            for field in &section.fields {
-                match &field.kind {
-                    FieldKind::Int { default, .. } => {
-                        out.insert(field.id.clone(), Value::from(*default));
-                    }
-                    FieldKind::Bool { default } => {
-                        out.insert(field.id.clone(), Value::from(*default));
-                    }
-                    FieldKind::Text { default } => {
-                        out.insert(field.id.clone(), Value::from(default.clone()));
-                    }
-                    FieldKind::Die { default, .. } => {
-                        out.insert(field.id.clone(), Value::from(*default));
-                    }
-                    FieldKind::Choice { default, .. } => {
-                        out.insert(field.id.clone(), Value::from(default.clone()));
-                    }
-                    FieldKind::TraitList { default_items, .. } => {
-                        let val = serde_json::to_value(default_items)
-                            .unwrap_or_else(|_| Value::Array(Vec::new()));
-                        out.insert(field.id.clone(), val);
-                    }
-                    FieldKind::DerivedInt | FieldKind::DerivedText => {}
-                }
-                if let Some(toggle_id) = &field.pool_toggle_id {
-                    out.insert(
-                        toggle_id.clone(),
-                        Value::from(field.pool_toggle_default.unwrap_or(false)),
-                    );
-                }
-            }
-        }
-        out
+        self.default_sheet_template.clone()
     }
 
     pub fn parse_sheet(&self, raw_json: &str) -> serde_json::Map<String, Value> {
@@ -370,38 +413,8 @@ impl SystemPack {
             .try_cast::<Map>()
             .unwrap_or_default();
 
-        out.insert(
-            "_config".into(),
-            json_value_to_rhai(&Value::Object(self.manifest.config.clone())),
-        );
-
-        let mut fields_arr: Vec<Dynamic> = Vec::new();
-        for section in &self.manifest.sections {
-            let group = section.pool_group.as_deref().unwrap_or("");
-            for field in &section.fields {
-                let kind_str = match field.kind {
-                    FieldKind::Int { .. } => "int",
-                    FieldKind::Bool { .. } => "bool",
-                    FieldKind::Text { .. } => "text",
-                    FieldKind::Die { .. } => "die",
-                    FieldKind::Choice { .. } => "choice",
-                    FieldKind::TraitList { .. } => "trait_list",
-                    FieldKind::DerivedInt => "derived_int",
-                    FieldKind::DerivedText => "derived_text",
-                };
-                let mut fm = Map::new();
-                fm.insert("id".into(), Dynamic::from(field.id.clone()));
-                fm.insert("section".into(), Dynamic::from(section.id.clone()));
-                fm.insert("pool_group".into(), Dynamic::from(group.to_string()));
-                fm.insert("kind".into(), Dynamic::from(kind_str.to_string()));
-                fm.insert(
-                    "pool_toggle_id".into(),
-                    Dynamic::from(field.pool_toggle_id.as_deref().unwrap_or("").to_string()),
-                );
-                fields_arr.push(Dynamic::from_map(fm));
-            }
-        }
-        out.insert("_fields".into(), Dynamic::from_array(fields_arr));
+        out.insert("_config".into(), self.rhai_config.clone());
+        out.insert("_fields".into(), self.rhai_fields.clone());
         out
     }
 
