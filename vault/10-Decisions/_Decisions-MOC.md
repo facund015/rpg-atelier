@@ -16,7 +16,7 @@ Status values: `decided` | `proposed` | `superseded`
 ## Decided Constraints
 - [[DEC-001 Target Platforms]] — macOS ARM, Windows 11, Linux (`decided`)
 - [[DEC-002 Core Language]] — Rust (`decided`)
-- [[DEC-003 Rendering Strategy]] — Native GPU rendering (`eframe` + `wgpu`), no WebView (`decided`)
+- [[DEC-003 Rendering Strategy]] — Native GPU rendering (`eframe` + `wgpu`), no WebView in VTT; sign-in subprocess exception per [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] (`decided`)
 - [[DEC-004 Hosting and Networking]] — Cloudless GM-hosted client (`iroh` + `iroh-blobs`) (`decided`)
 - [[DEC-005 Distribution and Monetization]] — Private first, public open-source later (`decided`)
 - [[DEC-006 MVP v0.1 Scope]] — Map-first Owlbear-style vertical slice (`decided`)
@@ -26,4 +26,5 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-010 Asset Sync and Caching]] — Smart P2P sync: hash dedup, active-scene priority, LRU cache (`decided`)
 - [[DEC-011 Open-Source License]] — `MIT OR Apache-2.0` dual license (`decided`)
 - [[DEC-012 UI Design Language and Visual Polish]] — Modern Dark Atelier palette, Launcher + Floating HUD, bundled `Inter` + `JetBrains Mono` + `egui-phosphor` (`decided`)
-- [[DEC-013 External Compendium Packs and Offline Character Import]] — External JSON content packs (`rpg-atelier-source`), standalone offline character vault with persistent campaign link, and D&D Beyond JSON/URL import (`decided`)
+- [[DEC-013 External Compendium Packs and Offline Character Import]] — External JSON content packs (`rpg-atelier-source`), standalone offline character vault with persistent campaign link, and D&D Beyond JSON/URL import; opt-in sign-in added by [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] (`decided`)
+- [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] — Opt-in D&D Beyond sign-in via short-lived native WebView subprocess, OS keychain storage, Bearer sync, and Game Log; keep `MIT OR Apache-2.0` (`decided`; crates `proposed`)
