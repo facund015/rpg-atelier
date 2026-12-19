@@ -25,8 +25,9 @@ use atelier_core::combat::{
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
-    import_compendium_sources, remove_compendium_item, CompendiumEntry, CompendiumImportReport,
-    CompendiumItemStatus, CompendiumQuery, CompendiumRegistry,
+    import_compendium_sources, is_entry_applicable_to_character, remove_compendium_item,
+    CompendiumEntry, CompendiumImportReport, CompendiumItemStatus, CompendiumQuery,
+    CompendiumRegistry,
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
@@ -87,6 +88,25 @@ const OPP_ACTION_CUSTOM_DICE: &str = "custom_dice";
 const OPP_ACTION_CUSTOM_TARGET: &str = "custom_target";
 const TWO_COL_DRAWER_MIN_WIDTH: f32 = 580.0;
 
+fn hash_str_u64(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn derived_values_to_json_map(
+    derived: &HashMap<String, DerivedValue>,
+) -> serde_json::Map<String, serde_json::Value> {
+    derived
+        .iter()
+        .filter_map(|(k, v)| match v {
+            DerivedValue::Int(n) => Some((k.clone(), serde_json::Value::from(*n))),
+            DerivedValue::Text(_) => None,
+        })
+        .collect()
+}
+
 fn derived_json_map(
     pack: &SystemPack,
     sheet: &serde_json::Map<String, serde_json::Value>,
@@ -122,8 +142,7 @@ enum ActorKindFilter {
 }
 
 impl ActorKindFilter {
-    fn matches_sheet(self, sheet_json: &str) -> bool {
-        let kind = extract_actor_kind(sheet_json);
+    fn matches_kind(self, kind: &str) -> bool {
         match self {
             Self::All => true,
             Self::Pcs => kind == "pc",
@@ -333,6 +352,73 @@ struct ActiveCompendiumPreview {
     entry: CompendiumEntry,
 }
 
+struct CachedActorSheetView {
+    actor_id: i64,
+    actor_rev: i64,
+    sheet_hash: u64,
+    pack_gen: u64,
+    actor_kind: String,
+    has_creature_statblock: bool,
+    hp: Option<(i64, i64, i64)>,
+    parsed_sheet: Option<serde_json::Map<String, serde_json::Value>>,
+    derived: HashMap<String, DerivedValue>,
+    actions: Vec<SheetAction>,
+    inventory: Vec<InventoryItem>,
+    currency: CurrencyWallet,
+    defenses: atelier_core::combat::DefenseProfile,
+}
+
+struct CachedStandalonePack {
+    cache_key: (String, u64, u64),
+    pack: SystemPack,
+}
+
+struct CachedStandaloneSheet {
+    target_key: String,
+    sheet_hash: u64,
+    pack_key: (String, u64, u64),
+    parsed_sheet: serde_json::Map<String, serde_json::Value>,
+    derived: HashMap<String, DerivedValue>,
+}
+
+struct VaultCharSummary {
+    id: String,
+    name: String,
+    label: String,
+    compatible: bool,
+    /// Lightweight `(lobby_id, actor_id, last_synced_rev)` entries without cloning sheet payloads.
+    links: Vec<(String, i64, i64)>,
+}
+
+impl VaultCharSummary {
+    fn from_char(ch: &LocalCharacter, campaign_system_id: &str, campaign_edition: Option<&str>) -> Self {
+        Self {
+            id: ch.id.clone(),
+            name: ch.name.clone(),
+            label: format_vault_char_label(ch),
+            compatible: ch
+                .check_campaign_compatibility(campaign_system_id, campaign_edition)
+                .is_ok(),
+            links: ch
+                .links
+                .iter()
+                .map(|l| (l.lobby_id.clone(), l.actor_id, l.last_synced_rev))
+                .collect(),
+        }
+    }
+
+    fn link_for(&self, lobby_id: &str, actor_id: i64) -> Option<i64> {
+        self.links
+            .iter()
+            .find(|(lid, aid, _)| lid == lobby_id && *aid == actor_id)
+            .map(|(_, _, last_synced_rev)| *last_synced_rev)
+    }
+
+    fn has_link_for_lobby(&self, lobby_id: &str) -> bool {
+        self.links.iter().any(|(lid, _, _)| lid == lobby_id)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DndBeyondReviewDraft {
     name: String,
@@ -471,6 +557,11 @@ struct AtelierApp {
     store: Option<CampaignStore>,
     snapshot: Option<CampaignSnapshot>,
     active_pack: Option<SystemPack>,
+    active_pack_gen: u64,
+    char_sheet_cache: Option<CachedActorSheetView>,
+    actor_kind_cache: HashMap<i64, (i64, u64, String)>,
+    standalone_pack_cache: Option<CachedStandalonePack>,
+    standalone_sheet_cache: Option<CachedStandaloneSheet>,
     gm_sheet: serde_json::Map<String, serde_json::Value>,
     selected_actor_id: Option<i64>,
     actor_kind_filter: ActorKindFilter,
@@ -720,6 +811,11 @@ impl AtelierApp {
             store: None,
             snapshot: None,
             active_pack: None,
+            active_pack_gen: 0,
+            char_sheet_cache: None,
+            actor_kind_cache: HashMap::new(),
+            standalone_pack_cache: None,
+            standalone_sheet_cache: None,
             gm_sheet: serde_json::Map::new(),
             selected_actor_id: None,
             actor_kind_filter: ActorKindFilter::All,
@@ -1752,7 +1848,7 @@ impl AtelierApp {
         self.hud_show_status = true;
         self.pending_return_to_launcher = false;
         self.snapshot = None;
-        self.active_pack = None;
+        self.set_active_pack(None);
         self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.push_roll_as_contest = false;
@@ -1793,7 +1889,7 @@ impl AtelierApp {
         self.lobby_id_popup_open = false;
         self.store = None;
         self.snapshot = None;
-        self.active_pack = None;
+        self.set_active_pack(None);
         self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.push_roll_as_contest = false;
@@ -1802,6 +1898,134 @@ impl AtelierApp {
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
         self.status_message = String::from("Returned to Launcher.");
+    }
+
+    fn set_active_pack(&mut self, pack: Option<SystemPack>) {
+        self.active_pack = pack;
+        self.active_pack_gen = self.active_pack_gen.wrapping_add(1);
+        self.char_sheet_cache = None;
+        self.actor_kind_cache.clear();
+    }
+
+    fn cached_actor_kind(&mut self, actor: &ActorRecord) -> String {
+        let sheet_hash = hash_str_u64(&actor.sheet_json);
+        if let Some((rev, hash, kind)) = self.actor_kind_cache.get(&actor.id) {
+            if *rev == actor.rev && *hash == sheet_hash {
+                return kind.clone();
+            }
+        }
+        let kind = extract_actor_kind(&actor.sheet_json);
+        self.actor_kind_cache
+            .insert(actor.id, (actor.rev, sheet_hash, kind.clone()));
+        kind
+    }
+
+    fn take_or_build_char_sheet_cache(
+        &mut self,
+        actor: &ActorRecord,
+        pack_opt: Option<&SystemPack>,
+    ) -> CachedActorSheetView {
+        let sheet_hash = hash_str_u64(&actor.sheet_json);
+        let pack_gen = self.active_pack_gen;
+        if let Some(existing) = self.char_sheet_cache.take() {
+            if existing.actor_id == actor.id
+                && existing.actor_rev == actor.rev
+                && existing.sheet_hash == sheet_hash
+                && existing.pack_gen == pack_gen
+            {
+                return existing;
+            }
+        }
+        let parsed_raw = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+            &actor.sheet_json,
+        )
+        .ok();
+        let actor_kind = parsed_raw
+            .as_ref()
+            .and_then(|m| m.get("actor_kind"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("pc"));
+        let has_creature_statblock = parsed_raw.as_ref().is_some_and(|m| {
+            m.contains_key("actions")
+                || m.contains_key("cr")
+                || m.contains_key("compendium_source")
+        });
+        let hp = extract_actor_hp(&actor.sheet_json);
+        let (parsed_sheet, derived, actions) = if let Some(pack) = pack_opt {
+            let mut sheet = pack.default_sheet();
+            if let Some(obj) = parsed_raw {
+                for (k, v) in obj {
+                    sheet.insert(k, v);
+                }
+            }
+            let derived = pack.evaluate_derived_values(&sheet).unwrap_or_default();
+            let derived_json = derived_values_to_json_map(&derived);
+            let actions = extract_actor_actions(&sheet, &derived_json);
+            (Some(sheet), derived, actions)
+        } else {
+            (None, HashMap::new(), Vec::new())
+        };
+        let inventory = extract_inventory(&actor.sheet_json);
+        let currency = extract_currency(&actor.sheet_json);
+        let defenses = extract_defense_profile(&actor.sheet_json);
+        CachedActorSheetView {
+            actor_id: actor.id,
+            actor_rev: actor.rev,
+            sheet_hash,
+            pack_gen,
+            actor_kind,
+            has_creature_statblock,
+            hp,
+            parsed_sheet,
+            derived,
+            actions,
+            inventory,
+            currency,
+            defenses,
+        }
+    }
+
+    fn take_or_compile_standalone_pack(
+        &mut self,
+        cache_key: (String, u64, u64),
+        compile: impl FnOnce() -> Result<SystemPack, String>,
+    ) -> Result<CachedStandalonePack, String> {
+        if let Some(existing) = self.standalone_pack_cache.take() {
+            if existing.cache_key == cache_key {
+                return Ok(existing);
+            }
+        }
+        let pack = compile()?;
+        Ok(CachedStandalonePack { cache_key, pack })
+    }
+
+    fn take_or_build_standalone_sheet_cache(
+        &mut self,
+        target_key: String,
+        sheet_json: &str,
+        pack_key: &(String, u64, u64),
+        pack: &SystemPack,
+    ) -> CachedStandaloneSheet {
+        let sheet_hash = hash_str_u64(sheet_json);
+        if let Some(existing) = self.standalone_sheet_cache.take() {
+            if existing.target_key == target_key
+                && existing.sheet_hash == sheet_hash
+                && &existing.pack_key == pack_key
+            {
+                return existing;
+            }
+        }
+        let parsed_sheet = pack.parse_sheet(sheet_json);
+        let derived = pack.evaluate_derived_values(&parsed_sheet).unwrap_or_default();
+        CachedStandaloneSheet {
+            target_key,
+            sheet_hash,
+            pack_key: pack_key.clone(),
+            parsed_sheet,
+            derived,
+        }
     }
 
     fn load_pack_for_snapshot(&mut self, snap: &CampaignSnapshot) {
@@ -1821,12 +2045,12 @@ impl AtelierApp {
                 .unwrap_or_default();
             self.opposition_action_id = resolve_opposition_action(Some(&pack), "").0;
             self.gm_sheet = pack.default_sheet();
-            self.active_pack = Some(pack);
+            self.set_active_pack(Some(pack));
         } else {
             self.actor_roll_action_id.clear();
             self.opposition_action_id.clear();
             self.gm_sheet.clear();
-            self.active_pack = None;
+            self.set_active_pack(None);
         }
     }
 
@@ -2336,31 +2560,22 @@ impl AtelierApp {
             ),
         };
 
-        let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::new("delete_confirm_backdrop"))
+        let modal_id = egui::Id::new("delete_confirm_modal");
+        let modal_area = egui::Modal::default_area(modal_id)
             .order(egui::Order::Tooltip)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_premultiplied(8, 10, 14, 175),
-                );
-            });
+            .fade_in(false);
+        let modal_layer = modal_area.layer();
+        ctx.move_to_top(modal_layer);
 
         let mut cancel_clicked = false;
         let mut confirm_clicked = false;
-        egui::Window::new("Confirm Delete")
-            .id(egui::Id::new("delete_confirm_modal"))
-            .order(egui::Order::Tooltip)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size(egui::vec2(380.0, 0.0))
+        let card_w = 380.0_f32.min((ctx.content_rect().width() - 48.0).max(240.0));
+        egui::Modal::new(modal_id)
+            .area(modal_area)
+            .backdrop_color(egui::Color32::from_rgba_premultiplied(8, 10, 14, 175))
             .frame(theme::card_frame().fill(theme::BG_PANEL))
             .show(ctx, |ui| {
+                ui.set_width(card_w);
                 ui.label(theme::section_icon_title(icons::TRASH, &headline));
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(theme::muted(detail)).wrap());
@@ -6997,7 +7212,7 @@ impl AtelierApp {
                         self.pending_vault_create_link = None;
                         self.pending_vault_pushes.clear();
                         self.snapshot = None;
-                        self.active_pack = None;
+                        self.set_active_pack(None);
                         self.gm_sheet.clear();
                         self.selected_actor_id = None;
                         self.peers.clear();
@@ -8571,7 +8786,26 @@ impl AtelierApp {
         } else {
             lobby.system_id.as_str()
         };
-        let (pack_opt, _) = compile_pack_for_campaign(system_id, lobby.system_config.as_ref());
+        let pack_key = (
+            system_id.to_string(),
+            lobby
+                .system_config
+                .as_ref()
+                .map(|c| hash_str_u64(&c.manifest_json))
+                .unwrap_or(0),
+            lobby
+                .system_config
+                .as_ref()
+                .map(|c| hash_str_u64(&c.script_src))
+                .unwrap_or(0),
+        );
+        let cached_pack = self
+            .take_or_compile_standalone_pack(pack_key.clone(), || {
+                compile_pack_for_campaign(system_id, lobby.system_config.as_ref())
+                    .0
+                    .ok_or_else(|| String::from("pack unavailable"))
+            })
+            .ok();
 
         let mut close_editor = false;
         let mut discard_clicked = false;
@@ -8676,22 +8910,32 @@ impl AtelierApp {
             });
 
             let mut pending_trait_remove = None;
-            if let Some(pack) = &pack_opt {
-                let mut sheet = pack.parse_sheet(&actor.draft_sheet_json);
-                render_pack_sections(
+            if let Some(cp) = &cached_pack {
+                let target_key = format!("offline:{lobby_id}:{}", actor.actor_id);
+                let mut cached_sheet = self.take_or_build_standalone_sheet_cache(
+                    target_key,
+                    &actor.draft_sheet_json,
+                    &cp.cache_key,
+                    &cp.pack,
+                );
+                render_pack_sections_with_derived(
                     ui,
                     "offline",
                     actor.actor_id,
-                    pack,
-                    &mut sheet,
+                    &cp.pack,
+                    &cached_sheet.derived,
+                    &mut cached_sheet.parsed_sheet,
                     true,
                     &mut changed,
                     &mut pending_trait_remove,
                 );
                 if changed {
-                    if let Ok(json) = serde_json::to_string(&sheet) {
+                    if let Ok(json) = serde_json::to_string(&cached_sheet.parsed_sheet) {
                         actor.draft_sheet_json = json;
                     }
+                    self.standalone_sheet_cache = None;
+                } else {
+                    self.standalone_sheet_cache = Some(cached_sheet);
                 }
             }
             if let Some((field_id, index, item_label)) = pending_trait_remove {
@@ -8706,6 +8950,9 @@ impl AtelierApp {
                 });
             }
         });
+        if let Some(cp) = cached_pack {
+            self.standalone_pack_cache = Some(cp);
+        }
 
         if close_editor {
             self.offline_draft_lobby_id = None;
@@ -8795,16 +9042,10 @@ impl AtelierApp {
             self.vault_transfer_profile_id = Some(selected_transfer_profile.id.clone());
         }
 
-        let chars: Vec<LocalCharacter> = self
-            .character_vault
-            .list_for_profile(&current_profile_id)
-            .into_iter()
-            .cloned()
-            .collect();
-
-        let system_tabs = collect_compendium_system_tabs(
-            chars.iter().map(|c| c.system_id.as_str()),
-        );
+        let system_tabs = {
+            let chars = self.character_vault.list_for_profile(&current_profile_id);
+            collect_compendium_system_tabs(chars.iter().map(|c| c.system_id.as_str()))
+        };
         if !self.local_vault_system_filter.is_empty()
             && !system_tabs
                 .iter()
@@ -8812,22 +9053,37 @@ impl AtelierApp {
         {
             self.local_vault_system_filter.clear();
         }
-        let filtered_chars: Vec<LocalCharacter> = chars
-            .iter()
-            .filter(|c| {
-                self.local_vault_system_filter.is_empty()
-                    || c.system_id
-                        .eq_ignore_ascii_case(&self.local_vault_system_filter)
-            })
-            .cloned()
-            .collect();
+        let (total_chars, filtered_ids, system_tab_counts) = {
+            let chars = self.character_vault.list_for_profile(&current_profile_id);
+            let total = chars.len();
+            let filtered_ids: Vec<String> = chars
+                .iter()
+                .filter(|c| {
+                    self.local_vault_system_filter.is_empty()
+                        || c.system_id
+                            .eq_ignore_ascii_case(&self.local_vault_system_filter)
+                })
+                .map(|c| c.id.clone())
+                .collect();
+            let counts: Vec<(String, String, usize)> = system_tabs
+                .iter()
+                .map(|(sys_id, sys_label)| {
+                    let count = chars
+                        .iter()
+                        .filter(|c| c.system_id.eq_ignore_ascii_case(sys_id))
+                        .count();
+                    (sys_id.clone(), sys_label.clone(), count)
+                })
+                .collect();
+            (total, filtered_ids, counts)
+        };
 
         if let Some(sel) = &self.local_vault_selected_id {
-            if !filtered_chars.iter().any(|c| &c.id == sel) {
-                self.local_vault_selected_id = filtered_chars.first().map(|c| c.id.clone());
+            if !filtered_ids.iter().any(|id| id == sel) {
+                self.local_vault_selected_id = filtered_ids.first().cloned();
             }
         } else {
-            self.local_vault_selected_id = filtered_chars.first().map(|c| c.id.clone());
+            self.local_vault_selected_id = filtered_ids.first().cloned();
         }
 
         let mut action: Option<VaultAction> = None;
@@ -8960,7 +9216,7 @@ impl AtelierApp {
                     );
                 });
             }
-            if !chars.is_empty() {
+            if total_chars > 0 {
                 ui.add_space(8.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("local_vault_system_tabs")
@@ -8971,14 +9227,10 @@ impl AtelierApp {
                             ui.selectable_value(
                                 &mut self.local_vault_system_filter,
                                 String::new(),
-                                format!("All ({})", chars.len()),
+                                format!("All ({total_chars})"),
                             );
-                            for (sys_id, sys_label) in &system_tabs {
-                                let count = chars
-                                    .iter()
-                                    .filter(|c| c.system_id.eq_ignore_ascii_case(sys_id))
-                                    .count();
-                                let tab_label = if count > 0 {
+                            for (sys_id, sys_label, count) in &system_tab_counts {
+                                let tab_label = if *count > 0 {
                                     format!("{sys_label} ({count})")
                                 } else {
                                     sys_label.clone()
@@ -8991,6 +9243,7 @@ impl AtelierApp {
                             }
                             if self.local_vault_system_filter != prev_filter {
                                 self.local_vault_editing = false;
+                                let chars = self.character_vault.list_for_profile(&current_profile_id);
                                 self.local_vault_selected_id = chars
                                     .iter()
                                     .find(|c| {
@@ -9101,7 +9354,7 @@ impl AtelierApp {
         }
 
         ui.add_space(12.0);
-        if chars.is_empty() {
+        if total_chars == 0 {
             theme::show_full_width_card(ui, |ui| {
                 ui.label(theme::muted(if is_gm_vault {
                     "No characters saved in GM Vault yet. Click 'New Character' or 'Import from Player Vault' above."
@@ -9109,7 +9362,7 @@ impl AtelierApp {
                     "No standalone characters saved for this profile yet. Click 'New Character' above to build one offline."
                 }));
             });
-        } else if filtered_chars.is_empty() {
+        } else if filtered_ids.is_empty() {
             let sys_name = system_display_name(&self.local_vault_system_filter);
             theme::show_full_width_card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -9157,8 +9410,9 @@ impl AtelierApp {
                 });
                 ui.add_space(8.0);
 
-                let matching: Vec<(&LocalCharacter, String, String)> = filtered_chars
+                let matching: Vec<(&LocalCharacter, String, String)> = filtered_ids
                     .iter()
+                    .filter_map(|id| self.character_vault.get(id))
                     .filter_map(|c| {
                         let summary = vault_character_summary(c);
                         vault_character_matches_search(c, &summary, &self.local_vault_search)
@@ -9296,12 +9550,8 @@ impl AtelierApp {
             let selected_id = self
                 .local_vault_selected_id
                 .clone()
-                .unwrap_or_else(|| filtered_chars[0].id.clone());
-            if let Some(mut selected) = filtered_chars
-                .iter()
-                .find(|c| c.id == selected_id)
-                .cloned()
-            {
+                .unwrap_or_else(|| filtered_ids[0].clone());
+            if let Some(mut selected) = self.character_vault.get(&selected_id).cloned() {
                 theme::show_full_width_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -9476,16 +9726,30 @@ impl AtelierApp {
                         });
                     }
 
-                    match selected.compile_pack() {
-                        Ok(pack) => {
-                            let mut sheet = pack.parse_sheet(&selected.sheet_json);
+                    let pack_key = (
+                        selected.system_id.clone(),
+                        hash_str_u64(&selected.manifest_json),
+                        hash_str_u64(&selected.script_src),
+                    );
+                    match self.take_or_compile_standalone_pack(pack_key, || {
+                        selected.compile_pack().map_err(|e| e.to_string())
+                    }) {
+                        Ok(cached_pack) => {
+                            let target_key = format!("vault:{}", selected.id);
+                            let mut cached_sheet = self.take_or_build_standalone_sheet_cache(
+                                target_key,
+                                &selected.sheet_json,
+                                &cached_pack.cache_key,
+                                &cached_pack.pack,
+                            );
                             let mut pending_trait_remove = None;
-                            render_pack_sections(
+                            render_pack_sections_with_derived(
                                 ui,
                                 "vault",
                                 stable_vault_widget_id(&selected.id),
-                                &pack,
-                                &mut sheet,
+                                &cached_pack.pack,
+                                &cached_sheet.derived,
+                                &mut cached_sheet.parsed_sheet,
                                 true,
                                 &mut changed,
                                 &mut pending_trait_remove,
@@ -9498,7 +9762,8 @@ impl AtelierApp {
                                     item_label,
                                 });
                             } else if changed && !selected.name.trim().is_empty() {
-                                if let Ok(json) = serde_json::to_string(&sheet) {
+                                if let Ok(json) = serde_json::to_string(&cached_sheet.parsed_sheet)
+                                {
                                     action = Some(VaultAction::UpdateSheet {
                                         id: selected.id.clone(),
                                         name: selected.name.clone(),
@@ -9506,6 +9771,12 @@ impl AtelierApp {
                                     });
                                 }
                             }
+                            if changed {
+                                self.standalone_sheet_cache = None;
+                            } else {
+                                self.standalone_sheet_cache = Some(cached_sheet);
+                            }
+                            self.standalone_pack_cache = Some(cached_pack);
                         }
                         Err(err) => {
                             ui.label(
@@ -11353,124 +11624,203 @@ impl AtelierApp {
                         let is_dnd_filter = self
                             .compendium_browser_system_filter
                             .eq_ignore_ascii_case("dnd5e");
-                        ui.horizontal_wrapped(|ui| {
-                            if !self.compendium_view_campaign_snapshots {
-                                let total_all = self.compendium_registry.total_entries();
-                                let selected_sys_label = if self.compendium_browser_system_filter.is_empty() {
-                                    if total_all > 0 {
+                        let show_system_combo = !self.compendium_view_campaign_snapshots;
+                        let show_edition_combo = show_system_combo && is_dnd_filter;
+                        let item_gap = ui.spacing().item_spacing.x;
+                        let total_all = self.compendium_registry.total_entries();
+                        let sys_w = 175.0_f32;
+                        let ed_w = 145.0_f32;
+                        let cat_w = 145.0_f32;
+                        let single_row_w = (if show_system_combo { sys_w + item_gap } else { 0.0 })
+                            + (if show_edition_combo { ed_w + item_gap } else { 0.0 })
+                            + cat_w;
+                        let selected_sys_label = if self.compendium_browser_system_filter.is_empty()
+                        {
+                            if total_all > 0 {
+                                format!("All Systems ({total_all})")
+                            } else {
+                                String::from("All Systems")
+                            }
+                        } else {
+                            self.compendium_browser_cache
+                                .system_counts
+                                .iter()
+                                .find(|(id, _, _)| {
+                                    id.eq_ignore_ascii_case(&self.compendium_browser_system_filter)
+                                })
+                                .map(|(_, label, count)| format!("{label} ({count})"))
+                                .unwrap_or_else(|| {
+                                    system_display_name(&self.compendium_browser_system_filter)
+                                })
+                        };
+                        let selected_ed_label = if self.compendium_browser_edition_filter.is_empty()
+                        {
+                            String::from("All Editions")
+                        } else {
+                            dnd_edition_display_label(&self.compendium_browser_edition_filter)
+                        };
+                        let selected_cat_label = if self.compendium_category_filter.is_empty() {
+                            String::from("All Types")
+                        } else {
+                            compendium_category_display_label(&self.compendium_category_filter)
+                        };
+                        let draw_system_combo = |ui: &mut egui::Ui,
+                                                 sys_filter: &mut String,
+                                                 ed_filter: &mut String,
+                                                 system_counts: &[(String, String, usize)]| {
+                            egui::ComboBox::from_id_salt("compendium_browser_system_combo")
+                                .width(sys_w)
+                                .truncate()
+                                .selected_text(selected_sys_label.as_str())
+                                .show_ui(ui, |ui| {
+                                    let all_label = if total_all > 0 {
                                         format!("All Systems ({total_all})")
                                     } else {
                                         String::from("All Systems")
+                                    };
+                                    if ui
+                                        .selectable_value(sys_filter, String::new(), all_label)
+                                        .changed()
+                                    {
+                                        ed_filter.clear();
                                     }
-                                } else {
-                                    self.compendium_browser_cache
-                                        .system_counts
-                                        .iter()
-                                        .find(|(id, _, _)| {
-                                            id.eq_ignore_ascii_case(
-                                                &self.compendium_browser_system_filter,
-                                            )
-                                        })
-                                        .map(|(_, label, count)| format!("{label} ({count})"))
-                                        .unwrap_or_else(|| {
-                                            system_display_name(&self.compendium_browser_system_filter)
-                                        })
-                                };
-                                egui::ComboBox::from_id_salt("compendium_browser_system_combo")
-                                    .width(175.0)
-                                    .selected_text(selected_sys_label)
-                                    .show_ui(ui, |ui| {
-                                        let all_label = if total_all > 0 {
-                                            format!("All Systems ({total_all})")
+                                    for (sys_id, sys_label, count) in system_counts {
+                                        let opt_label = if *count > 0 {
+                                            format!("{sys_label} ({count})")
                                         } else {
-                                            String::from("All Systems")
+                                            sys_label.clone()
                                         };
                                         if ui
                                             .selectable_value(
-                                                &mut self.compendium_browser_system_filter,
-                                                String::new(),
-                                                all_label,
+                                                sys_filter,
+                                                sys_id.clone(),
+                                                opt_label,
                                             )
                                             .changed()
+                                            && !sys_id.eq_ignore_ascii_case("dnd5e")
                                         {
-                                            self.compendium_browser_edition_filter.clear();
+                                            ed_filter.clear();
                                         }
-                                        for (sys_id, sys_label, count) in
-                                            &self.compendium_browser_cache.system_counts
-                                        {
-                                            let opt_label = if *count > 0 {
-                                                format!("{sys_label} ({count})")
-                                            } else {
-                                                sys_label.clone()
-                                            };
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.compendium_browser_system_filter,
-                                                    sys_id.clone(),
-                                                    opt_label,
-                                                )
-                                                .changed()
-                                                && !sys_id.eq_ignore_ascii_case("dnd5e")
-                                            {
-                                                self.compendium_browser_edition_filter.clear();
-                                            }
-                                        }
-                                    });
-
-                                if is_dnd_filter {
-                                    let selected_ed_label =
-                                        if self.compendium_browser_edition_filter.is_empty() {
-                                            String::from("All Editions")
-                                        } else {
-                                            dnd_edition_display_label(
-                                                &self.compendium_browser_edition_filter,
-                                            )
-                                        };
-                                    egui::ComboBox::from_id_salt("compendium_browser_edition_combo")
-                                        .width(145.0)
-                                        .selected_text(selected_ed_label)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.compendium_browser_edition_filter,
-                                                String::new(),
-                                                "All Editions",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.compendium_browser_edition_filter,
-                                                String::from("2014"),
-                                                "D&D 5e (2014)",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.compendium_browser_edition_filter,
-                                                String::from("2024"),
-                                                "D&D 5.5e (2024)",
-                                            );
-                                        });
-                                }
-                            }
-
-                            let selected_cat_label = if self.compendium_category_filter.is_empty() {
-                                String::from("All Types")
-                            } else {
-                                compendium_category_display_label(&self.compendium_category_filter)
-                            };
-                            egui::ComboBox::from_id_salt("compendium_browser_category_combo")
-                                .width(145.0)
-                                .selected_text(selected_cat_label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.compendium_category_filter,
-                                        String::new(),
-                                        "All Types",
-                                    );
-                                    for cat in &categories {
-                                        ui.selectable_value(
-                                            &mut self.compendium_category_filter,
-                                            cat.clone(),
-                                            compendium_category_display_label(cat),
-                                        );
                                     }
                                 });
+                        };
+                        let draw_edition_combo =
+                            |ui: &mut egui::Ui, ed_filter: &mut String| {
+                                egui::ComboBox::from_id_salt("compendium_browser_edition_combo")
+                                    .width(ed_w)
+                                    .truncate()
+                                    .selected_text(selected_ed_label.as_str())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            ed_filter,
+                                            String::new(),
+                                            "All Editions",
+                                        );
+                                        ui.selectable_value(
+                                            ed_filter,
+                                            String::from("2014"),
+                                            "D&D 5e (2014)",
+                                        );
+                                        ui.selectable_value(
+                                            ed_filter,
+                                            String::from("2024"),
+                                            "D&D 5.5e (2024)",
+                                        );
+                                    });
+                            };
+                        let draw_category_combo =
+                            |ui: &mut egui::Ui, cat_filter: &mut String| {
+                                egui::ComboBox::from_id_salt("compendium_browser_category_combo")
+                                    .width(cat_w)
+                                    .truncate()
+                                    .selected_text(selected_cat_label.as_str())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            cat_filter,
+                                            String::new(),
+                                            "All Types",
+                                        );
+                                        for cat in &categories {
+                                            ui.selectable_value(
+                                                cat_filter,
+                                                cat.clone(),
+                                                compendium_category_display_label(cat),
+                                            );
+                                        }
+                                    });
+                            };
+                        let avail_filter_w = ui.available_width();
+                        ui.scope(|ui| {
+                            // Match ComboBox natural height (icon/button text + vertical padding) so sibling dropdowns never shift vertically.
+                            let min_combo_h = ui
+                                .text_style_height(&egui::TextStyle::Button)
+                                .max(ui.spacing().icon_width)
+                                + 2.0 * ui.spacing().button_padding.y;
+                            ui.spacing_mut().interact_size.y =
+                                ui.spacing().interact_size.y.max(min_combo_h);
+                            if avail_filter_w >= single_row_w {
+                                ui.horizontal(|ui| {
+                                    if show_system_combo {
+                                        draw_system_combo(
+                                            ui,
+                                            &mut self.compendium_browser_system_filter,
+                                            &mut self.compendium_browser_edition_filter,
+                                            &self.compendium_browser_cache.system_counts,
+                                        );
+                                    }
+                                    if show_edition_combo {
+                                        draw_edition_combo(
+                                            ui,
+                                            &mut self.compendium_browser_edition_filter,
+                                        );
+                                    }
+                                    draw_category_combo(ui, &mut self.compendium_category_filter);
+                                });
+                            } else if show_system_combo
+                                && show_edition_combo
+                                && avail_filter_w >= sys_w + item_gap + ed_w
+                            {
+                                ui.horizontal(|ui| {
+                                    draw_system_combo(
+                                        ui,
+                                        &mut self.compendium_browser_system_filter,
+                                        &mut self.compendium_browser_edition_filter,
+                                        &self.compendium_browser_cache.system_counts,
+                                    );
+                                    draw_edition_combo(
+                                        ui,
+                                        &mut self.compendium_browser_edition_filter,
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    draw_category_combo(ui, &mut self.compendium_category_filter);
+                                });
+                            } else {
+                                if show_system_combo {
+                                    ui.horizontal(|ui| {
+                                        draw_system_combo(
+                                            ui,
+                                            &mut self.compendium_browser_system_filter,
+                                            &mut self.compendium_browser_edition_filter,
+                                            &self.compendium_browser_cache.system_counts,
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if show_edition_combo {
+                                    ui.horizontal(|ui| {
+                                        draw_edition_combo(
+                                            ui,
+                                            &mut self.compendium_browser_edition_filter,
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    draw_category_combo(ui, &mut self.compendium_category_filter);
+                                });
+                            }
                         });
                         ui.add_space(6.0);
 
@@ -11571,19 +11921,21 @@ impl AtelierApp {
                                                 entry.clone(),
                                             ));
                                         }
-                                        if let Some(char_name) = &writable_actor_name {
-                                            if ui
-                                                .add(theme::primary_button(
-                                                    icons::PLUS,
-                                                    "Add to Character",
-                                                ))
-                                                .on_hover_text(format!("Apply to '{char_name}'"))
-                                                .clicked()
-                                            {
-                                                *add_target = Some((
-                                                    source_pack_id.clone(),
-                                                    entry.clone(),
-                                                ));
+                                        if is_entry_applicable_to_character(entry) {
+                                            if let Some(char_name) = &writable_actor_name {
+                                                if ui
+                                                    .add(theme::primary_button(
+                                                        icons::PLUS,
+                                                        "Add to Character",
+                                                    ))
+                                                    .on_hover_text(format!("Apply to '{char_name}'"))
+                                                    .clicked()
+                                                {
+                                                    *add_target = Some((
+                                                        source_pack_id.clone(),
+                                                        entry.clone(),
+                                                    ));
+                                                }
                                             }
                                         }
                                         if !self.is_remote_player
@@ -11732,24 +12084,26 @@ impl AtelierApp {
                                                     active.entry.clone(),
                                                 ));
                                             }
-                                            if let Some(char_name) = writable_actor_name
-                                                .as_ref()
-                                                .or(writable_vault_char_name.as_ref())
-                                            {
-                                                if ui
-                                                    .add(theme::primary_button(
-                                                        icons::PLUS,
-                                                        "Add to Character",
-                                                    ))
-                                                    .on_hover_text(format!(
-                                                        "Apply to '{char_name}'"
-                                                    ))
-                                                    .clicked()
+                                            if is_entry_applicable_to_character(&active.entry) {
+                                                if let Some(char_name) = writable_actor_name
+                                                    .as_ref()
+                                                    .or(writable_vault_char_name.as_ref())
                                                 {
-                                                    *add_char = Some((
-                                                        active.pack_id.clone(),
-                                                        active.entry.clone(),
-                                                    ));
+                                                    if ui
+                                                        .add(theme::primary_button(
+                                                            icons::PLUS,
+                                                            "Add to Character",
+                                                        ))
+                                                        .on_hover_text(format!(
+                                                            "Apply to '{char_name}'"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        *add_char = Some((
+                                                            active.pack_id.clone(),
+                                                            active.entry.clone(),
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         });
@@ -15005,18 +15359,18 @@ impl AtelierApp {
         let lobby_id_opt = self.current_campaign_lobby_id();
         let active_profile_id = self.active_vault_profile_id();
         let local_peer_id = self.local_peer_id();
-        let vault_chars: Vec<LocalCharacter> = self
-            .character_vault
-            .list_for_profile(&active_profile_id)
-            .into_iter()
-            .cloned()
-            .collect();
         let campaign_system_id = self
             .snapshot
             .as_ref()
             .map(|s| s.metadata.system_id.clone())
             .unwrap_or_else(|| String::from(DEFAULT_SYSTEM_ID));
         let campaign_edition = self.current_campaign_edition();
+        let vault_chars: Vec<VaultCharSummary> = self
+            .character_vault
+            .list_for_profile(&active_profile_id)
+            .into_iter()
+            .map(|c| VaultCharSummary::from_char(c, &campaign_system_id, campaign_edition.as_deref()))
+            .collect();
         let pack_name = if campaign_system_id == DEFAULT_SYSTEM_ID
             && campaign_edition.as_deref() == Some("2024")
         {
@@ -15027,17 +15381,12 @@ impl AtelierApp {
                 .map(|p| p.manifest.name.clone())
                 .unwrap_or_else(|| String::from("System Pack"))
         };
-        let compatible_vault_chars: Vec<&LocalCharacter> = vault_chars
+        let compatible_vault_chars: Vec<&VaultCharSummary> =
+            vault_chars.iter().filter(|c| c.compatible).collect();
+        let actor_kinds: Vec<String> = actors
             .iter()
-            .filter(|c| {
-                c.check_campaign_compatibility(&campaign_system_id, campaign_edition.as_deref())
-                    .is_ok()
-            })
+            .map(|a| self.cached_actor_kind(a))
             .collect();
-        let campaign_manifest_json = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.system_config.as_ref().map(|c| c.manifest_json.clone()));
 
         if let Some(picked_id) = &self.vault_link_picker_id {
             if !compatible_vault_chars.iter().any(|c| &c.id == picked_id) {
@@ -15048,7 +15397,7 @@ impl AtelierApp {
             let unlinked_compat = compatible_vault_chars.iter().copied().find(|c| {
                 lobby_id_opt
                     .as_deref()
-                    .is_some_and(|lid| c.link_for_lobby(lid).is_none())
+                    .is_some_and(|lid| !c.has_link_for_lobby(lid))
             });
             self.vault_link_picker_id = unlinked_compat
                 .or_else(|| compatible_vault_chars.first().copied())
@@ -15099,8 +15448,8 @@ impl AtelierApp {
                     .vault_link_picker_id
                     .as_deref()
                     .and_then(|id| compatible_vault_chars.iter().find(|c| c.id == id))
-                    .map(|c| format_vault_char_label(c))
-                    .unwrap_or_else(|| String::from("Choose Vault character..."));
+                    .map(|c| c.label.as_str())
+                    .unwrap_or("Choose Vault character...");
                 theme::action_row(ui, |ui| {
                     let btn_label = if self.is_remote_player {
                         "Create from Vault"
@@ -15124,7 +15473,7 @@ impl AtelierApp {
                                 ui.selectable_value(
                                     &mut self.vault_link_picker_id,
                                     Some(c.id.clone()),
-                                    format_vault_char_label(c),
+                                    c.label.as_str(),
                                 );
                             }
                         });
@@ -15142,8 +15491,8 @@ impl AtelierApp {
                 let mut pc_count = 0usize;
                 let mut npc_count = 0usize;
                 let mut monster_count = 0usize;
-                for a in &actors {
-                    match extract_actor_kind(&a.sheet_json).as_str() {
+                for kind in &actor_kinds {
+                    match kind.as_str() {
                         "npc" => npc_count += 1,
                         "monster" => monster_count += 1,
                         _ => pc_count += 1,
@@ -15227,16 +15576,18 @@ impl AtelierApp {
                     .map(str::to_ascii_lowercase)
                     .filter(|t| !t.is_empty())
                     .collect();
-                let filtered_actors: Vec<&ActorRecord> = actors
+                let filtered_actors: Vec<(&ActorRecord, &str)> = actors
                     .iter()
-                    .filter(|a| active_filter.matches_sheet(&a.sheet_json))
-                    .filter(|a| {
+                    .zip(actor_kinds.iter())
+                    .filter(|(_, kind)| active_filter.matches_kind(kind))
+                    .filter(|(a, _)| {
                         if search_tokens.is_empty() {
                             return true;
                         }
                         let hay = a.name.to_ascii_lowercase();
                         search_tokens.iter().all(|tok| hay.contains(tok.as_str()))
                     })
+                    .map(|(a, kind)| (a, kind.as_str()))
                     .collect();
                 if filtered_actors.is_empty() {
                     ui.label(theme::muted("No entities match active filter or search."));
@@ -15247,7 +15598,7 @@ impl AtelierApp {
                         .max_height(140.0)
                         .show(ui, |ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            for actor in filtered_actors {
+                            for (actor, kind) in filtered_actors {
                                 let selected = self.selected_actor_id == Some(actor.id);
                                 let is_linked = actor.vault_linked
                                     || lobby_id_opt.as_deref().is_some_and(|lid| {
@@ -15255,8 +15606,7 @@ impl AtelierApp {
                                             .iter()
                                             .any(|c| c.link_for(lid, actor.id).is_some())
                                     });
-                                let kind = extract_actor_kind(&actor.sheet_json);
-                                let kind_badge = match kind.as_str() {
+                                let kind_badge = match kind {
                                     "monster" => "Monster",
                                     "npc" => "NPC",
                                     _ => "PC",
@@ -15319,8 +15669,9 @@ impl AtelierApp {
             .or_else(|| {
                 actors
                     .iter()
-                    .find(|a| active_filter.matches_sheet(&a.sheet_json))
-                    .cloned()
+                    .zip(actor_kinds.iter())
+                    .find(|(_, kind)| active_filter.matches_kind(kind))
+                    .map(|(a, _)| a.clone())
             })
             .or_else(|| actors.first().cloned())
         else {
@@ -15367,11 +15718,11 @@ impl AtelierApp {
 
         let sheet_ctx = CharSheetContext {
             actors: &actors,
+            actor_kinds: &actor_kinds,
             vault_chars: &vault_chars,
             compatible_vault_chars: &compatible_vault_chars,
             lobby_id_opt: lobby_id_opt.as_deref(),
             local_peer_id: &local_peer_id,
-            campaign_manifest_json: campaign_manifest_json.as_deref(),
             actor_challenges: &actor_challenges,
             transfer_targets: &transfer_targets,
             existing_scene_token_id,
@@ -15384,9 +15735,7 @@ impl AtelierApp {
         ui.add_space(6.0);
 
         let active_pack_guard = self.active_pack.take();
-        let mut sheet_opt = active_pack_guard
-            .as_ref()
-            .map(|pack| pack.parse_sheet(&updated_actor.sheet_json));
+        let mut cached = self.take_or_build_char_sheet_cache(&updated_actor, active_pack_guard.as_ref());
 
         egui::ScrollArea::vertical()
             .id_salt("characters_sheet_scroll")
@@ -15395,25 +15744,33 @@ impl AtelierApp {
                 let two_col = ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH;
                 if two_col {
                     ui.columns(2, |cols| {
+                        let prev_changed = actor_changed;
                         self.render_char_identity_and_rolls(
                             &mut cols[0],
                             active_pack_guard.as_ref(),
-                            sheet_opt.as_mut(),
+                            cached.parsed_sheet.as_mut(),
+                            &cached.actor_kind,
+                            cached.has_creature_statblock,
+                            cached.hp,
                             &sheet_ctx,
                             &mut updated_actor,
                             &mut actor_changed,
                             &mut ops,
                         );
                         if let (Some(pack), Some(sheet)) =
-                            (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                            (active_pack_guard.as_ref(), cached.parsed_sheet.as_mut())
                         {
-                            let derived_left = pack.evaluate_derived_values(sheet).unwrap_or_default();
+                            if actor_changed && !prev_changed {
+                                cached.derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
+                                let derived_json = derived_values_to_json_map(&cached.derived);
+                                cached.actions = extract_actor_actions(sheet, &derived_json);
+                            }
                             render_pack_sections_subset(
                                 &mut cols[0],
                                 "live",
                                 updated_actor.id,
                                 pack,
-                                &derived_left,
+                                &cached.derived,
                                 sheet,
                                 can_edit,
                                 &mut actor_changed,
@@ -15423,7 +15780,7 @@ impl AtelierApp {
                             );
                         }
                         if actor_changed {
-                            if let Some(sheet) = sheet_opt.as_ref() {
+                            if let Some(sheet) = cached.parsed_sheet.as_ref() {
                                 if let Ok(json) = serde_json::to_string(sheet) {
                                     updated_actor.sheet_json = json;
                                 }
@@ -15436,26 +15793,33 @@ impl AtelierApp {
                             &mut ops.trigger_save,
                         );
                         if let (Some(pack), Some(sheet)) =
-                            (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                            (active_pack_guard.as_ref(), cached.parsed_sheet.as_mut())
                         {
+                            if actor_changed {
+                                cached.derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
+                                let derived_json = derived_values_to_json_map(&cached.derived);
+                                cached.actions = extract_actor_actions(sheet, &derived_json);
+                            }
                             self.render_char_combat_and_inventory(
                                 &mut cols[1],
                                 pack,
                                 sheet,
+                                &cached.actions,
+                                &mut cached.inventory,
+                                &mut cached.currency,
+                                &mut cached.defenses,
                                 &sheet_ctx,
                                 &mut updated_actor,
                                 &mut actor_changed,
                                 &mut ops,
                                 false,
                             );
-                            let derived_right =
-                                pack.evaluate_derived_values(sheet).unwrap_or_default();
                             render_pack_sections_subset(
                                 &mut cols[1],
                                 "live",
                                 updated_actor.id,
                                 pack,
-                                &derived_right,
+                                &cached.derived,
                                 sheet,
                                 can_edit,
                                 &mut actor_changed,
@@ -15467,33 +15831,47 @@ impl AtelierApp {
                     });
                 } else {
                     self.render_char_opposition_card(ui, &sheet_ctx, &mut ops.trigger_save);
+                    let prev_changed = actor_changed;
                     self.render_char_identity_and_rolls(
                         ui,
                         active_pack_guard.as_ref(),
-                        sheet_opt.as_mut(),
+                        cached.parsed_sheet.as_mut(),
+                        &cached.actor_kind,
+                        cached.has_creature_statblock,
+                        cached.hp,
                         &sheet_ctx,
                         &mut updated_actor,
                         &mut actor_changed,
                         &mut ops,
                     );
                     if let (Some(pack), Some(sheet)) =
-                        (active_pack_guard.as_ref(), sheet_opt.as_mut())
+                        (active_pack_guard.as_ref(), cached.parsed_sheet.as_mut())
                     {
+                        if actor_changed && !prev_changed {
+                            cached.derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
+                            let derived_json = derived_values_to_json_map(&cached.derived);
+                            cached.actions = extract_actor_actions(sheet, &derived_json);
+                        }
                         self.render_char_combat_and_inventory(
                             ui,
                             pack,
                             sheet,
+                            &cached.actions,
+                            &mut cached.inventory,
+                            &mut cached.currency,
+                            &mut cached.defenses,
                             &sheet_ctx,
                             &mut updated_actor,
                             &mut actor_changed,
                             &mut ops,
                             true,
                         );
-                        render_pack_sections(
+                        render_pack_sections_with_derived(
                             ui,
                             "live",
                             updated_actor.id,
                             pack,
+                            &cached.derived,
                             sheet,
                             can_edit,
                             &mut actor_changed,
@@ -15503,7 +15881,7 @@ impl AtelierApp {
                 }
 
                 if actor_changed {
-                    if let Some(sheet) = sheet_opt.as_ref() {
+                    if let Some(sheet) = cached.parsed_sheet.as_ref() {
                         if let Ok(json) = serde_json::to_string(sheet) {
                             updated_actor.sheet_json = json;
                         }
@@ -15512,6 +15890,9 @@ impl AtelierApp {
             });
 
         self.active_pack = active_pack_guard;
+        if !actor_changed {
+            self.char_sheet_cache = Some(cached);
+        }
 
         if let Some((ability, ch)) = ops.trigger_save {
             self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
@@ -15702,6 +16083,9 @@ impl AtelierApp {
         ui: &mut egui::Ui,
         pack_opt: Option<&SystemPack>,
         sheet_opt: Option<&mut serde_json::Map<String, serde_json::Value>>,
+        cached_actor_kind: &str,
+        has_creature_statblock: bool,
+        cached_hp: Option<(i64, i64, i64)>,
         ctx: &CharSheetContext<'_>,
         updated_actor: &mut ActorRecord,
         actor_changed: &mut bool,
@@ -15709,11 +16093,11 @@ impl AtelierApp {
     ) {
         let can_edit = ctx.can_edit;
         let actors = ctx.actors;
+        let actor_kinds = ctx.actor_kinds;
         let vault_chars = ctx.vault_chars;
         let compatible_vault_chars = ctx.compatible_vault_chars;
         let lobby_id_opt = ctx.lobby_id_opt.map(str::to_string);
         let local_peer_id = ctx.local_peer_id;
-        let campaign_manifest_json = ctx.campaign_manifest_json.map(str::to_string);
         let actor_challenges = ctx.actor_challenges;
         let existing_scene_token_id = ctx.existing_scene_token_id;
         let has_active_scene = ctx.has_active_scene;
@@ -15847,13 +16231,13 @@ impl AtelierApp {
                                     ui.label(theme::muted("Type"));
                                 },
                             );
-                            let current_kind = extract_actor_kind(&updated_actor.sheet_json);
-                            let kind_display = match current_kind.as_str() {
+                            let current_kind = cached_actor_kind;
+                            let kind_display = match current_kind {
                                 "monster" => "Monster",
                                 "npc" => "NPC",
                                 _ => "PC",
                             };
-                            let mut chosen_kind = current_kind.clone();
+                            let mut chosen_kind = current_kind.to_string();
                             egui::ComboBox::from_id_salt(("actor_kind_selector", updated_actor.id))
                                 .selected_text(kind_display)
                                 .width(ui.available_width())
@@ -15986,9 +16370,15 @@ impl AtelierApp {
                         let strict_owner_or_gm = !self.is_remote_player
                             || updated_actor.owner_peer_id.as_deref() == Some(local_peer_id);
                         if let Some(linked) = linked_char {
-                            let link = linked.link_for(lobby_id, updated_actor.id).unwrap();
-                            let status = linked
-                                .sync_status(lobby_id, updated_actor.id, updated_actor.rev)
+                            let last_synced_rev = linked
+                                .link_for(lobby_id, updated_actor.id)
+                                .unwrap_or(updated_actor.rev);
+                            let status = self
+                                .character_vault
+                                .get(&linked.id)
+                                .and_then(|c| {
+                                    c.sync_status(lobby_id, updated_actor.id, updated_actor.rev)
+                                })
                                 .unwrap_or(VaultSyncStatus::Synced);
                             let is_pushing = self
                                 .pending_vault_pushes
@@ -16043,7 +16433,7 @@ impl AtelierApp {
                                     );
                                     ui.label(theme::muted(format!(
                                         "· Campaign rev {} · Synced rev {}",
-                                        updated_actor.rev, link.last_synced_rev
+                                        updated_actor.rev, last_synced_rev
                                     )));
                                 });
                                 ui.add_space(4.0);
@@ -16109,8 +16499,8 @@ impl AtelierApp {
                                                 .find(|c| c.id == id)
                                         });
                                     let picker_label = picked
-                                        .map(format_vault_char_label)
-                                        .unwrap_or_else(|| String::from("Choose Vault character..."));
+                                        .map(|c| c.label.as_str())
+                                        .unwrap_or("Choose Vault character...");
                                     egui::ComboBox::from_id_salt((
                                         "actor_vault_link_picker",
                                         updated_actor.id,
@@ -16123,14 +16513,21 @@ impl AtelierApp {
                                             ui.selectable_value(
                                                 &mut self.vault_link_picker_id,
                                                 Some(c.id.clone()),
-                                                format_vault_char_label(c),
+                                                c.label.as_str(),
                                             );
                                         }
                                     });
                                     if let Some(ch) = picked {
-                                        if let Some(camp_manifest) = &campaign_manifest_json {
-                                            if let Some(warn) =
-                                                ch.setup_mismatch_warning(camp_manifest)
+                                        if let Some(camp_manifest) = self
+                                            .snapshot
+                                            .as_ref()
+                                            .and_then(|s| s.system_config.as_ref())
+                                            .map(|c| c.manifest_json.as_str())
+                                        {
+                                            if let Some(warn) = self
+                                                .character_vault
+                                                .get(&ch.id)
+                                                .and_then(|vc| vc.setup_mismatch_warning(camp_manifest))
                                             {
                                                 ui.label(
                                                     egui::RichText::new(warn)
@@ -16306,14 +16703,14 @@ impl AtelierApp {
                                 } else {
                                     actors
                                         .iter()
-                                        .filter(|a| a.id != updated_actor.id)
-                                        .map(|a| {
-                                            let kind_tag =
-                                                match extract_actor_kind(&a.sheet_json).as_str() {
-                                                    "monster" => "Monster",
-                                                    "npc" => "NPC",
-                                                    _ => "PC",
-                                                };
+                                        .zip(actor_kinds.iter())
+                                        .filter(|(a, _)| a.id != updated_actor.id)
+                                        .map(|(a, kind)| {
+                                            let kind_tag = match kind.as_str() {
+                                                "monster" => "Monster",
+                                                "npc" => "NPC",
+                                                _ => "PC",
+                                            };
                                             (a.id, format!("{} ({kind_tag})", a.name))
                                         })
                                         .collect()
@@ -16423,22 +16820,10 @@ impl AtelierApp {
                         }
                     });
 
-                    let effective_kind = extract_actor_kind(&updated_actor.sheet_json);
-                    let parsed_stat_map = serde_json::from_str::<
-                        serde_json::Map<String, serde_json::Value>,
-                    >(&updated_actor.sheet_json)
-                    .ok();
-                    let has_creature_statblock = parsed_stat_map.as_ref().is_some_and(|m| {
-                        m.contains_key("actions")
-                            || m.contains_key("cr")
-                            || m.contains_key("compendium_source")
-                    });
-                    if effective_kind == "monster"
-                        || (effective_kind == "npc" && has_creature_statblock)
+                    if cached_actor_kind == "monster"
+                        || (cached_actor_kind == "npc" && has_creature_statblock)
                     {
-                        if let Some((cur_hp, max_hp, mut temp_hp)) =
-                            extract_actor_hp(&updated_actor.sheet_json)
-                        {
+                        if let Some((cur_hp, max_hp, mut temp_hp)) = cached_hp {
                             let mut delta_amount = self.token_hp_delta_input.max(1);
                             ui.add_space(6.0);
                             theme::show_full_width_subcard(ui, |ui| {
@@ -16464,17 +16849,15 @@ impl AtelierApp {
                             });
                             self.token_hp_delta_input = delta_amount;
                         }
-                        if let Some(stat_map) = parsed_stat_map {
-                            ui.add_space(6.0);
-                            theme::show_full_width_subcard(ui, |ui| {
-                                egui::CollapsingHeader::new("Creature Statblock")
-                                    .id_salt(("monster_statblock", updated_actor.id))
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        render_creature_preview(ui, &stat_map);
-                                    });
-                            });
-                        }
+                        ui.add_space(6.0);
+                        theme::show_full_width_subcard(ui, |ui| {
+                            egui::CollapsingHeader::new("Creature Statblock")
+                                .id_salt(("monster_statblock", updated_actor.id))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    render_creature_preview(ui, sheet);
+                                });
+                        });
                     }
                 }
     }
@@ -16485,6 +16868,10 @@ impl AtelierApp {
         ui: &mut egui::Ui,
         pack: &SystemPack,
         sheet: &mut serde_json::Map<String, serde_json::Value>,
+        sheet_actions: &[SheetAction],
+        inv_items: &mut Vec<InventoryItem>,
+        wallet: &mut CurrencyWallet,
+        def_profile: &mut atelier_core::combat::DefenseProfile,
         ctx: &CharSheetContext<'_>,
         updated_actor: &mut ActorRecord,
         actor_changed: &mut bool,
@@ -16494,8 +16881,6 @@ impl AtelierApp {
         let can_edit = ctx.can_edit;
         let actors = ctx.actors;
         let transfer_targets = ctx.transfer_targets;
-                    let derived = derived_json_map(pack, sheet);
-                    let sheet_actions = extract_actor_actions(sheet, &derived);
                     if leading_space {
                         ui.add_space(6.0);
                     }
@@ -16906,7 +17291,7 @@ impl AtelierApp {
                                 "Pull spells, weapons, or features from Compendium, or add + Custom.",
                             ));
                         } else {
-                            for act in &sheet_actions {
+                            for act in sheet_actions {
                                 let mut tags = Vec::new();
                                 if let Some(ab) = act.attack_bonus {
                                     let sign = if ab >= 0 { "+" } else { "" };
@@ -17027,12 +17412,11 @@ impl AtelierApp {
                             .id_salt(("actor_defenses", updated_actor.id))
                             .default_open(false)
                             .show(ui, |ui| {
-                                let mut profile = extract_defense_profile(&updated_actor.sheet_json);
                                 let mut def_changed = false;
                                 for (label, key, list) in [
-                                    ("Resist", "res", &mut profile.resistances),
-                                    ("Vuln", "vuln", &mut profile.vulnerabilities),
-                                    ("Immune", "imm", &mut profile.immunities),
+                                    ("Resist", "res", &mut def_profile.resistances),
+                                    ("Vuln", "vuln", &mut def_profile.vulnerabilities),
+                                    ("Immune", "imm", &mut def_profile.immunities),
                                 ] {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(theme::muted(label));
@@ -17091,7 +17475,7 @@ impl AtelierApp {
                                 }
                                 if def_changed {
                                     if let Some(patched) =
-                                        set_defense_profile(&updated_actor.sheet_json, &profile)
+                                        set_defense_profile(&updated_actor.sheet_json, def_profile)
                                     {
                                         updated_actor.sheet_json = patched;
                                         *sheet = pack.parse_sheet(&updated_actor.sheet_json);
@@ -17101,12 +17485,10 @@ impl AtelierApp {
                             });
                     });
 
-                    let mut inv_items = extract_inventory(&updated_actor.sheet_json);
-                    let mut wallet = extract_currency(&updated_actor.sheet_json);
                     let mut inv_changed = false;
                     let mut wallet_changed = false;
-                    let carried_wt = total_carried_weight(&inv_items);
-                    let att_cnt = attuned_count(&inv_items);
+                    let carried_wt = total_carried_weight(inv_items);
+                    let att_cnt = attuned_count(inv_items);
 
                     ui.add_space(6.0);
                     theme::show_full_width_subcard(ui, |ui| {
@@ -17320,7 +17702,7 @@ impl AtelierApp {
                                                 upsert_inventory_item(&updated_actor.sheet_json, item)
                                             {
                                                 updated_actor.sheet_json = patched;
-                                                inv_items = extract_inventory(&updated_actor.sheet_json);
+                                                *inv_items = extract_inventory(&updated_actor.sheet_json);
                                                 *sheet = pack.parse_sheet(&updated_actor.sheet_json);
                                                 *actor_changed = true;
                                                 self.inventory_new_name.clear();
@@ -17390,7 +17772,7 @@ impl AtelierApp {
                                                 None,
                                                 "Coins (Wallet)",
                                             );
-                                            for item in &inv_items {
+                                            for item in &*inv_items {
                                                 ui.selectable_value(
                                                     &mut self.inventory_transfer_item_id,
                                                     Some(item.id.clone()),
@@ -17463,7 +17845,7 @@ impl AtelierApp {
                                     ui.label(theme::muted("No items carried yet."));
                                 } else {
                                     let mut remove_iid: Option<String> = None;
-                                    for item in &mut inv_items {
+                                    for item in &mut *inv_items {
                                         let active_fx = item.is_active_effect();
                                         ui.horizontal(|ui| {
                                             ui.add_enabled_ui(can_edit, |ui| {
@@ -17571,7 +17953,7 @@ impl AtelierApp {
                                             remove_inventory_item(&updated_actor.sheet_json, &iid)
                                         {
                                             updated_actor.sheet_json = patched;
-                                            inv_items = extract_inventory(&updated_actor.sheet_json);
+                                            *inv_items = extract_inventory(&updated_actor.sheet_json);
                                             *sheet = pack.parse_sheet(&updated_actor.sheet_json);
                                             *actor_changed = true;
                                             inv_changed = false;
@@ -17582,14 +17964,14 @@ impl AtelierApp {
                     });
 
                     if inv_changed {
-                        if let Some(patched) = set_inventory(&updated_actor.sheet_json, &inv_items) {
+                        if let Some(patched) = set_inventory(&updated_actor.sheet_json, inv_items) {
                             updated_actor.sheet_json = patched;
                             *sheet = pack.parse_sheet(&updated_actor.sheet_json);
                             *actor_changed = true;
                         }
                     }
                     if wallet_changed {
-                        if let Some(patched) = set_currency(&updated_actor.sheet_json, wallet) {
+                        if let Some(patched) = set_currency(&updated_actor.sheet_json, *wallet) {
                             updated_actor.sheet_json = patched;
                             *sheet = pack.parse_sheet(&updated_actor.sheet_json);
                             *actor_changed = true;
@@ -17639,11 +18021,11 @@ struct CharSheetDeferredOps {
 
 struct CharSheetContext<'a> {
     actors: &'a [ActorRecord],
-    vault_chars: &'a [LocalCharacter],
-    compatible_vault_chars: &'a [&'a LocalCharacter],
+    actor_kinds: &'a [String],
+    vault_chars: &'a [VaultCharSummary],
+    compatible_vault_chars: &'a [&'a VaultCharSummary],
     lobby_id_opt: Option<&'a str>,
     local_peer_id: &'a str,
-    campaign_manifest_json: Option<&'a str>,
     actor_challenges: &'a [OppositionChallenge],
     transfer_targets: &'a [(i64, String)],
     existing_scene_token_id: Option<i64>,
@@ -18119,6 +18501,7 @@ fn effective_field_group(
     None
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_pack_sections(
     ui: &mut egui::Ui,
@@ -18131,6 +18514,31 @@ fn render_pack_sections(
     pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
     let derived = pack.evaluate_derived_values(sheet).unwrap_or_default();
+    render_pack_sections_with_derived(
+        ui,
+        id_scope,
+        actor_id,
+        pack,
+        &derived,
+        sheet,
+        can_edit,
+        actor_changed,
+        pending_trait_remove,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pack_sections_with_derived(
+    ui: &mut egui::Ui,
+    id_scope: &str,
+    actor_id: i64,
+    pack: &SystemPack,
+    derived: &HashMap<String, DerivedValue>,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    can_edit: bool,
+    actor_changed: &mut bool,
+    pending_trait_remove: &mut Option<(String, usize, String)>,
+) {
     let visible_count = pack.manifest.sections.iter().filter(|s| !s.gm_only).count();
 
     if ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH && visible_count >= 2 {
@@ -18141,7 +18549,7 @@ fn render_pack_sections(
                 id_scope,
                 actor_id,
                 pack,
-                &derived,
+                derived,
                 sheet,
                 can_edit,
                 actor_changed,
@@ -18154,7 +18562,7 @@ fn render_pack_sections(
                 id_scope,
                 actor_id,
                 pack,
-                &derived,
+                derived,
                 sheet,
                 can_edit,
                 actor_changed,
@@ -18169,7 +18577,7 @@ fn render_pack_sections(
             id_scope,
             actor_id,
             pack,
-            &derived,
+            derived,
             sheet,
             can_edit,
             actor_changed,
@@ -18521,17 +18929,18 @@ fn prepare_aligned_row_run(
             derived,
             col_widths.is_some(),
         );
-        let est_w = estimate_pack_field_row_width(
-            ui,
-            row,
-            col_widths.as_deref(),
-            derived,
-            row.len() > 1,
-        );
         let row_w = ui
             .ctx()
             .data_mut(|d| d.get_temp::<f32>(key))
-            .unwrap_or(est_w);
+            .unwrap_or_else(|| {
+                estimate_pack_field_row_width(
+                    ui,
+                    row,
+                    col_widths.as_deref(),
+                    derived,
+                    row.len() > 1,
+                )
+            });
         max_row_w = max_row_w.max(row_w);
         row_keys.push(key);
     }
@@ -18739,12 +19148,26 @@ fn measure_text_width(ui: &egui::Ui, text: &str, size: f32, monospace: bool) -> 
     if text.is_empty() {
         return 0.0;
     }
+    let cache_key = (text.len() <= 64).then(|| {
+        egui::Id::new((
+            "atelier_text_w",
+            text,
+            size.to_bits(),
+            monospace,
+            ui.ctx().pixels_per_point().to_bits(),
+        ))
+    });
+    if let Some(key) = cache_key {
+        if let Some(cached) = ui.ctx().data(|d| d.get_temp::<f32>(key)) {
+            return cached;
+        }
+    }
     let family = if monospace {
         egui::FontFamily::Monospace
     } else {
         egui::FontFamily::Proportional
     };
-    ui.ctx().fonts_mut(|f| {
+    let width = ui.ctx().fonts_mut(|f| {
         f.layout_no_wrap(
             text.to_string(),
             egui::FontId::new(size, family),
@@ -18752,7 +19175,11 @@ fn measure_text_width(ui: &egui::Ui, text: &str, size: f32, monospace: bool) -> 
         )
         .size()
         .x
-    })
+    });
+    if let Some(key) = cache_key {
+        ui.ctx().data_mut(|d| d.insert_temp(key, width));
+    }
+    width
 }
 
 fn estimate_pack_field_row_width(
@@ -21891,7 +22318,7 @@ fn pick_image_file_native(title: &str) -> Result<Option<PathBuf>, String> {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn build_windows_picker_script(dialog_body: &str) -> String {
     format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
@@ -22567,16 +22994,70 @@ fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>
     }
 }
 
-#[cfg(target_os = "windows")]
-fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
-    let dialog_body = match kind {
+#[cfg(any(target_os = "windows", test))]
+fn windows_compendium_picker_body(kind: CompendiumPickKind) -> &'static str {
+    match kind {
         CompendiumPickKind::Folder => concat!(
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
-            "$d.Description = 'Select Compendium Pack Folder'; ",
-            "$d.UseDescriptionForTitle = $true; ",
-            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
-            "Write-Output $d.SelectedPath ",
-            "}"
+            "if (-not (\"AtelierFolderPicker\" -as [type])) { ",
+            "$code = 'using System; using System.Collections.Generic; using System.Runtime.InteropServices; ",
+            "[ComImport, Guid(\"DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7\")] class FileOpenDlg {} ",
+            "[ComImport, Guid(\"d57c7288-d4ad-4768-be02-9d969532d960\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] ",
+            "interface IFileOpenDlg { ",
+            "[PreserveSig] int Show(IntPtr hwnd); ",
+            "void S4(); void S5(); void S6(); void S7(); void S8(); ",
+            "void SetOptions(uint opts); ",
+            "void GetOptions(out uint opts); ",
+            "void S11(); void S12(); void S13(); void S14(); void S15(); void S16(); ",
+            "void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title); ",
+            "void S18(); void S19(); void S20(); void S21(); void S22(); void S23(); void S24(); void S25(); void S26(); ",
+            "[PreserveSig] int GetResults(out IShellItems arr); ",
+            "} ",
+            "[ComImport, Guid(\"B63EA76D-1F85-456F-A19C-48159EFA858B\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] ",
+            "interface IShellItems { ",
+            "void S3(); void S4(); void S5(); void S6(); ",
+            "[PreserveSig] int GetCount(out uint count); ",
+            "[PreserveSig] int GetItemAt(uint idx, out IShellEntry item); ",
+            "} ",
+            "[ComImport, Guid(\"43826D1E-E718-42EE-BC55-A1E261C37BFE\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] ",
+            "interface IShellEntry { ",
+            "void S3(); void S4(); ",
+            "[PreserveSig] int GetDisplayName(uint form, out IntPtr text); ",
+            "} ",
+            "public static class AtelierFolderPicker { ",
+            "public static string[] PickFolders(IntPtr hwnd, string title) { ",
+            "const uint FOS_PICKFOLDERS = 0x00000020; ",
+            "const uint FOS_FORCEFILESYSTEM = 0x00000040; ",
+            "const uint FOS_ALLOWMULTISELECT = 0x00000200; ",
+            "const uint FOS_PATHMUSTEXIST = 0x00000800; ",
+            "const uint SIGDN_FILESYSPATH = 0x80058000; ",
+            "const int ERR_CANCELLED = unchecked((int)0x800704C7); ",
+            "var dlg = (IFileOpenDlg)new FileOpenDlg(); ",
+            "IShellItems items = null; ",
+            "try { ",
+            "uint opts; dlg.GetOptions(out opts); ",
+            "dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST); ",
+            "dlg.SetTitle(title); ",
+            "int hr = dlg.Show(hwnd); ",
+            "if (hr == ERR_CANCELLED) return new string[0]; ",
+            "Marshal.ThrowExceptionForHR(hr); ",
+            "Marshal.ThrowExceptionForHR(dlg.GetResults(out items)); ",
+            "uint n; Marshal.ThrowExceptionForHR(items.GetCount(out n)); ",
+            "var list = new List<string>((int)n); ",
+            "for (uint i = 0; i < n; i++) { ",
+            "IShellEntry entry; Marshal.ThrowExceptionForHR(items.GetItemAt(i, out entry)); ",
+            "try { ",
+            "IntPtr ptr; Marshal.ThrowExceptionForHR(entry.GetDisplayName(SIGDN_FILESYSPATH, out ptr)); ",
+            "try { list.Add(Marshal.PtrToStringUni(ptr)); } finally { Marshal.FreeCoTaskMem(ptr); } ",
+            "} finally { Marshal.ReleaseComObject(entry); } ",
+            "} ",
+            "return list.ToArray(); ",
+            "} finally { ",
+            "if (items != null) Marshal.ReleaseComObject(items); ",
+            "Marshal.ReleaseComObject(dlg); ",
+            "} } }'; ",
+            "Add-Type -TypeDefinition $code }; ",
+            "$picked = [AtelierFolderPicker]::PickFolders($owner.Handle, \"Select Compendium Pack Folder(s)\"); ",
+            "foreach ($f in $picked) { Write-Output $f }"
         ),
         CompendiumPickKind::ZipFile => concat!(
             "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
@@ -22588,8 +23069,12 @@ fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>
             "foreach ($f in $d.FileNames) { Write-Output $f } ",
             "}"
         ),
-    };
-    let output = run_windows_picker_powershell(dialog_body)?;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_compendium_paths_native(kind: CompendiumPickKind) -> Result<Vec<PathBuf>, String> {
+    let output = run_windows_picker_powershell(windows_compendium_picker_body(kind))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -31263,5 +31748,488 @@ mod tests {
         assert!(imported_line.contains("1 items"));
         assert!(imported_line.contains("25 gp, 5 sp"));
         assert!(imported_line.contains("1 defenses"));
+    }
+
+    #[test]
+    fn windows_compendium_picker_uses_modern_file_open_dialog() {
+        let folder_body = windows_compendium_picker_body(CompendiumPickKind::Folder);
+        assert!(folder_body.contains("IFileOpenDlg"));
+        assert!(folder_body.contains("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7"));
+        assert!(folder_body.contains("d57c7288-d4ad-4768-be02-9d969532d960"));
+        assert!(folder_body.contains("0x00000020"));
+        assert!(folder_body.contains("0x00000200"));
+        assert!(folder_body.contains("0x800704C7"));
+        assert!(folder_body.contains("0x80058000"));
+        assert!(!folder_body.contains("FolderBrowserDialog"));
+
+        let code_start = folder_body
+            .find("$code = '")
+            .expect("expected PowerShell single-quoted C# source")
+            + "$code = '".len();
+        let code_end = folder_body[code_start..]
+            .find("';")
+            .expect("expected closing quote for C# source")
+            + code_start;
+        assert!(
+            !folder_body[code_start..code_end].contains('\''),
+            "C# source inside single-quoted PowerShell string must not contain single quotes"
+        );
+
+        let wrapped = build_windows_picker_script(folder_body);
+        assert!(wrapped.contains("TopMost = $true"));
+        assert!(wrapped.contains("OutputEncoding"));
+        assert!(wrapped.contains("finally"));
+
+        let zip_body = windows_compendium_picker_body(CompendiumPickKind::ZipFile);
+        assert!(zip_body.contains("System.Windows.Forms.OpenFileDialog"));
+        assert!(zip_body.contains("Multiselect = $true"));
+    }
+
+    #[test]
+    fn character_view_and_vault_caches_reuse_across_frames_and_invalidate() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_char_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Cache Test Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_actor_name = String::from("Synthetic Hero");
+        app.create_actor();
+        let actor_id = app.snapshot.as_ref().unwrap().actors[0].id;
+        app.selected_actor_id = Some(actor_id);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // Frame 1 populates cache; Frame 2 hits cache with identical key.
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            app.render_characters_tab(ui);
+        });
+        let first_key = {
+            let c = app
+                .char_sheet_cache
+                .as_ref()
+                .expect("expected char_sheet_cache after frame 1");
+            (c.actor_id, c.actor_rev, c.sheet_hash, c.pack_gen)
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            app.render_characters_tab(ui);
+        });
+        let second_key = {
+            let c = app
+                .char_sheet_cache
+                .as_ref()
+                .expect("expected char_sheet_cache reused on frame 2");
+            (c.actor_id, c.actor_rev, c.sheet_hash, c.pack_gen)
+        };
+        assert_eq!(first_key, second_key);
+
+        // Mutating actor sheet updates hash/rev and refreshes cache.
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        actor.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &actor.sheet_json,
+            "str",
+            serde_json::json!(18),
+        )
+        .unwrap();
+        app.apply_actor_update(actor);
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            app.render_characters_tab(ui);
+        });
+        let third_key = {
+            let c = app
+                .char_sheet_cache
+                .as_ref()
+                .expect("expected refreshed char_sheet_cache after update");
+            (c.actor_id, c.actor_rev, c.sheet_hash, c.pack_gen)
+        };
+        assert_ne!(first_key.2, third_key.2);
+
+        // Vault edit mode caches compiled pack and parsed sheet across frames.
+        app.close_campaign();
+        assert!(app.char_sheet_cache.is_none());
+        let vault_path = dir.join("character_vault.json");
+        app.character_vault = CharacterVaultStore::open(vault_path).unwrap();
+        let profile_id = app.user_profiles.active().id.clone();
+        let ch = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Vault Hero",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                100,
+            )
+            .unwrap()
+            .clone();
+        app.launcher_role = Some(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.local_vault_selected_id = Some(ch.id.clone());
+        app.local_vault_editing = true;
+
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            app.render_local_character_vault(ui);
+        });
+        let pack_key_1 = app
+            .standalone_pack_cache
+            .as_ref()
+            .expect("expected standalone_pack_cache")
+            .cache_key
+            .clone();
+        let sheet_key_1 = {
+            let cs = app
+                .standalone_sheet_cache
+                .as_ref()
+                .expect("expected standalone_sheet_cache");
+            (cs.target_key.clone(), cs.sheet_hash)
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            app.render_local_character_vault(ui);
+        });
+        let pack_key_2 = app.standalone_pack_cache.as_ref().unwrap().cache_key.clone();
+        let sheet_key_2 = {
+            let cs = app.standalone_sheet_cache.as_ref().unwrap();
+            (cs.target_key.clone(), cs.sheet_hash)
+        };
+        assert_eq!(pack_key_1, pack_key_2);
+        assert_eq!(sheet_key_1, sheet_key_2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compendium_browser_hides_add_to_character_for_monsters_and_aligns_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_browser_fixes_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let comp_dir = dir.join("compendiums");
+        let pack_dir = comp_dir.join("dnd5e").join("syn-browser-fixes");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(
+            pack_dir.join("pack.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "syn-browser-fixes",
+                "name": "Synthetic Fixes Pack",
+                "system_id": "dnd5e",
+                "edition": "2014",
+                "categories": {
+                    "monsters": "monsters.json",
+                    "items": "items.json"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("monsters.json"),
+            serde_json::json!([
+                {
+                    "id": "example-beast",
+                    "name": "Example Beast",
+                    "summary": "Synthetic creature entry.",
+                    "data": { "hp": 12, "ac": 11 }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("items.json"),
+            serde_json::json!([
+                {
+                    "id": "example-blade",
+                    "name": "Example Blade",
+                    "summary": "Synthetic item entry.",
+                    "data": { "damage_parts": [{ "formula": "1d6", "damage_type": "slashing" }] }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let db_path = dir.join("campaign.sqlite");
+        let mut app = AtelierApp {
+            compendiums_dir: comp_dir.clone(),
+            compendium_registry: CompendiumRegistry::reload_from_dir(&comp_dir),
+            campaign_name_input: String::from("Browser Fixes Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_actor_name = String::from("Synthetic Hero");
+        app.create_actor();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let run_browser = |app: &mut AtelierApp, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.render_compendium_browser_modal(ui.ctx());
+            })
+        };
+        let find_combo_rect = |out: &egui::FullOutput, needle: &str| -> egui::Rect {
+            let mut text_rect = None;
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text().contains(needle) {
+                        text_rect = Some(t.visual_bounding_rect());
+                    }
+                }
+            }
+            let center = text_rect
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+                .center();
+            let mut best: Option<egui::Rect> = None;
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &clipped.shape {
+                    let rect = r.rect;
+                    if rect.contains(center)
+                        && rect.width() >= 100.0
+                        && rect.height() <= 40.0
+                        && best.is_none_or(|b| rect.area() < b.area())
+                    {
+                        best = Some(rect);
+                    }
+                }
+            }
+            best.unwrap_or_else(|| panic!("missing ComboBox frame around '{needle}'"))
+        };
+
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+        app.compendium_browser_edition_filter.clear();
+        // Warm-up frame for newly opened egui::Area sizing pass.
+        let _ = run_browser(&mut app, 980.0);
+
+        // #67: Wide layout keeps System, Edition, and Type dropdown frames aligned on one row.
+        let wide_out = run_browser(&mut app, 980.0);
+        let sys_r = find_combo_rect(&wide_out, "D&D 5e (2)");
+        let ed_r = find_combo_rect(&wide_out, "All Editions");
+        let cat_r = find_combo_rect(&wide_out, "All Types");
+        assert!(
+            (sys_r.top() - ed_r.top()).abs() <= 0.5
+                && (sys_r.height() - ed_r.height()).abs() <= 0.5,
+            "System and Edition filter dropdown frames misaligned: sys={sys_r:?}, ed={ed_r:?}"
+        );
+        assert!(
+            (ed_r.top() - cat_r.top()).abs() <= 0.5
+                && (ed_r.height() - cat_r.height()).abs() <= 0.5,
+            "Edition and Type filter dropdown frames misaligned: ed={ed_r:?}, cat={cat_r:?}"
+        );
+
+        // #67: Narrow layout wraps cleanly without overlap.
+        let _ = run_browser(&mut app, 520.0);
+        let narrow_out = run_browser(&mut app, 520.0);
+        let n_sys = find_combo_rect(&narrow_out, "D&D 5e (2)");
+        let n_ed = find_combo_rect(&narrow_out, "All Editions");
+        let n_cat = find_combo_rect(&narrow_out, "All Types");
+        assert!(!n_sys.intersects(n_ed), "narrow sys/ed overlapped: {n_sys:?} vs {n_ed:?}");
+        assert!(!n_ed.intersects(n_cat), "narrow ed/cat overlapped: {n_ed:?} vs {n_cat:?}");
+        assert!(!n_sys.intersects(n_cat), "narrow sys/cat overlapped: {n_sys:?} vs {n_cat:?}");
+
+        // #68: Installed Packs — monster hides "Add to Character" and keeps "Spawn Monster".
+        app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-beast"));
+        let _ = run_browser(&mut app, 980.0);
+        let monster_out = run_browser(&mut app, 980.0);
+        let monster_texts = collect_rendered_texts(&monster_out);
+        assert!(monster_texts.iter().any(|t| t.contains("Spawn Monster")));
+        assert!(!monster_texts.iter().any(|t| t.contains("Add to Character")));
+
+        // #68: Installed Packs — item shows "Add to Character".
+        app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-blade"));
+        let _ = run_browser(&mut app, 980.0);
+        let item_out = run_browser(&mut app, 980.0);
+        let item_texts = collect_rendered_texts(&item_out);
+        assert!(item_texts.iter().any(|t| t.contains("Add to Character")));
+
+        // #68: Campaign Snapshots — snapshot monster hides "Add to Character", snapshot item shows it.
+        let monster_entry = app
+            .compendium_registry
+            .entries()
+            .iter()
+            .find(|e| e.entry.id == "example-beast")
+            .unwrap()
+            .entry
+            .clone();
+        let item_entry = app
+            .compendium_registry
+            .entries()
+            .iter()
+            .find(|e| e.entry.id == "example-blade")
+            .unwrap()
+            .entry
+            .clone();
+        assert!(app.add_compendium_entry_to_campaign("syn-browser-fixes", &monster_entry));
+        assert!(app.add_compendium_entry_to_campaign("syn-browser-fixes", &item_entry));
+        app.compendium_view_campaign_snapshots = true;
+        app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-beast"));
+        let _ = run_browser(&mut app, 980.0);
+        let snap_mon_out = run_browser(&mut app, 980.0);
+        let snap_mon_texts = collect_rendered_texts(&snap_mon_out);
+        assert!(snap_mon_texts.iter().any(|t| t.contains("Spawn Monster")));
+        assert!(!snap_mon_texts.iter().any(|t| t.contains("Add to Character")));
+
+        app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-blade"));
+        let _ = run_browser(&mut app, 980.0);
+        let snap_item_out = run_browser(&mut app, 980.0);
+        let snap_item_texts = collect_rendered_texts(&snap_item_out);
+        assert!(snap_item_texts.iter().any(|t| t.contains("Add to Character")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_clicking_delete_button_keeps_confirm_modal_above_backdrop_and_interactive() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_double_click_del_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Double Click Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            new_actor_name: String::from("Vesper"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        app.drawer_tab = DrawerTab::Characters;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let find_text_index_and_pos = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+            shapes.iter().enumerate().find_map(|(idx, cs)| {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text().contains(needle) {
+                        return Some((idx, t.visual_bounding_rect().center()));
+                    }
+                }
+                None
+            })
+        };
+        let find_backdrop_index = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().enumerate().find_map(|(idx, cs)| {
+                let is_backdrop = |s: &egui::epaint::Shape| match s {
+                    egui::epaint::Shape::Rect(r) => {
+                        r.rect.width() >= screen.width() - 1.0
+                            && r.rect.height() >= screen.height() - 1.0
+                            && r.fill == egui::Color32::from_rgba_premultiplied(8, 10, 14, 175)
+                    }
+                    _ => false,
+                };
+                match &cs.shape {
+                    egui::epaint::Shape::Vec(inner) => inner.iter().any(is_backdrop).then_some(idx),
+                    other => is_backdrop(other).then_some(idx),
+                }
+            })
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let idle_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let trash_pos = find_text_index_and_pos(&idle_out.shapes, icons::TRASH)
+            .expect("expected delete character trash icon")
+            .1;
+
+        // 1. Rapid double-click: first opens confirm modal, second lands on backdrop outside modal.
+        let _ = ctx.run_ui(click(trash_pos), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click(trash_pos), |ui| app.render_ui(ui));
+        let modal_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+
+        assert!(app.pending_delete.is_some());
+        let backdrop_idx =
+            find_backdrop_index(&modal_out.shapes).expect("expected confirm modal backdrop");
+        let (confirm_idx, _) = find_text_index_and_pos(&modal_out.shapes, "Confirm Delete")
+            .expect("expected Confirm Delete button text");
+        let (cancel_idx, cancel_pos) = find_text_index_and_pos(&modal_out.shapes, "Cancel")
+            .expect("expected Cancel button text");
+        assert!(
+            confirm_idx > backdrop_idx && cancel_idx > backdrop_idx,
+            "dialog buttons must paint above backdrop: backdrop={backdrop_idx}, confirm={confirm_idx}, cancel={cancel_idx}"
+        );
+
+        // 2. Cancel stays clickable and leaves actor intact.
+        let _ = ctx.run_ui(click(cancel_pos), |ui| app.render_ui(ui));
+        assert!(app.pending_delete.is_none());
+        assert_eq!(app.snapshot.as_ref().unwrap().actors.len(), 1);
+
+        // 3. Re-open from inside another Order::Tooltip modal (Campaign Maps), double-click, and confirm deletion.
+        app.maps_popup_open = true;
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        app.pending_delete = Some(PendingDeleteAction::CampaignActor {
+            actor_id: app.snapshot.as_ref().unwrap().actors[0].id,
+            name: String::from("Vesper"),
+        });
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click(egui::pos2(20.0, 20.0)), |ui| app.render_ui(ui));
+        let modal_out2 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let backdrop_idx2 =
+            find_backdrop_index(&modal_out2.shapes).expect("expected second confirm backdrop");
+        let (confirm_idx2, confirm_pos2) =
+            find_text_index_and_pos(&modal_out2.shapes, "Confirm Delete")
+                .expect("expected second Confirm Delete button");
+        assert!(
+            confirm_idx2 > backdrop_idx2,
+            "confirm modal must stay above parent Order::Tooltip modal backdrop"
+        );
+        let _ = ctx.run_ui(click(confirm_pos2), |ui| app.render_ui(ui));
+        assert!(app.pending_delete.is_none());
+        assert!(app.snapshot.as_ref().unwrap().actors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
