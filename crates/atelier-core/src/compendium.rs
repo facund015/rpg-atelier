@@ -1733,6 +1733,30 @@ fn build_search_blob(
     parts.join(" ")
 }
 
+/// Returns whether a compendium entry can be applied to a character sheet.
+pub fn is_entry_applicable_to_character(entry: &CompendiumEntry) -> bool {
+    let cat = entry.category.trim().to_ascii_lowercase();
+    if matches!(cat.as_str(), "monsters" | "tables") {
+        return false;
+    }
+    if entry.sheet_patch.as_ref().is_some_and(|p| !p.is_empty()) {
+        return true;
+    }
+    matches!(
+        cat.as_str(),
+        "classes"
+            | "subclasses"
+            | "species"
+            | "ancestries"
+            | "backgrounds"
+            | "items"
+            | "spells"
+            | "feats"
+            | "traits"
+            | "features"
+    )
+}
+
 /// Applies a compendium entry's declarative `sheet_patch` (or category fallback) and records provenance.
 pub fn apply_entry_to_sheet(
     sheet: &mut Map<String, Value>,
@@ -3472,5 +3496,57 @@ mod tests {
         assert_eq!(sheet["sheet_inventory"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["damage_resistances"].as_array().unwrap(), &vec![serde_json::json!("radiant")]);
         assert_eq!(sheet["_compendium_refs"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn entry_applicability_filters_non_character_categories() {
+        let make_entry = |category: &str, sheet_patch: Option<Map<String, Value>>| CompendiumEntry {
+            id: format!("syn_{category}"),
+            name: format!("Example {category}"),
+            category: category.to_string(),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({}),
+            sheet_patch,
+        };
+
+        for cat in ["monsters", "tables", "MONSTERS", "Tables"] {
+            let mut patch = Map::new();
+            patch.insert(String::from("notes"), Value::String(String::from("x")));
+            assert!(
+                !is_entry_applicable_to_character(&make_entry(cat, None)),
+                "{cat} must not apply to character"
+            );
+            assert!(
+                !is_entry_applicable_to_character(&make_entry(cat, Some(patch))),
+                "{cat} must stay excluded even with sheet_patch"
+            );
+        }
+
+        for cat in [
+            "classes",
+            "subclasses",
+            "species",
+            "ancestries",
+            "backgrounds",
+            "items",
+            "spells",
+            "feats",
+            "traits",
+            "features",
+        ] {
+            assert!(
+                is_entry_applicable_to_character(&make_entry(cat, None)),
+                "{cat} should apply to character"
+            );
+        }
+
+        assert!(!is_entry_applicable_to_character(&make_entry("lore", None)));
+        let mut custom_patch = Map::new();
+        custom_patch.insert(String::from("custom_note"), Value::String(String::from("ok")));
+        assert!(is_entry_applicable_to_character(&make_entry(
+            "lore",
+            Some(custom_patch)
+        )));
     }
 }
