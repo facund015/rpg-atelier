@@ -7,7 +7,7 @@ Read this file at the start of every session.
 
 ## Project Summary
 - **Product**: Cross-platform, cloudless Virtual Tabletop (VTT) supporting multiple TTRPG systems (D&D, Cortex, Pathfinder, etc.), hosted directly from the GM's desktop client.
-- **Hard Constraints**: Rust, native OS GPU rendering (no WebView), cloudless campaign storage, targeting macOS ARM (`aarch64-apple-darwin`), Windows 11, and Linux.
+- **Hard Constraints**: Rust, native OS GPU rendering (no WebView for VTT rendering; temporary on-demand sign-in WebView subprocess permitted per DEC-014), cloudless campaign storage, targeting macOS ARM (`aarch64-apple-darwin`), Windows 11, and Linux.
 
 ## Source of Truth (`vault/`)
 - The `vault/` directory is an **Obsidian.md vault** and the canonical source of truth for all project decisions, requirements, and open design questions.
