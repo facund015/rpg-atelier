@@ -2,7 +2,7 @@ schema: spec-driven
 
 context: |
   - Read GEMINI.md and vault/00-Home.md for project decisions (DEC-NNN) and requirements (REQ-NNN).
-  - Hard constraints: Rust, native OS GPU rendering (no WebView), cloudless GM-hosted sessions, targeting macOS ARM (aarch64-apple-darwin), Windows 11, and Linux.
+  - Hard constraints: Rust, native OS GPU rendering (no WebView for VTT rendering; temporary on-demand sign-in WebView subprocess permitted per DEC-014), cloudless GM-hosted sessions, targeting macOS ARM (aarch64-apple-darwin), Windows 11, and Linux.
   - Write all OpenSpec artifacts in clear standard prose/Markdown.
 
 # Project context (optional)

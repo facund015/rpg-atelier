@@ -11,6 +11,7 @@ related:
   - "[[_Decisions-MOC]]"
   - "[[REQ-004 Zero WebView Native GPU Rendering]]"
   - "[[DEC-002 Core Language]]"
+  - "[[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]]"
   - "[[OPEN-001 MVP v0.1 Scope]]"
 ---
 
@@ -18,6 +19,7 @@ related:
 
 ## Choice
 - **Decided**: Native OS GPU rendering without any WebView using **`eframe` (`egui` + `wgpu`)**.
+- **Scoped exception (sign-in only)**: A temporary, on-demand, feature-gated native OS WebView subprocess is permitted strictly for third-party sign-in per [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]]. The main VTT, Launcher, battlemap canvas, HUD, drawers, and character sheets remain 100% `eframe` + `wgpu` with no embedded WebView.
 - **Deferred (v0.1 simplicity)**: `egui_dock` (use simple side panels and canvas in v0.1).
 - **Alternatives considered**: `Iced` (`wgpu`), `Slint`, `Bevy + bevy_egui`.
 
