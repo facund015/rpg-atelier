@@ -173,6 +173,55 @@ fn build_status_summary(sheet, ed, ex, eff_max_hp) {
     joined
 }
 
+fn format_slot_part(prefix, rem, max_val) {
+    let s = prefix;
+    s += " ";
+    s += rem;
+    s += "/";
+    s += max_val;
+    s
+}
+
+fn build_spell_slots_summary(sheet) {
+    let joined = "";
+    for lvl in 1..=9 {
+        let max_key = "spell_slot_";
+        max_key += lvl;
+        max_key += "_max";
+        let max_val = max2(0, get_int(sheet, max_key, 0));
+        if max_val > 0 {
+            let used_key = "spell_slot_";
+            used_key += lvl;
+            used_key += "_used";
+            let used_val = clamp_int(get_int(sheet, used_key, 0), 0, max_val);
+            let rem = max_val - used_val;
+            let prefix = "L";
+            prefix += lvl;
+            if joined != "" {
+                joined += " | ";
+            }
+            joined += format_slot_part(prefix, rem, max_val);
+        }
+    }
+    let pact_max = max2(0, get_int(sheet, "pact_slot_max", 0));
+    if pact_max > 0 {
+        let pact_lv = clamp_int(get_int(sheet, "pact_slot_level", 1), 1, 5);
+        let pact_used = clamp_int(get_int(sheet, "pact_slot_used", 0), 0, pact_max);
+        let pact_rem = pact_max - pact_used;
+        let prefix = "Pact (L";
+        prefix += pact_lv;
+        prefix += ")";
+        if joined != "" {
+            joined += " | ";
+        }
+        joined += format_slot_part(prefix, pact_rem, pact_max);
+    }
+    if joined == "" {
+        return "None";
+    }
+    joined
+}
+
 fn compute_derived(sheet) {
     let ed = edition(sheet);
     let ed_label = if ed == "2024" { "D&D 5.5e (2024)" } else { "D&D 5e (2014)" };
@@ -237,6 +286,7 @@ fn compute_derived(sheet) {
     let spell_misc = get_int(sheet, "spell_misc_bonus", 0);
     let spell_attack_bonus = spell_mod + prof + spell_misc + d20_pen;
     let spell_save_dc = 8 + prof + spell_mod + spell_misc;
+    let spell_slots_summary = build_spell_slots_summary(sheet);
 
     let mastery_dc = 8 + prof + max2(str_mod, dex_mod);
     let mastery_summary = format_mastery_summary(
@@ -298,6 +348,7 @@ fn compute_derived(sheet) {
         ranged_damage_summary: ranged_damage_summary,
         spell_attack_bonus: spell_attack_bonus,
         spell_save_dc: spell_save_dc,
+        spell_slots_summary: spell_slots_summary,
         weapon_mastery_dc: mastery_dc,
         weapon_mastery_summary: mastery_summary
     }

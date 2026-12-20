@@ -3308,6 +3308,9 @@ mod tests {
         };
         assert!(sheet_cols.contains(&String::from("death_save_successes")));
         assert!(sheet_cols.contains(&String::from("shield_equipped")));
+        assert!(sheet_cols.contains(&String::from("spell_slot_1_max")));
+        assert!(sheet_cols.contains(&String::from("spell_slot_9_used")));
+        assert!(sheet_cols.contains(&String::from("pact_slot_max")));
 
         drop(reopened);
         let _ = fs::remove_file(&db_path);

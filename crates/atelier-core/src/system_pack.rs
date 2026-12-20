@@ -868,6 +868,23 @@ mod tests {
         assert_eq!(base_2014.get("stealth_bonus"), Some(&DerivedValue::Int(9))); // +3 DEX + 2*3 PB
         assert_eq!(base_2014.get("athletics_bonus"), Some(&DerivedValue::Int(1))); // +0 STR + floor(3/2) JOAT
         assert_eq!(base_2014.get("initiative_bonus"), Some(&DerivedValue::Int(4))); // +3 DEX + 1 JOAT
+        assert_eq!(pack_2014.manifest.version, "0.4.0");
+        assert_eq!(
+            base_2014.get("spell_slots_summary"),
+            Some(&DerivedValue::Text(String::from("None")))
+        );
+        sheet_2014.insert(String::from("spell_slot_1_max"), Value::from(4));
+        sheet_2014.insert(String::from("spell_slot_1_used"), Value::from(1));
+        sheet_2014.insert(String::from("spell_slot_2_max"), Value::from(2));
+        sheet_2014.insert(String::from("spell_slot_2_used"), Value::from(0));
+        sheet_2014.insert(String::from("pact_slot_level"), Value::from(3));
+        sheet_2014.insert(String::from("pact_slot_max"), Value::from(2));
+        sheet_2014.insert(String::from("pact_slot_used"), Value::from(1));
+        let slots_derived = pack_2014.evaluate_derived_values(&sheet_2014).unwrap();
+        assert_eq!(
+            slots_derived.get("spell_slots_summary"),
+            Some(&DerivedValue::Text(String::from("L1 3/4 | L2 2/2 | Pact (L3) 1/2")))
+        );
         assert_eq!(base_2014.get("melee_attack_bonus"), Some(&DerivedValue::Int(6))); // finesse +3 + 3 PB
         assert_eq!(base_2014.get("spell_attack_bonus"), Some(&DerivedValue::Int(4))); // +1 WIS + 3 PB
         assert_eq!(base_2014.get("spell_save_dc"), Some(&DerivedValue::Int(12))); // 8 + 3 PB + 1 WIS

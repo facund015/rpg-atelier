@@ -1136,6 +1136,8 @@ mod tests {
         let ch = store.get("legacy1").expect("legacy character should load");
         assert!(ch.dndbeyond_source.is_none());
         assert!(ch.portrait_asset_hash.is_none());
+        assert!(ch.manifest_json.contains("\"spell_slot_1_max\""));
+        assert!(ch.manifest_json.contains("\"pact_slot_max\""));
 
         let _ = fs::remove_dir_all(dir);
     }
