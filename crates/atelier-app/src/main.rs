@@ -1,4 +1,5 @@
 mod canvas;
+mod ddb_webview;
 mod theme;
 
 use atelier_core::assets::{
@@ -51,6 +52,14 @@ use atelier_core::system_pack::{
     PackSetupSpec, SystemPack, TraitListItem, DEFAULT_SYSTEM_ID,
 };
 use atelier_net::cache::LruDiskCache;
+#[cfg(feature = "ddb-auth")]
+use atelier_net::ddb_auth::{
+    CredentialStore, DdbAuthManager, DdbUserIdentity, KeyringCredentialStore, MemoryCredentialStore,
+};
+#[cfg(feature = "ddb-auth")]
+use atelier_net::ddb_sync::{DdbOutboundSyncWorker, DdbSyncSnapshot, DdbSyncStatus};
+#[cfg(feature = "ddb-auth")]
+use atelier_net::dndbeyond::spawn_authenticated_dndbeyond_fetch;
 use atelier_net::dndbeyond::{
     spawn_dndbeyond_avatar_fetch, spawn_public_dndbeyond_fetch, DndBeyondAvatarError,
     DndBeyondAvatarFetchMessage, DndBeyondAvatarFetchTask, DndBeyondFetchMessage,
@@ -72,6 +81,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> eframe::Result<()> {
+    match ddb_webview::parse_ddb_login_args(std::env::args().skip(1)) {
+        Ok(Some(profile_id)) => {
+            let (line, code) = ddb_webview::run_ddb_login_subprocess(&profile_id);
+            println!("{line}");
+            std::process::exit(code);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            println!("error: {err}");
+            std::process::exit(2);
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RPG Atelier")
@@ -423,6 +445,26 @@ impl VaultCharSummary {
     }
 }
 
+#[cfg(feature = "ddb-auth")]
+#[derive(Debug, Clone, Default)]
+struct DdbAccountUiState {
+    display_name: Option<String>,
+    verifying: bool,
+    error: Option<String>,
+}
+
+#[cfg(feature = "ddb-auth")]
+struct DdbLoginTask {
+    profile_id: String,
+    rx: std::sync::mpsc::Receiver<ddb_webview::DdbLoginOutcome>,
+}
+
+#[cfg(feature = "ddb-auth")]
+struct DdbVerifyTask {
+    profile_id: String,
+    rx: std::sync::mpsc::Receiver<Result<DdbUserIdentity, String>>,
+}
+
 #[derive(Debug, Clone)]
 struct DndBeyondReviewDraft {
     name: String,
@@ -435,6 +477,8 @@ struct DndBeyondReviewDraft {
     prepared_avatar: Option<PreparedImage>,
     avatar_warning: Option<String>,
     avatar_fetching: bool,
+    #[cfg(feature = "ddb-auth")]
+    sync_outbound: bool,
 }
 
 struct ToastNotification {
@@ -651,6 +695,22 @@ struct AtelierApp {
     dndbeyond_update_target_id: Option<String>,
     dndbeyond_avatar_gen: u64,
     pending_dndbeyond_avatar_fetch: Option<DndBeyondAvatarFetchTask>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_auth: Arc<DdbAuthManager>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_sync: Option<DdbOutboundSyncWorker>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_sync_statuses: HashMap<u64, DdbSyncStatus>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_account_states: HashMap<String, DdbAccountUiState>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_account_modal_open: bool,
+    #[cfg(feature = "ddb-auth")]
+    ddb_cookie_input: String,
+    #[cfg(feature = "ddb-auth")]
+    pending_ddb_login: Option<DdbLoginTask>,
+    #[cfg(feature = "ddb-auth")]
+    pending_ddb_verify: Option<DdbVerifyTask>,
     vault_portrait_textures: HashMap<String, egui::TextureHandle>,
     failed_vault_portrait_hashes: HashSet<String>,
     compendiums_dir: PathBuf,
@@ -700,17 +760,32 @@ struct AtelierApp {
 
 impl Default for AtelierApp {
     fn default() -> Self {
-        Self::with_repaint(Arc::new(|| {}))
+        #[cfg(feature = "ddb-auth")]
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        Self::with_repaint_and_ddb_store(
+            Arc::new(|| {}),
+            #[cfg(feature = "ddb-auth")]
+            store,
+        )
     }
 }
 
 impl AtelierApp {
     fn new(ctx: egui::Context) -> Self {
         theme::install(&ctx);
-        Self::with_repaint(Arc::new(move || ctx.request_repaint()))
+        #[cfg(feature = "ddb-auth")]
+        let store: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::new());
+        Self::with_repaint_and_ddb_store(
+            Arc::new(move || ctx.request_repaint()),
+            #[cfg(feature = "ddb-auth")]
+            store,
+        )
     }
 
-    fn with_repaint(repaint: RepaintFn) -> Self {
+    fn with_repaint_and_ddb_store(
+        repaint: RepaintFn,
+        #[cfg(feature = "ddb-auth")] ddb_store: Arc<dyn CredentialStore>,
+    ) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
         let net = NetBridge::new(Arc::clone(&repaint)).expect("failed to create networking runtime");
         let saved_lobbies_path = if cfg!(test) {
@@ -910,6 +985,22 @@ impl AtelierApp {
             dndbeyond_update_target_id: None,
             dndbeyond_avatar_gen: 0,
             pending_dndbeyond_avatar_fetch: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_auth: Arc::new(DdbAuthManager::new(ddb_store)),
+            #[cfg(feature = "ddb-auth")]
+            ddb_sync: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_sync_statuses: HashMap::new(),
+            #[cfg(feature = "ddb-auth")]
+            ddb_account_states: HashMap::new(),
+            #[cfg(feature = "ddb-auth")]
+            ddb_account_modal_open: false,
+            #[cfg(feature = "ddb-auth")]
+            ddb_cookie_input: String::new(),
+            #[cfg(feature = "ddb-auth")]
+            pending_ddb_login: None,
+            #[cfg(feature = "ddb-auth")]
+            pending_ddb_verify: None,
             vault_portrait_textures: HashMap::new(),
             failed_vault_portrait_hashes: HashSet::new(),
             compendiums_dir,
@@ -1399,6 +1490,8 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        #[cfg(feature = "ddb-auth")]
+        self.poll_ddb_auth_and_sync();
     }
 
     fn open_dndbeyond_import_modal(&mut self) {
@@ -1444,6 +1537,8 @@ impl AtelierApp {
         self.dndbeyond_error = None;
         self.dndbeyond_review = None;
         self.pending_dndbeyond_file_pick = None;
+        #[cfg(feature = "ddb-auth")]
+        self.ddb_cookie_input.clear();
     }
 
     fn cancel_dndbeyond_fetch(&mut self) {
@@ -1543,7 +1638,7 @@ impl AtelierApp {
         }
     }
 
-    fn start_dndbeyond_public_fetch(&mut self) {
+    fn start_dndbeyond_fetch(&mut self) {
         if let Err(err) = normalize_dndbeyond_target(&self.dndbeyond_url_input) {
             self.dndbeyond_error = Some(err.to_string());
             return;
@@ -1555,6 +1650,20 @@ impl AtelierApp {
         let gen = self.dndbeyond_fetch_gen;
         let input = self.dndbeyond_url_input.trim().to_string();
         let repaint = Arc::clone(&self.repaint);
+        #[cfg(feature = "ddb-auth")]
+        {
+            let profile_id = self.active_vault_profile_id();
+            if self.ddb_auth.has_saved_session(&profile_id) {
+                self.pending_dndbeyond_fetch = Some(spawn_authenticated_dndbeyond_fetch(
+                    gen,
+                    input,
+                    Arc::clone(&self.ddb_auth),
+                    profile_id,
+                    repaint,
+                ));
+                return;
+            }
+        }
         self.pending_dndbeyond_fetch = Some(spawn_public_dndbeyond_fetch(gen, input, repaint));
     }
 
@@ -1564,11 +1673,572 @@ impl AtelierApp {
         }
         match msg.outcome {
             Ok(imported) => {
-                self.set_dndbeyond_review(imported, "Public D&D Beyond URL");
+                #[cfg(feature = "ddb-auth")]
+                let source_label = if self.ddb_auth.has_saved_session(&self.active_vault_profile_id()) {
+                    "D&D Beyond Account"
+                } else {
+                    "Public D&D Beyond URL"
+                };
+                #[cfg(not(feature = "ddb-auth"))]
+                let source_label = "Public D&D Beyond URL";
+                self.set_dndbeyond_review(imported, source_label);
             }
             Err(err) => {
                 self.dndbeyond_error = Some(err.to_string());
             }
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn ensure_ddb_sync_worker(&mut self) -> &DdbOutboundSyncWorker {
+        if self.ddb_sync.is_none() {
+            self.ddb_sync = Some(DdbOutboundSyncWorker::spawn(
+                Arc::clone(&self.ddb_auth),
+                Arc::clone(&self.repaint),
+            ));
+        }
+        self.ddb_sync.as_ref().expect("ddb_sync initialized")
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn poll_ddb_auth_and_sync(&mut self) {
+        if let Some(task) = self.pending_ddb_login.as_ref() {
+            match task.rx.try_recv() {
+                Ok(outcome) => {
+                    let profile_id = task.profile_id.clone();
+                    self.pending_ddb_login = None;
+                    match outcome {
+                        ddb_webview::DdbLoginOutcome::SignedIn => {
+                            let state = self
+                                .ddb_account_states
+                                .entry(profile_id.clone())
+                                .or_default();
+                            state.error = None;
+                            self.status_message =
+                                String::from("Signed in to D&D Beyond. Verifying session...");
+                            self.start_ddb_verify_session(&profile_id);
+                        }
+                        ddb_webview::DdbLoginOutcome::Cancelled => {
+                            self.status_message = String::from("D&D Beyond sign-in cancelled.");
+                        }
+                        ddb_webview::DdbLoginOutcome::Error(err) => {
+                            let state = self.ddb_account_states.entry(profile_id).or_default();
+                            state.error = Some(err.clone());
+                            self.status_message = format!("D&D Beyond sign-in failed: {err}");
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let profile_id = task.profile_id.clone();
+                    self.pending_ddb_login = None;
+                    let state = self.ddb_account_states.entry(profile_id).or_default();
+                    state.error = Some(String::from("Sign-in helper exited unexpectedly."));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(task) = self.pending_ddb_verify.as_ref() {
+            match task.rx.try_recv() {
+                Ok(res) => {
+                    let profile_id = task.profile_id.clone();
+                    self.pending_ddb_verify = None;
+                    let state = self.ddb_account_states.entry(profile_id).or_default();
+                    state.verifying = false;
+                    match res {
+                        Ok(identity) => {
+                            state.display_name = identity.display_name.or(identity.username);
+                            state.error = None;
+                            self.status_message = match state.display_name.as_deref() {
+                                Some(name) => format!("Connected to D&D Beyond as {name}."),
+                                None => String::from("Connected to D&D Beyond."),
+                            };
+                        }
+                        Err(err) => {
+                            state.error = Some(err.clone());
+                            self.status_message =
+                                format!("D&D Beyond session verification failed: {err}");
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let profile_id = task.profile_id.clone();
+                    self.pending_ddb_verify = None;
+                    if let Some(state) = self.ddb_account_states.get_mut(&profile_id) {
+                        state.verifying = false;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(worker) = self.ddb_sync.as_ref() {
+            let mut synced_updates = Vec::new();
+            while let Some(ev) = worker.try_recv_event() {
+                if let DdbSyncStatus::Synced { at_unix } = ev.status {
+                    synced_updates.push((ev.character_id, at_unix));
+                }
+                self.ddb_sync_statuses.insert(ev.character_id, ev.status);
+            }
+            if !synced_updates.is_empty() {
+                let profile_id = self.active_vault_profile_id();
+                for (ddb_char_id, at_unix) in synced_updates {
+                    if let Some(local_id) = self
+                        .character_vault
+                        .find_by_dndbeyond_id(&profile_id, ddb_char_id)
+                        .map(|c| c.id.clone())
+                    {
+                        let _ = self.character_vault.mark_dndbeyond_synced(&local_id, at_unix);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn start_ddb_webview_login(&mut self, profile_id: &str) {
+        if self.pending_ddb_login.is_some() {
+            return;
+        }
+        #[cfg(not(feature = "ddb-webview"))]
+        {
+            let state = self
+                .ddb_account_states
+                .entry(profile_id.to_string())
+                .or_default();
+            state.error = Some(String::from(
+                "Native WebView sign-in is disabled in this build. Use Advanced: Paste Session Cookie.",
+            ));
+            return;
+        }
+        #[cfg(feature = "ddb-webview")]
+        {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    let state = self
+                        .ddb_account_states
+                        .entry(profile_id.to_string())
+                        .or_default();
+                    state.error = Some(format!("Could not locate app binary: {err}"));
+                    return;
+                }
+            };
+            let pid = profile_id.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = Arc::clone(&self.repaint);
+            self.ddb_account_states
+                .entry(pid.clone())
+                .or_default()
+                .error = None;
+            self.pending_ddb_login = Some(DdbLoginTask {
+                profile_id: pid.clone(),
+                rx,
+            });
+            std::thread::spawn(move || {
+                let outcome = match std::process::Command::new(exe)
+                    .arg("--ddb-login")
+                    .arg("--profile")
+                    .arg(&pid)
+                    .output()
+                {
+                    Ok(output) => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        ddb_webview::parse_subprocess_output(&stdout, output.status.success())
+                    }
+                    Err(err) => ddb_webview::DdbLoginOutcome::Error(format!(
+                        "failed to launch sign-in helper: {err}"
+                    )),
+                };
+                let _ = tx.send(outcome);
+                (repaint)();
+            });
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn start_ddb_verify_session(&mut self, profile_id: &str) {
+        let auth = Arc::clone(&self.ddb_auth);
+        let pid = profile_id.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        let state = self.ddb_account_states.entry(pid.clone()).or_default();
+        state.verifying = true;
+        state.error = None;
+        self.pending_ddb_verify = Some(DdbVerifyTask {
+            profile_id: pid.clone(),
+            rx,
+        });
+        std::thread::spawn(move || {
+            let res = auth
+                .verify_and_identity_blocking(&pid)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            (repaint)();
+        });
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn save_ddb_cookie_fallback(&mut self, profile_id: &str) -> bool {
+        let raw = std::mem::take(&mut self.ddb_cookie_input);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            let state = self
+                .ddb_account_states
+                .entry(profile_id.to_string())
+                .or_default();
+            state.error = Some(String::from("Session cookie must not be empty."));
+            return false;
+        }
+        match self.ddb_auth.save_session(profile_id, trimmed) {
+            Ok(()) => {
+                let state = self
+                    .ddb_account_states
+                    .entry(profile_id.to_string())
+                    .or_default();
+                state.error = None;
+                self.status_message =
+                    String::from("Saved D&D Beyond session cookie to OS keychain.");
+                self.start_ddb_verify_session(profile_id);
+                true
+            }
+            Err(err) => {
+                let state = self
+                    .ddb_account_states
+                    .entry(profile_id.to_string())
+                    .or_default();
+                state.error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn sign_out_ddb_account(&mut self, profile_id: &str) {
+        let _ = self.ddb_auth.sign_out(profile_id);
+        self.ddb_account_states.remove(profile_id);
+        self.ddb_cookie_input.clear();
+        self.status_message = String::from("Signed out of D&D Beyond for this profile.");
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn notify_ddb_outbound_if_owned(
+        &mut self,
+        local_char_id: &str,
+        prev_sheet_json: Option<&str>,
+        sheet_json: &str,
+    ) {
+        let profile_id = self.active_vault_profile_id();
+        let Some(local) = self.character_vault.get(local_char_id) else {
+            return;
+        };
+        if local.profile_id != profile_id {
+            return;
+        }
+        let Some(src) = local.dndbeyond_source.as_ref() else {
+            return;
+        };
+        if !src.sync_outbound || !self.ddb_auth.has_saved_session(&profile_id) {
+            return;
+        }
+        let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(src.character_id, sheet_json) else {
+            return;
+        };
+        let prev_snapshot =
+            prev_sheet_json.and_then(|j| DdbSyncSnapshot::from_sheet_json(src.character_id, j));
+        let worker = self.ensure_ddb_sync_worker();
+        worker.enqueue_update_with_baseline(profile_id, prev_snapshot, snapshot);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn record_ddb_inbound_snapshot(&mut self, character_id: u64, sheet_json: &str) {
+        let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(character_id, sheet_json) else {
+            return;
+        };
+        if let Some(worker) = self.ddb_sync.as_ref() {
+            worker.record_inbound_snapshot(snapshot);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn render_ddb_account_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.ddb_account_modal_open;
+        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let screen_rect = ctx.content_rect();
+        let modal_w = (screen_rect.width() - 64.0).clamp(380.0, 520.0);
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, 260.0));
+        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+
+        egui::Area::new(egui::Id::new("ddb_account_modal_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                ui.set_clip_rect(screen_rect);
+                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
+                if backdrop.clicked()
+                    && backdrop
+                        .interact_pointer_pos()
+                        .is_some_and(|p| !modal_rect.contains(p))
+                {
+                    open = false;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_icon_title(
+                                icons::SIGN_IN,
+                                "D&D Beyond Account",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(theme::icon_text(icons::X, "Close"))
+                                        .on_hover_text("Close (Esc)")
+                                        .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        let profile_id = self.active_vault_profile_id();
+                        let scope_label = if self.is_gm_vault_context() {
+                            String::from("GM Vault")
+                        } else {
+                            self.user_profiles.active().display_name.clone()
+                        };
+                        self.render_ddb_account_card(ui, &profile_id, &scope_label);
+                    });
+                });
+            });
+
+        self.ddb_account_modal_open = open;
+        if !self.ddb_account_modal_open {
+            self.ddb_cookie_input.clear();
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn render_ddb_account_card(&mut self, ui: &mut egui::Ui, profile_id: &str, scope_label: &str) {
+        let signed_in = self.ddb_auth.has_saved_session(profile_id);
+        let acct = self
+            .ddb_account_states
+            .get(profile_id)
+            .cloned()
+            .unwrap_or_default();
+        let is_logging_in = self
+            .pending_ddb_login
+            .as_ref()
+            .is_some_and(|t| t.profile_id == profile_id);
+
+        let mut start_login = false;
+        let mut sign_out = false;
+        let mut save_cookie = false;
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.push_id(("ddb_account_card", profile_id), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_title("D&D Beyond Account"));
+                    ui.label(theme::muted(format!("({scope_label})")));
+                });
+                ui.add_space(4.0);
+                if signed_in {
+                    ui.horizontal_wrapped(|ui| {
+                        let status_text = match (acct.verifying, acct.display_name.as_deref()) {
+                            (true, _) => String::from("Verifying session..."),
+                            (false, Some(name)) => format!("Connected as {name}"),
+                            (false, None) => String::from("Signed in (OS keychain)"),
+                        };
+                        ui.label(egui::RichText::new(status_text).color(theme::STATUS_OK));
+                        if ui.add(theme::small_button("Sign out")).clicked() {
+                            sign_out = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        #[cfg(feature = "ddb-webview")]
+                        {
+                            let btn_label = if is_logging_in {
+                                "Signing in..."
+                            } else {
+                                "Sign in with D&D Beyond"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !is_logging_in,
+                                    theme::secondary_accent_button(icons::SIGN_IN, btn_label),
+                                )
+                                .clicked()
+                            {
+                                start_login = true;
+                            }
+                        }
+                        if is_logging_in {
+                            ui.add(egui::Spinner::new());
+                        } else {
+                            ui.label(theme::muted("Not signed in (public URLs still work)."));
+                        }
+                    });
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(theme::muted(
+                            "macOS WebView does not support third-party passkeys; use password + device prompt or Wizards email.",
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new("Advanced: Paste Session Cookie")
+                        .id_salt(("ddb_cookie_fallback", profile_id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(theme::muted(
+                                "Stored only in the OS keychain for this profile. Never saved to JSON or SQLite.",
+                            ));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ddb_cookie_input)
+                                        .password(true)
+                                        .hint_text("CobaltSession cookie value")
+                                        .desired_width((ui.available_width() - 108.0).max(120.0)),
+                                );
+                                if ui.add(theme::small_button("Save Session")).clicked() {
+                                    save_cookie = true;
+                                }
+                            });
+                        });
+                }
+                if let Some(err) = acct.error.as_deref() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(err).color(theme::STATUS_DANGER))
+                            .wrap(),
+                    );
+                }
+            });
+        });
+
+        if start_login {
+            self.start_ddb_webview_login(profile_id);
+        }
+        if save_cookie {
+            self.save_ddb_cookie_fallback(profile_id);
+        }
+        if sign_out {
+            self.sign_out_ddb_account(profile_id);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn render_ddb_sync_bar(&mut self, ui: &mut egui::Ui, local_id: &str, id_scope: &str) {
+        let profile_id = self.active_vault_profile_id();
+        let Some((char_id, mut sync_outbound, sync_inbound, sheet_json)) = self
+            .character_vault
+            .get(local_id)
+            .and_then(|c| {
+                c.dndbeyond_source.as_ref().map(|s| {
+                    (
+                        s.character_id,
+                        s.sync_outbound,
+                        s.sync_inbound,
+                        c.sheet_json.clone(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let signed_in = self.ddb_auth.has_saved_session(&profile_id);
+        let status = self
+            .ddb_sync_statuses
+            .get(&char_id)
+            .cloned()
+            .unwrap_or(DdbSyncStatus::Idle);
+        let (pill_text, pill_color, needs_reauth) = match &status {
+            DdbSyncStatus::Idle => {
+                if !signed_in {
+                    ("DDB signed out", theme::TEXT_MUTED, false)
+                } else if sync_outbound {
+                    ("DDB ready", theme::TEXT_MUTED, false)
+                } else {
+                    ("DDB sync off", theme::TEXT_MUTED, false)
+                }
+            }
+            DdbSyncStatus::Pending | DdbSyncStatus::Syncing => {
+                ("DDB syncing", theme::ACCENT_BRASS, false)
+            }
+            DdbSyncStatus::Synced { .. } => ("DDB synced", theme::STATUS_OK, false),
+            DdbSyncStatus::OfflinePending { .. } => {
+                ("DDB offline / pending", theme::ACCENT_BRASS, false)
+            }
+            DdbSyncStatus::AuthRequired { .. } => {
+                ("DDB re-auth needed", theme::STATUS_DANGER, true)
+            }
+            DdbSyncStatus::Forbidden { .. } => {
+                ("DDB read-only (403)", theme::STATUS_DANGER, false)
+            }
+        };
+
+        let mut toggled = false;
+        let mut sync_now_clicked = false;
+        let mut reauth_clicked = false;
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.push_id((id_scope, "ddb_sync_bar", local_id), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut sync_outbound, "Sync to D&D Beyond")
+                        .changed()
+                    {
+                        toggled = true;
+                    }
+                    ui.label(egui::RichText::new(pill_text).color(pill_color).strong());
+                    if signed_in && sync_outbound && ui.add(theme::small_button("Sync now")).clicked() {
+                        sync_now_clicked = true;
+                    }
+                    if needs_reauth && ui.add(theme::small_button("Sign in")).clicked() {
+                        reauth_clicked = true;
+                    }
+                });
+            });
+        });
+
+        if toggled {
+            let _ = self.character_vault.set_dndbeyond_sync_flags(
+                local_id,
+                sync_outbound,
+                sync_inbound,
+                current_unix_seconds(),
+            );
+            if sync_outbound {
+                if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
+                    let worker = self.ensure_ddb_sync_worker();
+                    worker.seed_baseline(profile_id.clone(), snapshot);
+                }
+            }
+        }
+        if sync_now_clicked {
+            if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
+                let worker = self.ensure_ddb_sync_worker();
+                worker.enqueue_update(profile_id.clone(), snapshot);
+                worker.sync_now(profile_id.clone(), char_id);
+            }
+        }
+        if reauth_clicked {
+            self.start_ddb_webview_login(&profile_id);
         }
     }
 
@@ -1666,6 +2336,16 @@ impl AtelierApp {
                         .edition
                         .clone()
                         .unwrap_or_else(|| imported.detected_edition.clone());
+                    let default_sync_outbound = {
+                        #[cfg(feature = "ddb-auth")]
+                        {
+                            self.ddb_auth.has_saved_session(&self.active_vault_profile_id())
+                        }
+                        #[cfg(not(feature = "ddb-auth"))]
+                        {
+                            false
+                        }
+                    };
                     self.dndbeyond_review = Some(DndBeyondReviewDraft {
                         name: merged.character.name.clone(),
                         edition,
@@ -1677,7 +2357,14 @@ impl AtelierApp {
                         prepared_avatar: None,
                         avatar_warning: None,
                         avatar_fetching: false,
+                        #[cfg(feature = "ddb-auth")]
+                        sync_outbound: existing
+                            .dndbeyond_source
+                            .as_ref()
+                            .map(|s| s.sync_outbound)
+                            .unwrap_or(default_sync_outbound),
                     });
+                    let _ = default_sync_outbound;
                     if should_fetch_avatar {
                         if let Some(url) = avatar_to_fetch {
                             self.start_dndbeyond_avatar_fetch(&url);
@@ -1692,6 +2379,17 @@ impl AtelierApp {
             return;
         }
 
+        let default_sync_outbound = {
+            #[cfg(feature = "ddb-auth")]
+            {
+                self.ddb_auth.has_saved_session(&self.active_vault_profile_id())
+            }
+            #[cfg(not(feature = "ddb-auth"))]
+            {
+                false
+            }
+        };
+        let _ = default_sync_outbound;
         self.dndbeyond_review = Some(DndBeyondReviewDraft {
             name: imported.character.name.clone(),
             edition: imported.detected_edition.clone(),
@@ -1703,6 +2401,8 @@ impl AtelierApp {
             prepared_avatar: None,
             avatar_warning: None,
             avatar_fetching: false,
+            #[cfg(feature = "ddb-auth")]
+            sync_outbound: default_sync_outbound,
         });
         if let Some(url) = avatar_candidate {
             self.start_dndbeyond_avatar_fetch(&url);
@@ -1740,7 +2440,17 @@ impl AtelierApp {
         let now = current_unix_seconds();
         if let Some(src) = draft.character.dndbeyond_source.as_mut() {
             src.last_synced_at = Some(now);
+            #[cfg(feature = "ddb-auth")]
+            {
+                src.sync_outbound = draft.sync_outbound;
+            }
         }
+        #[cfg(feature = "ddb-auth")]
+        let inbound_ddb_snapshot = draft
+            .character
+            .dndbeyond_source
+            .as_ref()
+            .map(|src| (src.character_id, draft.character.sheet_json.clone()));
         if let Some(target_id) = self.dndbeyond_update_target_id.clone() {
             let prev_portrait_hash = self
                 .character_vault
@@ -1753,6 +2463,10 @@ impl AtelierApp {
                 Ok(saved) => {
                     let saved_name = saved.name.clone();
                     let new_portrait_hash = saved.portrait_asset_hash.clone();
+                    #[cfg(feature = "ddb-auth")]
+                    if let Some((cid, json)) = inbound_ddb_snapshot.as_ref() {
+                        self.record_ddb_inbound_snapshot(*cid, json);
+                    }
                     self.standalone_sheet_cache = None;
                     self.local_vault_selected_id = Some(target_id.clone());
                     self.refresh_gm_linked_token_portraits(
@@ -1783,6 +2497,10 @@ impl AtelierApp {
                 Ok(saved) => {
                     let saved_id = saved.id.clone();
                     let saved_name = saved.name.clone();
+                    #[cfg(feature = "ddb-auth")]
+                    if let Some((cid, json)) = inbound_ddb_snapshot.as_ref() {
+                        self.record_ddb_inbound_snapshot(*cid, json);
+                    }
                     self.local_vault_selected_id = Some(saved_id);
                     if !self.local_vault_system_filter.is_empty()
                         && !self
@@ -2110,6 +2828,11 @@ impl AtelierApp {
     fn remove_profile(&mut self, id: &str) {
         match self.user_profiles.remove(id, current_unix_seconds()) {
             Ok(true) => {
+                #[cfg(feature = "ddb-auth")]
+                {
+                    let _ = self.ddb_auth.sign_out(id);
+                    self.ddb_account_states.remove(id);
+                }
                 if self.profile_editing_id.as_deref() == Some(id) {
                     self.profile_editing_id = None;
                     self.profile_name_input.clear();
@@ -2350,6 +3073,12 @@ impl AtelierApp {
         };
         match store.update_actor(actor) {
             Ok(saved) => {
+                #[cfg(feature = "ddb-auth")]
+                let prev_sheet_json = snap
+                    .actors
+                    .iter()
+                    .find(|a| a.id == saved.id)
+                    .map(|a| a.sheet_json.clone());
                 if let Some(existing) = snap.actors.iter_mut().find(|a| a.id == saved.id) {
                     *existing = saved.clone();
                 }
@@ -2385,6 +3114,18 @@ impl AtelierApp {
                                 &saved.name,
                                 &saved.sheet_json,
                                 current_unix_seconds(),
+                            );
+                        }
+                        #[cfg(feature = "ddb-auth")]
+                        if let Some(local_id) = self
+                            .character_vault
+                            .find_by_link(&profile_id, &lobby_id, saved.id)
+                            .map(|c| c.id.clone())
+                        {
+                            self.notify_ddb_outbound_if_owned(
+                                &local_id,
+                                prev_sheet_json.as_deref(),
+                                &saved.sheet_json,
                             );
                         }
                     }
@@ -2510,6 +3251,12 @@ impl AtelierApp {
     fn apply_actor_update(&mut self, actor: ActorRecord) {
         if self.is_remote_player {
             if self.can_edit_actor(&actor) {
+                #[cfg(feature = "ddb-auth")]
+                let prev_sheet_json = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.actors.iter().find(|a| a.id == actor.id))
+                    .map(|a| a.sheet_json.clone());
                 if let Some(snap) = &mut self.snapshot {
                     if let Some(existing) = snap.actors.iter_mut().find(|a| a.id == actor.id) {
                         *existing = actor.clone();
@@ -2520,9 +3267,24 @@ impl AtelierApp {
                     ClientRequest::UpdateActorSheet {
                         actor_id: actor.id,
                         name: actor.name,
-                        sheet_json: actor.sheet_json,
+                        sheet_json: actor.sheet_json.clone(),
                     },
                 ));
+                #[cfg(feature = "ddb-auth")]
+                if let Some(lobby_id) = self.connected_lobby_id.clone() {
+                    let profile_id = self.active_vault_profile_id();
+                    if let Some(local_id) = self
+                        .character_vault
+                        .find_by_link(&profile_id, &lobby_id, actor.id)
+                        .map(|c| c.id.clone())
+                    {
+                        self.notify_ddb_outbound_if_owned(
+                            &local_id,
+                            prev_sheet_json.as_deref(),
+                            &actor.sheet_json,
+                        );
+                    }
+                }
             }
             return;
         }
@@ -7449,6 +8211,12 @@ impl AtelierApp {
                         self.canvas.set_selected_tokens(remaining);
                     }
                     ServerBroadcast::ActorUpserted { actor } => {
+                        #[cfg(feature = "ddb-auth")]
+                        let prev_sheet_json = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.actors.iter().find(|a| a.id == actor.id))
+                            .map(|a| a.sheet_json.clone());
                         if let Some(lobby_id) = self.connected_lobby_id.clone() {
                             let local_id = self.local_peer_id();
                             let now = current_unix_seconds();
@@ -7528,6 +8296,14 @@ impl AtelierApp {
                                         &actor.name,
                                         &actor.sheet_json,
                                         now,
+                                    );
+                                }
+                                #[cfg(feature = "ddb-auth")]
+                                if actor.owner_peer_id.as_deref() == Some(local_id.as_str()) {
+                                    self.notify_ddb_outbound_if_owned(
+                                        &linked_id,
+                                        prev_sheet_json.as_deref(),
+                                        &actor.sheet_json,
                                     );
                                 }
                             }
@@ -7973,6 +8749,10 @@ impl AtelierApp {
             if self.dndbeyond_modal_open && self.local_vault_view_open {
                 self.render_dndbeyond_import_modal(&ctx);
             }
+            #[cfg(feature = "ddb-auth")]
+            if self.ddb_account_modal_open {
+                self.render_ddb_account_modal(&ctx);
+            }
             self.render_compendium_modals(&ctx);
             self.render_delete_confirm_modal(&ctx);
             return;
@@ -8084,6 +8864,11 @@ impl AtelierApp {
         self.local_vault_search.clear();
         self.vault_import_search.clear();
         self.close_dndbeyond_import_modal();
+        #[cfg(feature = "ddb-auth")]
+        {
+            self.ddb_account_modal_open = false;
+            self.ddb_cookie_input.clear();
+        }
     }
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
@@ -8263,6 +9048,32 @@ impl AtelierApp {
         let mut go_back = false;
         let mut open_browser = false;
         let mut open_manager = false;
+        #[cfg(feature = "ddb-auth")]
+        let mut open_ddb_account = false;
+        #[cfg(feature = "ddb-auth")]
+        let ddb_signed_in = self
+            .ddb_auth
+            .has_saved_session(&self.active_vault_profile_id());
+
+        #[cfg(feature = "ddb-auth")]
+        let draw_ddb_btn = |ui: &mut egui::Ui, open_ddb_account: &mut bool| {
+            let (label, hover): (egui::WidgetText, &str) = if ddb_signed_in {
+                (
+                    egui::RichText::new("● D&D Beyond")
+                        .color(theme::STATUS_OK)
+                        .into(),
+                    "Connected to D&D Beyond — click to manage",
+                )
+            } else {
+                (
+                    theme::icon_text(icons::SIGN_IN, "D&D Beyond"),
+                    "Sign in to D&D Beyond for private imports and sync",
+                )
+            };
+            if ui.button(label).on_hover_text(hover).clicked() {
+                *open_ddb_account = true;
+            }
+        };
 
         let draw_change_role = |ui: &mut egui::Ui, go_back: &mut bool| {
             let resp = ui.add_enabled(
@@ -8302,6 +9113,8 @@ impl AtelierApp {
                         {
                             open_manager = true;
                         }
+                        #[cfg(feature = "ddb-auth")]
+                        draw_ddb_btn(ui, &mut open_ddb_account);
                     });
                 });
                 if let Some(note) = subtitle {
@@ -8320,6 +9133,8 @@ impl AtelierApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    #[cfg(feature = "ddb-auth")]
+                    draw_ddb_btn(ui, &mut open_ddb_account);
                     if ui
                         .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
                         .on_hover_text("Import, reload, or remove local JSON compendium packs")
@@ -8344,6 +9159,10 @@ impl AtelierApp {
             self.open_compendium_browser(None);
         } else if open_manager {
             self.open_compendium_manager();
+        }
+        #[cfg(feature = "ddb-auth")]
+        if open_ddb_account {
+            self.ddb_account_modal_open = true;
         }
     }
 
@@ -10194,6 +11013,11 @@ impl AtelierApp {
                             );
                             let mut pending_trait_remove = None;
                             let mut vault_rest_op = None;
+                            #[cfg(feature = "ddb-auth")]
+                            if selected.dndbeyond_source.is_some() {
+                                self.render_ddb_sync_bar(ui, &selected.id, "vault");
+                                ui.add_space(6.0);
+                            }
                             if selected.system_id == DEFAULT_SYSTEM_ID {
                                 render_dnd5e_slots_and_rests_bar(
                                     ui,
@@ -10323,6 +11147,11 @@ impl AtelierApp {
                 name,
                 sheet_json,
             }) => {
+                #[cfg(feature = "ddb-auth")]
+                let prev_sheet_json = self
+                    .character_vault
+                    .get(&id)
+                    .map(|c| c.sheet_json.clone());
                 if let Err(err) = self.character_vault.update_sheet(
                     &id,
                     &name,
@@ -10331,6 +11160,12 @@ impl AtelierApp {
                 ) {
                     self.status_message = format!("Vault save error: {err}");
                 } else {
+                    #[cfg(feature = "ddb-auth")]
+                    self.notify_ddb_outbound_if_owned(
+                        &id,
+                        prev_sheet_json.as_deref(),
+                        &sheet_json,
+                    );
                     self.status_message = format!("Saved local character '{}'.", name.trim());
                 }
             }
@@ -10774,12 +11609,35 @@ impl AtelierApp {
                         }
 
                         if self.dndbeyond_review.is_none() {
+                            #[cfg(feature = "ddb-auth")]
+                            {
+                                let acct_profile_id = self.active_vault_profile_id();
+                                let scope_label = if self.is_gm_vault_context() {
+                                    "GM Vault"
+                                } else {
+                                    "Player Profile"
+                                };
+                                self.render_ddb_account_card(ui, &acct_profile_id, scope_label);
+                                ui.add_space(8.0);
+                            }
+                            #[cfg(feature = "ddb-auth")]
+                            let signed_in_ddb = self
+                                .ddb_auth
+                                .has_saved_session(&self.active_vault_profile_id());
+                            #[cfg(not(feature = "ddb-auth"))]
+                            let signed_in_ddb = false;
                             theme::show_full_width_subcard(ui, |ui| {
-                                ui.label(theme::section_title("Public Character URL or ID"));
+                                ui.label(theme::section_title(if signed_in_ddb {
+                                    "Character URL or ID (Public or Private)"
+                                } else {
+                                    "Public Character URL or ID"
+                                }));
                                 ui.add_space(4.0);
-                                ui.label(theme::muted(
-                                    "Paste a public dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID (no cookies or login required).",
-                                ));
+                                ui.label(theme::muted(if signed_in_ddb {
+                                    "Paste a dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID."
+                                } else {
+                                    "Paste a public dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID (no cookies or login required)."
+                                }));
                                 ui.add_space(6.0);
                                 let enter_submitted = ui
                                     .add_enabled(
@@ -10795,13 +11653,18 @@ impl AtelierApp {
                                 }
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
+                                    let fetch_btn_label = if signed_in_ddb {
+                                        "Fetch Character"
+                                    } else {
+                                        "Fetch Public Character"
+                                    };
                                     if ui
                                         .add_enabled(
                                             !is_fetching
                                                 && !self.dndbeyond_url_input.trim().is_empty(),
                                             theme::primary_button(
                                                 icons::DOWNLOAD,
-                                                "Fetch Public Character",
+                                                fetch_btn_label,
                                             ),
                                         )
                                         .clicked()
@@ -11023,6 +11886,15 @@ impl AtelierApp {
                                         ui.add_space(8.0);
                                     }
 
+                                    #[cfg(feature = "ddb-auth")]
+                                    if draft.character.dndbeyond_source.is_some() {
+                                        ui.checkbox(
+                                            &mut draft.sync_outbound,
+                                            "Sync HP, slots, uses & currency back to D&D Beyond",
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+
                                     theme::show_full_width_subcard(ui, |ui| {
                                         ui.label(theme::section_title("Core Stat Preview"));
                                         ui.add_space(4.0);
@@ -11085,7 +11957,7 @@ impl AtelierApp {
             self.cancel_dndbeyond_fetch();
         }
         if fetch_clicked {
-            self.start_dndbeyond_public_fetch();
+            self.start_dndbeyond_fetch();
         }
         if let Some(character_id) = open_json_browser_id {
             if let Err(err) = open_dndbeyond_json_in_browser(character_id) {
@@ -11224,7 +12096,7 @@ impl AtelierApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size(egui::vec2(500.0, 390.0))
+            .fixed_size(egui::vec2(520.0, 520.0))
             .frame(theme::card_frame().fill(theme::BG_PANEL))
             .show(ctx, |ui| {
                 ui.label(theme::muted(
@@ -11346,6 +12218,13 @@ impl AtelierApp {
                         ui.end_row();
                     });
                 ui.add_space(10.0);
+
+                #[cfg(feature = "ddb-auth")]
+                {
+                    let active_scope_name = self.user_profiles.active().display_name.clone();
+                    self.render_ddb_account_card(ui, &active_id, &active_scope_name);
+                    ui.add_space(8.0);
+                }
 
                 ui.horizontal(|ui| {
                     let action_text = if self.profile_editing_id.is_some() {
@@ -17542,6 +18421,32 @@ impl AtelierApp {
                         ui.add_space(6.0);
                     }
                     if pack.manifest.id == DEFAULT_SYSTEM_ID {
+                        #[cfg(feature = "ddb-auth")]
+                        {
+                            let linked_ddb_local_id = if self.can_edit_actor(updated_actor) {
+                                let profile_id = self.active_vault_profile_id();
+                                let lobby_id_opt = if self.is_remote_player {
+                                    self.connected_lobby_id.clone()
+                                } else {
+                                    self.store
+                                        .as_ref()
+                                        .and_then(|s| s.host_secret_key().ok())
+                                        .map(|k| peer_id_for_secret_key(&k))
+                                };
+                                lobby_id_opt.and_then(|lid| {
+                                    self.character_vault
+                                        .find_by_link(&profile_id, &lid, updated_actor.id)
+                                        .filter(|c| c.dndbeyond_source.is_some())
+                                        .map(|c| c.id.clone())
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(local_id) = linked_ddb_local_id {
+                                self.render_ddb_sync_bar(ui, &local_id, "live");
+                                ui.add_space(6.0);
+                            }
+                        }
                         render_dnd5e_slots_and_rests_bar(
                             ui,
                             sheet,
@@ -33758,5 +34663,331 @@ mod tests {
         assert_eq!(spell_loaded["external_ref"], orig_ref);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_account_controls_cookie_fallback_profile_isolation_and_non_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_acct_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            launcher_role: Some(LauncherRole::Player),
+            dndbeyond_modal_open: true,
+            ..Default::default()
+        };
+        let p1 = app.user_profiles.active().id.clone();
+
+        // 1. Signed-out modal preserves zero-auth wording, shows macOS passkey hint and hidden fallback.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_dndbeyond_import_modal(ui.ctx()));
+        let out = ctx.run_ui(input, |ui| app.render_dndbeyond_import_modal(ui.ctx()));
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("Fetch Public Character")));
+        assert!(texts.iter().any(|t| t.contains("passkeys")));
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("Advanced: Paste Session Cookie")));
+
+        // 2. Cookie fallback stores in MemoryCredentialStore and clears input buffer immediately.
+        let secret = "synthetic-secret-cobalt-12345";
+        app.ddb_cookie_input = String::from(secret);
+        assert!(app.save_ddb_cookie_fallback(&p1));
+        assert!(app.ddb_cookie_input.is_empty());
+        assert!(app.ddb_auth.has_saved_session(&p1));
+        assert!(!app.save_ddb_cookie_fallback(&p1)); // empty rejected
+
+        // 3. Profile isolation and cleanup on profile removal.
+        let p2 = app
+            .user_profiles
+            .create("Tala", "#22c55e", 100)
+            .unwrap()
+            .id
+            .clone();
+        app.switch_active_profile(&p2);
+        assert!(!app.ddb_auth.has_saved_session(&p2));
+        app.remove_profile(&p1);
+        assert!(!app.ddb_auth.has_saved_session(&p1));
+
+        // 4. Zero credentials persisted in user_profiles.json or character_vault.json.
+        let profiles_raw = fs::read_to_string(&profiles_path).unwrap_or_default();
+        let vault_raw = fs::read_to_string(&vault_path).unwrap_or_default();
+        assert!(!profiles_raw.contains(secret));
+        assert!(!vault_raw.contains(secret));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_sync_bar_ownership_isolation_and_status_pills() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_sync_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Sync UI Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        let profile_id = app.active_vault_profile_id();
+        let lobby_id = app
+            .store
+            .as_ref()
+            .unwrap()
+            .host_secret_key()
+            .map(|k| peer_id_for_secret_key(&k))
+            .unwrap();
+
+        let ddb_json = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 8801,
+                "name": "Bram",
+                "baseHitPoints": 20,
+                "classes": [{ "level": 2, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10 } }],
+                "stats": [{ "id": 1, "value": 14 }, { "id": 2, "value": 12 }, { "id": 3, "value": 12 }]
+            }
+        });
+        let mut parsed = parse_dndbeyond_json(&serde_json::to_vec(&ddb_json).unwrap()).unwrap();
+        parsed
+            .character
+            .dndbeyond_source
+            .as_mut()
+            .unwrap()
+            .sync_outbound = true;
+        let saved_local = app
+            .character_vault
+            .insert_character(parsed.character, &profile_id, 10)
+            .unwrap()
+            .clone();
+        let actor = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor("Bram", None, &saved_local.sheet_json)
+            .unwrap();
+        app.character_vault
+            .bind_link(
+                &saved_local.id,
+                &lobby_id,
+                "Sync UI Campaign",
+                "dnd5e",
+                Some("2014"),
+                actor.id,
+                actor.rev,
+                &actor.name,
+                &actor.sheet_json,
+                10,
+            )
+            .unwrap();
+        app.ddb_auth
+            .save_session(&profile_id, "synthetic-sync-cookie")
+            .unwrap();
+
+        // Render sync bar in each status pill state.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let render_bar = |app: &mut AtelierApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                app.render_ddb_sync_bar(ui, &saved_local.id, "test_bar");
+            });
+            collect_rendered_texts(&out)
+        };
+
+        let ready = render_bar(&mut app);
+        assert!(ready.iter().any(|t| t.contains("Sync to D&D Beyond")));
+        assert!(ready.iter().any(|t| t.contains("DDB ready")));
+
+        app.ddb_sync_statuses.insert(
+            8801,
+            DdbSyncStatus::OfflinePending {
+                detail: String::from("offline"),
+            },
+        );
+        let offline = render_bar(&mut app);
+        assert!(offline.iter().any(|t| t.contains("DDB offline / pending")));
+
+        app.ddb_sync_statuses.insert(
+            8801,
+            DdbSyncStatus::AuthRequired {
+                detail: String::from("401"),
+            },
+        );
+        let reauth = render_bar(&mut app);
+        assert!(reauth.iter().any(|t| t.contains("DDB re-auth needed")));
+        assert!(reauth.iter().any(|t| t.contains("Sign in")));
+
+        // Unowned character context must not spawn or enqueue outbound sync.
+        app.is_remote_player = true;
+        app.notify_ddb_outbound_if_owned(&saved_local.id, Some(&actor.sheet_json), &actor.sheet_json);
+        assert!(app.ddb_sync.is_none());
+
+        // First edit on the owned character spawns the worker and enqueues Pending using prev_sheet.
+        app.is_remote_player = false;
+        let mut damaged_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&actor.sheet_json).unwrap();
+        damaged_sheet.insert(String::from("hp"), serde_json::json!(12));
+        let damaged_json = serde_json::to_string(&damaged_sheet).unwrap();
+        app.notify_ddb_outbound_if_owned(
+            &saved_local.id,
+            Some(&actor.sheet_json),
+            &damaged_json,
+        );
+        assert!(app.ddb_sync.is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_pending = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(worker) = app.ddb_sync.as_ref() {
+                while let Some(ev) = worker.try_recv_event() {
+                    if ev.character_id == 8801 && matches!(ev.status, DdbSyncStatus::Pending) {
+                        saw_pending = true;
+                    }
+                }
+            }
+            if saw_pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_pending, "first edit with prev_sheet must enqueue Pending status");
+
+        // Zero secrets persisted in JSON stores, ClientRequest, or SQLite actor sheet.
+        let profiles_raw = fs::read_to_string(&profiles_path).unwrap_or_default();
+        let vault_raw = fs::read_to_string(&vault_path).unwrap_or_default();
+        let req_raw = serde_json::to_string(&ClientRequest::UpdateActorSheet {
+            actor_id: actor.id,
+            name: actor.name.clone(),
+            sheet_json: damaged_json.clone(),
+        })
+        .unwrap();
+        let stored_actor = app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_snapshot()
+            .unwrap()
+            .actors
+            .into_iter()
+            .find(|a| a.id == actor.id)
+            .unwrap();
+        assert!(!profiles_raw.contains("synthetic-sync-cookie"));
+        assert!(!vault_raw.contains("synthetic-sync-cookie"));
+        assert!(!req_raw.contains("synthetic-sync-cookie"));
+        assert!(!stored_actor.sheet_json.contains("synthetic-sync-cookie"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn role_header_ddb_button_opens_account_modal_for_gm_and_player() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+
+        for role in [LauncherRole::Gm, LauncherRole::Player] {
+            for size in [egui::vec2(1280.0, 800.0), egui::vec2(420.0, 700.0)] {
+                let mut app = AtelierApp {
+                    launcher_role: Some(role),
+                    ..Default::default()
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+                let out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+                let rects = collect_shape_text_rects(&out.shapes);
+                let ddb_rect = rects
+                    .iter()
+                    .find(|(t, _)| t.contains("D&D Beyond"))
+                    .map(|(_, r)| *r)
+                    .expect("missing D&D Beyond button in role header");
+                assert!(
+                    ddb_rect.max.x <= size.x + 1.0,
+                    "D&D Beyond button overflowed viewport {size:?}: {ddb_rect:?}"
+                );
+
+                let pos = ddb_rect.center();
+                let click = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(click, |ui| app.render_ui(ui));
+                assert!(app.ddb_account_modal_open);
+
+                let modal_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+                let modal_texts = collect_rendered_texts(&modal_out);
+                assert!(modal_texts.iter().any(|t| t.contains("D&D Beyond Account")));
+                assert!(modal_texts
+                    .iter()
+                    .any(|t| t.contains("Advanced: Paste Session Cookie")));
+                #[cfg(feature = "ddb-webview")]
+                assert!(modal_texts
+                    .iter()
+                    .any(|t| t.contains("Sign in with D&D Beyond")));
+
+                // Signed-in state shows green status dot in role header button.
+                app.ddb_account_modal_open = false;
+                let profile_id = app.active_vault_profile_id();
+                app.ddb_auth
+                    .save_session(&profile_id, "synthetic-header-cookie")
+                    .unwrap();
+                let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+                let signed_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+                let signed_texts = collect_rendered_texts(&signed_out);
+                assert!(signed_texts.iter().any(|t| t.contains("● D&D Beyond")));
+            }
+        }
     }
 }

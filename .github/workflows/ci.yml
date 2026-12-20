@@ -29,6 +29,7 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
             libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
             libwayland-dev
 
       - name: Install Rust stable toolchain
