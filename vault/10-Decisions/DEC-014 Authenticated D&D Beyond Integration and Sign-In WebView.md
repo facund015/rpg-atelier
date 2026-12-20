@@ -2,7 +2,7 @@
 id: DEC-014
 type: decision
 status: decided
-crate_status: proposed
+crate_status: partially_decided
 tags:
   - decision
   - dndbeyond
@@ -47,11 +47,11 @@ related:
   - Provide a convenience action to open a character's `character-service/v5` JSON URL in the user's default browser for manual `.json` export.
   - Provide a hidden "Advanced: paste session cookie" fallback for environments lacking `WebKitGTK` or blocked SSO flows.
   - Display a brief hint in the sign-in dialog noting that macOS `WKWebView` does not support third-party passkeys, so users should sign in with a password and device prompt or Wizards email.
-- **Proposed crates (`crate_status: proposed` — not yet locked into `Cargo.toml`)**:
-  - `wry` (`proposed`, `>= 0.47`; spike verified `0.57.4`) and `tao` (`proposed`; spike verified `0.34.8`), plus minimal macOS `objc2` popup-delegate bindings (already transitive under `wry`) so OAuth popups close on `webViewDidClose:`.
-  - `keyring` (`proposed`; prefer `sync-secret-service` and `crypto-rust` on Linux alongside native macOS and Windows backends to avoid extra Linux C libraries).
-  - `tokio-tungstenite` (`proposed`; spike verified `0.28.0` with `rustls`).
-  - Linux CI (`.github/workflows/ci.yml`) will require `libwebkit2gtk-4.1-dev` when `ddb-webview` is enabled during Phase 3.
+- **Crates locked in Phase 3 (`decided`) and remaining (`proposed`)**:
+  - `wry` (`decided`, `0.57`) and `tao` (`decided`, `0.34`), plus minimal macOS `objc2` popup-delegate bindings (`decided`, `objc2` `0.6`, `objc2-app-kit`/`objc2-foundation`/`objc2-web-kit` `0.3`) so OAuth popups close on `webViewDidClose:`.
+  - `keyring` (`decided`, `3`, with `apple-native`, `windows-native`, `sync-secret-service`, and `crypto-rust`).
+  - `tokio-tungstenite` (`proposed`; spike verified `0.28.0` with `rustls`; reserved for Phase 5).
+  - Linux CI (`.github/workflows/ci.yml`) installs `libwebkit2gtk-4.1-dev` for default `ddb-webview` builds.
 
 ## Phase 0 Verification Summary (macOS ARM, 2026-12-19)
 Results from an isolated out-of-repo spike binary (no personal IDs, cookies, or tokens recorded):

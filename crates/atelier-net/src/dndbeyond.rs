@@ -22,6 +22,9 @@ pub enum DndBeyondFetchError {
     InvalidTarget(String),
     #[error("character is private or requires login — set its Privacy to Public on D&D Beyond, or export and load a local .json file")]
     PrivateCharacter,
+    #[cfg(feature = "ddb-auth")]
+    #[error("D&D Beyond authentication required: {0}")]
+    AuthRequired(String),
     #[error("D&D Beyond character was not found (404) — verify the character ID/URL")]
     NotFound,
     #[error("D&D Beyond rate limited the request (429) — wait a moment or load a local .json file")]
@@ -88,6 +91,14 @@ pub(crate) async fn fetch_dndbeyond_from_url(
     url: &str,
     timeout: Duration,
 ) -> Result<ImportResult, DndBeyondFetchError> {
+    fetch_dndbeyond_from_url_with_bearer(url, None, timeout).await
+}
+
+pub(crate) async fn fetch_dndbeyond_from_url_with_bearer(
+    url: &str,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> Result<ImportResult, DndBeyondFetchError> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(USER_AGENT)
@@ -95,17 +106,35 @@ pub(crate) async fn fetch_dndbeyond_from_url(
         .build()
         .map_err(|e| DndBeyondFetchError::Network(e.to_string()))?;
 
-    let resp = client.get(url).send().await.map_err(|e| {
+    let mut req = client.get(url);
+    if let Some(tok) = bearer {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+
+    let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             DndBeyondFetchError::Timeout
         } else {
-            DndBeyondFetchError::Network(e.to_string())
+            let msg = e.to_string();
+            #[cfg(feature = "ddb-auth")]
+            let msg = if let Some(tok) = bearer {
+                crate::ddb_auth::redact_secrets(&msg, &[tok])
+            } else {
+                msg
+            };
+            DndBeyondFetchError::Network(msg)
         }
     })?;
 
     let status = resp.status();
     let code = status.as_u16();
     if code == 401 || code == 403 || status.is_redirection() {
+        #[cfg(feature = "ddb-auth")]
+        if bearer.is_some() && code == 401 {
+            return Err(DndBeyondFetchError::AuthRequired(String::from(
+                "session rejected (HTTP 401)",
+            )));
+        }
         return Err(DndBeyondFetchError::PrivateCharacter);
     }
     if code == 404 {
@@ -151,6 +180,612 @@ pub fn spawn_public_dndbeyond_fetch(
     spawn_with_fetcher(gen, on_done, move || async move {
         fetch_public_dndbeyond_character(&input).await
     })
+}
+
+#[cfg(feature = "ddb-auth")]
+pub const DDB_CHAR_SERVICE_BASE: &str = "https://character-service.dndbeyond.com/character/v5";
+#[cfg(feature = "ddb-auth")]
+pub const DDB_ACTIVE_CAMPAIGNS_URL: &str =
+    "https://www.dndbeyond.com/api/campaign/stt/active-campaigns";
+#[cfg(feature = "ddb-auth")]
+pub const DDB_SCDS_URL: &str = "https://character-service-scds.dndbeyond.com/v2/characters";
+
+#[cfg(feature = "ddb-auth")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdbCampaignSummary {
+    pub id: u64,
+    pub name: String,
+    pub dm_id: Option<u64>,
+    pub dm_username: Option<String>,
+    pub player_count: Option<u32>,
+}
+
+#[cfg(feature = "ddb-auth")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DdbScdsResponse {
+    pub found_characters: Vec<serde_json::Value>,
+    pub queued_ids: Vec<u64>,
+    pub not_found_ids: Vec<u64>,
+}
+
+#[cfg(feature = "ddb-auth")]
+#[derive(Debug, Error)]
+pub enum DdbWriteError {
+    #[error("D&D Beyond sign-in required: {0}")]
+    AuthRequired(String),
+    #[error("D&D Beyond denied write access (403): {0}")]
+    Forbidden(String),
+    #[error("D&D Beyond rate limited request (429)")]
+    RateLimited { retry_after_secs: Option<u64> },
+    #[error("D&D Beyond server error ({0}): {1}")]
+    ServerError(u16, String),
+    #[error("D&D Beyond rejected request ({0}): {1}")]
+    ClientError(u16, String),
+    #[error("D&D Beyond network error: {0}")]
+    Network(String),
+}
+
+#[cfg(feature = "ddb-auth")]
+impl DdbWriteError {
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::ServerError(_, _) | Self::Network(_)
+        )
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after_secs } => *retry_after_secs,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "ddb-auth")]
+fn map_auth_err_to_fetch(err: crate::ddb_auth::DdbAuthError) -> DndBeyondFetchError {
+    match err {
+        crate::ddb_auth::DdbAuthError::NotSignedIn
+        | crate::ddb_auth::DdbAuthError::SessionRejected(_) => {
+            DndBeyondFetchError::AuthRequired(err.to_string())
+        }
+        other => DndBeyondFetchError::Network(other.to_string()),
+    }
+}
+
+#[cfg(feature = "ddb-auth")]
+fn map_auth_err_to_write(err: crate::ddb_auth::DdbAuthError) -> DdbWriteError {
+    match err {
+        crate::ddb_auth::DdbAuthError::NotSignedIn
+        | crate::ddb_auth::DdbAuthError::SessionRejected(_) => {
+            DdbWriteError::AuthRequired(err.to_string())
+        }
+        other => DdbWriteError::Network(other.to_string()),
+    }
+}
+
+/// Fetches a public or private D&D Beyond character using the profile's in-memory bearer token,
+/// retrying once after refreshing on HTTP 401.
+#[cfg(feature = "ddb-auth")]
+pub async fn fetch_dndbeyond_character_with_auth(
+    input: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<ImportResult, DndBeyondFetchError> {
+    let target = normalize_dndbeyond_target(input)
+        .map_err(|err| DndBeyondFetchError::InvalidTarget(err.to_string()))?;
+    let mut imported =
+        fetch_dndbeyond_character_from_url_with_auth(&target.url, auth, profile_id).await?;
+    match imported.character.dndbeyond_source.as_mut() {
+        Some(src) if src.character_id == 0 => {
+            src.character_id = target.character_id;
+        }
+        None => {
+            imported.character.dndbeyond_source = Some(DndBeyondSource {
+                character_id: target.character_id,
+                campaign_id: None,
+                avatar_url: imported.avatar_url.clone(),
+                last_synced_at: None,
+                sync_outbound: false,
+                sync_inbound: false,
+            });
+        }
+        Some(_) => {}
+    }
+    Ok(imported)
+}
+
+#[cfg(feature = "ddb-auth")]
+pub(crate) async fn fetch_dndbeyond_character_from_url_with_auth(
+    url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<ImportResult, DndBeyondFetchError> {
+    let token = auth
+        .bearer_token(profile_id)
+        .await
+        .map_err(map_auth_err_to_fetch)?;
+    match fetch_dndbeyond_from_url_with_bearer(url, Some(token.as_str()), DNDBEYOND_FETCH_TIMEOUT)
+        .await
+    {
+        Err(DndBeyondFetchError::AuthRequired(_)) => {
+            let refreshed = auth
+                .force_refresh(profile_id)
+                .await
+                .map_err(map_auth_err_to_fetch)?;
+            fetch_dndbeyond_from_url_with_bearer(
+                url,
+                Some(refreshed.as_str()),
+                DNDBEYOND_FETCH_TIMEOUT,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+/// Spawns a background fetch using the profile's authenticated bearer token.
+#[cfg(feature = "ddb-auth")]
+pub fn spawn_authenticated_dndbeyond_fetch(
+    gen: u64,
+    input: String,
+    auth: Arc<crate::ddb_auth::DdbAuthManager>,
+    profile_id: String,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) -> DndBeyondFetchTask {
+    spawn_with_fetcher(gen, on_done, move || async move {
+        fetch_dndbeyond_character_with_auth(&input, &auth, &profile_id).await
+    })
+}
+
+#[cfg(feature = "ddb-auth")]
+async fn send_bearer_json_with_retry(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<serde_json::Value>,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<serde_json::Value, DdbWriteError> {
+    for attempt in 0..2 {
+        let token = if attempt == 0 {
+            auth.bearer_token(profile_id)
+                .await
+                .map_err(map_auth_err_to_write)?
+        } else {
+            auth.force_refresh(profile_id)
+                .await
+                .map_err(map_auth_err_to_write)?
+        };
+        let mut req = client
+            .request(method.clone(), url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", token.as_str()),
+            )
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(payload) = body.as_ref() {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(payload.to_string());
+        }
+        let resp = req.send().await.map_err(|e| {
+            DdbWriteError::Network(crate::ddb_auth::redact_secrets(
+                &e.to_string(),
+                &[token.as_str()],
+            ))
+        })?;
+        let status = resp.status();
+        let code = status.as_u16();
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let text = resp.text().await.unwrap_or_default();
+        let clean = crate::ddb_auth::redact_secrets(&text, &[token.as_str()]);
+
+        if code == 401 {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(DdbWriteError::AuthRequired(String::from(
+                "D&D Beyond rejected bearer token (HTTP 401)",
+            )));
+        }
+        if code == 403 {
+            return Err(DdbWriteError::Forbidden(clean));
+        }
+        if code == 429 {
+            return Err(DdbWriteError::RateLimited { retry_after_secs });
+        }
+        if status.is_server_error() {
+            return Err(DdbWriteError::ServerError(code, clean));
+        }
+        if !status.is_success() {
+            return Err(DdbWriteError::ClientError(code, clean));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        return serde_json::from_str(&text)
+            .map_err(|e| DdbWriteError::ClientError(code, format!("invalid JSON response: {e}")));
+    }
+    Err(DdbWriteError::AuthRequired(String::from(
+        "D&D Beyond authentication retry exhausted",
+    )))
+}
+
+#[cfg(feature = "ddb-auth")]
+fn build_ddb_http_client() -> Result<reqwest::Client, DdbWriteError> {
+    reqwest::Client::builder()
+        .timeout(DNDBEYOND_FETCH_TIMEOUT)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| DdbWriteError::Network(e.to_string()))
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn fetch_active_campaigns(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<Vec<DdbCampaignSummary>, DdbWriteError> {
+    fetch_active_campaigns_from_url(DDB_ACTIVE_CAMPAIGNS_URL, auth, profile_id).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub(crate) async fn fetch_active_campaigns_from_url(
+    url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<Vec<DdbCampaignSummary>, DdbWriteError> {
+    let client = build_ddb_http_client()?;
+    let val = send_bearer_json_with_retry(
+        &client,
+        reqwest::Method::GET,
+        url,
+        None,
+        auth,
+        profile_id,
+    )
+    .await?;
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("data").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Campaign")
+                .to_string();
+            let dm_id = item.get("dmId").and_then(serde_json::Value::as_u64);
+            let dm_username = item
+                .get("dmUsername")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let player_count = item
+                .get("playerCount")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as u32);
+            out.push(DdbCampaignSummary {
+                id,
+                name,
+                dm_id,
+                dm_username,
+                player_count,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn fetch_scds_characters(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_ids: &[u64],
+) -> Result<DdbScdsResponse, DdbWriteError> {
+    fetch_scds_characters_from_url(DDB_SCDS_URL, auth, profile_id, character_ids).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub(crate) async fn fetch_scds_characters_from_url(
+    url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_ids: &[u64],
+) -> Result<DdbScdsResponse, DdbWriteError> {
+    let client = build_ddb_http_client()?;
+    let body = serde_json::json!({ "characterIds": character_ids });
+    let val = send_bearer_json_with_retry(
+        &client,
+        reqwest::Method::POST,
+        url,
+        Some(body),
+        auth,
+        profile_id,
+    )
+    .await?;
+    let u64_list = |key: &str| {
+        val.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+            .unwrap_or_default()
+    };
+    Ok(DdbScdsResponse {
+        found_characters: val
+            .get("foundCharacters")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        queued_ids: u64_list("queuedIds"),
+        not_found_ids: u64_list("notFoundIds"),
+    })
+}
+
+#[cfg(feature = "ddb-auth")]
+async fn put_ddb_endpoint(
+    base_url: &str,
+    path: &str,
+    payload: serde_json::Value,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<(), DdbWriteError> {
+    let client = build_ddb_http_client()?;
+    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let _ = send_bearer_json_with_retry(
+        &client,
+        reqwest::Method::PUT,
+        &url,
+        Some(payload),
+        auth,
+        profile_id,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_hp_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    removed_hp: i64,
+    temp_hp: i64,
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/life/hp/damage-taken",
+        serde_json::json!({
+            "removedHitPoints": removed_hp.max(0),
+            "temporaryHitPoints": temp_hp.max(0),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_death_saves_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    success_count: i64,
+    fail_count: i64,
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/life/death-saves",
+        serde_json::json!({
+            "successCount": success_count.clamp(0, 3),
+            "failCount": fail_count.clamp(0, 3),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_spell_slots_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    used_slots: [i64; 9],
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/spell/slots",
+        serde_json::json!({
+            "level1": used_slots[0].max(0),
+            "level2": used_slots[1].max(0),
+            "level3": used_slots[2].max(0),
+            "level4": used_slots[3].max(0),
+            "level5": used_slots[4].max(0),
+            "level6": used_slots[5].max(0),
+            "level7": used_slots[6].max(0),
+            "level8": used_slots[7].max(0),
+            "level9": used_slots[8].max(0),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_pact_magic_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    used_pact: [i64; 5],
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/spell/pact-magic",
+        serde_json::json!({
+            "level1": used_pact[0].max(0),
+            "level2": used_pact[1].max(0),
+            "level3": used_pact[2].max(0),
+            "level4": used_pact[3].max(0),
+            "level5": used_pact[4].max(0),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_limited_use_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    action_id: i64,
+    entity_type_id: i64,
+    uses: i64,
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/action/limited-use",
+        serde_json::json!({
+            "id": action_id,
+            "entityTypeId": entity_type_id,
+            "uses": uses.max(0),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+#[allow(clippy::too_many_arguments)]
+pub async fn put_currency_at(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    cp: i64,
+    sp: i64,
+    ep: i64,
+    gp: i64,
+    pp: i64,
+) -> Result<(), DdbWriteError> {
+    put_ddb_endpoint(
+        base_url,
+        "/inventory/currency",
+        serde_json::json!({
+            "cp": cp.max(0),
+            "sp": sp.max(0),
+            "ep": ep.max(0),
+            "gp": gp.max(0),
+            "pp": pp.max(0),
+            "characterId": character_id,
+        }),
+        auth,
+        profile_id,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_hp(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    removed_hp: i64,
+    temp_hp: i64,
+) -> Result<(), DdbWriteError> {
+    put_hp_at(DDB_CHAR_SERVICE_BASE, auth, profile_id, character_id, removed_hp, temp_hp).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_death_saves(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    success_count: i64,
+    fail_count: i64,
+) -> Result<(), DdbWriteError> {
+    put_death_saves_at(
+        DDB_CHAR_SERVICE_BASE,
+        auth,
+        profile_id,
+        character_id,
+        success_count,
+        fail_count,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_spell_slots(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    used_slots: [i64; 9],
+) -> Result<(), DdbWriteError> {
+    put_spell_slots_at(DDB_CHAR_SERVICE_BASE, auth, profile_id, character_id, used_slots).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_pact_magic(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    used_pact: [i64; 5],
+) -> Result<(), DdbWriteError> {
+    put_pact_magic_at(DDB_CHAR_SERVICE_BASE, auth, profile_id, character_id, used_pact).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_limited_use(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    action_id: i64,
+    entity_type_id: i64,
+    uses: i64,
+) -> Result<(), DdbWriteError> {
+    put_limited_use_at(
+        DDB_CHAR_SERVICE_BASE,
+        auth,
+        profile_id,
+        character_id,
+        action_id,
+        entity_type_id,
+        uses,
+    )
+    .await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn put_currency(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+    character_id: u64,
+    cp: i64,
+    sp: i64,
+    ep: i64,
+    gp: i64,
+    pp: i64,
+) -> Result<(), DdbWriteError> {
+    put_currency_at(DDB_CHAR_SERVICE_BASE, auth, profile_id, character_id, cp, sp, ep, gp, pp).await
 }
 
 fn spawn_with_fetcher<F, Fut>(
@@ -603,5 +1238,272 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("on_done callback should fire");
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    mod ddb_auth_client_tests {
+        use super::*;
+        use crate::ddb_auth::{DdbAuthManager, MemoryCredentialStore};
+        use std::sync::Mutex;
+
+        fn b64url(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < input.len() {
+                let b0 = input[i];
+                let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+                let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                if i + 1 < input.len() {
+                    out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+                }
+                if i + 2 < input.len() {
+                    out.push(TABLE[(b2 & 0x3F) as usize] as char);
+                }
+                i += 3;
+            }
+            out
+        }
+
+        fn make_jwt(tag: &str) -> String {
+            let exp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 300;
+            let h = b64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let p = b64url(
+                serde_json::json!({
+                    "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier": "123",
+                    "displayName": tag,
+                    "exp": exp
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            format!("{h}.{p}.sig")
+        }
+
+        #[derive(Debug, Clone)]
+        struct RecordedReq {
+            method: String,
+            path: String,
+            auth_header: Option<String>,
+            body: String,
+        }
+
+        fn spawn_seq_server(
+            responses: Vec<(&'static str, &'static str, String)>,
+        ) -> (String, Arc<Mutex<Vec<RecordedReq>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock seq server");
+            let port = listener.local_addr().unwrap().port();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let rec_bg = Arc::clone(&recorded);
+            std::thread::spawn(move || {
+                for (status, extra_hdr, body) in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break raw.len();
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut auth_header = None;
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_bytes = raw[header_end..].to_vec();
+                    while body_bytes.len() < content_len {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body_bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    let body_str = String::from_utf8_lossy(&body_bytes[..content_len.min(body_bytes.len())]).to_string();
+                    rec_bg.lock().unwrap().push(RecordedReq {
+                        method,
+                        path,
+                        auth_header,
+                        body: body_str,
+                    });
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), recorded)
+        }
+
+        #[tokio::test]
+        async fn bearer_fetch_retries_once_on_401_and_fetches_campaigns_and_scds() {
+            let tok1 = make_jwt("first");
+            let tok2 = make_jwt("second");
+            let (auth_base, _) = spawn_seq_server(vec![
+                ("200 OK", "", serde_json::json!({ "token": tok1, "ttl": 300 }).to_string()),
+                ("200 OK", "", serde_json::json!({ "token": tok2, "ttl": 300 }).to_string()),
+            ]);
+            let char_json = r#"{"success":true,"data":{"id":99,"name":"Rowan","classes":[{"level":1,"isStartingClass":true,"definition":{"name":"Scholar"}}],"stats":[{"id":1,"value":10}]}}"#;
+            let (api_base, reqs) = spawn_seq_server(vec![
+                ("401 Unauthorized", "", r#"{"success":false}"#.to_string()),
+                ("200 OK", "", char_json.to_string()),
+                (
+                    "200 OK",
+                    "",
+                    r#"{"status":"success","data":[{"id":701,"name":"Northwind","dmId":11,"dmUsername":"gm","playerCount":4}]}"#.to_string(),
+                ),
+                (
+                    "200 OK",
+                    "",
+                    r#"{"foundCharacters":[{"characterId":99}],"queuedIds":[100],"notFoundIds":[101]}"#.to_string(),
+                ),
+            ]);
+
+            let store = Arc::new(MemoryCredentialStore::default());
+            let auth = DdbAuthManager::with_auth_url(store, format!("{auth_base}/v1/cobalt-token"));
+            auth.save_session("prof-a", "cookie-a").unwrap();
+
+            let imported = fetch_dndbeyond_character_from_url_with_auth(
+                &format!("{api_base}/character/v5/character/99?includeCustomItems=true"),
+                &auth,
+                "prof-a",
+            )
+            .await
+            .unwrap();
+            assert_eq!(imported.character.name, "Rowan");
+
+            let camps = fetch_active_campaigns_from_url(
+                &format!("{api_base}/api/campaign/stt/active-campaigns"),
+                &auth,
+                "prof-a",
+            )
+            .await
+            .unwrap();
+            assert_eq!(camps.len(), 1);
+            assert_eq!(camps[0].id, 701);
+
+            let scds = fetch_scds_characters_from_url(
+                &format!("{api_base}/v2/characters"),
+                &auth,
+                "prof-a",
+                &[99, 100, 101],
+            )
+            .await
+            .unwrap();
+            assert_eq!(scds.found_characters.len(), 1);
+            assert_eq!(scds.queued_ids, vec![100]);
+            assert_eq!(scds.not_found_ids, vec![101]);
+
+            let list = reqs.lock().unwrap();
+            assert_eq!(list[0].auth_header.as_deref(), Some(format!("Bearer {tok1}")).as_deref());
+            assert_eq!(list[1].auth_header.as_deref(), Some(format!("Bearer {tok2}")).as_deref());
+            assert_eq!(list[2].method, "GET");
+            assert_eq!(list[3].method, "POST");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[3].body).unwrap(),
+                serde_json::json!({ "characterIds": [99, 100, 101] })
+            );
+        }
+
+        #[tokio::test]
+        async fn all_six_put_writebacks_and_error_mappings_match_wire_contract() {
+            let tok = make_jwt("writer");
+            let (auth_base, _) = spawn_seq_server(vec![
+                ("200 OK", "", serde_json::json!({ "token": tok, "ttl": 300 }).to_string()),
+            ]);
+            let ok = r#"{"success":true}"#.to_string();
+            let (api_base, reqs) = spawn_seq_server(vec![
+                ("200 OK", "", ok.clone()),
+                ("200 OK", "", ok.clone()),
+                ("200 OK", "", ok.clone()),
+                ("200 OK", "", ok.clone()),
+                ("200 OK", "", ok.clone()),
+                ("200 OK", "", ok.clone()),
+                ("403 Forbidden", "", r#"{"success":false,"message":"denied"}"#.to_string()),
+                ("429 Too Many Requests", "Retry-After: 7\r\n", r#"{"success":false}"#.to_string()),
+            ]);
+
+            let store = Arc::new(MemoryCredentialStore::default());
+            let auth = DdbAuthManager::with_auth_url(store, format!("{auth_base}/v1/cobalt-token"));
+            auth.save_session("prof-w", "cookie-w").unwrap();
+
+            put_hp_at(&api_base, &auth, "prof-w", 42, 6, 3).await.unwrap();
+            put_death_saves_at(&api_base, &auth, "prof-w", 42, 2, 1).await.unwrap();
+            put_spell_slots_at(&api_base, &auth, "prof-w", 42, [1, 2, 0, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            put_pact_magic_at(&api_base, &auth, "prof-w", 42, [0, 1, 0, 0, 0]).await.unwrap();
+            put_limited_use_at(&api_base, &auth, "prof-w", 42, 501, 222, 2).await.unwrap();
+            put_currency_at(&api_base, &auth, "prof-w", 42, 1, 2, 3, 4, 5).await.unwrap();
+
+            let err403 = put_hp_at(&api_base, &auth, "prof-w", 42, 0, 0).await.unwrap_err();
+            assert!(matches!(err403, DdbWriteError::Forbidden(_)));
+
+            let err429 = put_hp_at(&api_base, &auth, "prof-w", 42, 0, 0).await.unwrap_err();
+            assert!(matches!(err429, DdbWriteError::RateLimited { retry_after_secs: Some(7) }));
+
+            let list = reqs.lock().unwrap();
+            assert_eq!(list[0].method, "PUT");
+            assert_eq!(list[0].path, "/life/hp/damage-taken");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[0].body).unwrap(),
+                serde_json::json!({ "removedHitPoints": 6, "temporaryHitPoints": 3, "characterId": 42 })
+            );
+            assert_eq!(list[1].path, "/life/death-saves");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[1].body).unwrap(),
+                serde_json::json!({ "successCount": 2, "failCount": 1, "characterId": 42 })
+            );
+            assert_eq!(list[2].path, "/spell/slots");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[2].body).unwrap(),
+                serde_json::json!({
+                    "level1": 1, "level2": 2, "level3": 0, "level4": 0, "level5": 0,
+                    "level6": 0, "level7": 0, "level8": 0, "level9": 0, "characterId": 42
+                })
+            );
+            assert_eq!(list[3].path, "/spell/pact-magic");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[3].body).unwrap(),
+                serde_json::json!({
+                    "level1": 0, "level2": 1, "level3": 0, "level4": 0, "level5": 0, "characterId": 42
+                })
+            );
+            assert_eq!(list[4].path, "/action/limited-use");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[4].body).unwrap(),
+                serde_json::json!({ "id": 501, "entityTypeId": 222, "uses": 2, "characterId": 42 })
+            );
+            assert_eq!(list[5].path, "/inventory/currency");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&list[5].body).unwrap(),
+                serde_json::json!({ "cp": 1, "sp": 2, "ep": 3, "gp": 4, "pp": 5, "characterId": 42 })
+            );
+        }
     }
 }

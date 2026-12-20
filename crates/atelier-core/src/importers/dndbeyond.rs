@@ -826,7 +826,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         if handled_mods.contains(&key) {
             continue;
         }
-        if is_modifier_noise(&m.mod_type) {
+        if is_modifier_noise(&m.mod_type, &m.sub_type) {
             continue;
         }
         warnings.push(format!(
@@ -2416,25 +2416,36 @@ fn estimate_ac_and_shield(
     let mut ac_mod_bonus = 0_i64;
     let mut unarmored_bonus = 0_i64;
     let mut custom_ac_set: Option<i64> = None;
+    let mut unresolved_ac_mod = false;
 
     for m in mods {
         if m.sub_type == "armor-class" {
             match m.mod_type.as_str() {
                 "bonus" => {
                     handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-                    ac_mod_bonus += m.resolved_value(ability_mods).unwrap_or(0);
+                    if let Some(v) = m.resolved_value(ability_mods) {
+                        ac_mod_bonus += v;
+                    } else {
+                        unresolved_ac_mod = true;
+                    }
                 }
                 "set" => {
                     handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
                     if let Some(v) = m.resolved_value(ability_mods) {
                         custom_ac_set = Some(custom_ac_set.map_or(v, |prev| prev.max(v)));
+                    } else {
+                        unresolved_ac_mod = true;
                     }
                 }
                 _ => {}
             }
         } else if m.sub_type == "unarmored-armor-class" && m.mod_type == "bonus" {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-            unarmored_bonus += m.resolved_value(ability_mods).unwrap_or(0);
+            if let Some(v) = m.resolved_value(ability_mods) {
+                unarmored_bonus += v;
+            } else {
+                unresolved_ac_mod = true;
+            }
         }
     }
 
@@ -2468,7 +2479,7 @@ fn estimate_ac_and_shield(
             ov
         }
     } else if let Some(&armor_ac) = armor_candidates.iter().max() {
-        if ac_mod_bonus != 0 || value_bonus != 0 {
+        if unresolved_ac_mod {
             warnings.push("Custom AC modifiers applied; verify final AC in sheet.");
         }
         armor_ac + ac_mod_bonus + value_bonus
@@ -2476,7 +2487,7 @@ fn estimate_ac_and_shield(
         warnings.push("AC uses a 'set armor-class' modifier; verify final AC in sheet.");
         set_ac + ac_mod_bonus + value_bonus
     } else {
-        if unarmored_bonus != 0 || ac_mod_bonus != 0 || value_bonus != 0 {
+        if unresolved_ac_mod {
             warnings.push("Estimated AC from Dexterity + modifiers; verify final AC in sheet.");
         }
         10 + dex_mod + unarmored_bonus + ac_mod_bonus + value_bonus
@@ -2665,11 +2676,11 @@ fn join_non_empty_slices(parts: &[&str]) -> String {
         .join(", ")
 }
 
-fn is_modifier_noise(mod_type: &str) -> bool {
+fn is_modifier_noise(mod_type: &str, sub_type: &str) -> bool {
     matches!(
         mod_type,
-        "language" | "sense" | "resistance" | "immunity" | "vulnerability" | "size"
-    )
+        "language" | "sense" | "resistance" | "immunity" | "vulnerability" | "size" | "proficiency"
+    ) || (mod_type == "set" && sub_type == "subclass")
 }
 
 fn strip_html_tags(raw: &str) -> String {
@@ -5919,5 +5930,72 @@ mod tests {
         let items: Vec<InventoryItem> =
             serde_json::from_value(sheet.get("sheet_inventory").unwrap().clone()).unwrap();
         assert_eq!(items[0].description, "Illuminates a clear camp area.");
+    }
+
+    #[test]
+    fn suppresses_noise_proficiency_subclass_and_resolved_ac_warnings() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Rowan",
+                "classes": [{
+                    "level": 3,
+                    "isStartingClass": true,
+                    "definition": { "name": "Scholar", "hitDice": 6 }
+                }],
+                "stats": [
+                    { "id": 1, "value": 8 },
+                    { "id": 2, "value": 14 },
+                    { "id": 3, "value": 12 },
+                    { "id": 4, "value": 16 },
+                    { "id": 5, "value": 10 },
+                    { "id": 6, "value": 10 }
+                ],
+                "modifiers": {
+                    "class": [
+                        { "type": "set", "subType": "subclass" },
+                        { "type": "proficiency", "subType": "dagger" },
+                        { "type": "proficiency", "subType": "dart" },
+                        { "type": "proficiency", "subType": "sling" },
+                        { "type": "proficiency", "subType": "quarterstaff" },
+                        { "type": "proficiency", "subType": "crossbow-light" },
+                        { "type": "bonus", "subType": "unarmored-armor-class", "value": 2 }
+                    ],
+                    "feat": [
+                        { "type": "advantage", "subType": "saving-throws" },
+                        { "type": "advantage", "subType": "death-saving-throws" }
+                    ]
+                }
+            }
+        });
+
+        let result = parse_dndbeyond_json(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        let sheet: Map<String, Value> =
+            serde_json::from_str(&result.character.sheet_json).unwrap();
+        assert_eq!(sheet.get("ac").and_then(Value::as_i64), Some(14));
+
+        for noise in [
+            "Estimated AC",
+            "set: subclass",
+            "proficiency: dagger",
+            "proficiency: dart",
+            "proficiency: sling",
+            "proficiency: quarterstaff",
+            "proficiency: crossbow-light",
+        ] {
+            assert!(
+                !result.warnings.iter().any(|w| w.contains(noise)),
+                "unexpected warning matching '{noise}' in {:?}",
+                result.warnings
+            );
+        }
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("advantage: saving-throws")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("advantage: death-saving-throws")));
     }
 }
