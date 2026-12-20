@@ -65,6 +65,16 @@ pub fn damage_type_label(raw: &str) -> String {
         .unwrap_or_else(|| raw.trim().to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalActionRef {
+    pub id: i64,
+    pub entity_type_id: i64,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SheetAction {
     pub id: String,
@@ -99,6 +109,16 @@ pub struct SheetAction {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_array_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalActionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spell_level: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ritual: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub concentration: bool,
 }
 
 impl SheetAction {
@@ -464,6 +484,16 @@ fn parse_action_entry(
         .or(uses_max);
     let recharge = str_field(obj, "recharge");
     let description = str_field(obj, "description").unwrap_or_default();
+    let external_ref = obj
+        .get("external_ref")
+        .and_then(|v| serde_json::from_value::<ExternalActionRef>(v.clone()).ok());
+    let spell_level = obj.get("spell_level").and_then(value_as_i32);
+    let prepared = obj.get("prepared").and_then(Value::as_bool);
+    let ritual = obj.get("ritual").and_then(Value::as_bool).unwrap_or(false);
+    let concentration = obj
+        .get("concentration")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut action = SheetAction {
         id,
@@ -483,6 +513,11 @@ fn parse_action_entry(
         recharge,
         description,
         source_array_key: Some(array_key.to_string()),
+        external_ref,
+        spell_level,
+        prepared,
+        ritual,
+        concentration,
     };
     action.normalize_resolution();
     Some(action)
@@ -608,6 +643,155 @@ pub fn remove_sheet_action(
         return None;
     }
     serde_json::to_string(&sheet).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestKind {
+    Short,
+    Long,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestSummary {
+    pub hp_restored: i64,
+    pub hit_dice_restored: i64,
+    pub spell_slots_reset: i64,
+    pub pact_slots_reset: bool,
+    pub actions_reset: usize,
+    pub exhaustion_reduced: bool,
+}
+
+fn recharge_resets_on(recharge: Option<&str>, kind: RestKind) -> bool {
+    let norm = recharge.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    if norm.is_empty() || norm == "none" {
+        return false;
+    }
+    match kind {
+        RestKind::Short => norm.contains("short"),
+        RestKind::Long => {
+            norm.contains("short") || norm.contains("long") || norm.contains("dawn")
+        }
+    }
+}
+
+/// Applies a `"dnd5e"` Short Rest or Long Rest directly to a sheet JSON object.
+pub fn apply_dnd5e_rest(
+    sheet_json: &str,
+    kind: RestKind,
+    edition: &str,
+) -> Option<(String, RestSummary)> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let mut summary = RestSummary::default();
+
+    const ACTION_ARRAYS: [&str; 8] = [
+        "sheet_attacks",
+        "sheet_spells",
+        "sheet_features",
+        "actions",
+        "bonus_actions",
+        "reactions",
+        "legendary_actions",
+        "traits",
+    ];
+    for array_key in ACTION_ARRAYS {
+        if let Some(arr) = sheet.get_mut(array_key).and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                let Some(obj) = item.as_object_mut() else {
+                    continue;
+                };
+                let recharge = obj.get("recharge").and_then(Value::as_str);
+                if !recharge_resets_on(recharge, kind) {
+                    continue;
+                }
+                let Some(max_uses) = obj
+                    .get("uses_max")
+                    .or_else(|| obj.get("uses"))
+                    .and_then(value_as_i32)
+                    .filter(|&n| n > 0)
+                else {
+                    continue;
+                };
+                let cur_rem = obj
+                    .get("uses_remaining")
+                    .and_then(value_as_i32)
+                    .unwrap_or(max_uses);
+                if cur_rem < max_uses {
+                    obj.insert(String::from("uses_remaining"), Value::from(max_uses));
+                    summary.actions_reset += 1;
+                }
+            }
+        }
+    }
+
+    let pact_used = sheet
+        .get("pact_slot_used")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if pact_used > 0 {
+        sheet.insert(String::from("pact_slot_used"), Value::from(0));
+        summary.pact_slots_reset = true;
+    }
+
+    if kind == RestKind::Long {
+        if let Some(max_hp) = sheet.get("max_hp").and_then(Value::as_i64).filter(|&n| n > 0) {
+            let prev_hp = sheet.get("hp").and_then(Value::as_i64).unwrap_or(max_hp);
+            if prev_hp < max_hp {
+                summary.hp_restored = max_hp - prev_hp;
+                sheet.insert(String::from("hp"), Value::from(max_hp));
+            }
+        }
+        if sheet.contains_key("temp_hp") {
+            sheet.insert(String::from("temp_hp"), Value::from(0));
+        }
+        if sheet.contains_key("death_save_successes") {
+            sheet.insert(String::from("death_save_successes"), Value::from(0));
+        }
+        if sheet.contains_key("death_save_failures") {
+            sheet.insert(String::from("death_save_failures"), Value::from(0));
+        }
+
+        for lvl in 1..=9 {
+            let used_key = format!("spell_slot_{lvl}_used");
+            let used = sheet.get(&used_key).and_then(Value::as_i64).unwrap_or(0);
+            if used > 0 {
+                sheet.insert(used_key, Value::from(0));
+                summary.spell_slots_reset += used;
+            }
+        }
+
+        if let Some(hd_max) = sheet
+            .get("hit_dice_max")
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+        {
+            let prev_hd = sheet
+                .get("hit_dice_remaining")
+                .and_then(Value::as_i64)
+                .unwrap_or(hd_max)
+                .clamp(0, hd_max);
+            let next_hd = if edition.trim() == "2024" {
+                hd_max
+            } else {
+                let gain = (hd_max / 2).max(1);
+                (prev_hd + gain).min(hd_max)
+            };
+            if next_hd > prev_hd {
+                summary.hit_dice_restored = next_hd - prev_hd;
+                sheet.insert(String::from("hit_dice_remaining"), Value::from(next_hd));
+            }
+        }
+
+        let exhaustion = sheet
+            .get("exhaustion")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if exhaustion > 0 {
+            sheet.insert(String::from("exhaustion"), Value::from(exhaustion - 1));
+            summary.exhaustion_reduced = true;
+        }
+    }
+
+    serde_json::to_string(&sheet).ok().map(|s| (s, summary))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -867,6 +1051,11 @@ mod tests {
             recharge: None,
             description: String::new(),
             source_array_key: None,
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
         };
         let mut norm = save_only.clone();
         norm.normalize_resolution();
@@ -944,5 +1133,136 @@ mod tests {
         let prof = extract_defense_profile(&base.to_string());
         assert_eq!(prof.resistances, vec![String::from("cold")]);
         assert_eq!(prof.immunities, vec![String::from("fire")]);
+    }
+
+    #[test]
+    fn sheet_action_preserves_external_ref_and_spell_metadata_and_legacy_json_loads() {
+        let legacy: SheetAction = serde_json::from_value(json!({
+            "id": "legacy_act",
+            "name": "Legacy Strike"
+        }))
+        .unwrap();
+        assert_eq!(legacy.external_ref, None);
+        assert_eq!(legacy.spell_level, None);
+        assert_eq!(legacy.prepared, None);
+        assert!(!legacy.ritual);
+        assert!(!legacy.concentration);
+
+        let action = SheetAction {
+            id: String::from("ddb_spell_1001"),
+            name: String::from("Frost Ward"),
+            category: String::from("spell"),
+            activation: String::from("Action"),
+            range: String::from("Self"),
+            attack_bonus: None,
+            attack_type: None,
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![],
+            healing_formula: None,
+            uses_max: Some(1),
+            uses_remaining: Some(1),
+            recharge: Some(String::from("Long Rest")),
+            description: String::from("Wards against frost."),
+            source_array_key: Some(String::from("sheet_spells")),
+            external_ref: Some(ExternalActionRef {
+                id: 1001,
+                entity_type_id: 222,
+            }),
+            spell_level: Some(1),
+            prepared: Some(true),
+            ritual: true,
+            concentration: true,
+        };
+        let sheet_json = upsert_custom_sheet_action("{}", "sheet_spells", &action).unwrap();
+        let parsed: Map<String, Value> = serde_json::from_str(&sheet_json).unwrap();
+        let extracted = extract_actor_actions(&parsed, &Map::new());
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(
+            extracted[0].external_ref,
+            Some(ExternalActionRef {
+                id: 1001,
+                entity_type_id: 222,
+            })
+        );
+        assert_eq!(extracted[0].spell_level, Some(1));
+        assert_eq!(extracted[0].prepared, Some(true));
+        assert!(extracted[0].ritual);
+        assert!(extracted[0].concentration);
+    }
+
+    #[test]
+    fn apply_dnd5e_rest_handles_short_and_long_rests_for_2014_and_2024() {
+        let base = json!({
+            "hp": 12,
+            "max_hp": 30,
+            "temp_hp": 5,
+            "death_save_successes": 2,
+            "death_save_failures": 1,
+            "hit_dice_remaining": 1,
+            "hit_dice_max": 5,
+            "exhaustion": 2,
+            "spell_slot_1_max": 4,
+            "spell_slot_1_used": 3,
+            "spell_slot_2_max": 2,
+            "spell_slot_2_used": 1,
+            "pact_slot_level": 2,
+            "pact_slot_max": 2,
+            "pact_slot_used": 2,
+            "sheet_features": [
+                { "id": "sr", "name": "Short Feat", "uses_max": 2, "uses_remaining": 0, "recharge": "Short Rest" },
+                { "id": "lr", "name": "Long Feat", "uses_max": 1, "uses_remaining": 0, "recharge": "Long Rest" },
+                { "id": "dw", "name": "Dawn Wand", "uses_max": 3, "uses_remaining": 1, "recharge": "Dawn" },
+                { "id": "nn", "name": "Manual Counter", "uses_max": 3, "uses_remaining": 1, "recharge": "None" }
+            ]
+        })
+        .to_string();
+
+        let (short_json, short_sum) = apply_dnd5e_rest(&base, RestKind::Short, "2014").unwrap();
+        assert_eq!(short_sum.hp_restored, 0);
+        assert_eq!(short_sum.spell_slots_reset, 0);
+        assert!(short_sum.pact_slots_reset);
+        assert_eq!(short_sum.actions_reset, 1);
+        let short_map: Map<String, Value> = serde_json::from_str(&short_json).unwrap();
+        assert_eq!(short_map.get("hp").and_then(Value::as_i64), Some(12));
+        assert_eq!(short_map.get("pact_slot_used").and_then(Value::as_i64), Some(0));
+        assert_eq!(
+            short_map.get("spell_slot_1_used").and_then(Value::as_i64),
+            Some(3)
+        );
+        let s_feats: Vec<SheetAction> =
+            serde_json::from_value(short_map.get("sheet_features").unwrap().clone()).unwrap();
+        assert_eq!(s_feats.iter().find(|f| f.id == "sr").unwrap().uses_remaining, Some(2));
+        assert_eq!(s_feats.iter().find(|f| f.id == "lr").unwrap().uses_remaining, Some(0));
+        assert_eq!(s_feats.iter().find(|f| f.id == "dw").unwrap().uses_remaining, Some(1));
+        assert_eq!(s_feats.iter().find(|f| f.id == "nn").unwrap().uses_remaining, Some(1));
+
+        let (long14_json, long14_sum) = apply_dnd5e_rest(&base, RestKind::Long, "2014").unwrap();
+        assert_eq!(long14_sum.hp_restored, 18);
+        assert_eq!(long14_sum.hit_dice_restored, 2); // floor(5/2) = 2
+        assert_eq!(long14_sum.spell_slots_reset, 4);
+        assert!(long14_sum.pact_slots_reset);
+        assert!(long14_sum.exhaustion_reduced);
+        assert_eq!(long14_sum.actions_reset, 3);
+        let l14: Map<String, Value> = serde_json::from_str(&long14_json).unwrap();
+        assert_eq!(l14.get("hp").and_then(Value::as_i64), Some(30));
+        assert_eq!(l14.get("temp_hp").and_then(Value::as_i64), Some(0));
+        assert_eq!(l14.get("death_save_successes").and_then(Value::as_i64), Some(0));
+        assert_eq!(l14.get("death_save_failures").and_then(Value::as_i64), Some(0));
+        assert_eq!(l14.get("hit_dice_remaining").and_then(Value::as_i64), Some(3));
+        assert_eq!(l14.get("exhaustion").and_then(Value::as_i64), Some(1));
+        assert_eq!(l14.get("spell_slot_1_used").and_then(Value::as_i64), Some(0));
+        assert_eq!(l14.get("spell_slot_2_used").and_then(Value::as_i64), Some(0));
+        assert_eq!(l14.get("pact_slot_used").and_then(Value::as_i64), Some(0));
+        let l14_feats: Vec<SheetAction> =
+            serde_json::from_value(l14.get("sheet_features").unwrap().clone()).unwrap();
+        assert_eq!(l14_feats.iter().find(|f| f.id == "nn").unwrap().uses_remaining, Some(1));
+        assert_eq!(l14_feats.iter().find(|f| f.id == "dw").unwrap().uses_remaining, Some(3));
+
+        let (long24_json, long24_sum) = apply_dnd5e_rest(&base, RestKind::Long, "2024").unwrap();
+        assert_eq!(long24_sum.hit_dice_restored, 4); // 2024 restores full hit dice
+        let l24: Map<String, Value> = serde_json::from_str(&long24_json).unwrap();
+        assert_eq!(l24.get("hit_dice_remaining").and_then(Value::as_i64), Some(5));
     }
 }

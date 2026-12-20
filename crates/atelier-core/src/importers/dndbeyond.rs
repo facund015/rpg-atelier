@@ -1,5 +1,6 @@
 use crate::character_vault::{DndBeyondSource, LocalCharacter};
-use crate::combat::{DamagePartSpec, SheetAction, DAMAGE_TYPES};
+use crate::combat::{DamagePartSpec, ExternalActionRef, SheetAction, DAMAGE_TYPES};
+use crate::compendium::{CompendiumEntry, CompendiumRegistry};
 use crate::inventory::{CurrencyWallet, InventoryItem};
 use crate::system_pack::{assemble_pack, PackError, PackSelection, DEFAULT_SYSTEM_ID};
 use serde_json::{Map, Value};
@@ -493,6 +494,11 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
 
     let dex_mod = ability_mod(ability_scores[1]);
     let con_mod = ability_mod(ability_scores[2]);
+    let mut ability_mods = [0_i64; 6];
+    for (idx, score) in ability_scores.iter().enumerate() {
+        ability_mods[idx] = ability_mod(*score);
+    }
+    let cv_overrides = parse_character_value_overrides(data_obj, &mut warnings);
 
     // Hit Points
     let mut hp_per_level_mod = 0_i64;
@@ -500,10 +506,10 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     for m in &active_mods {
         if m.mod_type == "bonus" && m.sub_type == "hit-points-per-level" {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-            hp_per_level_mod += m.value.unwrap_or(1);
+            hp_per_level_mod += m.resolved_value(&ability_mods).unwrap_or(1);
         } else if m.mod_type == "bonus" && m.sub_type == "hit-points" {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-            hp_flat_mod += m.value.unwrap_or(0);
+            hp_flat_mod += m.resolved_value(&ability_mods).unwrap_or(0);
         }
     }
 
@@ -547,8 +553,13 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     sheet.insert(String::from("temp_hp"), Value::from(temp_hp));
 
     // Armor Class & Shield
-    let (base_ac, shield_equipped, shield_bonus) =
-        estimate_ac_and_shield(data_obj, &active_mods, dex_mod, &mut handled_mods, &mut warnings);
+    let (base_ac, shield_equipped, shield_bonus) = estimate_ac_and_shield(
+        data_obj,
+        &active_mods,
+        &ability_mods,
+        &mut handled_mods,
+        &mut warnings,
+    );
     sheet.insert(String::from("ac"), Value::from(base_ac));
     sheet.insert(
         String::from("shield_equipped"),
@@ -566,18 +577,22 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         if m.sub_type == "speed" || m.sub_type == "innate-speed-walking" {
             if m.mod_type == "bonus" {
                 handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-                speed_bonus += m.value.unwrap_or(0);
+                speed_bonus += m.resolved_value(&ability_mods).unwrap_or(0);
             } else if m.mod_type == "set" {
                 handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-                if let Some(v) = m.value {
+                if let Some(v) = m.resolved_value(&ability_mods) {
                     speed_set = Some(speed_set.map_or(v, |prev| prev.max(v)));
                 }
             }
         }
     }
-    let effective_speed = speed_set
-        .map_or(base_speed + speed_bonus, |s| s.max(base_speed) + speed_bonus)
-        .clamp(0, 200);
+    let effective_speed = if let Some(ov) = cv_overrides.speed_override {
+        ov
+    } else {
+        speed_set.map_or(base_speed + speed_bonus, |s| s.max(base_speed) + speed_bonus)
+            + cv_overrides.speed_bonus
+    }
+    .clamp(0, 200);
     sheet.insert(String::from("speed"), Value::from(effective_speed));
 
     // Initiative misc bonus
@@ -585,8 +600,13 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     for m in &active_mods {
         if m.mod_type == "bonus" && m.sub_type == "initiative" {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-            init_misc += m.value.unwrap_or(0);
+            init_misc += m.resolved_value(&ability_mods).unwrap_or(0);
         }
+    }
+    if let Some(init_ov) = cv_overrides.init_override {
+        init_misc = init_ov - dex_mod;
+    } else {
+        init_misc += cv_overrides.init_bonus;
     }
     sheet.insert(
         String::from("init_misc_bonus"),
@@ -617,7 +637,16 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
                 has_save = true;
             }
         }
+        if let Some(&ov) = cv_overrides.save_prof_overrides.get(&ab.id) {
+            has_save = ov;
+        }
         sheet.insert(ab.save_field.to_string(), Value::from(has_save));
+    }
+    if cv_overrides.save_misc_bonus != 0 {
+        sheet.insert(
+            String::from("save_misc_bonus"),
+            Value::from(cv_overrides.save_misc_bonus.clamp(-10, 20)),
+        );
     }
 
     // Skills & ability check half-proficiency
@@ -719,22 +748,42 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
 
     // Structured v0.4 sheet data: currency, defenses, inventory, attacks, spells, and features.
     let prof_bonus = 2 + ((level.max(1) - 1) / 4);
-    let mut ability_mods = [0_i64; 6];
-    for (idx, score) in ability_scores.iter().enumerate() {
-        ability_mods[idx] = ability_mod(*score);
+
+    // Spellcasting ability, misc bonus, regular spell slots (1-9), and Pact Magic slots.
+    if let Some(cast_ability) = extract_primary_spellcasting_ability(data_obj) {
+        sheet.insert(String::from("spellcasting_ability"), Value::from(cast_ability));
     }
+    let mut spell_misc_bonus = 0_i64;
+    for m in &active_mods {
+        if m.mod_type == "bonus"
+            && (m.matches_slug("spell-attacks")
+                || m.matches_slug("spell-attack")
+                || m.matches_slug("spell-save-dc"))
+        {
+            handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
+            spell_misc_bonus += m.resolved_value(&ability_mods).unwrap_or(0);
+        }
+    }
+    if spell_misc_bonus != 0 {
+        sheet.insert(
+            String::from("spell_misc_bonus"),
+            Value::from(spell_misc_bonus.clamp(-5, 10)),
+        );
+    }
+    extract_spell_and_pact_slots(data_obj, &mut sheet);
 
     let (item_def_defenses, item_magic_bonuses) = extract_item_grants(data_obj, &mut handled_mods);
     extract_character_defenses(data_obj, &mut sheet, &mut handled_mods);
     extract_currency(data_obj, &mut sheet);
 
-    let (inventory_items, mut sheet_attacks) = extract_inventory_and_weapons(
+    let (inventory_items, mut sheet_attacks, item_use_features) = extract_inventory_and_weapons(
         data_obj,
         &active_mods,
         &item_def_defenses,
         &item_magic_bonuses,
         &ability_mods,
         prof_bonus,
+        &cv_overrides,
         &mut handled_mods,
     );
     if !inventory_items.is_empty() {
@@ -746,9 +795,14 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     let (custom_attacks, mut sheet_features) =
         extract_custom_actions(data_obj, &ability_mods, prof_bonus);
     sheet_attacks.extend(custom_attacks);
+    sheet_features.extend(item_use_features);
 
-    let sheet_spells = extract_spells(data_obj, &ability_mods, prof_bonus);
+    let mut sheet_spells = extract_spells(data_obj, &ability_mods, prof_bonus);
     extract_actions_and_traits(data_obj, &ability_mods, prof_bonus, &mut sheet_features);
+
+    apply_action_character_value_overrides(&mut sheet_attacks, &cv_overrides);
+    apply_action_character_value_overrides(&mut sheet_spells, &cv_overrides);
+    apply_action_character_value_overrides(&mut sheet_features, &cv_overrides);
 
     if !sheet_attacks.is_empty() {
         if let Ok(val) = serde_json::to_value(&sheet_attacks) {
@@ -975,6 +1029,17 @@ pub fn merge_dndbeyond_update(
         "save_misc_bonus",
         "spellcasting_ability",
         "spell_misc_bonus",
+        "spell_slot_1_max",
+        "spell_slot_2_max",
+        "spell_slot_3_max",
+        "spell_slot_4_max",
+        "spell_slot_5_max",
+        "spell_slot_6_max",
+        "spell_slot_7_max",
+        "spell_slot_8_max",
+        "spell_slot_9_max",
+        "pact_slot_level",
+        "pact_slot_max",
         "race",
         "species",
         "background",
@@ -1028,6 +1093,29 @@ pub fn merge_dndbeyond_update(
                 Value::from(prev_hd.clamp(0, new_hd_max)),
             );
         }
+    }
+
+    // Preserve local used spell and pact slots clamped to the new maximums.
+    for lvl in 1..=9 {
+        let max_key = format!("spell_slot_{lvl}_max");
+        let used_key = format!("spell_slot_{lvl}_used");
+        if let Some(new_max) = merged_sheet.get(&max_key).and_then(Value::as_i64) {
+            let prev_used = existing_sheet
+                .get(&used_key)
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            merged_sheet.insert(used_key, Value::from(prev_used.clamp(0, new_max.max(0))));
+        }
+    }
+    if let Some(new_pact_max) = merged_sheet.get("pact_slot_max").and_then(Value::as_i64) {
+        let prev_pact_used = existing_sheet
+            .get("pact_slot_used")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        merged_sheet.insert(
+            String::from("pact_slot_used"),
+            Value::from(prev_pact_used.clamp(0, new_pact_max.max(0))),
+        );
     }
 
     let mut diff = DndBeyondUpdateDiff::default();
@@ -1183,6 +1271,11 @@ fn action_fields_changed(prev: &SheetAction, next: &SheetAction) -> bool {
         || prev.uses_max != next.uses_max
         || prev.recharge != next.recharge
         || prev.description != next.description
+        || prev.external_ref != next.external_ref
+        || prev.spell_level != next.spell_level
+        || prev.prepared != next.prepared
+        || prev.ritual != next.ritual
+        || prev.concentration != next.concentration
 }
 
 fn merge_action_array(
@@ -1409,6 +1502,234 @@ fn dedup_ddb_id(used: &mut HashSet<String>, base: String) -> String {
     }
 }
 
+fn compendium_bucket(category: &str) -> Option<&'static str> {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "spells" | "spell" => Some("spell"),
+        "items" | "item" => Some("item"),
+        "feats" | "feat" | "traits" | "trait" | "classes" | "subclasses" | "features" => {
+            Some("feature")
+        }
+        _ => None,
+    }
+}
+
+fn entry_description_text(entry: &CompendiumEntry) -> String {
+    entry
+        .data
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let sum = entry.summary.trim();
+            (!sum.is_empty()).then_some(sum)
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+fn enrich_action_from_entry(act: &mut SheetAction, entry: &CompendiumEntry) -> bool {
+    let mut changed = false;
+    if act.description.trim().is_empty() {
+        let desc = entry_description_text(entry);
+        if !desc.is_empty() {
+            act.description = desc;
+            changed = true;
+        }
+    }
+    if act.range.trim().is_empty() {
+        if let Some(range) = entry
+            .data
+            .get("range")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            act.range = range.to_string();
+            changed = true;
+        }
+    }
+    if act.activation.trim().is_empty() {
+        if let Some(act_str) = entry
+            .data
+            .get("casting_time")
+            .or_else(|| entry.data.get("activation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            act.activation = act_str.to_string();
+            changed = true;
+        }
+    }
+    if act.damage_parts.is_empty() {
+        if let Some(parts) = entry
+            .data
+            .get("damage_parts")
+            .and_then(|v| serde_json::from_value::<Vec<DamagePartSpec>>(v.clone()).ok())
+            .filter(|p| !p.is_empty())
+        {
+            act.damage_parts = parts;
+            changed = true;
+        }
+    }
+    if act.healing_formula.is_none() {
+        if let Some(heal) = entry
+            .data
+            .get("healing_formula")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            act.healing_formula = Some(heal.to_string());
+            changed = true;
+        }
+    }
+    if act.category == "spell" {
+        if !act.ritual && entry.data.get("ritual").and_then(Value::as_bool) == Some(true) {
+            act.ritual = true;
+            changed = true;
+        }
+        if !act.concentration
+            && entry.data.get("concentration").and_then(Value::as_bool) == Some(true)
+        {
+            act.concentration = true;
+            changed = true;
+        }
+        if act.spell_level.is_none() {
+            if let Some(lvl) = entry
+                .data
+                .get("level")
+                .and_then(Value::as_i64)
+                .filter(|&l| (0..=9).contains(&l))
+            {
+                act.spell_level = Some(lvl as i32);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Optionally enriches missing descriptions and action fields on an imported `"dnd5e"`
+/// character using loaded local compendium packs matching edition, category, and name/slug.
+/// Never overwrites D&D Beyond IDs, `external_ref`, computed bonuses, or use counters.
+pub fn enrich_character_from_compendium(
+    character: &mut LocalCharacter,
+    registry: &CompendiumRegistry,
+) -> usize {
+    if registry.total_entries() == 0
+        || !character.system_id.eq_ignore_ascii_case(DEFAULT_SYSTEM_ID)
+    {
+        return 0;
+    }
+
+    let char_edition = character.edition.as_deref();
+    let mut index: HashMap<(&'static str, String), usize> = HashMap::new();
+    for (idx, item) in registry.entries().iter().enumerate() {
+        if !item.matches_context(Some(DEFAULT_SYSTEM_ID), char_edition) {
+            continue;
+        }
+        let Some(bucket) = compendium_bucket(&item.entry.category) else {
+            continue;
+        };
+        let name_slug = normalize_slug(&item.entry.name);
+        if !name_slug.is_empty() {
+            index.entry((bucket, name_slug)).or_insert(idx);
+        }
+        let id_slug = normalize_slug(&item.entry.id);
+        if !id_slug.is_empty() {
+            index.entry((bucket, id_slug)).or_insert(idx);
+        }
+    }
+    if index.is_empty() {
+        return 0;
+    }
+
+    let Ok(mut sheet) = serde_json::from_str::<Map<String, Value>>(&character.sheet_json) else {
+        return 0;
+    };
+
+    let mut enriched_count = 0usize;
+    let mut resolved_cache: HashMap<usize, CompendiumEntry> = HashMap::new();
+    let get_entry = |cache: &mut HashMap<usize, CompendiumEntry>, idx: usize| -> Option<CompendiumEntry> {
+        if !cache.contains_key(&idx) {
+            if let Ok(resolved) = registry.resolve_entry_at(idx) {
+                cache.insert(idx, resolved);
+            }
+        }
+        cache.get(&idx).cloned()
+    };
+
+    for (array_key, bucket) in [
+        ("sheet_spells", "spell"),
+        ("sheet_attacks", "item"),
+        ("sheet_features", "feature"),
+    ] {
+        let Some(raw_val) = sheet.get(array_key) else {
+            continue;
+        };
+        let Ok(mut actions) = serde_json::from_value::<Vec<SheetAction>>(raw_val.clone()) else {
+            continue;
+        };
+        let mut array_changed = false;
+        for act in &mut actions {
+            let slug = normalize_slug(&act.name);
+            let Some(&entry_idx) = index.get(&(bucket, slug)) else {
+                continue;
+            };
+            let Some(entry) = get_entry(&mut resolved_cache, entry_idx) else {
+                continue;
+            };
+            if enrich_action_from_entry(act, &entry) {
+                enriched_count += 1;
+                array_changed = true;
+            }
+        }
+        if array_changed {
+            if let Ok(encoded) = serde_json::to_value(&actions) {
+                sheet.insert(array_key.to_string(), encoded);
+            }
+        }
+    }
+
+    if let Some(raw_inv) = sheet.get("sheet_inventory") {
+        if let Ok(mut items) = serde_json::from_value::<Vec<InventoryItem>>(raw_inv.clone()) {
+            let mut inv_changed = false;
+            for item in &mut items {
+                if !item.description.trim().is_empty() {
+                    continue;
+                }
+                let slug = normalize_slug(&item.name);
+                let Some(&entry_idx) = index.get(&("item", slug)) else {
+                    continue;
+                };
+                let Some(entry) = get_entry(&mut resolved_cache, entry_idx) else {
+                    continue;
+                };
+                let desc = entry_description_text(&entry);
+                if !desc.is_empty() {
+                    item.description = desc;
+                    enriched_count += 1;
+                    inv_changed = true;
+                }
+            }
+            if inv_changed {
+                if let Ok(encoded) = serde_json::to_value(&items) {
+                    sheet.insert(String::from("sheet_inventory"), encoded);
+                }
+            }
+        }
+    }
+
+    if enriched_count > 0 {
+        if let Ok(updated_json) = serde_json::to_string(&Value::Object(sheet)) {
+            character.sheet_json = updated_json;
+        }
+    }
+    enriched_count
+}
+
 fn copy_if_missing_bool(
     src: &Map<String, Value>,
     dst: &mut Map<String, Value>,
@@ -1445,6 +1766,7 @@ struct RawModifier {
     mod_type: String,
     sub_type: String,
     value: Option<i64>,
+    stat_id: Option<i64>,
     friendly_subtype: Option<String>,
     friendly_slug: Option<String>,
 }
@@ -1452,6 +1774,170 @@ struct RawModifier {
 impl RawModifier {
     fn matches_slug(&self, slug: &str) -> bool {
         self.sub_type == slug || self.friendly_slug.as_deref() == Some(slug)
+    }
+
+    fn resolved_value(&self, ability_mods: &[i64; 6]) -> Option<i64> {
+        let stat_mod = self
+            .stat_id
+            .filter(|id| (1..=6).contains(id))
+            .map(|id| mod_for_stat_id(ability_mods, id));
+        match (self.value, stat_mod) {
+            (Some(v), Some(sm)) => Some(v + sm),
+            (Some(v), None) => Some(v),
+            (None, Some(sm)) => Some(sm),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CharacterValueOverrides {
+    action_max_uses: HashMap<(i64, Option<i64>), i32>,
+    action_reset_type: HashMap<(i64, Option<i64>), i64>,
+    weapon_hit_bonus: HashMap<i64, i64>,
+    weapon_dmg_bonus: HashMap<i64, i64>,
+    init_bonus: i64,
+    init_override: Option<i64>,
+    speed_override: Option<i64>,
+    speed_bonus: i64,
+    save_prof_overrides: HashMap<i64, bool>,
+    save_misc_bonus: i64,
+}
+
+fn parse_cv_int(val: Option<&Value>) -> Option<i64> {
+    val.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+}
+
+fn parse_character_value_overrides(
+    data: &Map<String, Value>,
+    warnings: &mut WarningCollector,
+) -> CharacterValueOverrides {
+    let mut out = CharacterValueOverrides::default();
+    let Some(vals) = data.get("characterValues").and_then(Value::as_array) else {
+        return out;
+    };
+    for cv in vals {
+        let Some(type_id) = cv.get("typeId").and_then(Value::as_i64) else {
+            continue;
+        };
+        let value_id = parse_cv_int(cv.get("valueId"));
+        let value_type_id = parse_cv_int(cv.get("valueTypeId"));
+        let int_val = parse_cv_int(cv.get("value"));
+        match type_id {
+            4 => {
+                if let (Some(vid), Some(max_u)) = (value_id, int_val.filter(|&n| n > 0)) {
+                    out.action_max_uses
+                        .insert((vid, value_type_id), max_u.clamp(1, 999) as i32);
+                }
+            }
+            5 => {
+                if let (Some(vid), Some(rt)) = (value_id, int_val) {
+                    out.action_reset_type.insert((vid, value_type_id), rt);
+                }
+            }
+            12 => {
+                if let (Some(vid), Some(bonus)) = (value_id, int_val) {
+                    *out.weapon_hit_bonus.entry(vid).or_insert(0) += bonus;
+                }
+            }
+            13 => {
+                if let (Some(vid), Some(bonus)) = (value_id, int_val) {
+                    *out.weapon_dmg_bonus.entry(vid).or_insert(0) += bonus;
+                }
+            }
+            23 | 24 | 25 => {
+                warnings.push(format!(
+                    "Custom per-skill D&D Beyond override (characterValues typeId {type_id}) is not represented separately; review skills in sheet."
+                ));
+            }
+            39 => {
+                let ab_id = value_id.filter(|id| (1..=6).contains(id)).or_else(|| {
+                    let sub = cv.get("subType").and_then(Value::as_str).map(normalize_slug)?;
+                    ABILITIES
+                        .iter()
+                        .find(|a| {
+                            sub == a.sheet_key
+                                || sub == a.save_slug
+                                || sub.starts_with(a.sheet_key)
+                        })
+                        .map(|a| a.id)
+                });
+                if let (Some(id), Some(v)) = (ab_id, int_val) {
+                    out.save_prof_overrides.insert(id, v > 0);
+                }
+            }
+            40 => {
+                if value_id.is_some_and(|id| (1..=6).contains(&id)) {
+                    warnings.push(
+                        "Per-ability saving throw bonus (characterValues typeId 40) is not represented separately; review saving throws in sheet.",
+                    );
+                } else if let Some(v) = int_val {
+                    out.save_misc_bonus += v;
+                }
+            }
+            41 => {
+                warnings.push(
+                    "Per-ability saving throw override (characterValues typeId 41) is not represented separately; review saving throws in sheet.",
+                );
+            }
+            42 => {
+                if let Some(v) = int_val {
+                    out.init_bonus += v;
+                }
+            }
+            43 => {
+                if let Some(v) = int_val {
+                    out.init_override = Some(v);
+                }
+            }
+            45 => {
+                if let Some(v) = int_val.filter(|&n| n >= 0) {
+                    out.speed_override = Some(v);
+                }
+            }
+            46 => {
+                if let Some(v) = int_val {
+                    out.speed_bonus += v;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_action_character_value_overrides(
+    actions: &mut [SheetAction],
+    overrides: &CharacterValueOverrides,
+) {
+    if overrides.action_max_uses.is_empty() && overrides.action_reset_type.is_empty() {
+        return;
+    }
+    for act in actions {
+        let Some(ext) = act.external_ref else {
+            continue;
+        };
+        if let Some(&new_max) = overrides
+            .action_max_uses
+            .get(&(ext.id, Some(ext.entity_type_id)))
+            .or_else(|| overrides.action_max_uses.get(&(ext.id, None)))
+        {
+            let used = match (act.uses_max, act.uses_remaining) {
+                (Some(prev_max), Some(prev_rem)) => (prev_max - prev_rem).max(0),
+                _ => 0,
+            };
+            act.uses_max = Some(new_max);
+            act.uses_remaining = Some((new_max - used).clamp(0, new_max));
+        }
+        if let Some(&reset_code) = overrides
+            .action_reset_type
+            .get(&(ext.id, Some(ext.entity_type_id)))
+            .or_else(|| overrides.action_reset_type.get(&(ext.id, None)))
+        {
+            if let Some(label) = format_reset_type(Some(reset_code)) {
+                act.recharge = Some(label);
+            }
+        }
     }
 }
 
@@ -1636,10 +2122,12 @@ fn collect_active_modifiers(data: &Map<String, Value>) -> Vec<RawModifier> {
                 .get("value")
                 .and_then(Value::as_i64)
                 .or_else(|| obj.get("fixedValue").and_then(Value::as_i64));
+            let stat_id = obj.get("statId").and_then(Value::as_i64);
             out.push(RawModifier {
                 mod_type,
                 sub_type,
                 value,
+                stat_id,
                 friendly_subtype,
                 friendly_slug,
             });
@@ -1756,9 +2244,6 @@ fn detect_edition(data: &Map<String, Value>, mods: &[RawModifier]) -> String {
 }
 
 fn definition_is_2024(def: &Value) -> bool {
-    if def.get("isLegacy").and_then(Value::as_bool) == Some(false) {
-        return true;
-    }
     if def
         .get("sourceId")
         .and_then(Value::as_i64)
@@ -1871,10 +2356,11 @@ fn ability_mod(score: i64) -> i64 {
 fn estimate_ac_and_shield(
     data: &Map<String, Value>,
     mods: &[RawModifier],
-    dex_mod: i64,
+    ability_mods: &[i64; 6],
     handled_mods: &mut HashSet<(String, String)>,
     warnings: &mut WarningCollector,
 ) -> (i64, bool, i64) {
+    let dex_mod = ability_mods[1];
     let mut armor_candidates: Vec<i64> = Vec::new();
     let mut shield_equipped = false;
     let mut shield_bonus = 2_i64;
@@ -1936,11 +2422,11 @@ fn estimate_ac_and_shield(
             match m.mod_type.as_str() {
                 "bonus" => {
                     handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-                    ac_mod_bonus += m.value.unwrap_or(0);
+                    ac_mod_bonus += m.resolved_value(ability_mods).unwrap_or(0);
                 }
                 "set" => {
                     handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-                    if let Some(v) = m.value {
+                    if let Some(v) = m.resolved_value(ability_mods) {
                         custom_ac_set = Some(custom_ac_set.map_or(v, |prev| prev.max(v)));
                     }
                 }
@@ -1948,7 +2434,7 @@ fn estimate_ac_and_shield(
             }
         } else if m.sub_type == "unarmored-armor-class" && m.mod_type == "bonus" {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
-            unarmored_bonus += m.value.unwrap_or(0);
+            unarmored_bonus += m.resolved_value(ability_mods).unwrap_or(0);
         }
     }
 
@@ -2351,13 +2837,320 @@ fn format_activation(act_obj: Option<&Map<String, Value>>) -> String {
     }
 }
 
+fn extract_external_ref(obj: &Map<String, Value>) -> Option<ExternalActionRef> {
+    let id = obj.get("id").and_then(Value::as_i64)?;
+    let entity_type_id = obj.get("entityTypeId").and_then(Value::as_i64)?;
+    Some(ExternalActionRef { id, entity_type_id })
+}
+
+fn extract_limited_use(
+    obj: &Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+) -> (Option<i32>, Option<i32>, Option<String>) {
+    let lim = obj
+        .get("limitedUse")
+        .and_then(Value::as_object)
+        .or_else(|| fallback.and_then(|f| f.get("limitedUse").and_then(Value::as_object)));
+    let uses_max = lim
+        .and_then(|l| l.get("maxUses").and_then(Value::as_i64))
+        .filter(|&n| n > 0)
+        .map(|n| n as i32);
+    let used = lim
+        .and_then(|l| l.get("numberUsed").and_then(Value::as_i64))
+        .unwrap_or(0)
+        .max(0) as i32;
+    let uses_remaining = uses_max.map(|max| (max - used).clamp(0, max));
+    let recharge = format_reset_type(lim.and_then(|l| l.get("resetType").and_then(Value::as_i64)));
+    (uses_max, uses_remaining, recharge)
+}
+
 fn format_reset_type(reset_type: Option<i64>) -> Option<String> {
     match reset_type {
         Some(1) => Some(String::from("Short Rest")),
         Some(2) => Some(String::from("Long Rest")),
         Some(3) => Some(String::from("Dawn")),
+        Some(4) => Some(String::from("None")),
         _ => None,
     }
+}
+
+fn extract_primary_spellcasting_ability(data: &Map<String, Value>) -> Option<&'static str> {
+    let classes = data.get("classes").and_then(Value::as_array)?;
+    let map_stat = |id: i64| match id {
+        4 => Some("int"),
+        5 => Some("wis"),
+        6 => Some("cha"),
+        _ => None,
+    };
+    let extract_from_cls = |cls: &Value| {
+        cls.pointer("/subclassDefinition/spellCastingAbilityId")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                cls.pointer("/definition/spellCastingAbilityId")
+                    .and_then(Value::as_i64)
+            })
+            .and_then(map_stat)
+    };
+    for cls in classes {
+        if cls.get("isStartingClass").and_then(Value::as_bool) == Some(true) {
+            if let Some(ab) = extract_from_cls(cls) {
+                return Some(ab);
+            }
+        }
+    }
+    classes.iter().find_map(extract_from_cls)
+}
+
+const MULTICLASS_SPELL_SLOTS: [[i64; 9]; 20] = [
+    [2, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 2, 0, 0, 0, 0, 0, 0, 0],
+    [4, 3, 0, 0, 0, 0, 0, 0, 0],
+    [4, 3, 2, 0, 0, 0, 0, 0, 0],
+    [4, 3, 3, 0, 0, 0, 0, 0, 0],
+    [4, 3, 3, 1, 0, 0, 0, 0, 0],
+    [4, 3, 3, 2, 0, 0, 0, 0, 0],
+    [4, 3, 3, 3, 1, 0, 0, 0, 0],
+    [4, 3, 3, 3, 2, 0, 0, 0, 0],
+    [4, 3, 3, 3, 2, 1, 0, 0, 0],
+    [4, 3, 3, 3, 2, 1, 0, 0, 0],
+    [4, 3, 3, 3, 2, 1, 1, 0, 0],
+    [4, 3, 3, 3, 2, 1, 1, 0, 0],
+    [4, 3, 3, 3, 2, 1, 1, 1, 0],
+    [4, 3, 3, 3, 2, 1, 1, 1, 0],
+    [4, 3, 3, 3, 2, 1, 1, 1, 1],
+    [4, 3, 3, 3, 3, 1, 1, 1, 1],
+    [4, 3, 3, 3, 3, 2, 1, 1, 1],
+    [4, 3, 3, 3, 3, 2, 2, 1, 1],
+];
+
+fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<String, Value>) {
+    let mut slot_max = [0_i64; 9];
+    let mut slot_used = [0_i64; 9];
+    let mut pact_level = 1_i64;
+    let mut pact_max = 0_i64;
+    let mut pact_used = 0_i64;
+
+    if let Some(arr) = data.get("spellSlots").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(lvl) = entry
+                .get("level")
+                .and_then(Value::as_i64)
+                .filter(|&l| (1..=9).contains(&l))
+            else {
+                continue;
+            };
+            let idx = (lvl - 1) as usize;
+            let used = entry.get("used").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let avail = entry
+                .get("available")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            slot_used[idx] = used;
+            if avail > 0 {
+                slot_max[idx] = slot_max[idx].max(avail);
+            }
+        }
+    }
+
+    let has_pact_array = data
+        .get("pactMagic")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if let Some(arr) = data.get("pactMagic").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(lvl) = entry
+                .get("level")
+                .and_then(Value::as_i64)
+                .filter(|&l| (1..=5).contains(&l))
+            else {
+                continue;
+            };
+            let avail = entry
+                .get("available")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let used = entry.get("used").and_then(Value::as_i64).unwrap_or(0).max(0);
+            if avail > 0 || used > 0 {
+                pact_level = lvl;
+                pact_max = pact_max.max(avail);
+                pact_used = pact_used.max(used);
+            }
+        }
+    }
+
+    // Derive base spell slot maximums from class spellRules when DDB omits `available`.
+    if let Some(classes) = data.get("classes").and_then(Value::as_array) {
+        let mut standard_casters: Vec<(&Value, i64)> = Vec::new();
+        for cls in classes {
+            let cls_lvl = cls
+                .get("level")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 20);
+            if cls_lvl == 0 {
+                continue;
+            }
+            let spell_rules = cls
+                .pointer("/subclassDefinition/spellRules")
+                .or_else(|| cls.pointer("/definition/spellRules"));
+            let is_pact = spell_rules
+                .and_then(|r| r.get("isPactMagic"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                || (has_pact_array
+                    && cls
+                        .pointer("/definition/name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("warlock")));
+
+            if is_pact {
+                if pact_max == 0 {
+                    if let Some(row) = spell_rules
+                        .and_then(|r| r.get("levelSpellSlots"))
+                        .and_then(Value::as_array)
+                        .and_then(|rows| rows.get(cls_lvl as usize))
+                        .and_then(Value::as_array)
+                    {
+                        for (idx, val) in row.iter().take(5).enumerate() {
+                            if let Some(cnt) = val.as_i64().filter(|&n| n > 0) {
+                                pact_level = (idx + 1) as i64;
+                                pact_max = pact_max.max(cnt);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let can_cast = cls
+                .pointer("/definition/canCastSpells")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || cls
+                    .pointer("/subclassDefinition/canCastSpells")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                || spell_rules
+                    .and_then(|r| r.get("levelSpellSlots"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| !rows.is_empty());
+            if can_cast {
+                standard_casters.push((cls, cls_lvl));
+            }
+        }
+
+        if standard_casters.len() == 1 {
+            let (cls, cls_lvl) = standard_casters[0];
+            let spell_rules = cls
+                .pointer("/subclassDefinition/spellRules")
+                .or_else(|| cls.pointer("/definition/spellRules"));
+            if let Some(row) = spell_rules
+                .and_then(|r| r.get("levelSpellSlots"))
+                .and_then(Value::as_array)
+                .and_then(|rows| rows.get(cls_lvl as usize))
+                .and_then(Value::as_array)
+            {
+                for (idx, val) in row.iter().take(9).enumerate() {
+                    if let Some(cnt) = val.as_i64().filter(|&n| n > 0) {
+                        slot_max[idx] = slot_max[idx].max(cnt);
+                    }
+                }
+            }
+        } else if standard_casters.len() > 1 {
+            let mut effective_caster_lvl = 0_i64;
+            for (cls, cls_lvl) in standard_casters {
+                let spell_rules = cls
+                    .pointer("/subclassDefinition/spellRules")
+                    .or_else(|| cls.pointer("/definition/spellRules"));
+                let divisor = spell_rules
+                    .and_then(|r| r.get("multiClassSpellSlotDivisor"))
+                    .and_then(Value::as_i64)
+                    .filter(|&d| d > 0)
+                    .unwrap_or(1);
+                let round_up = spell_rules
+                    .and_then(|r| r.get("multiClassSpellSlotRounding"))
+                    .and_then(Value::as_i64)
+                    == Some(2);
+                let contrib = if round_up {
+                    (cls_lvl + divisor - 1) / divisor
+                } else {
+                    cls_lvl / divisor
+                };
+                effective_caster_lvl += contrib;
+            }
+            if effective_caster_lvl > 0 {
+                let row = MULTICLASS_SPELL_SLOTS
+                    [(effective_caster_lvl.clamp(1, 20) - 1) as usize];
+                for (idx, &cnt) in row.iter().enumerate() {
+                    if cnt > 0 {
+                        slot_max[idx] = slot_max[idx].max(cnt);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = data.get("bonusSpellSlots").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(lvl) = entry
+                .get("level")
+                .and_then(Value::as_i64)
+                .filter(|&l| (1..=9).contains(&l))
+            else {
+                continue;
+            };
+            let bonus = entry
+                .get("value")
+                .or_else(|| entry.get("available"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let idx = (lvl - 1) as usize;
+            slot_max[idx] = (slot_max[idx] + bonus).max(0);
+        }
+    }
+
+    if let Some(arr) = data.get("overrideSpellSlots").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(lvl) = entry
+                .get("level")
+                .and_then(Value::as_i64)
+                .filter(|&l| (1..=9).contains(&l))
+            else {
+                continue;
+            };
+            if let Some(ov) = entry
+                .get("value")
+                .or_else(|| entry.get("available"))
+                .and_then(Value::as_i64)
+                .filter(|&n| n >= 0)
+            {
+                slot_max[(lvl - 1) as usize] = ov;
+            }
+        }
+    }
+
+    for idx in 0..9 {
+        let lvl = idx + 1;
+        let max_val = slot_max[idx].max(slot_used[idx]).clamp(0, 9);
+        let used_val = slot_used[idx].clamp(0, max_val);
+        sheet.insert(format!("spell_slot_{lvl}_max"), Value::from(max_val));
+        sheet.insert(format!("spell_slot_{lvl}_used"), Value::from(used_val));
+    }
+
+    let pact_max_clamped = pact_max.max(pact_used).clamp(0, 4);
+    let pact_used_clamped = pact_used.clamp(0, pact_max_clamped);
+    sheet.insert(
+        String::from("pact_slot_level"),
+        Value::from(pact_level.clamp(1, 5)),
+    );
+    sheet.insert(String::from("pact_slot_max"), Value::from(pact_max_clamped));
+    sheet.insert(
+        String::from("pact_slot_used"),
+        Value::from(pact_used_clamped),
+    );
 }
 
 type ItemDefenseMap = HashMap<i64, (Vec<String>, Vec<String>)>;
@@ -2616,18 +3409,21 @@ fn extract_inventory_and_weapons(
     item_magic_bonuses: &HashMap<i64, i64>,
     ability_mods: &[i64; 6],
     prof_bonus: i64,
+    cv_overrides: &CharacterValueOverrides,
     handled_mods: &mut HashSet<(String, String)>,
-) -> (Vec<InventoryItem>, Vec<SheetAction>) {
+) -> (Vec<InventoryItem>, Vec<SheetAction>, Vec<SheetAction>) {
     let mut inv_items = Vec::new();
     let mut weapon_attacks = Vec::new();
+    let mut item_use_features = Vec::new();
     let Some(raw_items) = data.get("inventory").and_then(Value::as_array) else {
-        return (inv_items, weapon_attacks);
+        return (inv_items, weapon_attacks, item_use_features);
     };
 
     let str_mod = ability_mods[0];
     let dex_mod = ability_mods[1];
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut used_atk_ids: HashSet<String> = HashSet::new();
+    let mut used_itemuse_ids: HashSet<String> = HashSet::new();
 
     for (idx, item) in raw_items.iter().enumerate() {
         let Some(def) = item.get("definition").and_then(Value::as_object) else {
@@ -2722,6 +3518,12 @@ fn extract_inventory_and_weapons(
             compendium_ref: None,
         });
 
+        let (uses_max, uses_remaining, recharge) = item
+            .as_object()
+            .map(|o| extract_limited_use(o, Some(def)))
+            .unwrap_or((None, None, None));
+        let item_ext_ref = item.as_object().and_then(extract_external_ref);
+
         let filter_is_weapon = category.eq_ignore_ascii_case("weapon");
         let dmg_obj = def.get("damage").and_then(Value::as_object);
         let base_formula = dmg_obj.and_then(format_dndbeyond_dice);
@@ -2759,12 +3561,20 @@ fn extract_inventory_and_weapons(
             let magic_bonus = def_id
                 .and_then(|id| item_magic_bonuses.get(&id).copied())
                 .unwrap_or(0);
+            let cv_hit = item_entity_id
+                .and_then(|id| cv_overrides.weapon_hit_bonus.get(&id).copied())
+                .or_else(|| def_id.and_then(|id| cv_overrides.weapon_hit_bonus.get(&id).copied()))
+                .unwrap_or(0);
+            let cv_dmg = item_entity_id
+                .and_then(|id| cv_overrides.weapon_dmg_bonus.get(&id).copied())
+                .or_else(|| def_id.and_then(|id| cv_overrides.weapon_dmg_bonus.get(&id).copied()))
+                .unwrap_or(0);
             let prof = if item_is_weapon_proficient(def, name, active_mods, handled_mods) {
                 prof_bonus
             } else {
                 0
             };
-            let attack_bonus = (ab_mod + prof + magic_bonus) as i32;
+            let attack_bonus = (ab_mod + prof + magic_bonus + cv_hit) as i32;
             let attack_type = if is_ranged {
                 String::from("ranged_weapon")
             } else {
@@ -2779,7 +3589,7 @@ fn extract_inventory_and_weapons(
 
             let mut damage_parts = Vec::new();
             if let Some(formula) = base_formula {
-                let total_dmg_bonus = ab_mod + magic_bonus;
+                let total_dmg_bonus = ab_mod + magic_bonus + cv_dmg;
                 let dtype = def
                     .get("damageType")
                     .and_then(Value::as_str)
@@ -2813,18 +3623,53 @@ fn extract_inventory_and_weapons(
                 save_half_on_success: false,
                 damage_parts,
                 healing_formula: None,
-                uses_max: None,
-                uses_remaining: None,
-                recharge: None,
+                uses_max,
+                uses_remaining,
+                recharge,
                 description,
                 source_array_key: Some(String::from("sheet_attacks")),
+                external_ref: item_ext_ref,
+                spell_level: None,
+                prepared: None,
+                ritual: false,
+                concentration: false,
             };
             action.normalize_resolution();
             weapon_attacks.push(action);
+        } else if uses_max.is_some() {
+            let base_use_id = if item_entity_id.is_some() {
+                format!("ddb_itemuse_{raw_item_id}")
+            } else {
+                format!("ddb_itemuse_{raw_item_id}_{idx}")
+            };
+            item_use_features.push(SheetAction {
+                id: dedup_ddb_id(&mut used_itemuse_ids, base_use_id),
+                name: name.to_string(),
+                category: String::from("feature"),
+                activation: String::from("Action"),
+                range: String::new(),
+                attack_bonus: None,
+                attack_type: None,
+                save_ability: None,
+                save_dc: None,
+                save_half_on_success: false,
+                damage_parts: Vec::new(),
+                healing_formula: None,
+                uses_max,
+                uses_remaining,
+                recharge,
+                description,
+                source_array_key: Some(String::from("sheet_features")),
+                external_ref: item_ext_ref,
+                spell_level: None,
+                prepared: None,
+                ritual: false,
+                concentration: false,
+            });
         }
     }
 
-    (inv_items, weapon_attacks)
+    (inv_items, weapon_attacks, item_use_features)
 }
 
 fn extract_custom_actions(
@@ -2940,6 +3785,11 @@ fn extract_custom_actions(
             } else {
                 String::from("sheet_features")
             }),
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
         };
         action.normalize_resolution();
         if is_attack {
@@ -3093,6 +3943,14 @@ fn parse_spell_entry(
         .or_else(|| extract_json_id(def, "id"))
         .map(|id| format!("ddb_spell_{id}"))
         .unwrap_or_else(|| format!("ddb_spell_{}_{idx}", normalize_slug(name)));
+    let (uses_max, uses_remaining, recharge) = extract_limited_use(obj, None);
+    let prepared = Some(
+        level == 0
+            || obj.get("alwaysPrepared").and_then(Value::as_bool) == Some(true)
+            || obj.get("prepared").and_then(Value::as_bool) == Some(true),
+    );
+    let ritual = def.get("ritual").and_then(Value::as_bool) == Some(true);
+    let concentration = def.get("concentration").and_then(Value::as_bool) == Some(true);
     let mut action = SheetAction {
         id: base_spell_id,
         name: name.to_string(),
@@ -3106,11 +3964,16 @@ fn parse_spell_entry(
         save_half_on_success,
         damage_parts,
         healing_formula,
-        uses_max: None,
-        uses_remaining: None,
-        recharge: None,
+        uses_max,
+        uses_remaining,
+        recharge,
         description,
         source_array_key: Some(String::from("sheet_spells")),
+        external_ref: extract_external_ref(obj),
+        spell_level: Some(level.clamp(0, 9) as i32),
+        prepared,
+        ritual,
+        concentration,
     };
     action.normalize_resolution();
     Some((level, action))
@@ -3331,6 +4194,11 @@ fn extract_actions_and_traits(
                     recharge,
                     description,
                     source_array_key: Some(String::from("sheet_features")),
+                    external_ref: extract_external_ref(obj),
+                    spell_level: None,
+                    prepared: None,
+                    ritual: false,
+                    concentration: false,
                 };
                 push_or_enrich_feature(features, &mut seen_index, candidate);
             }
@@ -3385,6 +4253,11 @@ fn extract_actions_and_traits(
                         recharge: None,
                         description: extract_clean_description(def),
                         source_array_key: Some(String::from("sheet_features")),
+                        external_ref: None,
+                        spell_level: None,
+                        prepared: None,
+                        ritual: false,
+                        concentration: false,
                     };
                     push_or_enrich_feature(features, &mut seen_index, candidate);
                 }
@@ -3430,6 +4303,11 @@ fn extract_actions_and_traits(
                 recharge: None,
                 description: extract_clean_description(def),
                 source_array_key: Some(String::from("sheet_features")),
+                external_ref: None,
+                spell_level: None,
+                prepared: None,
+                ritual: false,
+                concentration: false,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -3474,6 +4352,11 @@ fn extract_actions_and_traits(
                 recharge: None,
                 description: extract_clean_description(def),
                 source_array_key: Some(String::from("sheet_features")),
+                external_ref: None,
+                spell_level: None,
+                prepared: None,
+                ritual: false,
+                concentration: false,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -4374,6 +5257,11 @@ mod tests {
             recharge: None,
             description: String::from("Homebrew blade."),
             source_array_key: Some(String::from("sheet_attacks")),
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
         });
         sheet.insert(
             String::from("sheet_attacks"),
@@ -4573,5 +5461,463 @@ mod tests {
             clamped_sheet.get("hit_dice_remaining").and_then(Value::as_i64),
             Some(3)
         );
+    }
+
+    #[test]
+    fn non_legacy_2014_supplement_stays_2014_and_extracts_spellcasting_and_slots() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "id": 66778899,
+                "name": "Rowan",
+                "baseHitPoints": 22,
+                "classes": [
+                    {
+                        "id": 1,
+                        "level": 3,
+                        "isStartingClass": true,
+                        "definition": {
+                            "name": "Scholar",
+                            "hitDice": 6,
+                            "isLegacy": false,
+                            "sourceId": 27,
+                            "canCastSpells": true,
+                            "spellCastingAbilityId": 4,
+                            "spellRules": {
+                                "multiClassSpellSlotDivisor": 1,
+                                "multiClassSpellSlotRounding": 1,
+                                "levelSpellSlots": [
+                                    [0,0,0,0,0,0,0,0,0],
+                                    [2,0,0,0,0,0,0,0,0],
+                                    [3,0,0,0,0,0,0,0,0],
+                                    [4,2,0,0,0,0,0,0,0]
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "id": 2,
+                        "level": 2,
+                        "isStartingClass": false,
+                        "definition": {
+                            "name": "Pactkeeper",
+                            "hitDice": 8,
+                            "isLegacy": false,
+                            "sourceId": 27,
+                            "spellCastingAbilityId": 6,
+                            "spellRules": {
+                                "isPactMagic": true,
+                                "levelSpellSlots": [
+                                    [0,0,0,0,0],
+                                    [1,0,0,0,0],
+                                    [2,0,0,0,0]
+                                ]
+                            }
+                        }
+                    }
+                ],
+                "spellSlots": [
+                    { "level": 1, "used": 2, "available": 0 },
+                    { "level": 2, "used": 1, "available": 0 }
+                ],
+                "pactMagic": [
+                    { "level": 1, "used": 1, "available": 2 }
+                ],
+                "modifiers": {
+                    "item": [
+                        { "type": "bonus", "subType": "spell-attacks", "value": 1, "isGranted": true }
+                    ]
+                },
+                "stats": []
+            }
+        });
+        let mut res = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(res.detected_edition, "2014");
+        assert_eq!(res.character.edition.as_deref(), Some("2014"));
+
+        let s: Map<String, Value> = serde_json::from_str(&res.character.sheet_json).unwrap();
+        assert_eq!(
+            s.get("spellcasting_ability").and_then(Value::as_str),
+            Some("int")
+        );
+        assert_eq!(s.get("spell_misc_bonus").and_then(Value::as_i64), Some(1));
+        assert_eq!(s.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(s.get("spell_slot_1_used").and_then(Value::as_i64), Some(2));
+        assert_eq!(s.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(s.get("spell_slot_2_used").and_then(Value::as_i64), Some(1));
+        assert_eq!(s.get("pact_slot_level").and_then(Value::as_i64), Some(1));
+        assert_eq!(s.get("pact_slot_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(s.get("pact_slot_used").and_then(Value::as_i64), Some(1));
+
+        // Multiclass standard casters + 2024 sourceId detection.
+        let mc_payload = json!({
+            "success": true,
+            "data": {
+                "name": "Tala",
+                "classes": [
+                    { "level": 3, "definition": { "name": "Scholar", "sourceId": 145, "canCastSpells": true, "spellRules": { "multiClassSpellSlotDivisor": 1, "multiClassSpellSlotRounding": 1 } } },
+                    { "level": 2, "definition": { "name": "Warden", "canCastSpells": true, "spellRules": { "multiClassSpellSlotDivisor": 2, "multiClassSpellSlotRounding": 1 } } }
+                ],
+                "spellSlots": [{ "level": 1, "used": 4, "available": 0 }],
+                "stats": []
+            }
+        });
+        let mc = parse_dndbeyond_json(mc_payload.to_string().as_bytes()).unwrap();
+        assert_eq!(mc.detected_edition, "2024");
+        let ms: Map<String, Value> = serde_json::from_str(&mc.character.sheet_json).unwrap();
+        // Effective caster level 3 + floor(2/2) = 4 => [4, 3, 0...]
+        assert_eq!(ms.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(ms.get("spell_slot_2_max").and_then(Value::as_i64), Some(3));
+
+        // Merge clamps preserved used slots to new lower maxes.
+        let mut higher = mc.character.clone();
+        let mut hs: Map<String, Value> = serde_json::from_str(&higher.sheet_json).unwrap();
+        hs.insert(String::from("spell_slot_1_used"), Value::from(4));
+        hs.insert(String::from("pact_slot_used"), Value::from(2));
+        higher.sheet_json = serde_json::to_string(&Value::Object(hs)).unwrap();
+
+        let lower_payload = json!({
+            "success": true,
+            "data": {
+                "name": "Tala",
+                "classes": [{ "level": 1, "definition": { "name": "Scholar", "canCastSpells": true, "spellRules": { "levelSpellSlots": [[0],[2,0,0,0,0,0,0,0,0]] } } }],
+                "stats": []
+            }
+        });
+        let lower = parse_dndbeyond_json(lower_payload.to_string().as_bytes()).unwrap().character;
+        let merged = merge_dndbeyond_update(&higher, &lower, 500).unwrap();
+        let mgs: Map<String, Value> = serde_json::from_str(&merged.character.sheet_json).unwrap();
+        assert_eq!(mgs.get("spell_slot_1_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(mgs.get("spell_slot_1_used").and_then(Value::as_i64), Some(2));
+        assert_eq!(mgs.get("pact_slot_max").and_then(Value::as_i64), Some(0));
+        assert_eq!(mgs.get("pact_slot_used").and_then(Value::as_i64), Some(0));
+
+        // Edition switch round-trips slot and pact keys cleanly.
+        set_imported_character_edition(&mut res.character, "2024").unwrap();
+        let ts: Map<String, Value> = serde_json::from_str(&res.character.sheet_json).unwrap();
+        assert_eq!(ts.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(ts.get("spell_slot_1_used").and_then(Value::as_i64), Some(2));
+        assert_eq!(ts.get("pact_slot_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(ts.get("pact_slot_used").and_then(Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn extracts_external_refs_spell_metadata_item_charges_and_none_reset_type() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Kestrel",
+                "classes": [{ "id": 1, "level": 3, "definition": { "name": "Scholar", "spellCastingAbilityId": 4 } }],
+                "inventory": [
+                    {
+                        "id": 2001,
+                        "entityTypeId": 143,
+                        "quantity": 1,
+                        "equipped": true,
+                        "limitedUse": { "maxUses": 7, "numberUsed": 2, "resetType": 3 },
+                        "definition": { "id": 9200, "name": "Signal Staff", "filterType": "Wondrous Item", "description": "Emits flares." }
+                    },
+                    {
+                        "id": 2002,
+                        "entityTypeId": 143,
+                        "quantity": 1,
+                        "equipped": true,
+                        "limitedUse": { "maxUses": 2, "numberUsed": 1, "resetType": 4 },
+                        "definition": { "id": 9201, "name": "Charge Blade", "filterType": "Weapon", "damage": { "diceString": "1d8" }, "damageType": "Slashing" }
+                    }
+                ],
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        {
+                            "id": 3001,
+                            "entityTypeId": 435,
+                            "prepared": true,
+                            "limitedUse": { "maxUses": 2, "numberUsed": 1, "resetType": 2 },
+                            "definition": { "id": 8300, "name": "Ward Beacon", "level": 1, "ritual": true, "concentration": true }
+                        }
+                    ]
+                }],
+                "actions": {
+                    "class": [
+                        {
+                            "id": 4001,
+                            "entityTypeId": 222,
+                            "name": "Manual Dial",
+                            "limitedUse": { "maxUses": 4, "numberUsed": 2, "resetType": 4 }
+                        }
+                    ]
+                },
+                "stats": []
+            }
+        });
+        let res = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let sheet: Map<String, Value> = serde_json::from_str(&res.character.sheet_json).unwrap();
+        let spells: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_spells").unwrap().clone()).unwrap();
+        let beacon = spells.iter().find(|s| s.name == "Ward Beacon").unwrap();
+        assert_eq!(beacon.spell_level, Some(1));
+        assert_eq!(beacon.prepared, Some(true));
+        assert!(beacon.ritual);
+        assert!(beacon.concentration);
+        assert_eq!(beacon.uses_max, Some(2));
+        assert_eq!(beacon.uses_remaining, Some(1));
+        assert_eq!(beacon.recharge.as_deref(), Some("Long Rest"));
+        assert_eq!(
+            beacon.external_ref,
+            Some(ExternalActionRef {
+                id: 3001,
+                entity_type_id: 435
+            })
+        );
+
+        let attacks: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_attacks").unwrap().clone()).unwrap();
+        let blade = attacks.iter().find(|a| a.name == "Charge Blade").unwrap();
+        assert_eq!(blade.uses_max, Some(2));
+        assert_eq!(blade.uses_remaining, Some(1));
+        assert_eq!(blade.recharge.as_deref(), Some("None"));
+        assert_eq!(
+            blade.external_ref,
+            Some(ExternalActionRef {
+                id: 2002,
+                entity_type_id: 143
+            })
+        );
+
+        let features: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_features").unwrap().clone()).unwrap();
+        let staff = features.iter().find(|f| f.id == "ddb_itemuse_2001").unwrap();
+        assert_eq!(staff.uses_max, Some(7));
+        assert_eq!(staff.uses_remaining, Some(5));
+        assert_eq!(staff.recharge.as_deref(), Some("Dawn"));
+        assert_eq!(
+            staff.external_ref,
+            Some(ExternalActionRef {
+                id: 2001,
+                entity_type_id: 143
+            })
+        );
+        let dial = features.iter().find(|f| f.name == "Manual Dial").unwrap();
+        assert_eq!(dial.recharge.as_deref(), Some("None"));
+        assert_eq!(
+            dial.external_ref,
+            Some(ExternalActionRef {
+                id: 4001,
+                entity_type_id: 222
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_stat_id_modifiers_and_extended_character_value_overrides() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Bram",
+                "classes": [{ "level": 3, "definition": { "name": "Vanguard", "hitDice": 10 } }],
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 16 },
+                    { "id": 6, "value": 10 }
+                ],
+                "inventory": [
+                    {
+                        "id": 701,
+                        "quantity": 1,
+                        "equipped": true,
+                        "definition": { "id": 9701, "name": "Heavy Pike", "filterType": "Weapon", "damage": { "diceString": "1d10" }, "damageType": "Piercing" }
+                    }
+                ],
+                "actions": {
+                    "class": [
+                        {
+                            "id": 801,
+                            "entityTypeId": 222,
+                            "name": "Focus Burst",
+                            "limitedUse": { "maxUses": 2, "numberUsed": 1, "resetType": 2 }
+                        }
+                    ]
+                },
+                "modifiers": {
+                    "class": [
+                        { "type": "bonus", "subType": "initiative", "statId": 5 },
+                        { "type": "bonus", "subType": "unarmored-armor-class", "statId": 5 }
+                    ]
+                },
+                "characterValues": [
+                    { "typeId": 4, "valueId": 801, "valueTypeId": 222, "value": 5 },
+                    { "typeId": 5, "valueId": 801, "valueTypeId": 222, "value": 1 },
+                    { "typeId": 12, "valueId": 701, "value": 2 },
+                    { "typeId": 13, "valueId": 701, "value": 3 },
+                    { "typeId": 23, "value": 2 },
+                    { "typeId": 39, "valueId": 5, "value": 1 },
+                    { "typeId": 40, "value": 1 },
+                    { "typeId": 41, "valueId": 2, "value": 10 },
+                    { "typeId": 42, "value": 1 },
+                    { "typeId": 45, "value": 40 }
+                ]
+            }
+        });
+        let res = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let s: Map<String, Value> = serde_json::from_str(&res.character.sheet_json).unwrap();
+        // WIS 16 (+3) unarmored AC => 10 + 1 DEX + 3 WIS = 14
+        assert_eq!(s.get("ac").and_then(Value::as_i64), Some(14));
+        // Initiative misc: +3 WIS (statId) + 1 (typeId 42) = 4
+        assert_eq!(s.get("init_misc_bonus").and_then(Value::as_i64), Some(4));
+        assert_eq!(s.get("speed").and_then(Value::as_i64), Some(40));
+        assert_eq!(s.get("prof_save_wis").and_then(Value::as_bool), Some(true));
+        assert_eq!(s.get("save_misc_bonus").and_then(Value::as_i64), Some(1));
+
+        let attacks: Vec<SheetAction> =
+            serde_json::from_value(s.get("sheet_attacks").unwrap().clone()).unwrap();
+        let pike = attacks.iter().find(|a| a.name == "Heavy Pike").unwrap();
+        // +3 STR + 2 prof + 2 cv_hit = +7; dmg 1d10+3+3 = 1d10+6
+        assert_eq!(pike.attack_bonus, Some(7));
+        assert_eq!(pike.damage_parts[0].formula, "1d10+6");
+
+        let features: Vec<SheetAction> =
+            serde_json::from_value(s.get("sheet_features").unwrap().clone()).unwrap();
+        let burst = features.iter().find(|f| f.name == "Focus Burst").unwrap();
+        assert_eq!(burst.uses_max, Some(5));
+        assert_eq!(burst.uses_remaining, Some(4));
+        assert_eq!(burst.recharge.as_deref(), Some("Short Rest"));
+
+        assert!(res.warnings.iter().any(|w| w.contains("typeId 23")));
+        assert!(res.warnings.iter().any(|w| w.contains("typeId 41")));
+    }
+
+    #[test]
+    fn enrich_character_from_compendium_fills_missing_fields_without_overwriting_ddb_data() {
+        use crate::compendium::{CompendiumManifest, LoadedCompendiumPack};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Kestrel",
+                "classes": [{ "id": 1, "level": 3, "definition": { "name": "Scholar", "spellCastingAbilityId": 4 } }],
+                "stats": [{ "id": 4, "value": 16 }],
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        {
+                            "id": 9001,
+                            "entityTypeId": 435,
+                            "prepared": true,
+                            "definition": { "id": 8901, "name": "Ember Ray", "level": 1, "requiresAttackRoll": true }
+                        }
+                    ]
+                }],
+                "inventory": [
+                    { "id": 9002, "quantity": 1, "equipped": true, "definition": { "id": 8902, "name": "Signal Lantern", "filterType": "Gear" } }
+                ]
+            }
+        });
+        let mut character = parse_dndbeyond_json(payload.to_string().as_bytes())
+            .unwrap()
+            .character;
+        assert_eq!(character.edition.as_deref(), Some("2014"));
+
+        // Empty registry is a no-op.
+        let empty = CompendiumRegistry::default();
+        assert_eq!(enrich_character_from_compendium(&mut character, &empty), 0);
+
+        let pack_2014 = LoadedCompendiumPack {
+            manifest: CompendiumManifest {
+                schema_version: 1,
+                id: String::from("test-2014"),
+                name: String::from("Test Pack 2014"),
+                system_id: String::from("dnd5e"),
+                version: String::from("1.0.0"),
+                edition: Some(String::from("2014")),
+                source: Some(String::from("local")),
+                description: None,
+                categories: BTreeMap::new(),
+            },
+            origin: PathBuf::from("test_2014"),
+            entries: vec![
+                CompendiumEntry {
+                    id: String::from("ember_ray"),
+                    name: String::from("Ember Ray"),
+                    category: String::from("spells"),
+                    tags: vec![],
+                    summary: String::from("Projects a focused ray."),
+                    data: json!({
+                        "description": "Projects a focused ray of synthetic heat.",
+                        "range": "60 ft",
+                        "ritual": true,
+                        "concentration": true,
+                        "damage_parts": [{ "formula": "2d6", "damage_type": "fire" }]
+                    }),
+                    sheet_patch: None,
+                },
+                CompendiumEntry {
+                    id: String::from("signal_lantern"),
+                    name: String::from("Signal Lantern"),
+                    category: String::from("items"),
+                    tags: vec![],
+                    summary: String::from("Bright trail lantern."),
+                    data: json!({ "description": "Illuminates a clear camp area." }),
+                    sheet_patch: None,
+                },
+            ],
+        };
+        let pack_2024 = LoadedCompendiumPack {
+            manifest: CompendiumManifest {
+                schema_version: 1,
+                id: String::from("test-2024"),
+                name: String::from("Test Pack 2024"),
+                system_id: String::from("dnd5e"),
+                version: String::from("1.0.0"),
+                edition: Some(String::from("2024")),
+                source: Some(String::from("local")),
+                description: None,
+                categories: BTreeMap::new(),
+            },
+            origin: PathBuf::from("test_2024"),
+            entries: vec![CompendiumEntry {
+                id: String::from("ember_ray"),
+                name: String::from("Ember Ray"),
+                category: String::from("spells"),
+                tags: vec![],
+                summary: String::from("WRONG EDITION"),
+                data: json!({ "description": "WRONG EDITION DESCRIPTION" }),
+                sheet_patch: None,
+            }],
+        };
+        let registry = CompendiumRegistry::from_loaded_packs(vec![pack_2014, pack_2024]).unwrap();
+
+        let count = enrich_character_from_compendium(&mut character, &registry);
+        assert_eq!(count, 2);
+
+        let sheet: Map<String, Value> = serde_json::from_str(&character.sheet_json).unwrap();
+        let spells: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_spells").unwrap().clone()).unwrap();
+        let ray = spells.iter().find(|s| s.name == "Ember Ray").unwrap();
+        // Filled missing fields from matching 2014 pack only.
+        assert_eq!(ray.description, "Projects a focused ray of synthetic heat.");
+        assert_eq!(ray.range, "60 ft");
+        assert!(ray.ritual);
+        assert!(ray.concentration);
+        assert_eq!(ray.damage_parts[0].formula, "2d6");
+        // Never overwrote DDB ID, external_ref, or computed attack bonus.
+        assert_eq!(ray.id, "ddb_spell_9001");
+        assert_eq!(
+            ray.external_ref,
+            Some(ExternalActionRef {
+                id: 9001,
+                entity_type_id: 435
+            })
+        );
+        assert_eq!(ray.attack_bonus, Some(5)); // +3 INT + 2 prof
+
+        let items: Vec<InventoryItem> =
+            serde_json::from_value(sheet.get("sheet_inventory").unwrap().clone()).unwrap();
+        assert_eq!(items[0].description, "Illuminates a clear camp area.");
     }
 }

@@ -3594,6 +3594,11 @@ mod tests {
             recharge: None,
             description: String::new(),
             source_array_key: None,
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
         };
         let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
             actor_id: 2,
