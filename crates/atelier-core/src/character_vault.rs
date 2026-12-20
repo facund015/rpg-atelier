@@ -663,6 +663,45 @@ impl CharacterVaultStore {
         Ok(&self.characters[idx])
     }
 
+    /// Updates outbound/inbound D&D Beyond sync flags on a linked vault character.
+    pub fn set_dndbeyond_sync_flags(
+        &mut self,
+        id: &str,
+        sync_outbound: bool,
+        sync_inbound: bool,
+        now: u64,
+    ) -> Result<&LocalCharacter, CharacterVaultError> {
+        let idx = self
+            .characters
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| CharacterVaultError::NotFound(id.to_string()))?;
+        let Some(src) = self.characters[idx].dndbeyond_source.as_mut() else {
+            return Ok(&self.characters[idx]);
+        };
+        src.sync_outbound = sync_outbound;
+        src.sync_inbound = sync_inbound;
+        self.characters[idx].updated_at = now;
+        self.save()?;
+        Ok(&self.characters[idx])
+    }
+
+    /// Updates `last_synced_at` on a D&D Beyond-linked vault character after a successful sync.
+    pub fn mark_dndbeyond_synced(
+        &mut self,
+        id: &str,
+        at_unix: u64,
+    ) -> Result<(), CharacterVaultError> {
+        let Some(ch) = self.characters.iter_mut().find(|c| c.id == id) else {
+            return Ok(());
+        };
+        let Some(src) = ch.dndbeyond_source.as_mut() else {
+            return Ok(());
+        };
+        src.last_synced_at = Some(at_unix);
+        self.save()
+    }
+
     pub fn delete(&mut self, id: &str) -> Result<bool, CharacterVaultError> {
         let before = self.characters.len();
         self.characters.retain(|c| c.id != id);
