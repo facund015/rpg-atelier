@@ -16,12 +16,12 @@ use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::combat::{
-    damage_type_label, decrement_action_use, double_damage_dice_formula, extract_actor_ac,
-    extract_actor_actions, extract_defense_profile, format_combat_log_entry,
+    apply_dnd5e_rest, damage_type_label, decrement_action_use, double_damage_dice_formula,
+    extract_actor_ac, extract_actor_actions, extract_defense_profile, format_combat_log_entry,
     parse_combat_log_content, remove_sheet_action, reset_action_uses,
     resolve_damage_against_sheet, resolve_healing_against_sheet, set_defense_profile,
     upsert_custom_sheet_action, CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog,
-    PendingSaveEffect, SheetAction, DAMAGE_TYPES, SAVE_ABILITIES,
+    PendingSaveEffect, RestKind, RestSummary, SheetAction, DAMAGE_TYPES, SAVE_ABILITIES,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
@@ -32,9 +32,9 @@ use atelier_core::compendium::{
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::importers::dndbeyond::{
-    dndbeyond_v5_json_url, merge_dndbeyond_update, normalize_dndbeyond_target, parse_dndbeyond_json,
-    set_imported_character_edition, validate_dndbeyond_avatar_url, DndBeyondUpdateDiff,
-    ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
+    dndbeyond_v5_json_url, enrich_character_from_compendium, merge_dndbeyond_update,
+    normalize_dndbeyond_target, parse_dndbeyond_json, set_imported_character_edition,
+    validate_dndbeyond_avatar_url, DndBeyondUpdateDiff, ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
 };
 use atelier_core::inventory::{
     attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
@@ -1617,9 +1617,17 @@ impl AtelierApp {
         }
     }
 
-    fn set_dndbeyond_review(&mut self, imported: ImportResult, source_label: &str) {
+    fn set_dndbeyond_review(&mut self, mut imported: ImportResult, source_label: &str) {
         self.cancel_dndbeyond_avatar_fetch();
         self.dndbeyond_error = None;
+        if self.compendium_registry.total_entries() > 0 {
+            let enriched =
+                enrich_character_from_compendium(&mut imported.character, &self.compendium_registry);
+            if enriched > 0 {
+                self.status_message =
+                    format!("Enriched {enriched} imported entries from local compendium.");
+            }
+        }
         let avatar_candidate = imported
             .character
             .dndbeyond_source
@@ -10185,6 +10193,43 @@ impl AtelierApp {
                                 &cached_pack.pack,
                             );
                             let mut pending_trait_remove = None;
+                            let mut vault_rest_op = None;
+                            if selected.system_id == DEFAULT_SYSTEM_ID {
+                                render_dnd5e_slots_and_rests_bar(
+                                    ui,
+                                    &mut cached_sheet.parsed_sheet,
+                                    "vault",
+                                    stable_vault_widget_id(&selected.id),
+                                    true,
+                                    &mut changed,
+                                    &mut vault_rest_op,
+                                );
+                                ui.add_space(6.0);
+                            }
+                            if let Some(rest_kind) = vault_rest_op {
+                                if let Ok(cur_json) =
+                                    serde_json::to_string(&cached_sheet.parsed_sheet)
+                                {
+                                    let edition = selected.edition.as_deref().unwrap_or("2014");
+                                    if let Some((patched, summary)) =
+                                        apply_dnd5e_rest(&cur_json, rest_kind, edition)
+                                    {
+                                        if let Ok(parsed) = serde_json::from_str::<
+                                            serde_json::Map<String, serde_json::Value>,
+                                        >(
+                                            &patched
+                                        ) {
+                                            cached_sheet.parsed_sheet = parsed;
+                                            changed = true;
+                                            self.status_message = format_rest_status_message(
+                                                &selected.name,
+                                                rest_kind,
+                                                &summary,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             render_pack_sections_with_derived(
                                 ui,
                                 "vault",
@@ -16507,6 +16552,21 @@ impl AtelierApp {
             }
             return;
         }
+        if let Some(rest_kind) = ops.rest_op {
+            let edition = self
+                .current_campaign_edition()
+                .unwrap_or_else(|| String::from("2014"));
+            if let Some((patched, summary)) =
+                apply_dnd5e_rest(&updated_actor.sheet_json, rest_kind, &edition)
+            {
+                updated_actor.sheet_json = patched;
+                self.char_sheet_cache = None;
+                self.status_message =
+                    format_rest_status_message(&updated_actor.name, rest_kind, &summary);
+                self.apply_actor_update(updated_actor);
+            }
+            return;
+        }
         if let Some((arr_key, act_id)) = ops.remove_action_op {
             if let Some(patched) = remove_sheet_action(&updated_actor.sheet_json, &arr_key, &act_id)
             {
@@ -17481,6 +17541,18 @@ impl AtelierApp {
                     if leading_space {
                         ui.add_space(6.0);
                     }
+                    if pack.manifest.id == DEFAULT_SYSTEM_ID {
+                        render_dnd5e_slots_and_rests_bar(
+                            ui,
+                            sheet,
+                            "live",
+                            updated_actor.id,
+                            can_edit,
+                            actor_changed,
+                            &mut ops.rest_op,
+                        );
+                        ui.add_space(6.0);
+                    }
                     theme::show_full_width_subcard(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(theme::section_icon_title(
@@ -17857,6 +17929,11 @@ impl AtelierApp {
                                         recharge: None,
                                         description: String::new(),
                                         source_array_key: Some(array_key.to_string()),
+                                        external_ref: None,
+                                        spell_level: None,
+                                        prepared: None,
+                                        ritual: false,
+                                        concentration: false,
                                     };
                                     if let Some(patched) = upsert_custom_sheet_action(
                                         &updated_actor.sheet_json,
@@ -17890,6 +17967,28 @@ impl AtelierApp {
                         } else {
                             for act in sheet_actions {
                                 let mut tags = Vec::new();
+                                if act.category == "spell"
+                                    || act.source_array_key.as_deref() == Some("sheet_spells")
+                                {
+                                    if let Some(lvl) = act.spell_level {
+                                        if lvl <= 0 {
+                                            tags.push(String::from("Cantrip"));
+                                        } else {
+                                            tags.push(format!("Lv {lvl}"));
+                                        }
+                                    }
+                                    if act.spell_level.is_some_and(|lvl| lvl > 0)
+                                        && act.prepared == Some(true)
+                                    {
+                                        tags.push(String::from("Prep"));
+                                    }
+                                    if act.ritual {
+                                        tags.push(String::from("Ritual"));
+                                    }
+                                    if act.concentration {
+                                        tags.push(String::from("Conc"));
+                                    }
+                                }
                                 if let Some(ab) = act.attack_bonus {
                                     let sign = if ab >= 0 { "+" } else { "" };
                                     tags.push(format!("{sign}{ab} Atk"));
@@ -18611,6 +18710,7 @@ struct CharSheetDeferredOps {
     trigger_save: Option<(String, OppositionChallenge)>,
     exec_action: Option<SheetAction>,
     uses_reset_op: Option<(String, String)>,
+    rest_op: Option<RestKind>,
     remove_action_op: Option<(String, String)>,
     inv_transfer_op: Option<(i64, Option<String>, u32, Option<CurrencyWallet>)>,
     gm_grant_coins_op: Option<(i64, CurrencyWallet)>,
@@ -19122,6 +19222,153 @@ fn render_pack_sections(
         actor_changed,
         pending_trait_remove,
     );
+}
+
+fn format_rest_status_message(name: &str, kind: RestKind, summary: &RestSummary) -> String {
+    let label = match kind {
+        RestKind::Short => "Short Rest",
+        RestKind::Long => "Long Rest",
+    };
+    let mut parts = Vec::new();
+    if summary.hp_restored > 0 {
+        parts.push(format!("+{} HP", summary.hp_restored));
+    }
+    if summary.hit_dice_restored > 0 {
+        parts.push(format!("+{} hit dice", summary.hit_dice_restored));
+    }
+    if summary.spell_slots_reset > 0 {
+        parts.push(format!("{} spell slots", summary.spell_slots_reset));
+    }
+    if summary.pact_slots_reset {
+        parts.push(String::from("pact slots"));
+    }
+    if summary.actions_reset > 0 {
+        parts.push(format!("{} uses", summary.actions_reset));
+    }
+    if summary.exhaustion_reduced {
+        parts.push(String::from("-1 exhaustion"));
+    }
+    if parts.is_empty() {
+        format!("{label} applied to {name}.")
+    } else {
+        format!("{label} applied to {name} ({}).", parts.join(", "))
+    }
+}
+
+fn render_dnd5e_slots_and_rests_bar(
+    ui: &mut egui::Ui,
+    sheet: &mut serde_json::Map<String, serde_json::Value>,
+    id_scope: &str,
+    entity_id: i64,
+    can_edit: bool,
+    sheet_changed: &mut bool,
+    rest_op: &mut Option<RestKind>,
+) {
+    let read_i64 = |map: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        map.get(key)
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(0)
+    };
+    let pact_max = read_i64(sheet, "pact_slot_max").max(0);
+    let has_any_slots = (1..=9).any(|lvl| read_i64(sheet, &format!("spell_slot_{lvl}_max")) > 0)
+        || pact_max > 0;
+
+    theme::show_full_width_subcard(ui, |ui| {
+        ui.push_id((id_scope, "dnd5e_slots_rests", entity_id), |ui| {
+            ui.horizontal(|ui| {
+                let title = if has_any_slots {
+                    "Rests & Spell Slots"
+                } else {
+                    "Rests"
+                };
+                ui.label(theme::section_icon_title(icons::SPARKLE, title));
+                if can_edit {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::small_button("Long Rest")).clicked() {
+                            *rest_op = Some(RestKind::Long);
+                        }
+                        if ui.add(theme::small_button("Short Rest")).clicked() {
+                            *rest_op = Some(RestKind::Short);
+                        }
+                    });
+                }
+            });
+            if has_any_slots {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for lvl in 1..=9 {
+                        let max_key = format!("spell_slot_{lvl}_max");
+                        let max_val = read_i64(sheet, &max_key).max(0);
+                        if max_val <= 0 {
+                            continue;
+                        }
+                        let used_key = format!("spell_slot_{lvl}_used");
+                        let used = read_i64(sheet, &used_key).clamp(0, max_val);
+                        let rem = max_val - used;
+                        ui.push_id(("slot_lvl", lvl), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("L{lvl}: {rem}/{max_val}"));
+                                if can_edit {
+                                    if ui
+                                        .add_enabled(rem > 0, theme::small_button("-"))
+                                        .clicked()
+                                    {
+                                        sheet.insert(
+                                            used_key.clone(),
+                                            serde_json::Value::from(used + 1),
+                                        );
+                                        *sheet_changed = true;
+                                    }
+                                    if ui
+                                        .add_enabled(used > 0, theme::small_button("+"))
+                                        .clicked()
+                                    {
+                                        sheet.insert(
+                                            used_key.clone(),
+                                            serde_json::Value::from(used - 1),
+                                        );
+                                        *sheet_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    if pact_max > 0 {
+                        let pact_lvl = read_i64(sheet, "pact_slot_level").clamp(1, 5);
+                        let pact_used = read_i64(sheet, "pact_slot_used").clamp(0, pact_max);
+                        let rem = pact_max - pact_used;
+                        ui.push_id("pact_slots", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("Pact L{pact_lvl}: {rem}/{pact_max}"));
+                                if can_edit {
+                                    if ui
+                                        .add_enabled(rem > 0, theme::small_button("-"))
+                                        .clicked()
+                                    {
+                                        sheet.insert(
+                                            String::from("pact_slot_used"),
+                                            serde_json::Value::from(pact_used + 1),
+                                        );
+                                        *sheet_changed = true;
+                                    }
+                                    if ui
+                                        .add_enabled(pact_used > 0, theme::small_button("+"))
+                                        .clicked()
+                                    {
+                                        sheet.insert(
+                                            String::from("pact_slot_used"),
+                                            serde_json::Value::from(pact_used - 1),
+                                        );
+                                        *sheet_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26833,7 +27080,7 @@ mod tests {
         let wide_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(500.0, 2400.0),
+                egui::vec2(500.0, 3200.0),
             )),
             ..Default::default()
         };
@@ -31623,7 +31870,7 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1080.0),
+                egui::vec2(1280.0, 1400.0),
             )),
             ..Default::default()
         };
@@ -33183,6 +33430,332 @@ mod tests {
         let _ = ctx.run_ui(click(confirm_pos2), |ui| app.render_ui(ui));
         assert!(app.pending_delete.is_none());
         assert!(app.snapshot.as_ref().unwrap().actors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dnd5e_slots_rests_and_spell_metadata_badges_work_in_sheet_ui() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_dnd5e_slots_rests_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Slots & Rests Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            new_actor_name: String::from("Kestrel"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        app.drawer_tab = DrawerTab::Characters;
+
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&actor.sheet_json).unwrap();
+        sheet.insert(String::from("hp"), serde_json::json!(10));
+        sheet.insert(String::from("max_hp"), serde_json::json!(24));
+        sheet.insert(String::from("temp_hp"), serde_json::json!(5));
+        sheet.insert(String::from("hit_dice_max"), serde_json::json!(6));
+        sheet.insert(String::from("hit_dice_remaining"), serde_json::json!(0));
+        sheet.insert(String::from("exhaustion"), serde_json::json!(2));
+        sheet.insert(String::from("spell_slot_1_max"), serde_json::json!(4));
+        sheet.insert(String::from("spell_slot_1_used"), serde_json::json!(1));
+        sheet.insert(String::from("spell_slot_2_max"), serde_json::json!(0));
+        sheet.insert(String::from("pact_slot_level"), serde_json::json!(2));
+        sheet.insert(String::from("pact_slot_max"), serde_json::json!(2));
+        sheet.insert(String::from("pact_slot_used"), serde_json::json!(1));
+        sheet.insert(
+            String::from("sheet_spells"),
+            serde_json::json!([{
+                "id": "spell_ember_ray",
+                "name": "Ember Ray",
+                "category": "spell",
+                "spell_level": 1,
+                "prepared": true,
+                "ritual": true,
+                "concentration": true
+            }]),
+        );
+        sheet.insert(
+            String::from("sheet_features"),
+            serde_json::json!([
+                {
+                    "id": "feat_short",
+                    "name": "Pulse Charge",
+                    "category": "feature",
+                    "uses_max": 1,
+                    "uses_remaining": 0,
+                    "recharge": "Short Rest"
+                },
+                {
+                    "id": "feat_none",
+                    "name": "Manual Counter",
+                    "category": "feature",
+                    "uses_max": 2,
+                    "uses_remaining": 1,
+                    "recharge": "None"
+                }
+            ]),
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        app.apply_actor_update(actor);
+        app.char_sheet_cache = None;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1400.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let find_text_rect = |out: &egui::FullOutput, needle: &str| -> egui::Rect {
+            out.shapes
+                .iter()
+                .find_map(|cs| {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        if t.galley.text().contains(needle) {
+                            return Some(t.visual_bounding_rect());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let find_button_right_of =
+            |out: &egui::FullOutput, anchor: egui::Rect, label: &str| -> egui::Pos2 {
+                let mut best: Option<egui::Rect> = None;
+                for cs in &out.shapes {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        if t.galley.text().trim() == label {
+                            let r = t.visual_bounding_rect();
+                            let dy = (r.center().y - anchor.center().y).abs();
+                            if dy <= 16.0
+                                && r.left() >= anchor.right() - 2.0
+                                && best.is_none_or(|b| r.left() < b.left())
+                            {
+                                best = Some(r);
+                            }
+                        }
+                    }
+                }
+                best.unwrap_or_else(|| panic!("missing button '{label}' right of {anchor:?}"))
+                    .center()
+            };
+        let read_sheet = |app: &AtelierApp| -> serde_json::Map<String, serde_json::Value> {
+            serde_json::from_str(&app.snapshot.as_ref().unwrap().actors[0].sheet_json).unwrap()
+        };
+        let feature_remaining = |map: &serde_json::Map<String, serde_json::Value>, id: &str| {
+            map.get("sheet_features")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|f| f.get("id").and_then(|x| x.as_str()) == Some(id)))
+                .and_then(|f| f.get("uses_remaining"))
+                .and_then(|v| v.as_i64())
+                .unwrap()
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let frame1 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let texts = collect_rendered_texts(&frame1);
+        for expected in [
+            "L1: 3/4",
+            "Pact L2: 1/2",
+            "Short Rest",
+            "Long Rest",
+            "Lv 1",
+            "Prep",
+            "Ritual",
+            "Conc",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "expected '{expected}' in rendered sheet UI"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("L2:") && !t.contains("Pact L2:")),
+            "zero-max level 2 slots should not render"
+        );
+
+        let l1_rect = find_text_rect(&frame1, "L1: 3/4");
+        let minus_pos = find_button_right_of(&frame1, l1_rect, "-");
+        let _ = ctx.run_ui(click(minus_pos), |ui| app.render_ui(ui));
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(2));
+
+        let frame2 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let l1_rect2 = find_text_rect(&frame2, "L1: 2/4");
+        let plus_pos = find_button_right_of(&frame2, l1_rect2, "+");
+        let _ = ctx.run_ui(click(plus_pos), |ui| app.render_ui(ui));
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
+
+        let frame3 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let short_pos = find_text_rect(&frame3, "Short Rest").center();
+        let _ = ctx.run_ui(click(short_pos), |ui| app.render_ui(ui));
+        let after_short = read_sheet(&app);
+        assert_eq!(after_short["pact_slot_used"].as_i64(), Some(0));
+        assert_eq!(after_short["spell_slot_1_used"].as_i64(), Some(1));
+        assert_eq!(feature_remaining(&after_short, "feat_short"), 1);
+        assert_eq!(feature_remaining(&after_short, "feat_none"), 1);
+
+        let frame4 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let long_pos = find_text_rect(&frame4, "Long Rest").center();
+        let _ = ctx.run_ui(click(long_pos), |ui| app.render_ui(ui));
+        let after_long = read_sheet(&app);
+        assert_eq!(after_long["hp"].as_i64(), Some(24));
+        assert_eq!(after_long["temp_hp"].as_i64(), Some(0));
+        assert_eq!(after_long["spell_slot_1_used"].as_i64(), Some(0));
+        assert_eq!(after_long["exhaustion"].as_i64(), Some(1));
+        assert_eq!(after_long["hit_dice_remaining"].as_i64(), Some(3));
+        assert_eq!(feature_remaining(&after_long, "feat_none"), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dndbeyond_review_enriches_from_loaded_compendium_or_noops_when_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_enrich_review_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let comp_dir = dir.join("compendiums");
+        fs::create_dir_all(&comp_dir).unwrap();
+
+        let payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 777001,
+                "name": "Rowan",
+                "classes": [
+                    {
+                        "id": 1001,
+                        "level": 2,
+                        "isStartingClass": true,
+                        "definition": {
+                            "name": "Scholar",
+                            "isLegacy": false,
+                            "sourceId": 1,
+                            "spellCastingAbilityId": 4
+                        }
+                    }
+                ],
+                "stats": [
+                    { "id": 1, "value": 10 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 12 },
+                    { "id": 4, "value": 16 },
+                    { "id": 5, "value": 10 },
+                    { "id": 6, "value": 10 }
+                ],
+                "classSpells": [
+                    {
+                        "characterClassId": 1001,
+                        "spells": [
+                            {
+                                "id": 901,
+                                "entityTypeId": 435869154,
+                                "prepared": true,
+                                "definition": {
+                                    "name": "Ember Ray",
+                                    "level": 1,
+                                    "description": ""
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+
+        let mut app = AtelierApp {
+            compendiums_dir: comp_dir.clone(),
+            compendium_registry: CompendiumRegistry::reload_from_dir(&comp_dir),
+            ..Default::default()
+        };
+
+        assert!(app.import_dndbeyond_json_bytes(&payload_bytes, "rowan.json"));
+        let review_empty = app.dndbeyond_review.as_ref().expect("expected review draft");
+        let sheet_empty: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&review_empty.character.sheet_json).unwrap();
+        let spell_empty = &sheet_empty["sheet_spells"].as_array().unwrap()[0];
+        let orig_id = spell_empty["id"].clone();
+        let orig_ref = spell_empty["external_ref"].clone();
+        assert_eq!(spell_empty["description"].as_str().unwrap_or(""), "");
+
+        let pack_dir = comp_dir.join("dnd5e").join("syn-enrich-pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(
+            pack_dir.join("pack.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "syn-enrich-pack",
+                "name": "Synthetic Enrich Pack",
+                "system_id": "dnd5e",
+                "edition": "2014",
+                "categories": {
+                    "spells": "spells.json"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("spells.json"),
+            serde_json::json!([
+                {
+                    "id": "ember-ray",
+                    "name": "Ember Ray",
+                    "summary": "Synthetic beam description.",
+                    "data": {
+                        "description": "Synthetic beam description."
+                    }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        app.compendium_registry = CompendiumRegistry::reload_from_dir(&comp_dir);
+        assert!(app.import_dndbeyond_json_bytes(&payload_bytes, "rowan.json"));
+        let review_loaded = app.dndbeyond_review.as_ref().expect("expected review draft");
+        let sheet_loaded: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&review_loaded.character.sheet_json).unwrap();
+        let spell_loaded = &sheet_loaded["sheet_spells"].as_array().unwrap()[0];
+        assert_eq!(
+            spell_loaded["description"].as_str(),
+            Some("Synthetic beam description.")
+        );
+        assert_eq!(spell_loaded["id"], orig_id);
+        assert_eq!(spell_loaded["external_ref"], orig_ref);
 
         let _ = fs::remove_dir_all(&dir);
     }

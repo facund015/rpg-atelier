@@ -1,7 +1,7 @@
 {
   "id": "dnd5e",
   "name": "D&D 5e",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "scene_defaults": {
     "grid_kind": "square",
     "grid_size": 64.0,
@@ -147,7 +147,29 @@
         { "id": "spell_misc_bonus", "label": "+", "row": "spell_atk", "kind": "int", "min": -5, "max": 10, "default": 0 },
         { "id": "spell_attack_bonus", "label": "Atk", "row": "spell_atk", "kind": "derived_int" },
         { "id": "spell_save_dc", "label": "DC", "row": "spell_atk", "kind": "derived_int" },
-        { "id": "concentrating", "label": "Concentrating", "kind": "bool", "default": false }
+        { "id": "concentrating", "label": "Concentrating", "kind": "bool", "default": false },
+        { "id": "spell_slots_summary", "label": "Slots", "kind": "derived_text" },
+        { "id": "spell_slot_1_used", "label": "L1 Used", "row": "slots_1", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_1_max", "label": "/", "row": "slots_1", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_2_used", "label": "L2 Used", "row": "slots_2", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_2_max", "label": "/", "row": "slots_2", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_3_used", "label": "L3 Used", "row": "slots_3", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_3_max", "label": "/", "row": "slots_3", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_4_used", "label": "L4 Used", "row": "slots_4", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_4_max", "label": "/", "row": "slots_4", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_5_used", "label": "L5 Used", "row": "slots_5", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_5_max", "label": "/", "row": "slots_5", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_6_used", "label": "L6 Used", "row": "slots_6", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_6_max", "label": "/", "row": "slots_6", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_7_used", "label": "L7 Used", "row": "slots_7", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_7_max", "label": "/", "row": "slots_7", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_8_used", "label": "L8 Used", "row": "slots_8", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_8_max", "label": "/", "row": "slots_8", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_9_used", "label": "L9 Used", "row": "slots_9", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "spell_slot_9_max", "label": "/", "row": "slots_9", "kind": "int", "min": 0, "max": 9, "default": 0 },
+        { "id": "pact_slot_level", "label": "Pact Lv", "row": "pact_slots", "kind": "int", "min": 1, "max": 5, "default": 1 },
+        { "id": "pact_slot_used", "label": "Used", "row": "pact_slots", "kind": "int", "min": 0, "max": 4, "default": 0 },
+        { "id": "pact_slot_max", "label": "/", "row": "pact_slots", "kind": "int", "min": 0, "max": 4, "default": 0 }
       ]
     }
   ],
