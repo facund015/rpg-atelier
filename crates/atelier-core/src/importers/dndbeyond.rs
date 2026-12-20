@@ -1,4 +1,4 @@
-use crate::character_vault::LocalCharacter;
+use crate::character_vault::{DndBeyondSource, LocalCharacter};
 use crate::combat::{DamagePartSpec, SheetAction, DAMAGE_TYPES};
 use crate::inventory::{CurrencyWallet, InventoryItem};
 use crate::system_pack::{assemble_pack, PackError, PackSelection, DEFAULT_SYSTEM_ID};
@@ -9,6 +9,16 @@ use thiserror::Error;
 pub const DNDBEYOND_SERVICE_HOST: &str = "character-service.dndbeyond.com";
 pub const DNDBEYOND_ENDPOINT_PREFIX: &str =
     "https://character-service.dndbeyond.com/character/v5/character/";
+pub const ALLOWED_DNDBEYOND_AVATAR_HOSTS: &[&str] = &[
+    "dndbeyond.com",
+    "www.dndbeyond.com",
+    "media.dndbeyond.com",
+    "media-waterdeep.cursecdn.com",
+];
+
+pub fn dndbeyond_v5_json_url(character_id: u64) -> String {
+    format!("{DNDBEYOND_ENDPOINT_PREFIX}{character_id}?includeCustomItems=true")
+}
 
 #[derive(Debug, Error)]
 pub enum DndBeyondImportError {
@@ -33,6 +43,45 @@ pub struct ImportResult {
     pub character: LocalCharacter,
     pub detected_edition: String,
     pub warnings: Vec<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DndBeyondFieldChange {
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DndBeyondUpdateDiff {
+    pub stat_changes: Vec<DndBeyondFieldChange>,
+    pub added_actions: Vec<String>,
+    pub removed_actions: Vec<String>,
+    pub updated_actions: Vec<String>,
+    pub added_items: Vec<String>,
+    pub removed_items: Vec<String>,
+    pub preserved_custom_actions: usize,
+    pub preserved_custom_items: usize,
+    pub avatar_changed: bool,
+}
+
+impl DndBeyondUpdateDiff {
+    pub fn is_empty(&self) -> bool {
+        self.stat_changes.is_empty()
+            && self.added_actions.is_empty()
+            && self.removed_actions.is_empty()
+            && self.updated_actions.is_empty()
+            && self.added_items.is_empty()
+            && self.removed_items.is_empty()
+            && !self.avatar_changed
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeUpdateResult {
+    pub character: LocalCharacter,
+    pub diff: DndBeyondUpdateDiff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,7 +194,7 @@ pub fn normalize_dndbeyond_target(
         let character_id = parse_nonzero_id(trimmed)?;
         return Ok(NormalizedDndBeyondTarget {
             character_id,
-            url: format!("{DNDBEYOND_ENDPOINT_PREFIX}{character_id}?includeCustomItems=true"),
+            url: dndbeyond_v5_json_url(character_id),
         });
     }
 
@@ -186,9 +235,18 @@ pub fn normalize_dndbeyond_target(
         "dndbeyond.com" | "www.dndbeyond.com" => match segments.as_slice() {
             ["characters", id, ..] => *id,
             ["profile", _user, "characters", id, ..] => *id,
+            ["sheet-pdfs", filename] => parse_sheet_pdf_id(filename)?,
             _ => {
                 return Err(DndBeyondImportError::InvalidTarget(String::from(
                     "expected a dndbeyond.com/characters/<id> URL",
+                )))
+            }
+        },
+        "ddb.ac" | "www.ddb.ac" => match segments.as_slice() {
+            ["characters", id, ..] => *id,
+            _ => {
+                return Err(DndBeyondImportError::InvalidTarget(String::from(
+                    "expected a ddb.ac/characters/<id> URL",
                 )))
             }
         },
@@ -210,8 +268,79 @@ pub fn normalize_dndbeyond_target(
     let character_id = parse_nonzero_id(id_str)?;
     Ok(NormalizedDndBeyondTarget {
         character_id,
-        url: format!("{DNDBEYOND_ENDPOINT_PREFIX}{character_id}?includeCustomItems=true"),
+        url: dndbeyond_v5_json_url(character_id),
     })
+}
+
+fn parse_sheet_pdf_id(filename: &str) -> Result<&str, DndBeyondImportError> {
+    let suffix_len = 4;
+    if filename.len() <= suffix_len
+        || !filename[filename.len() - suffix_len..].eq_ignore_ascii_case(".pdf")
+    {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "expected a dndbeyond.com/sheet-pdfs/<name>_<id>.pdf URL",
+        )));
+    }
+    let stem = &filename[..filename.len() - suffix_len];
+    let Some((prefix, id)) = stem.rsplit_once('_') else {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "expected a dndbeyond.com/sheet-pdfs/<name>_<id>.pdf URL",
+        )));
+    };
+    if prefix.is_empty() {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "expected a dndbeyond.com/sheet-pdfs/<name>_<id>.pdf URL",
+        )));
+    }
+    Ok(id)
+}
+
+/// Validates that an avatar URL uses HTTPS, has no userinfo or custom port,
+/// and targets an allowlisted D&D Beyond or CurseCDN host.
+pub fn validate_dndbeyond_avatar_url(raw: &str) -> Result<String, DndBeyondImportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL is empty",
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL must not contain whitespace or control characters",
+        )));
+    }
+    let Some(rest) = strip_prefix_ignore_case(trimmed, "https://") else {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL must use https://",
+        )));
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL must include a path",
+        )));
+    };
+    let authority = &rest[..slash_idx];
+    let path = &rest[slash_idx + 1..];
+    if authority.is_empty() || path.is_empty() {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL must include a host and path",
+        )));
+    }
+    if authority.contains('@') || authority.contains(':') {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "avatar URL authority must not contain userinfo or custom ports",
+        )));
+    }
+    let host = authority.to_ascii_lowercase();
+    if !ALLOWED_DNDBEYOND_AVATAR_HOSTS.contains(&host.as_str()) {
+        return Err(DndBeyondImportError::InvalidTarget(format!(
+            "avatar host '{host}' is not allowlisted"
+        )));
+    }
+    Ok(format!("https://{host}/{path}"))
 }
 
 fn parse_nonzero_id(raw: &str) -> Result<u64, DndBeyondImportError> {
@@ -655,6 +784,28 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     let sheet_json = serde_json::to_string(&Value::Object(sheet))
         .map_err(|e| DndBeyondImportError::InvalidJson(e.to_string()))?;
 
+    let ddb_character_id = data_obj
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0);
+    let ddb_campaign_id = map_pointer(data_obj, &["campaign", "id"])
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0);
+    let avatar_url = map_pointer(data_obj, &["decorations", "avatarUrl"])
+        .and_then(Value::as_str)
+        .or_else(|| data_obj.get("avatarUrl").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let dndbeyond_source = ddb_character_id.map(|character_id| DndBeyondSource {
+        character_id,
+        campaign_id: ddb_campaign_id,
+        avatar_url: avatar_url.clone(),
+        last_synced_at: None,
+        sync_outbound: false,
+        sync_inbound: false,
+    });
+
     let character = LocalCharacter {
         id: String::new(),
         profile_id: String::new(),
@@ -668,6 +819,8 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         compendium_snapshots: Vec::new(),
         local_rev: 1,
         links: Vec::new(),
+        dndbeyond_source,
+        portrait_asset_hash: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -676,6 +829,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         character,
         detected_edition,
         warnings: warnings.into_vec(),
+        avatar_url,
     })
 }
 
@@ -773,6 +927,485 @@ fn copy_if_missing_nonempty(
         {
             dst.insert(to_key.to_string(), Value::from(val));
         }
+    }
+}
+
+/// Merges a freshly parsed D&D Beyond character into an existing vault character,
+/// refreshing D&D Beyond-sourced stats and entries while preserving local play state,
+/// custom non-DDB entries, local notes, edition, campaign links, and sync flags.
+pub fn merge_dndbeyond_update(
+    existing: &LocalCharacter,
+    incoming: &LocalCharacter,
+    now: u64,
+) -> Result<MergeUpdateResult, DndBeyondImportError> {
+    let mut adapted_incoming = incoming.clone();
+    if let Some(existing_ed) = existing.edition.as_deref() {
+        let target_ed = existing_ed.trim();
+        if (target_ed == "2014" || target_ed == "2024")
+            && adapted_incoming.edition.as_deref() != Some(target_ed)
+        {
+            set_imported_character_edition(&mut adapted_incoming, target_ed)?;
+        }
+    }
+
+    let existing_sheet: Map<String, Value> =
+        serde_json::from_str(&existing.sheet_json).unwrap_or_default();
+    let incoming_sheet: Map<String, Value> =
+        serde_json::from_str(&adapted_incoming.sheet_json).unwrap_or_default();
+    let mut merged_sheet = existing_sheet.clone();
+
+    let mut refresh_keys: Vec<&str> = vec![
+        "level",
+        "class_name",
+        "max_hp",
+        "hit_dice_max",
+        "hit_die_size",
+        "ac",
+        "shield_equipped",
+        "shield_bonus",
+        "speed",
+        "init_misc_bonus",
+        "str",
+        "dex",
+        "con",
+        "int",
+        "wis",
+        "cha",
+        "jack_of_all_trades",
+        "save_misc_bonus",
+        "spellcasting_ability",
+        "spell_misc_bonus",
+        "race",
+        "species",
+        "background",
+        "alignment",
+        "origin_feat",
+        "weapon_mastery_primary",
+        "weapon_masteries",
+        "damage_resistances",
+        "damage_vulnerabilities",
+        "damage_immunities",
+    ];
+    for ab in &ABILITIES {
+        refresh_keys.push(ab.save_field);
+    }
+    for &(_, prof_key, exp_key) in &SKILL_MAP {
+        refresh_keys.push(prof_key);
+        refresh_keys.push(exp_key);
+    }
+
+    for key in refresh_keys {
+        if let Some(val) = incoming_sheet.get(key) {
+            merged_sheet.insert(key.to_string(), val.clone());
+        }
+    }
+
+    // Preserve non-empty local notes; only seed from incoming when local is blank.
+    for notes_key in ["feats_notes", "general_feats"] {
+        copy_if_missing_nonempty(&incoming_sheet, &mut merged_sheet, notes_key, notes_key);
+    }
+
+    // Preserve local HP clamped to the new maximum.
+    if let Some(new_max_hp) = merged_sheet.get("max_hp").and_then(Value::as_i64) {
+        if new_max_hp > 0 {
+            let prev_hp = existing_sheet
+                .get("hp")
+                .and_then(Value::as_i64)
+                .unwrap_or(new_max_hp);
+            merged_sheet.insert(String::from("hp"), Value::from(prev_hp.clamp(0, new_max_hp)));
+        }
+    }
+
+    // Preserve local remaining hit dice clamped to the new maximum.
+    if let Some(new_hd_max) = merged_sheet.get("hit_dice_max").and_then(Value::as_i64) {
+        if new_hd_max >= 0 {
+            let prev_hd = existing_sheet
+                .get("hit_dice_remaining")
+                .and_then(Value::as_i64)
+                .unwrap_or(new_hd_max);
+            merged_sheet.insert(
+                String::from("hit_dice_remaining"),
+                Value::from(prev_hd.clamp(0, new_hd_max)),
+            );
+        }
+    }
+
+    let mut diff = DndBeyondUpdateDiff::default();
+
+    for (key, label) in [
+        ("level", "Level"),
+        ("class_name", "Class"),
+        ("max_hp", "Max HP"),
+        ("ac", "AC"),
+        ("speed", "Speed"),
+        ("str", "STR"),
+        ("dex", "DEX"),
+        ("con", "CON"),
+        ("int", "INT"),
+        ("wis", "WIS"),
+        ("cha", "CHA"),
+        ("species", "Species"),
+        ("race", "Race"),
+    ] {
+        let before = format_diff_value(existing_sheet.get(key));
+        let after = format_diff_value(merged_sheet.get(key));
+        if before != after && (!before.is_empty() || !after.is_empty()) {
+            diff.stat_changes.push(DndBeyondFieldChange {
+                label: String::from(label),
+                before,
+                after,
+            });
+        }
+    }
+
+    for array_key in ["sheet_attacks", "sheet_spells", "sheet_features"] {
+        let merged_actions = merge_action_array(
+            existing_sheet.get(array_key),
+            incoming_sheet.get(array_key),
+            &mut diff,
+        );
+        if merged_actions.is_empty() {
+            merged_sheet.remove(array_key);
+        } else if let Ok(val) = serde_json::to_value(merged_actions) {
+            merged_sheet.insert(array_key.to_string(), val);
+        }
+    }
+
+    let merged_inventory = merge_inventory_array(
+        existing_sheet.get("sheet_inventory"),
+        incoming_sheet.get("sheet_inventory"),
+        &mut diff,
+    );
+    if merged_inventory.is_empty() {
+        merged_sheet.remove("sheet_inventory");
+    } else if let Ok(val) = serde_json::to_value(merged_inventory) {
+        merged_sheet.insert(String::from("sheet_inventory"), val);
+    }
+
+    let prev_src = existing.dndbeyond_source.as_ref();
+    let inc_src = adapted_incoming.dndbeyond_source.as_ref();
+    let new_avatar_url = match inc_src {
+        Some(src) => src.avatar_url.clone(),
+        None => prev_src.and_then(|s| s.avatar_url.clone()),
+    };
+    let prev_avatar_url = prev_src.and_then(|s| s.avatar_url.as_deref());
+    diff.avatar_changed = new_avatar_url.is_some()
+        && (new_avatar_url.as_deref() != prev_avatar_url || existing.portrait_asset_hash.is_none());
+
+    let dndbeyond_source = inc_src
+        .map(|s| s.character_id)
+        .or_else(|| prev_src.map(|s| s.character_id))
+        .map(|character_id| DndBeyondSource {
+            character_id,
+            campaign_id: match inc_src {
+                Some(src) => src.campaign_id,
+                None => prev_src.and_then(|s| s.campaign_id),
+            },
+            avatar_url: new_avatar_url,
+            last_synced_at: Some(now),
+            sync_outbound: prev_src.is_some_and(|s| s.sync_outbound),
+            sync_inbound: prev_src.is_some_and(|s| s.sync_inbound),
+        });
+
+    let sheet_json = serde_json::to_string(&Value::Object(merged_sheet))
+        .map_err(|e| DndBeyondImportError::InvalidJson(e.to_string()))?;
+
+    let merged_char = LocalCharacter {
+        id: existing.id.clone(),
+        profile_id: existing.profile_id.clone(),
+        name: if adapted_incoming.name.trim().is_empty() {
+            existing.name.clone()
+        } else {
+            adapted_incoming.name
+        },
+        system_id: if existing.system_id.trim().is_empty() {
+            adapted_incoming.system_id
+        } else {
+            existing.system_id.clone()
+        },
+        setup_selection: adapted_incoming.setup_selection,
+        edition: adapted_incoming.edition.or_else(|| existing.edition.clone()),
+        manifest_json: adapted_incoming.manifest_json,
+        script_src: adapted_incoming.script_src,
+        sheet_json,
+        compendium_snapshots: existing.compendium_snapshots.clone(),
+        local_rev: existing.local_rev,
+        links: existing.links.clone(),
+        dndbeyond_source,
+        portrait_asset_hash: existing.portrait_asset_hash.clone(),
+        created_at: existing.created_at,
+        updated_at: now,
+    };
+
+    Ok(MergeUpdateResult {
+        character: merged_char,
+        diff,
+    })
+}
+
+fn format_diff_value(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                String::from("yes")
+            } else {
+                String::from("no")
+            }
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+fn parse_action_array(val: Option<&Value>) -> Vec<SheetAction> {
+    val.and_then(|v| serde_json::from_value::<Vec<SheetAction>>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn action_fallback_key(act: &SheetAction) -> (String, String) {
+    (
+        act.category.trim().to_ascii_lowercase(),
+        normalize_slug(&act.name),
+    )
+}
+
+fn action_fields_changed(prev: &SheetAction, next: &SheetAction) -> bool {
+    prev.name != next.name
+        || prev.activation != next.activation
+        || prev.range != next.range
+        || prev.attack_bonus != next.attack_bonus
+        || prev.save_ability != next.save_ability
+        || prev.save_dc != next.save_dc
+        || prev.damage_parts != next.damage_parts
+        || prev.healing_formula != next.healing_formula
+        || prev.uses_max != next.uses_max
+        || prev.recharge != next.recharge
+        || prev.description != next.description
+}
+
+fn merge_action_array(
+    existing_val: Option<&Value>,
+    incoming_val: Option<&Value>,
+    diff: &mut DndBeyondUpdateDiff,
+) -> Vec<SheetAction> {
+    let existing = parse_action_array(existing_val);
+    let mut incoming = parse_action_array(incoming_val);
+
+    let mut existing_ddb = Vec::new();
+    let mut existing_custom = Vec::new();
+    for act in existing {
+        if act.id.starts_with("ddb_") {
+            existing_ddb.push(act);
+        } else {
+            existing_custom.push(act);
+        }
+    }
+    diff.preserved_custom_actions += existing_custom.len();
+
+    let mut matched_old = vec![false; existing_ddb.len()];
+    let mut matched_new = vec![None::<usize>; incoming.len()];
+
+    // Pass 1: exact ID match.
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if let Some(o_idx) = existing_ddb
+            .iter()
+            .enumerate()
+            .position(|(idx, prev)| !matched_old[idx] && prev.id == next.id)
+        {
+            matched_old[o_idx] = true;
+            matched_new[n_idx] = Some(o_idx);
+        }
+    }
+
+    // Pass 2: unambiguous (category, normalized_name) fallback for legacy index-based IDs.
+    let mut old_counts: HashMap<(String, String), (usize, usize)> = HashMap::new();
+    for (o_idx, prev) in existing_ddb.iter().enumerate() {
+        if matched_old[o_idx] {
+            continue;
+        }
+        let key = action_fallback_key(prev);
+        if key.1.is_empty() {
+            continue;
+        }
+        let entry = old_counts.entry(key).or_insert((0, o_idx));
+        entry.0 += 1;
+    }
+    let mut new_counts: HashMap<(String, String), usize> = HashMap::new();
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if matched_new[n_idx].is_some() {
+            continue;
+        }
+        let key = action_fallback_key(next);
+        if key.1.is_empty() {
+            continue;
+        }
+        *new_counts.entry(key).or_insert(0) += 1;
+    }
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if matched_new[n_idx].is_some() {
+            continue;
+        }
+        let key = action_fallback_key(next);
+        if new_counts.get(&key).copied() == Some(1) {
+            if let Some(&(1, o_idx)) = old_counts.get(&key) {
+                if !matched_old[o_idx] {
+                    matched_old[o_idx] = true;
+                    matched_new[n_idx] = Some(o_idx);
+                }
+            }
+        }
+    }
+
+    for (n_idx, next) in incoming.iter_mut().enumerate() {
+        match matched_new[n_idx] {
+            Some(o_idx) => {
+                let prev = &existing_ddb[o_idx];
+                if let (Some(new_max), Some(prev_rem)) = (next.uses_max, prev.uses_remaining) {
+                    next.uses_remaining = Some(prev_rem.clamp(0, new_max));
+                }
+                if action_fields_changed(prev, next) {
+                    diff.updated_actions.push(next.name.clone());
+                }
+            }
+            None => {
+                diff.added_actions.push(next.name.clone());
+            }
+        }
+    }
+
+    for (o_idx, prev) in existing_ddb.into_iter().enumerate() {
+        if !matched_old[o_idx] {
+            diff.removed_actions.push(prev.name);
+        }
+    }
+
+    incoming.extend(existing_custom);
+    incoming
+}
+
+fn parse_inventory_array(val: Option<&Value>) -> Vec<InventoryItem> {
+    val.and_then(|v| serde_json::from_value::<Vec<InventoryItem>>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn merge_inventory_array(
+    existing_val: Option<&Value>,
+    incoming_val: Option<&Value>,
+    diff: &mut DndBeyondUpdateDiff,
+) -> Vec<InventoryItem> {
+    let existing = parse_inventory_array(existing_val);
+    let mut incoming = parse_inventory_array(incoming_val);
+
+    let mut existing_ddb = Vec::new();
+    let mut existing_custom = Vec::new();
+    for item in existing {
+        if item.id.starts_with("ddb_") {
+            existing_ddb.push(item);
+        } else {
+            existing_custom.push(item);
+        }
+    }
+    diff.preserved_custom_items += existing_custom.len();
+
+    let mut matched_old = vec![false; existing_ddb.len()];
+    let mut matched_new = vec![false; incoming.len()];
+
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if let Some(o_idx) = existing_ddb
+            .iter()
+            .enumerate()
+            .position(|(idx, prev)| !matched_old[idx] && prev.id == next.id)
+        {
+            matched_old[o_idx] = true;
+            matched_new[n_idx] = true;
+        }
+    }
+
+    let mut old_counts: HashMap<String, (usize, usize)> = HashMap::new();
+    for (o_idx, prev) in existing_ddb.iter().enumerate() {
+        if matched_old[o_idx] {
+            continue;
+        }
+        let slug = normalize_slug(&prev.name);
+        if slug.is_empty() {
+            continue;
+        }
+        let entry = old_counts.entry(slug).or_insert((0, o_idx));
+        entry.0 += 1;
+    }
+    let mut new_counts: HashMap<String, usize> = HashMap::new();
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if matched_new[n_idx] {
+            continue;
+        }
+        let slug = normalize_slug(&next.name);
+        if slug.is_empty() {
+            continue;
+        }
+        *new_counts.entry(slug).or_insert(0) += 1;
+    }
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if matched_new[n_idx] {
+            continue;
+        }
+        let slug = normalize_slug(&next.name);
+        if new_counts.get(&slug).copied() == Some(1) {
+            if let Some(&(1, o_idx)) = old_counts.get(&slug) {
+                if !matched_old[o_idx] {
+                    matched_old[o_idx] = true;
+                    matched_new[n_idx] = true;
+                }
+            }
+        }
+    }
+
+    for (n_idx, next) in incoming.iter().enumerate() {
+        if !matched_new[n_idx] {
+            diff.added_items.push(next.name.clone());
+        }
+    }
+    for (o_idx, prev) in existing_ddb.into_iter().enumerate() {
+        if !matched_old[o_idx] {
+            diff.removed_items.push(prev.name);
+        }
+    }
+
+    incoming.extend(existing_custom);
+    incoming
+}
+
+fn extract_json_id(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    let val = obj.get(key)?;
+    if let Some(n) = val.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = val.as_u64() {
+        return Some(n.to_string());
+    }
+    let s = val.as_str()?.trim();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn dedup_ddb_id(used: &mut HashSet<String>, base: String) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -1994,6 +2627,7 @@ fn extract_inventory_and_weapons(
     let str_mod = ability_mods[0];
     let dex_mod = ability_mods[1];
     let mut used_ids: HashSet<String> = HashSet::new();
+    let mut used_atk_ids: HashSet<String> = HashSet::new();
 
     for (idx, item) in raw_items.iter().enumerate() {
         let Some(def) = item.get("definition").and_then(Value::as_object) else {
@@ -2008,16 +2642,13 @@ fn extract_inventory_and_weapons(
             continue;
         };
         let def_id = def.get("id").and_then(Value::as_i64);
-        let raw_item_id = item
-            .get("id")
-            .and_then(Value::as_i64)
-            .or(def_id)
+        let item_entity_id = item.get("id").and_then(Value::as_i64).or(def_id);
+        let raw_item_id = item_entity_id
             .map(|n| n.to_string())
             .unwrap_or_else(|| (idx + 1).to_string());
         let mut item_id = format!("ddb_item_{raw_item_id}");
         if !used_ids.insert(item_id.clone()) {
-            item_id = format!("ddb_item_{raw_item_id}_{idx}");
-            used_ids.insert(item_id.clone());
+            item_id = dedup_ddb_id(&mut used_ids, format!("ddb_item_{raw_item_id}_{idx}"));
         }
 
         let quantity = item
@@ -2164,8 +2795,13 @@ fn extract_inventory_and_weapons(
                 });
             }
 
+            let base_atk_id = if item_entity_id.is_some() {
+                format!("ddb_atk_{raw_item_id}")
+            } else {
+                format!("ddb_atk_{raw_item_id}_{idx}")
+            };
             let mut action = SheetAction {
-                id: format!("ddb_atk_{raw_item_id}_{idx}"),
+                id: dedup_ddb_id(&mut used_atk_ids, base_atk_id),
                 name: name.to_string(),
                 category: String::from("attack"),
                 activation: String::from("Action"),
@@ -2201,6 +2837,7 @@ fn extract_custom_actions(
     let Some(arr) = data.get("customActions").and_then(Value::as_array) else {
         return (attacks, features);
     };
+    let mut used_ids: HashSet<String> = HashSet::new();
 
     for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
@@ -2274,8 +2911,11 @@ fn extract_custom_actions(
             .unwrap_or_default();
 
         let is_attack = attack_bonus.is_some();
+        let base_custom_id = extract_json_id(obj, "id")
+            .map(|id| format!("ddb_custom_{id}"))
+            .unwrap_or_else(|| format!("ddb_custom_{idx}"));
         let mut action = SheetAction {
-            id: format!("ddb_custom_{idx}"),
+            id: dedup_ddb_id(&mut used_ids, base_custom_id),
             name: name.to_string(),
             category: if is_attack {
                 String::from("attack")
@@ -2449,8 +3089,12 @@ fn parse_spell_entry(
         }
     }
 
+    let base_spell_id = extract_json_id(obj, "id")
+        .or_else(|| extract_json_id(def, "id"))
+        .map(|id| format!("ddb_spell_{id}"))
+        .unwrap_or_else(|| format!("ddb_spell_{}_{idx}", normalize_slug(name)));
     let mut action = SheetAction {
-        id: format!("ddb_spell_{}_{idx}", normalize_slug(name)),
+        id: base_spell_id,
         name: name.to_string(),
         category: String::from("spell"),
         activation,
@@ -2507,11 +3151,14 @@ fn extract_spells(
 
     let mut out = Vec::new();
     let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut used_spell_ids: HashSet<String> = HashSet::new();
     let mut push_spell = |entry: &Value, cast_mod: i64, idx: usize| {
-        if let Some((lvl, action)) = parse_spell_entry(entry, ability_mods, cast_mod, prof_bonus, idx)
+        if let Some((lvl, mut action)) =
+            parse_spell_entry(entry, ability_mods, cast_mod, prof_bonus, idx)
         {
             let key = (action.name.to_ascii_lowercase(), lvl);
             if seen.insert(key) {
+                action.id = dedup_ddb_id(&mut used_spell_ids, action.id);
                 out.push(action);
             }
         }
@@ -2572,8 +3219,10 @@ fn extract_actions_and_traits(
     features: &mut Vec<SheetAction>,
 ) {
     let mut seen_index: HashMap<String, usize> = HashMap::new();
+    let mut used_feature_ids: HashSet<String> = HashSet::new();
     for (idx, feat) in features.iter().enumerate() {
         seen_index.insert(normalize_slug(&feat.name), idx);
+        used_feature_ids.insert(feat.id.clone());
     }
 
     if let Some(actions_obj) = data.get("actions").and_then(Value::as_object) {
@@ -2654,8 +3303,16 @@ fn extract_actions_and_traits(
                 let save_half_on_success = lower_desc.contains("half as much damage")
                     || lower_desc.contains("half damage");
 
+                let base_act_id = match (
+                    extract_json_id(obj, "id"),
+                    extract_json_id(obj, "entityTypeId"),
+                ) {
+                    (Some(id), Some(etid)) => format!("ddb_act_{bucket}_{id}_{etid}"),
+                    (Some(id), None) => format!("ddb_act_{bucket}_{id}"),
+                    (None, _) => format!("ddb_act_{bucket}_{idx}"),
+                };
                 let candidate = SheetAction {
-                    id: format!("ddb_act_{bucket}_{idx}"),
+                    id: dedup_ddb_id(&mut used_feature_ids, base_act_id),
                     name: name.to_string(),
                     category: String::from("feature"),
                     activation: format_activation(
@@ -2706,8 +3363,12 @@ fn extract_actions_and_traits(
                     else {
                         continue;
                     };
+                    let base_cls_id = extract_json_id(def, "id")
+                        .or_else(|| cf.as_object().and_then(|o| extract_json_id(o, "id")))
+                        .map(|id| format!("ddb_clsfeat_{id}"))
+                        .unwrap_or_else(|| format!("ddb_clsfeat_{cidx}_{fidx}"));
                     let candidate = SheetAction {
-                        id: format!("ddb_clsfeat_{cidx}_{fidx}"),
+                        id: dedup_ddb_id(&mut used_feature_ids, base_cls_id),
                         name: name.to_string(),
                         category: String::from("feature"),
                         activation: String::from("Feature"),
@@ -2747,8 +3408,12 @@ fn extract_actions_and_traits(
             else {
                 continue;
             };
+            let base_trait_id = extract_json_id(def, "id")
+                .or_else(|| rt.as_object().and_then(|o| extract_json_id(o, "id")))
+                .map(|id| format!("ddb_trait_{id}"))
+                .unwrap_or_else(|| format!("ddb_trait_{idx}"));
             let candidate = SheetAction {
-                id: format!("ddb_trait_{idx}"),
+                id: dedup_ddb_id(&mut used_feature_ids, base_trait_id),
                 name: name.to_string(),
                 category: String::from("feature"),
                 activation: String::from("Trait"),
@@ -2787,8 +3452,12 @@ fn extract_actions_and_traits(
             else {
                 continue;
             };
+            let base_feat_id = extract_json_id(def, "id")
+                .or_else(|| f.as_object().and_then(|o| extract_json_id(o, "id")))
+                .map(|id| format!("ddb_feat_{id}"))
+                .unwrap_or_else(|| format!("ddb_feat_{idx}"));
             let candidate = SheetAction {
-                id: format!("ddb_feat_{idx}"),
+                id: dedup_ddb_id(&mut used_feature_ids, base_feat_id),
                 name: name.to_string(),
                 category: String::from("feature"),
                 activation: String::from("Feat"),
@@ -3469,6 +4138,440 @@ mod tests {
         assert_eq!(
             extract_defense_profile(&res.character.sheet_json).resistances,
             vec!["cold"]
+        );
+    }
+
+    #[test]
+    fn normalize_target_supports_short_links_sheet_pdfs_and_rejects_malformed() {
+        assert_eq!(
+            dndbeyond_v5_json_url(12345678),
+            "https://character-service.dndbeyond.com/character/v5/character/12345678?includeCustomItems=true"
+        );
+        for input in [
+            "https://ddb.ac/characters/12345678",
+            "https://www.ddb.ac/characters/12345678?foo=bar",
+            "https://www.dndbeyond.com/sheet-pdfs/kestrel_12345678.pdf",
+            "https://dndbeyond.com/sheet-pdfs/kestrel_scout_12345678.PDF",
+        ] {
+            let norm = normalize_dndbeyond_target(input).expect("valid target");
+            assert_eq!(norm.character_id, 12345678, "input={input}");
+            assert_eq!(norm.url, dndbeyond_v5_json_url(12345678));
+        }
+
+        for bad in [
+            "https://www.dndbeyond.com/sheet-pdfs/12345678.pdf",
+            "https://www.dndbeyond.com/sheet-pdfs/kestrel_abc.pdf",
+            "https://www.dndbeyond.com/sheet-pdfs/kestrel_0.pdf",
+            "https://www.dndbeyond.com/sheet-pdfs/_12345678.pdf",
+            "https://www.dndbeyond.com/sheet-pdfs/kestrel_12345678.txt",
+            "https://ddb.ac/profile/12345678",
+            "https://user:pass@ddb.ac/characters/12345678",
+            "https://ddb.ac:8443/characters/12345678",
+            "https://evil.example/characters/12345678",
+        ] {
+            assert!(
+                normalize_dndbeyond_target(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_avatar_url_enforces_https_and_host_allowlist() {
+        for ok in [
+            "https://dndbeyond.com/avatars/1/2/3.png",
+            "https://www.dndbeyond.com/avatars/thumbnails/1/2/3.jpeg",
+            "https://media.dndbeyond.com/compendium/portrait.webp",
+            "https://MEDIA-WATERDEEP.CURSECDN.COM/avatars/thumbnails/1/2.png?w=200",
+        ] {
+            let validated = validate_dndbeyond_avatar_url(ok).expect("allowlisted avatar");
+            assert!(validated.starts_with("https://"));
+        }
+
+        for bad in [
+            "",
+            "http://www.dndbeyond.com/avatars/1.png",
+            "https://evil.example/avatars/1.png",
+            "https://evil-dndbeyond.com/avatars/1.png",
+            "https://user@www.dndbeyond.com/avatars/1.png",
+            "https://www.dndbeyond.com:443/avatars/1.png",
+            "https://www.dndbeyond.com/",
+            "https://www.dndbeyond.com/avatars/with space.png",
+        ] {
+            assert!(
+                validate_dndbeyond_avatar_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_extracts_dndbeyond_source_and_edition_switch_preserves_metadata() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "id": 44556677,
+                "name": "Kestrel",
+                "baseHitPoints": 12,
+                "campaign": { "id": 998877 },
+                "decorations": { "avatarUrl": "https://www.dndbeyond.com/avatars/kestrel.png" },
+                "avatarUrl": "https://media.dndbeyond.com/avatars/fallback.png",
+                "classes": [{ "level": 2, "isStartingClass": true, "definition": { "name": "Scout", "hitDice": 8 } }],
+                "stats": []
+            }
+        });
+        let mut res = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let src = res
+            .character
+            .dndbeyond_source
+            .clone()
+            .expect("source metadata extracted");
+        assert_eq!(src.character_id, 44556677);
+        assert_eq!(src.campaign_id, Some(998877));
+        assert_eq!(
+            src.avatar_url.as_deref(),
+            Some("https://www.dndbeyond.com/avatars/kestrel.png")
+        );
+        assert_eq!(res.avatar_url, src.avatar_url);
+        assert!(!src.sync_outbound);
+        assert!(!src.sync_inbound);
+        res.character.portrait_asset_hash = Some(String::from("abcdef0123456789"));
+
+        set_imported_character_edition(&mut res.character, "2024").unwrap();
+        assert_eq!(res.character.dndbeyond_source, Some(src));
+        assert_eq!(
+            res.character.portrait_asset_hash.as_deref(),
+            Some("abcdef0123456789")
+        );
+
+        let fallback_payload = json!({
+            "success": true,
+            "data": {
+                "name": "Rowan",
+                "avatarUrl": "https://media.dndbeyond.com/avatars/rowan.png",
+                "stats": []
+            }
+        });
+        let fallback_res = parse_dndbeyond_json(fallback_payload.to_string().as_bytes()).unwrap();
+        assert!(fallback_res.character.dndbeyond_source.is_none());
+        assert_eq!(
+            fallback_res.avatar_url.as_deref(),
+            Some("https://media.dndbeyond.com/avatars/rowan.png")
+        );
+    }
+
+    #[test]
+    fn stable_ddb_ids_and_merge_update_preserve_play_state_custom_entries_and_edition() {
+        use crate::character_vault::CampaignActorLink;
+
+        let base_json = json!({
+            "success": true,
+            "data": {
+                "id": 55667788,
+                "name": "Kestrel",
+                "baseHitPoints": 20,
+                "race": { "fullName": "Highfolk" },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10 } }],
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 12 },
+                    { "id": 6, "value": 10 }
+                ],
+                "inventory": [
+                    { "id": 101, "quantity": 1, "equipped": true, "definition": { "id": 9001, "name": "Steel Blade", "filterType": "Weapon", "damage": { "diceString": "1d8" }, "damageType": "Slashing" } }
+                ],
+                "customActions": [
+                    { "id": 301, "name": "Quick Strike", "displayAsAttack": true, "statId": 1, "dice": { "diceString": "1d6" }, "damageTypeId": 1 }
+                ],
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        { "id": 401, "definition": { "id": 8401, "name": "Ember Ray", "level": 0, "requiresAttackRoll": true } }
+                    ]
+                }],
+                "actions": {
+                    "class": [
+                        { "id": 501, "entityTypeId": 222, "name": "Arcane Surge", "limitedUse": { "maxUses": 3, "numberUsed": 1, "resetType": 1 } },
+                        { "id": 502, "entityTypeId": 222, "name": "Sunlit Step", "limitedUse": { "maxUses": 2, "numberUsed": 0, "resetType": 2 } }
+                    ]
+                }
+            }
+        });
+        let mut existing = parse_dndbeyond_json(base_json.to_string().as_bytes())
+            .unwrap()
+            .character;
+        existing.id = String::from("local_kestrel");
+        existing.profile_id = String::from("prof_1");
+        existing.created_at = 100;
+        existing.local_rev = 5;
+        existing.links.push(CampaignActorLink {
+            lobby_id: String::from("lobby_9"),
+            campaign_name: String::from("Ashlands"),
+            actor_id: 42,
+            last_synced_rev: 4,
+            last_synced_name: String::from("Kestrel"),
+            last_synced_sheet_json: String::from("{}"),
+            linked_at: 101,
+            last_synced_at: 105,
+        });
+        if let Some(src) = existing.dndbeyond_source.as_mut() {
+            src.sync_outbound = true;
+            src.sync_inbound = true;
+        }
+
+        // Verify stable entity IDs were generated.
+        let mut sheet: Map<String, Value> = serde_json::from_str(&existing.sheet_json).unwrap();
+        let initial_features: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_features").unwrap().clone()).unwrap();
+        let surge = initial_features
+            .iter()
+            .find(|a| a.name == "Arcane Surge")
+            .unwrap();
+        assert_eq!(surge.id, "ddb_act_class_501_222");
+        let initial_attacks: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_attacks").unwrap().clone()).unwrap();
+        assert!(initial_attacks.iter().any(|a| a.id == "ddb_custom_301"));
+        let initial_spells: Vec<SheetAction> =
+            serde_json::from_value(sheet.get("sheet_spells").unwrap().clone()).unwrap();
+        assert_eq!(initial_spells[0].id, "ddb_spell_401");
+
+        // Simulate local play state, custom action/item, local notes, and unknown key.
+        sheet.insert(String::from("hp"), Value::from(11));
+        sheet.insert(String::from("temp_hp"), Value::from(6));
+        sheet.insert(String::from("death_save_successes"), Value::from(2));
+        sheet.insert(String::from("death_save_failures"), Value::from(1));
+        sheet.insert(String::from("hit_dice_remaining"), Value::from(2));
+        sheet.insert(String::from("exhaustion"), Value::from(1));
+        sheet.insert(String::from("inspiration"), Value::from(true));
+        sheet.insert(String::from("feats_notes"), Value::from("Keep my journal note."));
+        sheet.insert(String::from("custom_note_key"), Value::from("local-only"));
+        sheet.insert(
+            String::from("currency"),
+            json!({ "cp": 5, "sp": 10, "ep": 0, "gp": 99, "pp": 2 }),
+        );
+        let mut custom_attacks = initial_attacks;
+        custom_attacks.push(SheetAction {
+            id: String::from("custom:iron-blade:123"),
+            name: String::from("Iron Blade"),
+            category: String::from("attack"),
+            activation: String::from("Action"),
+            range: String::from("5 ft"),
+            attack_bonus: Some(6),
+            attack_type: Some(String::from("melee_weapon")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![DamagePartSpec {
+                formula: String::from("1d6+3"),
+                damage_type: String::from("slashing"),
+            }],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::from("Homebrew blade."),
+            source_array_key: Some(String::from("sheet_attacks")),
+        });
+        sheet.insert(
+            String::from("sheet_attacks"),
+            serde_json::to_value(custom_attacks).unwrap(),
+        );
+        let mut inv: Vec<InventoryItem> =
+            serde_json::from_value(sheet.get("sheet_inventory").unwrap().clone()).unwrap();
+        inv.push(InventoryItem {
+            id: String::from("local_compass"),
+            name: String::from("Brass Compass"),
+            quantity: 1,
+            weight: 0.5,
+            cost: String::from("5 gp"),
+            category: String::from("Gear"),
+            rarity: String::new(),
+            equipped: false,
+            attuned: false,
+            requires_attunement: false,
+            damage_resistances: Vec::new(),
+            damage_immunities: Vec::new(),
+            description: String::from("Local keepsake."),
+            compendium_ref: None,
+        });
+        sheet.insert(
+            String::from("sheet_inventory"),
+            serde_json::to_value(inv).unwrap(),
+        );
+        // Spend Arcane Surge down to 1 remaining use locally.
+        let mut local_features = initial_features;
+        for f in &mut local_features {
+            if f.name == "Arcane Surge" {
+                f.uses_remaining = Some(1);
+            }
+            // Simulate legacy pre-Phase-1 index-based ID on Sunlit Step.
+            if f.name == "Sunlit Step" {
+                f.id = String::from("ddb_act_class_0");
+                f.uses_remaining = Some(1);
+            }
+        }
+        sheet.insert(
+            String::from("sheet_features"),
+            serde_json::to_value(local_features).unwrap(),
+        );
+        existing.sheet_json = serde_json::to_string(&Value::Object(sheet)).unwrap();
+
+        // Incoming level-up payload marked 2024 with reordered actions and extra gear/spell.
+        let incoming_json = json!({
+            "success": true,
+            "data": {
+                "id": 55667788,
+                "name": "Kestrel",
+                "preferences": { "use2024Rules": true },
+                "baseHitPoints": 34,
+                "species": { "fullName": "Highfolk" },
+                "decorations": { "avatarUrl": "https://www.dndbeyond.com/avatars/kestrel-v2.png" },
+                "classes": [{ "level": 4, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10, "isLegacy": false } }],
+                "stats": [
+                    { "id": 1, "value": 18 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 12 },
+                    { "id": 6, "value": 10 }
+                ],
+                "inventory": [
+                    { "id": 101, "quantity": 1, "equipped": true, "definition": { "id": 9001, "name": "Steel Blade", "filterType": "Weapon", "damage": { "diceString": "1d8" }, "damageType": "Slashing" } },
+                    { "id": 102, "quantity": 1, "equipped": false, "definition": { "id": 9002, "name": "Signal Lantern", "filterType": "Adventuring Gear" } }
+                ],
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        { "id": 401, "definition": { "id": 8401, "name": "Ember Ray", "level": 0, "requiresAttackRoll": true } },
+                        { "id": 402, "definition": { "id": 8402, "name": "Frost Ward", "level": 1 } }
+                    ]
+                }],
+                "actions": {
+                    "class": [
+                        { "id": 502, "entityTypeId": 222, "name": "Sunlit Step", "limitedUse": { "maxUses": 3, "numberUsed": 0, "resetType": 2 } },
+                        { "id": 501, "entityTypeId": 222, "name": "Arcane Surge", "limitedUse": { "maxUses": 4, "numberUsed": 0, "resetType": 1 } }
+                    ]
+                }
+            }
+        });
+        let incoming = parse_dndbeyond_json(incoming_json.to_string().as_bytes())
+            .unwrap()
+            .character;
+        assert_eq!(incoming.edition.as_deref(), Some("2024"));
+
+        let merged = merge_dndbeyond_update(&existing, &incoming, 999).unwrap();
+        let mchar = merged.character;
+        let mdiff = merged.diff;
+
+        assert_eq!(mchar.id, "local_kestrel");
+        assert_eq!(mchar.profile_id, "prof_1");
+        assert_eq!(mchar.created_at, 100);
+        assert_eq!(mchar.edition.as_deref(), Some("2014"));
+        assert_eq!(mchar.links.len(), 1);
+        assert_eq!(mchar.links[0].actor_id, 42);
+        let msrc = mchar.dndbeyond_source.as_ref().unwrap();
+        assert!(msrc.sync_outbound);
+        assert!(msrc.sync_inbound);
+        assert_eq!(msrc.last_synced_at, Some(999));
+        assert!(mdiff.avatar_changed);
+        assert_eq!(mdiff.preserved_custom_actions, 1);
+        assert_eq!(mdiff.preserved_custom_items, 1);
+        assert!(mdiff.added_actions.contains(&String::from("Frost Ward")));
+        assert!(mdiff.removed_actions.contains(&String::from("Quick Strike")));
+        assert!(mdiff.added_items.contains(&String::from("Signal Lantern")));
+        assert!(mdiff
+            .stat_changes
+            .iter()
+            .any(|c| c.label == "Level" && c.before == "3" && c.after == "4"));
+
+        let msheet: Map<String, Value> = serde_json::from_str(&mchar.sheet_json).unwrap();
+        assert_eq!(msheet.get("level").and_then(Value::as_i64), Some(4));
+        assert_eq!(msheet.get("str").and_then(Value::as_i64), Some(18));
+        assert_eq!(msheet.get("hp").and_then(Value::as_i64), Some(11));
+        assert_eq!(msheet.get("temp_hp").and_then(Value::as_i64), Some(6));
+        assert_eq!(
+            msheet.get("death_save_successes").and_then(Value::as_i64),
+            Some(2)
+        );
+        assert_eq!(
+            msheet.get("death_save_failures").and_then(Value::as_i64),
+            Some(1)
+        );
+        assert_eq!(
+            msheet.get("hit_dice_remaining").and_then(Value::as_i64),
+            Some(2)
+        );
+        assert_eq!(msheet.get("exhaustion").and_then(Value::as_i64), Some(1));
+        assert_eq!(msheet.get("inspiration").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            msheet.get("feats_notes").and_then(Value::as_str),
+            Some("Keep my journal note.")
+        );
+        assert_eq!(
+            msheet.get("custom_note_key").and_then(Value::as_str),
+            Some("local-only")
+        );
+        assert_eq!(
+            msheet
+                .get("currency")
+                .and_then(|c| c.get("gp"))
+                .and_then(Value::as_i64),
+            Some(99)
+        );
+
+        let merged_attacks: Vec<SheetAction> =
+            serde_json::from_value(msheet.get("sheet_attacks").unwrap().clone()).unwrap();
+        assert!(merged_attacks
+            .iter()
+            .any(|a| a.id == "custom:iron-blade:123" && a.name == "Iron Blade"));
+        assert!(!merged_attacks.iter().any(|a| a.id == "ddb_custom_301"));
+
+        let merged_inv: Vec<InventoryItem> =
+            serde_json::from_value(msheet.get("sheet_inventory").unwrap().clone()).unwrap();
+        assert!(merged_inv.iter().any(|i| i.id == "local_compass"));
+        assert!(merged_inv.iter().any(|i| i.name == "Signal Lantern"));
+
+        let merged_features: Vec<SheetAction> =
+            serde_json::from_value(msheet.get("sheet_features").unwrap().clone()).unwrap();
+        let m_surge = merged_features
+            .iter()
+            .find(|a| a.name == "Arcane Surge")
+            .unwrap();
+        assert_eq!(m_surge.id, "ddb_act_class_501_222");
+        assert_eq!(m_surge.uses_max, Some(4));
+        assert_eq!(m_surge.uses_remaining, Some(1));
+        let m_step = merged_features
+            .iter()
+            .find(|a| a.name == "Sunlit Step")
+            .unwrap();
+        assert_eq!(m_step.id, "ddb_act_class_502_222");
+        assert_eq!(m_step.uses_max, Some(3));
+        assert_eq!(m_step.uses_remaining, Some(1));
+
+        // Verify HP clamps down when incoming max HP is lower than current local HP.
+        let mut high_hp_existing = mchar.clone();
+        let mut high_sheet: Map<String, Value> =
+            serde_json::from_str(&high_hp_existing.sheet_json).unwrap();
+        high_sheet.insert(String::from("hp"), Value::from(40));
+        high_sheet.insert(String::from("hit_dice_remaining"), Value::from(4));
+        high_hp_existing.sheet_json = serde_json::to_string(&Value::Object(high_sheet)).unwrap();
+        let lower_incoming = parse_dndbeyond_json(base_json.to_string().as_bytes())
+            .unwrap()
+            .character;
+        let clamped_res = merge_dndbeyond_update(&high_hp_existing, &lower_incoming, 1000).unwrap();
+        let clamped_sheet: Map<String, Value> =
+            serde_json::from_str(&clamped_res.character.sheet_json).unwrap();
+        let new_max = clamped_sheet.get("max_hp").and_then(Value::as_i64).unwrap();
+        assert_eq!(
+            clamped_sheet.get("hp").and_then(Value::as_i64),
+            Some(new_max)
+        );
+        assert_eq!(
+            clamped_sheet.get("hit_dice_remaining").and_then(Value::as_i64),
+            Some(3)
         );
     }
 }
