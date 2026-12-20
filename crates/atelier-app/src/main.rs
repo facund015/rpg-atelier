@@ -32,7 +32,9 @@ use atelier_core::compendium::{
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::importers::dndbeyond::{
-    normalize_dndbeyond_target, parse_dndbeyond_json, set_imported_character_edition, ImportResult,
+    dndbeyond_v5_json_url, merge_dndbeyond_update, normalize_dndbeyond_target, parse_dndbeyond_json,
+    set_imported_character_edition, validate_dndbeyond_avatar_url, DndBeyondUpdateDiff,
+    ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
 };
 use atelier_core::inventory::{
     attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
@@ -50,7 +52,9 @@ use atelier_core::system_pack::{
 };
 use atelier_net::cache::LruDiskCache;
 use atelier_net::dndbeyond::{
-    spawn_public_dndbeyond_fetch, DndBeyondFetchMessage, DndBeyondFetchTask,
+    spawn_dndbeyond_avatar_fetch, spawn_public_dndbeyond_fetch, DndBeyondAvatarError,
+    DndBeyondAvatarFetchMessage, DndBeyondAvatarFetchTask, DndBeyondFetchMessage,
+    DndBeyondFetchTask,
 };
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
 use atelier_net::protocol::{
@@ -427,6 +431,10 @@ struct DndBeyondReviewDraft {
     character: LocalCharacter,
     warnings: Vec<String>,
     source_label: String,
+    update_diff: Option<DndBeyondUpdateDiff>,
+    prepared_avatar: Option<PreparedImage>,
+    avatar_warning: Option<String>,
+    avatar_fetching: bool,
 }
 
 struct ToastNotification {
@@ -640,6 +648,11 @@ struct AtelierApp {
     pending_dndbeyond_fetch: Option<DndBeyondFetchTask>,
     pending_dndbeyond_file_pick: Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>,
     dndbeyond_review: Option<DndBeyondReviewDraft>,
+    dndbeyond_update_target_id: Option<String>,
+    dndbeyond_avatar_gen: u64,
+    pending_dndbeyond_avatar_fetch: Option<DndBeyondAvatarFetchTask>,
+    vault_portrait_textures: HashMap<String, egui::TextureHandle>,
+    failed_vault_portrait_hashes: HashSet<String>,
     compendiums_dir: PathBuf,
     compendium_registry: CompendiumRegistry,
     compendium_registry_rev: u64,
@@ -894,6 +907,11 @@ impl AtelierApp {
             pending_dndbeyond_fetch: None,
             pending_dndbeyond_file_pick: None,
             dndbeyond_review: None,
+            dndbeyond_update_target_id: None,
+            dndbeyond_avatar_gen: 0,
+            pending_dndbeyond_avatar_fetch: None,
+            vault_portrait_textures: HashMap::new(),
+            failed_vault_portrait_hashes: HashSet::new(),
             compendiums_dir,
             compendium_registry: CompendiumRegistry::default(),
             compendium_registry_rev: 0,
@@ -1343,6 +1361,25 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(pending) = self.pending_dndbeyond_avatar_fetch.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(msg) => {
+                    self.pending_dndbeyond_avatar_fetch = None;
+                    self.apply_dndbeyond_avatar_fetch_message(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if pending.gen == self.dndbeyond_avatar_gen {
+                        self.pending_dndbeyond_avatar_fetch = None;
+                        if let Some(draft) = self.dndbeyond_review.as_mut() {
+                            draft.avatar_fetching = false;
+                            draft.avatar_warning =
+                                Some(String::from("Portrait download stopped unexpectedly."));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(rx) = self.pending_dndbeyond_file_pick.as_ref() {
             match rx.try_recv() {
                 Ok(Ok(Some(path))) => {
@@ -1366,8 +1403,33 @@ impl AtelierApp {
 
     fn open_dndbeyond_import_modal(&mut self) {
         self.cancel_dndbeyond_fetch();
+        self.cancel_dndbeyond_avatar_fetch();
         self.local_vault_importing = false;
         self.local_vault_creating = false;
+        self.dndbeyond_update_target_id = None;
+        self.dndbeyond_modal_open = true;
+        self.dndbeyond_error = None;
+        self.dndbeyond_review = None;
+        self.pending_dndbeyond_file_pick = None;
+    }
+
+    fn open_dndbeyond_update_modal(&mut self, local_id: &str) {
+        let Some(existing) = self.character_vault.get(local_id) else {
+            self.status_message = String::from("Local character not found.");
+            return;
+        };
+        let Some(src) = existing.dndbeyond_source.as_ref() else {
+            self.status_message =
+                String::from("This character is not linked to a D&D Beyond source.");
+            return;
+        };
+        let ddb_id = src.character_id.to_string();
+        self.cancel_dndbeyond_fetch();
+        self.cancel_dndbeyond_avatar_fetch();
+        self.local_vault_importing = false;
+        self.local_vault_creating = false;
+        self.dndbeyond_update_target_id = Some(local_id.to_string());
+        self.dndbeyond_url_input = ddb_id;
         self.dndbeyond_modal_open = true;
         self.dndbeyond_error = None;
         self.dndbeyond_review = None;
@@ -1376,6 +1438,8 @@ impl AtelierApp {
 
     fn close_dndbeyond_import_modal(&mut self) {
         self.cancel_dndbeyond_fetch();
+        self.cancel_dndbeyond_avatar_fetch();
+        self.dndbeyond_update_target_id = None;
         self.dndbeyond_modal_open = false;
         self.dndbeyond_error = None;
         self.dndbeyond_review = None;
@@ -1386,6 +1450,96 @@ impl AtelierApp {
         self.dndbeyond_fetch_gen += 1;
         if let Some(mut task) = self.pending_dndbeyond_fetch.take() {
             task.cancel();
+        }
+    }
+
+    fn cancel_dndbeyond_avatar_fetch(&mut self) {
+        self.dndbeyond_avatar_gen += 1;
+        if let Some(mut task) = self.pending_dndbeyond_avatar_fetch.take() {
+            task.cancel();
+        }
+        if let Some(draft) = self.dndbeyond_review.as_mut() {
+            draft.avatar_fetching = false;
+        }
+    }
+
+    fn start_dndbeyond_avatar_fetch(&mut self, raw_url: &str) {
+        match validate_dndbeyond_avatar_url(raw_url) {
+            Ok(validated) => {
+                self.cancel_dndbeyond_avatar_fetch();
+                self.dndbeyond_avatar_gen += 1;
+                let gen = self.dndbeyond_avatar_gen;
+                if let Some(draft) = self.dndbeyond_review.as_mut() {
+                    draft.avatar_fetching = true;
+                    draft.avatar_warning = None;
+                }
+                let repaint = Arc::clone(&self.repaint);
+                self.pending_dndbeyond_avatar_fetch =
+                    Some(spawn_dndbeyond_avatar_fetch(gen, validated, repaint));
+            }
+            Err(err) => {
+                if let Some(draft) = self.dndbeyond_review.as_mut() {
+                    draft.avatar_fetching = false;
+                    draft.avatar_warning = Some(format!("Portrait skipped: {err}"));
+                }
+            }
+        }
+    }
+
+    fn apply_dndbeyond_avatar_fetch_message(&mut self, msg: DndBeyondAvatarFetchMessage) {
+        if msg.gen != self.dndbeyond_avatar_gen {
+            return;
+        }
+        let Some(draft) = self.dndbeyond_review.as_mut() else {
+            return;
+        };
+        draft.avatar_fetching = false;
+        match msg.outcome {
+            Ok(prepared) => {
+                draft.prepared_avatar = Some(prepared);
+                draft.avatar_warning = None;
+            }
+            Err(DndBeyondAvatarError::Cancelled) => {}
+            Err(err) => {
+                draft.avatar_warning = Some(format!("Portrait download skipped: {err}"));
+            }
+        }
+    }
+
+    fn ensure_vault_portrait_texture(
+        &mut self,
+        ctx: &egui::Context,
+        hash: &str,
+        bytes_override: Option<&[u8]>,
+    ) -> Option<egui::TextureId> {
+        if let Some(handle) = self.vault_portrait_textures.get(hash) {
+            return Some(handle.id());
+        }
+        if self.failed_vault_portrait_hashes.contains(hash) {
+            return None;
+        }
+        let owned_bytes;
+        let bytes = if let Some(b) = bytes_override {
+            b
+        } else {
+            owned_bytes = self.character_vault.load_portrait(hash).ok().flatten()?;
+            &owned_bytes
+        };
+        match canvas::decode_circular_token_image(hash, bytes) {
+            Ok(decoded) => {
+                let handle = ctx.load_texture(
+                    format!("vault_portrait_{hash}"),
+                    decoded.color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                let id = handle.id();
+                self.vault_portrait_textures.insert(hash.to_string(), handle);
+                Some(id)
+            }
+            Err(_) => {
+                self.failed_vault_portrait_hashes.insert(hash.to_string());
+                None
+            }
         }
     }
 
@@ -1464,7 +1618,72 @@ impl AtelierApp {
     }
 
     fn set_dndbeyond_review(&mut self, imported: ImportResult, source_label: &str) {
+        self.cancel_dndbeyond_avatar_fetch();
         self.dndbeyond_error = None;
+        let avatar_candidate = imported
+            .character
+            .dndbeyond_source
+            .as_ref()
+            .and_then(|s| s.avatar_url.clone())
+            .or_else(|| imported.avatar_url.clone());
+
+        if let Some(target_id) = self.dndbeyond_update_target_id.clone() {
+            let Some(existing) = self.character_vault.get(&target_id).cloned() else {
+                self.dndbeyond_error = Some(String::from("Target character no longer exists."));
+                self.dndbeyond_review = None;
+                return;
+            };
+            match merge_dndbeyond_update(&existing, &imported.character, current_unix_seconds()) {
+                Ok(merged) => {
+                    let missing_local_portrait = existing
+                        .portrait_asset_hash
+                        .as_deref()
+                        .is_none_or(|h| {
+                            self.character_vault
+                                .load_portrait(h)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        });
+                    let avatar_to_fetch = merged
+                        .character
+                        .dndbeyond_source
+                        .as_ref()
+                        .and_then(|s| s.avatar_url.clone())
+                        .or(avatar_candidate);
+                    let should_fetch_avatar = avatar_to_fetch.is_some()
+                        && (merged.diff.avatar_changed || missing_local_portrait);
+                    let edition = merged
+                        .character
+                        .edition
+                        .clone()
+                        .unwrap_or_else(|| imported.detected_edition.clone());
+                    self.dndbeyond_review = Some(DndBeyondReviewDraft {
+                        name: merged.character.name.clone(),
+                        edition,
+                        detected_edition: imported.detected_edition,
+                        character: merged.character,
+                        warnings: imported.warnings,
+                        source_label: source_label.to_string(),
+                        update_diff: Some(merged.diff),
+                        prepared_avatar: None,
+                        avatar_warning: None,
+                        avatar_fetching: false,
+                    });
+                    if should_fetch_avatar {
+                        if let Some(url) = avatar_to_fetch {
+                            self.start_dndbeyond_avatar_fetch(&url);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.dndbeyond_error = Some(err.to_string());
+                    self.dndbeyond_review = None;
+                }
+            }
+            return;
+        }
+
         self.dndbeyond_review = Some(DndBeyondReviewDraft {
             name: imported.character.name.clone(),
             edition: imported.detected_edition.clone(),
@@ -1472,7 +1691,14 @@ impl AtelierApp {
             character: imported.character,
             warnings: imported.warnings,
             source_label: source_label.to_string(),
+            update_diff: None,
+            prepared_avatar: None,
+            avatar_warning: None,
+            avatar_fetching: false,
         });
+        if let Some(url) = avatar_candidate {
+            self.start_dndbeyond_avatar_fetch(&url);
+        }
     }
 
     fn save_dndbeyond_review_to_vault(&mut self) -> bool {
@@ -1492,37 +1718,91 @@ impl AtelierApp {
                 return false;
             }
         }
-        let profile_id = self.active_vault_profile_id();
-        match self.character_vault.insert_character(
-            draft.character,
-            &profile_id,
-            current_unix_seconds(),
-        ) {
-            Ok(saved) => {
-                let saved_id = saved.id.clone();
-                let saved_name = saved.name.clone();
-                self.local_vault_selected_id = Some(saved_id);
-                if !self.local_vault_system_filter.is_empty()
-                    && !self
-                        .local_vault_system_filter
-                        .eq_ignore_ascii_case(DEFAULT_SYSTEM_ID)
-                {
-                    self.local_vault_system_filter = String::from(DEFAULT_SYSTEM_ID);
+        let mut portrait_save_warning: Option<String> = None;
+        if let Some(prepared) = draft.prepared_avatar.as_ref() {
+            match self.character_vault.store_portrait(prepared) {
+                Ok(hash) => {
+                    draft.character.portrait_asset_hash = Some(hash);
                 }
-                self.local_vault_creating = false;
-                self.local_vault_importing = false;
-                self.close_dndbeyond_import_modal();
-                let vault_label = if self.is_gm_vault_context() {
-                    "GM Character Vault"
-                } else {
-                    "Local Characters vault"
-                };
-                self.status_message = format!("Imported '{saved_name}' into {vault_label}.");
-                true
+                Err(err) => {
+                    portrait_save_warning = Some(format!("portrait not saved: {err}"));
+                }
             }
-            Err(err) => {
-                self.dndbeyond_error = Some(err.to_string());
-                false
+        }
+        let now = current_unix_seconds();
+        if let Some(src) = draft.character.dndbeyond_source.as_mut() {
+            src.last_synced_at = Some(now);
+        }
+        if let Some(target_id) = self.dndbeyond_update_target_id.clone() {
+            let prev_portrait_hash = self
+                .character_vault
+                .get(&target_id)
+                .and_then(|c| c.portrait_asset_hash.clone());
+            match self
+                .character_vault
+                .apply_dndbeyond_update(&target_id, draft.character, now)
+            {
+                Ok(saved) => {
+                    let saved_name = saved.name.clone();
+                    let new_portrait_hash = saved.portrait_asset_hash.clone();
+                    self.standalone_sheet_cache = None;
+                    self.local_vault_selected_id = Some(target_id.clone());
+                    self.refresh_gm_linked_token_portraits(
+                        &target_id,
+                        prev_portrait_hash.as_deref(),
+                        new_portrait_hash.as_deref(),
+                    );
+                    self.close_dndbeyond_import_modal();
+                    self.status_message = match portrait_save_warning {
+                        Some(warn) => {
+                            format!("Updated '{saved_name}' from D&D Beyond ({warn}).")
+                        }
+                        None => format!("Updated '{saved_name}' from D&D Beyond."),
+                    };
+                    true
+                }
+                Err(err) => {
+                    self.dndbeyond_error = Some(err.to_string());
+                    false
+                }
+            }
+        } else {
+            let profile_id = self.active_vault_profile_id();
+            match self
+                .character_vault
+                .insert_character(draft.character, &profile_id, now)
+            {
+                Ok(saved) => {
+                    let saved_id = saved.id.clone();
+                    let saved_name = saved.name.clone();
+                    self.local_vault_selected_id = Some(saved_id);
+                    if !self.local_vault_system_filter.is_empty()
+                        && !self
+                            .local_vault_system_filter
+                            .eq_ignore_ascii_case(DEFAULT_SYSTEM_ID)
+                    {
+                        self.local_vault_system_filter = String::from(DEFAULT_SYSTEM_ID);
+                    }
+                    self.local_vault_creating = false;
+                    self.local_vault_importing = false;
+                    self.close_dndbeyond_import_modal();
+                    let vault_label = if self.is_gm_vault_context() {
+                        "GM Character Vault"
+                    } else {
+                        "Local Characters vault"
+                    };
+                    self.status_message = match portrait_save_warning {
+                        Some(warn) => {
+                            format!("Imported '{saved_name}' into {vault_label} ({warn}).")
+                        }
+                        None => format!("Imported '{saved_name}' into {vault_label}."),
+                    };
+                    true
+                }
+                Err(err) => {
+                    self.dndbeyond_error = Some(err.to_string());
+                    false
+                }
             }
         }
     }
@@ -6005,11 +6285,111 @@ impl AtelierApp {
         }
     }
 
+    fn find_linked_vault_portrait_bytes(&self, actor_id: i64) -> Option<(String, Vec<u8>)> {
+        let lobby_id = self.current_campaign_lobby_id()?;
+        let active_profile_id = self.user_profiles.active().id.clone();
+        let ch = self
+            .character_vault
+            .find_by_link(GM_VAULT_PROFILE_ID, &lobby_id, actor_id)
+            .or_else(|| {
+                self.character_vault
+                    .find_by_link(&active_profile_id, &lobby_id, actor_id)
+            })?;
+        let hash = ch.portrait_asset_hash.as_deref()?;
+        let bytes = self.character_vault.load_portrait(hash).ok().flatten()?;
+        Some((hash.to_string(), bytes))
+    }
+
+    fn refresh_gm_linked_token_portraits(
+        &mut self,
+        local_char_id: &str,
+        prev_portrait_hash: Option<&str>,
+        new_portrait_hash: Option<&str>,
+    ) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(new_hash) = new_portrait_hash else {
+            return;
+        };
+        if prev_portrait_hash == Some(new_hash) {
+            return;
+        }
+        let Some(lobby_id) = self.current_campaign_lobby_id() else {
+            return;
+        };
+        let linked_actor_ids: HashSet<i64> = self
+            .character_vault
+            .get(local_char_id)
+            .map(|ch| {
+                ch.links
+                    .iter()
+                    .filter(|l| l.lobby_id == lobby_id)
+                    .map(|l| l.actor_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if linked_actor_ids.is_empty() {
+            return;
+        }
+        let Ok(Some(raw_bytes)) = self.character_vault.load_portrait(new_hash) else {
+            return;
+        };
+        let Ok(prepared) = atelier_core::assets::prepare_token_image(&raw_bytes) else {
+            return;
+        };
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        if store.store_asset(&prepared).is_err() {
+            return;
+        }
+        let mut updated_tokens = Vec::new();
+        for token in snap.tokens.iter_mut() {
+            let is_linked = token
+                .actor_id
+                .is_some_and(|aid| linked_actor_ids.contains(&aid));
+            if !is_linked {
+                continue;
+            }
+            let can_replace = token.image_asset_hash.is_none()
+                || token.image_asset_hash.as_deref() == prev_portrait_hash;
+            if !can_replace {
+                continue;
+            }
+            token.image_asset_hash = Some(prepared.hash.clone());
+            let updated = token.clone();
+            if store.update_token(&updated).is_ok() {
+                updated_tokens.push(updated);
+            }
+        }
+        if !updated_tokens.is_empty() {
+            self.failed_token_image_hashes.remove(&prepared.hash);
+            if self.net.is_hosting() {
+                self.net.send_host(HostCommand::PublishAsset {
+                    asset_hash: prepared.hash,
+                    data: prepared.data,
+                });
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                for token in updated_tokens {
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
+                            token,
+                        }));
+                }
+            }
+        }
+    }
+
     fn spawn_actor_token(&mut self, actor_id: i64, size: f32, color: &str) -> Option<TokenRecord> {
         if self.is_remote_player {
             return None;
         }
         let local_peer = self.local_peer_id();
+        let linked_portrait = self
+            .find_linked_vault_portrait_bytes(actor_id)
+            .and_then(|(_, bytes)| atelier_core::assets::prepare_token_image(&bytes).ok());
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             self.status_message = String::from("Open a campaign before spawning tokens.");
             return None;
@@ -6044,6 +6424,14 @@ impl AtelierApp {
         };
         token.actor_id = Some(actor.id);
         token.size = size.max(atelier_core::campaign::MIN_TOKEN_SIZE);
+        let mut published_portrait: Option<(String, Vec<u8>)> = None;
+        if let Some(prepared) = linked_portrait {
+            if store.store_asset(&prepared).is_ok() {
+                token.image_asset_hash = Some(prepared.hash.clone());
+                self.failed_token_image_hashes.remove(&prepared.hash);
+                published_portrait = Some((prepared.hash, prepared.data));
+            }
+        }
         if let Err(err) = store.update_token(&token) {
             self.status_message = format!("Token link error: {err}");
             return None;
@@ -6053,6 +6441,10 @@ impl AtelierApp {
         snap.tokens.push(token.clone());
         sync_local_token_health_bars(snap, false, &local_peer);
         if self.net.is_hosting() {
+            if let Some((asset_hash, data)) = published_portrait {
+                self.net
+                    .send_host(HostCommand::PublishAsset { asset_hash, data });
+            }
             self.net
                 .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
             self.net.send_host(HostCommand::Broadcast(
@@ -9021,6 +9413,7 @@ impl AtelierApp {
                 actor_id: i64,
             },
             OpenDndBeyondImport,
+            UpdateFromDndBeyond(String),
         }
 
         let is_gm_vault = self.launcher_role == Some(LauncherRole::Gm);
@@ -9410,26 +9803,46 @@ impl AtelierApp {
                 });
                 ui.add_space(8.0);
 
-                let matching: Vec<(&LocalCharacter, String, String)> = filtered_ids
-                    .iter()
-                    .filter_map(|id| self.character_vault.get(id))
-                    .filter_map(|c| {
-                        let summary = vault_character_summary(c);
-                        vault_character_matches_search(c, &summary, &self.local_vault_search)
-                            .then(|| (c, vault_character_system_badge(c), summary))
-                    })
-                    .collect();
+                let matching: Vec<(String, String, String, String, Option<u64>, Option<String>)> =
+                    filtered_ids
+                        .iter()
+                        .filter_map(|id| self.character_vault.get(id))
+                        .filter_map(|c| {
+                            let summary = vault_character_summary(c);
+                            vault_character_matches_search(c, &summary, &self.local_vault_search)
+                                .then(|| {
+                                    (
+                                        c.id.clone(),
+                                        c.name.clone(),
+                                        vault_character_system_badge(c),
+                                        summary,
+                                        c.dndbeyond_source.as_ref().map(|s| s.character_id),
+                                        c.portrait_asset_hash.clone(),
+                                    )
+                                })
+                        })
+                        .collect();
 
                 if matching.is_empty() {
                     ui.label(theme::muted("No characters match your search."));
                 } else {
-                    for (c, sys_badge, summary) in matching {
+                    for (char_id, char_name, sys_badge, summary, ddb_id, portrait_hash) in matching
+                    {
+                        let portrait_tex = portrait_hash
+                            .as_deref()
+                            .and_then(|h| self.ensure_vault_portrait_texture(ui.ctx(), h, None));
                         theme::show_full_width_subcard(ui, |ui| {
                             let wide = ui.available_width() >= 520.0;
                             let draw_info = |ui: &mut egui::Ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.strong(&c.name);
+                                    if let Some(tex_id) = portrait_tex {
+                                        ui.image((tex_id, egui::vec2(28.0, 28.0)));
+                                    }
+                                    ui.strong(&char_name);
                                     ui.label(theme::muted(&sys_badge));
+                                    if let Some(id_num) = ddb_id {
+                                        ui.label(theme::muted(format!("DDB #{id_num}")));
+                                    }
                                 });
                                 if !summary.is_empty() {
                                     ui.add(egui::Label::new(theme::muted(&summary)).wrap());
@@ -9438,8 +9851,14 @@ impl AtelierApp {
                             if wide {
                                 if summary.is_empty() {
                                     ui.horizontal(|ui| {
-                                        ui.strong(&c.name);
+                                        if let Some(tex_id) = portrait_tex {
+                                            ui.image((tex_id, egui::vec2(28.0, 28.0)));
+                                        }
+                                        ui.strong(&char_name);
                                         ui.label(theme::muted(&sys_badge));
+                                        if let Some(id_num) = ddb_id {
+                                            ui.label(theme::muted(format!("DDB #{id_num}")));
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -9452,8 +9871,8 @@ impl AtelierApp {
                                                     .clicked()
                                                 {
                                                     action = Some(VaultAction::Delete {
-                                                        id: c.id.clone(),
-                                                        name: c.name.clone(),
+                                                        id: char_id.clone(),
+                                                        name: char_name.clone(),
                                                     });
                                                 }
                                                 if ui
@@ -9465,7 +9884,7 @@ impl AtelierApp {
                                                     .clicked()
                                                 {
                                                     self.local_vault_selected_id =
-                                                        Some(c.id.clone());
+                                                        Some(char_id.clone());
                                                     self.local_vault_editing = true;
                                                     self.local_vault_creating = false;
                                                 }
@@ -9495,8 +9914,8 @@ impl AtelierApp {
                                                     .clicked()
                                                 {
                                                     action = Some(VaultAction::Delete {
-                                                        id: c.id.clone(),
-                                                        name: c.name.clone(),
+                                                        id: char_id.clone(),
+                                                        name: char_name.clone(),
                                                     });
                                                 }
                                                 if ui
@@ -9508,7 +9927,7 @@ impl AtelierApp {
                                                     .clicked()
                                                 {
                                                     self.local_vault_selected_id =
-                                                        Some(c.id.clone());
+                                                        Some(char_id.clone());
                                                     self.local_vault_editing = true;
                                                     self.local_vault_creating = false;
                                                 }
@@ -9525,7 +9944,7 @@ impl AtelierApp {
                                         .on_hover_text("Edit character sheet")
                                         .clicked()
                                     {
-                                        self.local_vault_selected_id = Some(c.id.clone());
+                                        self.local_vault_selected_id = Some(char_id.clone());
                                         self.local_vault_editing = true;
                                         self.local_vault_creating = false;
                                     }
@@ -9535,8 +9954,8 @@ impl AtelierApp {
                                         .clicked()
                                     {
                                         action = Some(VaultAction::Delete {
-                                            id: c.id.clone(),
-                                            name: c.name.clone(),
+                                            id: char_id.clone(),
+                                            name: char_name.clone(),
                                         });
                                     }
                                 });
@@ -9552,6 +9971,10 @@ impl AtelierApp {
                 .clone()
                 .unwrap_or_else(|| filtered_ids[0].clone());
             if let Some(mut selected) = self.character_vault.get(&selected_id).cloned() {
+                let selected_portrait_tex = selected
+                    .portrait_asset_hash
+                    .as_deref()
+                    .and_then(|h| self.ensure_vault_portrait_texture(ui.ctx(), h, None));
                 theme::show_full_width_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -9562,6 +9985,19 @@ impl AtelierApp {
                             self.local_vault_editing = false;
                         }
                         ui.separator();
+                        if selected.dndbeyond_source.is_some()
+                            && ui
+                                .add(theme::secondary_accent_button(
+                                    icons::DOWNLOAD,
+                                    "Update from D&D Beyond",
+                                ))
+                                .on_hover_text(
+                                    "Re-import from D&D Beyond while preserving local play state and links",
+                                )
+                                .clicked()
+                        {
+                            action = Some(VaultAction::UpdateFromDndBeyond(selected.id.clone()));
+                        }
                         if ui
                             .button(theme::icon_text(icons::COPY, "Duplicate"))
                             .clicked()
@@ -9629,25 +10065,34 @@ impl AtelierApp {
                     ui.add_space(8.0);
                     let mut changed = false;
                     let sys_badge = vault_character_system_badge(&selected);
+                    let meta_badge = match selected.dndbeyond_source.as_ref() {
+                        Some(src) => {
+                            format!("{sys_badge} · rev {} · DDB #{}", selected.local_rev, src.character_id)
+                        }
+                        None => format!("{sys_badge} · rev {}", selected.local_rev),
+                    };
                     if ui.available_width() >= 460.0 {
                         ui.horizontal(|ui| {
+                            if let Some(tex_id) = selected_portrait_tex {
+                                ui.image((tex_id, egui::vec2(36.0, 36.0)));
+                            }
                             ui.label(theme::muted("Name"));
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut selected.name)
-                                        .desired_width((ui.available_width() - 180.0).max(120.0)),
+                                        .desired_width((ui.available_width() - 220.0).max(120.0)),
                                 )
                                 .changed()
                             {
                                 changed = true;
                             }
-                            ui.label(theme::muted(format!(
-                                "{sys_badge} · rev {}",
-                                selected.local_rev
-                            )));
+                            ui.label(theme::muted(&meta_badge));
                         });
                     } else {
                         ui.horizontal(|ui| {
+                            if let Some(tex_id) = selected_portrait_tex {
+                                ui.image((tex_id, egui::vec2(36.0, 36.0)));
+                            }
                             ui.label(theme::muted("Name"));
                             if ui
                                 .add(
@@ -9659,10 +10104,7 @@ impl AtelierApp {
                                 changed = true;
                             }
                         });
-                        ui.label(theme::muted(format!(
-                            "{sys_badge} · rev {}",
-                            selected.local_rev
-                        )));
+                        ui.label(theme::muted(&meta_badge));
                     }
 
                     if !selected.links.is_empty() {
@@ -9885,6 +10327,9 @@ impl AtelierApp {
             }
             Some(VaultAction::OpenDndBeyondImport) => {
                 self.open_dndbeyond_import_modal();
+            }
+            Some(VaultAction::UpdateFromDndBeyond(id)) => {
+                self.open_dndbeyond_update_modal(&id);
             }
             None => {}
         }
@@ -10181,13 +10626,41 @@ impl AtelierApp {
 
         let is_fetching = self.pending_dndbeyond_fetch.is_some();
         let is_picking = self.pending_dndbeyond_file_pick.is_some();
+        let is_update_mode = self.dndbeyond_update_target_id.is_some();
+        let normalized_target = normalize_dndbeyond_target(&self.dndbeyond_url_input).ok();
+        let review_portrait_source = self.dndbeyond_review.as_ref().and_then(|draft| {
+            if let Some(prepared) = draft.prepared_avatar.as_ref() {
+                Some((prepared.hash.clone(), Some(prepared.data.clone())))
+            } else {
+                draft
+                    .character
+                    .portrait_asset_hash
+                    .clone()
+                    .map(|h| (h, None))
+            }
+        });
+        let review_portrait_tex = review_portrait_source
+            .as_ref()
+            .and_then(|(hash, bytes)| self.ensure_vault_portrait_texture(ctx, hash, bytes.as_deref()));
 
         let mut fetch_clicked = false;
         let mut cancel_fetch_clicked = false;
+        let mut open_json_browser_id: Option<u64> = None;
         let mut load_file_clicked = false;
         let mut save_clicked = false;
         let mut back_clicked = false;
         let mut switch_edition: Option<String> = None;
+
+        let modal_title = if is_update_mode {
+            "Update from D&D Beyond"
+        } else {
+            "Import from D&D Beyond"
+        };
+        let save_label = if is_update_mode {
+            "Apply Update"
+        } else {
+            "Save to Vault"
+        };
 
         let screen_rect = ctx.content_rect();
         let modal_w = (screen_rect.width() - 64.0).clamp(400.0, 640.0);
@@ -10226,7 +10699,7 @@ impl AtelierApp {
                         ui.horizontal(|ui| {
                             ui.label(theme::section_icon_title(
                                 icons::DOWNLOAD,
-                                "Import from D&D Beyond",
+                                modal_title,
                             ));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -10260,7 +10733,7 @@ impl AtelierApp {
                                 ui.label(theme::section_title("Public Character URL or ID"));
                                 ui.add_space(4.0);
                                 ui.label(theme::muted(
-                                    "Paste a public dndbeyond.com character URL or numeric ID (no cookies or login required).",
+                                    "Paste a public dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID (no cookies or login required).",
                                 ));
                                 ui.add_space(6.0);
                                 let enter_submitted = ui
@@ -10276,7 +10749,7 @@ impl AtelierApp {
                                     fetch_clicked = true;
                                 }
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui
                                         .add_enabled(
                                             !is_fetching
@@ -10289,6 +10762,23 @@ impl AtelierApp {
                                         .clicked()
                                     {
                                         fetch_clicked = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !is_fetching && normalized_target.is_some(),
+                                            theme::secondary_accent_button(
+                                                icons::FOLDER_OPEN,
+                                                "Open JSON in Browser",
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            "Open the D&D Beyond JSON endpoint in your browser to save and load offline",
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(target) = normalized_target.as_ref() {
+                                            open_json_browser_id = Some(target.character_id);
+                                        }
                                     }
                                     if is_fetching {
                                         ui.add(egui::Spinner::new());
@@ -10347,10 +10837,31 @@ impl AtelierApp {
                                     let Some(draft) = self.dndbeyond_review.as_mut() else {
                                         return;
                                     };
-                                    ui.label(theme::muted(format!(
-                                        "Source: {}",
-                                        draft.source_label
-                                    )));
+                                    ui.horizontal(|ui| {
+                                        if let Some(tex_id) = review_portrait_tex {
+                                            ui.image((tex_id, egui::vec2(48.0, 48.0)));
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(theme::muted(format!(
+                                                "Source: {}",
+                                                draft.source_label
+                                            )));
+                                            if draft.avatar_fetching {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Spinner::new());
+                                                    ui.label(theme::muted(
+                                                        "Downloading portrait...",
+                                                    ));
+                                                });
+                                            } else if let Some(warn) =
+                                                draft.avatar_warning.as_deref()
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(theme::muted(warn)).wrap(),
+                                                );
+                                            }
+                                        });
+                                    });
                                     ui.add_space(6.0);
 
                                     ui.horizontal(|ui| {
@@ -10387,6 +10898,86 @@ impl AtelierApp {
                                     });
                                     ui.add_space(8.0);
 
+                                    if let Some(diff) = draft.update_diff.as_ref() {
+                                        theme::show_full_width_subcard(ui, |ui| {
+                                            ui.label(theme::section_title("Changes Preview"));
+                                            ui.add_space(4.0);
+                                            if diff.is_empty() {
+                                                ui.label(theme::muted("No sheet changes detected."));
+                                            } else {
+                                                for change in &diff.stat_changes {
+                                                    ui.label(format!(
+                                                        "{}: {} -> {}",
+                                                        change.label, change.before, change.after
+                                                    ));
+                                                }
+                                                if !diff.added_actions.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(format!(
+                                                            "Added actions: {}",
+                                                            diff.added_actions.join(", ")
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if !diff.removed_actions.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(format!(
+                                                            "Removed actions: {}",
+                                                            diff.removed_actions.join(", ")
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if !diff.updated_actions.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(format!(
+                                                            "Updated actions: {}",
+                                                            diff.updated_actions.join(", ")
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if !diff.added_items.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(format!(
+                                                            "Added items: {}",
+                                                            diff.added_items.join(", ")
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if !diff.removed_items.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(format!(
+                                                            "Removed items: {}",
+                                                            diff.removed_items.join(", ")
+                                                        ))
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if diff.avatar_changed {
+                                                    ui.label(theme::muted(
+                                                        "Portrait will update if downloaded.",
+                                                    ));
+                                                }
+                                            }
+                                            if diff.preserved_custom_actions > 0
+                                                || diff.preserved_custom_items > 0
+                                            {
+                                                ui.label(theme::muted(format!(
+                                                    "Preserved custom entries: {} action(s), {} item(s).",
+                                                    diff.preserved_custom_actions,
+                                                    diff.preserved_custom_items
+                                                )));
+                                            }
+                                            ui.label(theme::muted(
+                                                "Local HP, temp HP, death saves, currency, notes, and campaign links are preserved.",
+                                            ));
+                                        });
+                                        ui.add_space(8.0);
+                                    }
+
                                     theme::show_full_width_subcard(ui, |ui| {
                                         ui.label(theme::section_title("Core Stat Preview"));
                                         ui.add_space(4.0);
@@ -10419,7 +11010,7 @@ impl AtelierApp {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add(theme::primary_button(icons::CHECK, "Save to Vault"))
+                                    .add(theme::primary_button(icons::CHECK, save_label))
                                     .clicked()
                                 {
                                     save_clicked = true;
@@ -10451,6 +11042,11 @@ impl AtelierApp {
         if fetch_clicked {
             self.start_dndbeyond_public_fetch();
         }
+        if let Some(character_id) = open_json_browser_id {
+            if let Err(err) = open_dndbeyond_json_in_browser(character_id) {
+                self.dndbeyond_error = Some(err);
+            }
+        }
         if load_file_clicked {
             self.start_dndbeyond_json_file_pick();
         }
@@ -10464,6 +11060,7 @@ impl AtelierApp {
             }
         }
         if back_clicked {
+            self.cancel_dndbeyond_avatar_fetch();
             self.dndbeyond_review = None;
             self.dndbeyond_error = None;
         }
@@ -22910,6 +23507,37 @@ fn format_import_status(report: &CompendiumImportReport, packs: usize, entries: 
     }
 }
 
+fn open_dndbeyond_json_in_browser(character_id: u64) -> Result<(), String> {
+    let url = dndbeyond_v5_json_url(character_id);
+    if !url.starts_with(DNDBEYOND_ENDPOINT_PREFIX) {
+        return Err(String::from("Refused to open non-canonical D&D Beyond URL."));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to launch browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to launch browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to launch browser: {e}"))?;
+        Ok(())
+    }
+}
+
 fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to prepare '{}': {e}", dir.display()))?;
@@ -29018,6 +29646,332 @@ mod tests {
         assert_eq!(
             app.local_vault_selected_id.as_deref(),
             Some(saved[0].id.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dndbeyond_update_modal_merges_shows_diff_preserves_links_and_cancels_stale_avatar() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_update_ui_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.open_dndbeyond_import_modal();
+
+        let initial_payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 77889900,
+                "name": "Kestrel",
+                "baseHitPoints": 18,
+                "classes": [{ "level": 2, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10 } }],
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 12 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 12 },
+                    { "id": 6, "value": 10 }
+                ]
+            }
+        });
+        assert!(app.import_dndbeyond_json_bytes(
+            initial_payload.to_string().as_bytes(),
+            "kestrel_v1.json"
+        ));
+        assert!(app.save_dndbeyond_review_to_vault());
+
+        let profile_id = app.user_profiles.active().id.clone();
+        let local_id = app.character_vault.list_for_profile(&profile_id)[0]
+            .id
+            .clone();
+        let base_sheet = app.character_vault.get(&local_id).unwrap().sheet_json.clone();
+        let base_edition = app.character_vault.get(&local_id).unwrap().edition.clone();
+        app.character_vault
+            .bind_link(
+                &local_id,
+                "lobby_ddb_ui",
+                "Ashlands",
+                DEFAULT_SYSTEM_ID,
+                base_edition.as_deref(),
+                55,
+                1,
+                "Kestrel",
+                &base_sheet,
+                10,
+            )
+            .unwrap();
+
+        let mut sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&base_sheet).unwrap();
+        sheet.insert(String::from("hp"), serde_json::Value::from(9));
+        sheet.insert(String::from("temp_hp"), serde_json::Value::from(4));
+        sheet.insert(
+            String::from("currency"),
+            serde_json::json!({ "cp": 0, "sp": 0, "ep": 0, "gp": 37, "pp": 0 }),
+        );
+        sheet.insert(
+            String::from("sheet_attacks"),
+            serde_json::json!([{
+                "id": "custom:iron-blade:1",
+                "name": "Iron Blade",
+                "category": "attack",
+                "activation": "Action",
+                "range": "5 ft",
+                "attack_bonus": 5,
+                "damage_parts": [{ "formula": "1d6+3", "damage_type": "slashing" }],
+                "description": "Custom weapon."
+            }]),
+        );
+        app.character_vault
+            .update_sheet(
+                &local_id,
+                "Kestrel",
+                &serde_json::to_string(&sheet).unwrap(),
+                20,
+            )
+            .unwrap();
+
+        app.open_dndbeyond_update_modal(&local_id);
+        assert!(app.dndbeyond_modal_open);
+        assert_eq!(app.dndbeyond_url_input, "77889900");
+
+        let updated_payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 77889900,
+                "name": "Kestrel",
+                "baseHitPoints": 28,
+                "decorations": { "avatarUrl": "http://www.dndbeyond.com/avatars/insecure.png" },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Vanguard", "hitDice": 10 } }],
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 14 },
+                    { "id": 3, "value": 14 },
+                    { "id": 4, "value": 10 },
+                    { "id": 5, "value": 12 },
+                    { "id": 6, "value": 10 }
+                ]
+            }
+        });
+        assert!(app.import_dndbeyond_json_bytes(
+            updated_payload.to_string().as_bytes(),
+            "kestrel_v2.json"
+        ));
+        assert!(app.dndbeyond_review.as_ref().unwrap().avatar_warning.is_some());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let texts = collect_rendered_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains("Update from D&D Beyond")),
+            "missing update title in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Changes Preview")),
+            "missing diff header in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Level: 2 -> 3")),
+            "missing level diff in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Apply Update")),
+            "missing apply button in {texts:?}"
+        );
+
+        // Stale avatar fetch message with an outdated generation must be ignored.
+        let stale_gen = app.dndbeyond_avatar_gen;
+        app.cancel_dndbeyond_avatar_fetch();
+        assert!(app.dndbeyond_avatar_gen > stale_gen);
+        app.apply_dndbeyond_avatar_fetch_message(DndBeyondAvatarFetchMessage {
+            gen: stale_gen,
+            outcome: Ok(PreparedImage {
+                hash: String::from("0123456789abcdef"),
+                mime: String::from("image/png"),
+                width: 1,
+                height: 1,
+                data: vec![1, 2, 3],
+            }),
+        });
+        assert!(app.dndbeyond_review.as_ref().unwrap().prepared_avatar.is_none());
+
+        assert!(app.save_dndbeyond_review_to_vault());
+        let updated = app.character_vault.get(&local_id).unwrap();
+        assert_eq!(updated.links.len(), 1);
+        assert_eq!(updated.links[0].actor_id, 55);
+        let usheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&updated.sheet_json).unwrap();
+        assert_eq!(usheet.get("level").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(usheet.get("hp").and_then(|v| v.as_i64()), Some(9));
+        assert_eq!(usheet.get("temp_hp").and_then(|v| v.as_i64()), Some(4));
+        assert_eq!(
+            usheet
+                .get("currency")
+                .and_then(|c| c.get("gp"))
+                .and_then(|v| v.as_i64()),
+            Some(37)
+        );
+        let attacks = usheet
+            .get("sheet_attacks")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(attacks
+            .iter()
+            .any(|a| a.get("id").and_then(|v| v.as_str()) == Some("custom:iron-blade:1")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gm_spawn_actor_token_attaches_vault_portrait_and_refresh_keeps_custom_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_gm_token_portrait_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let profiles_path = dir.join("user_profiles.json");
+        let vault_path = dir.join("character_vault.json");
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_name_input: String::from("Portrait Campaign"),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        let lobby_id = app.current_campaign_lobby_id().unwrap();
+        let actor = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor("Kestrel", None, "{}")
+            .unwrap();
+        app.snapshot.as_mut().unwrap().actors.push(actor.clone());
+
+        let sel = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let mut local = app
+            .character_vault
+            .create(GM_VAULT_PROFILE_ID, "Kestrel", DEFAULT_SYSTEM_ID, sel, 10)
+            .unwrap()
+            .clone();
+
+        let png_v1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let prepared_v1 = atelier_core::assets::prepare_token_image(png_v1).unwrap();
+        let hash_v1 = app.character_vault.store_portrait(&prepared_v1).unwrap();
+
+        local.portrait_asset_hash = Some(hash_v1.clone());
+        app.character_vault
+            .apply_dndbeyond_update(&local.id, local.clone(), 15)
+            .unwrap();
+        app.character_vault
+            .bind_link(
+                &local.id,
+                &lobby_id,
+                "Portrait Campaign",
+                DEFAULT_SYSTEM_ID,
+                local.edition.as_deref(),
+                actor.id,
+                1,
+                "Kestrel",
+                &local.sheet_json,
+                20,
+            )
+            .unwrap();
+
+        let spawned = app
+            .spawn_actor_token(actor.id, 1.0, "#3b82f6")
+            .expect("spawn_actor_token should succeed");
+        assert_eq!(spawned.image_asset_hash.as_deref(), Some(hash_v1.as_str()));
+        assert!(app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_asset(&hash_v1)
+            .unwrap()
+            .is_some());
+
+        // Add a second token for the same actor with a user-chosen custom image hash.
+        let scene_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+        let mut custom_tok = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_token(scene_id, "Custom", 100.0, 100.0, 1.0, "#ef4444")
+            .unwrap();
+        custom_tok.actor_id = Some(actor.id);
+        custom_tok.image_asset_hash = Some(String::from("custom_user_hash"));
+        app.store.as_ref().unwrap().update_token(&custom_tok).unwrap();
+        app.snapshot.as_mut().unwrap().tokens.push(custom_tok.clone());
+
+        // Add a third token for the same actor with no image set yet.
+        let mut empty_tok = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_token(scene_id, "Empty", 200.0, 100.0, 1.0, "#22c55e")
+            .unwrap();
+        empty_tok.actor_id = Some(actor.id);
+        empty_tok.image_asset_hash = None;
+        app.store.as_ref().unwrap().update_token(&empty_tok).unwrap();
+        app.snapshot.as_mut().unwrap().tokens.push(empty_tok.clone());
+
+        // Store a distinct v2 portrait (2x2 RGBA PNG) and refresh linked tokens.
+        let img_v2 = image::DynamicImage::new_rgba8(2, 2);
+        let mut png_v2 = Vec::new();
+        img_v2
+            .write_to(&mut std::io::Cursor::new(&mut png_v2), image::ImageFormat::Png)
+            .unwrap();
+        let prepared_v2 = atelier_core::assets::prepare_token_image(&png_v2).unwrap();
+        assert_ne!(prepared_v2.hash, hash_v1);
+        let hash_v2 = app.character_vault.store_portrait(&prepared_v2).unwrap();
+        app.refresh_gm_linked_token_portraits(&local.id, Some(&hash_v1), Some(&hash_v2));
+
+        let snap = app.snapshot.as_ref().unwrap();
+        let tok_spawned = snap.tokens.iter().find(|t| t.id == spawned.id).unwrap();
+        let tok_custom = snap.tokens.iter().find(|t| t.id == custom_tok.id).unwrap();
+        let tok_empty = snap.tokens.iter().find(|t| t.id == empty_tok.id).unwrap();
+        assert_eq!(tok_spawned.image_asset_hash.as_deref(), Some(hash_v2.as_str()));
+        assert_eq!(tok_empty.image_asset_hash.as_deref(), Some(hash_v2.as_str()));
+        assert_eq!(
+            tok_custom.image_asset_hash.as_deref(),
+            Some("custom_user_hash")
         );
 
         let _ = fs::remove_dir_all(&dir);

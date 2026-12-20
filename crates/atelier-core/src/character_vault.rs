@@ -1,3 +1,4 @@
+use crate::assets::PreparedImage;
 use crate::campaign::CompendiumSnapshot;
 use crate::campaigns::SavedCampaignsStore;
 use crate::compendium::{apply_entry_to_sheet, CompendiumEntry};
@@ -82,6 +83,21 @@ fn default_local_rev() -> i64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DndBeyondSource {
+    pub character_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<u64>,
+    #[serde(default)]
+    pub sync_outbound: bool,
+    #[serde(default)]
+    pub sync_inbound: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalCharacter {
     pub id: String,
     pub profile_id: String,
@@ -101,6 +117,10 @@ pub struct LocalCharacter {
     pub local_rev: i64,
     #[serde(default)]
     pub links: Vec<CampaignActorLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dndbeyond_source: Option<DndBeyondSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_asset_hash: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -344,6 +364,56 @@ impl CharacterVaultStore {
         })
     }
 
+    pub fn find_by_dndbeyond_id(
+        &self,
+        profile_id: &str,
+        ddb_character_id: u64,
+    ) -> Option<&LocalCharacter> {
+        self.characters.iter().find(|c| {
+            c.profile_id == profile_id
+                && c.dndbeyond_source
+                    .as_ref()
+                    .is_some_and(|s| s.character_id == ddb_character_id)
+        })
+    }
+
+    pub fn portraits_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("portraits")
+    }
+
+    /// Stores normalized portrait bytes under `<vault_dir>/portraits/<blake3_hash>`.
+    pub fn store_portrait(&self, prepared: &PreparedImage) -> Result<String, CharacterVaultError> {
+        if !is_valid_asset_hash(&prepared.hash) {
+            return Err(CharacterVaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid portrait asset hash",
+            )));
+        }
+        let dir = self.portraits_dir();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(&prepared.hash);
+        if !path.exists() {
+            fs::write(&path, &prepared.data)?;
+        }
+        Ok(prepared.hash.clone())
+    }
+
+    /// Loads stored portrait bytes by BLAKE3 hash from `<vault_dir>/portraits/`.
+    pub fn load_portrait(&self, hash: &str) -> Result<Option<Vec<u8>>, CharacterVaultError> {
+        if !is_valid_asset_hash(hash) {
+            return Ok(None);
+        }
+        let path = self.portraits_dir().join(hash);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CharacterVaultError::Io(err)),
+        }
+    }
+
     pub fn create(
         &mut self,
         profile_id: &str,
@@ -371,6 +441,8 @@ impl CharacterVaultStore {
             compendium_snapshots: Vec::new(),
             local_rev: 1,
             links: Vec::new(),
+            dndbeyond_source: None,
+            portrait_asset_hash: None,
             created_at: now,
             updated_at: now,
         };
@@ -510,6 +582,7 @@ impl CharacterVaultStore {
             name: format!("{} (Copy)", orig.name),
             links: Vec::new(),
             local_rev: 1,
+            dndbeyond_source: None,
             created_at: now,
             updated_at: now,
             ..orig
@@ -533,11 +606,17 @@ impl CharacterVaultStore {
             .find(|c| c.id == id)
             .ok_or_else(|| CharacterVaultError::NotFound(id.to_string()))?
             .clone();
+        let mut dndbeyond_source = orig.dndbeyond_source.clone();
+        if let Some(src) = dndbeyond_source.as_mut() {
+            src.sync_outbound = false;
+            src.sync_inbound = false;
+        }
         let copy = LocalCharacter {
             id: generate_hex_id(),
             profile_id: target_profile_id.to_string(),
             links: Vec::new(),
             local_rev: 1,
+            dndbeyond_source,
             created_at: now,
             updated_at: now,
             ..orig
@@ -545,6 +624,43 @@ impl CharacterVaultStore {
         self.characters.push(copy);
         self.save()?;
         Ok(self.characters.last().expect("just pushed cross-vault copy"))
+    }
+
+    /// Applies an in-place D&D Beyond update while preserving identity, campaign links,
+    /// compendium snapshots, and creation timestamp.
+    pub fn apply_dndbeyond_update(
+        &mut self,
+        id: &str,
+        updated: LocalCharacter,
+        now: u64,
+    ) -> Result<&LocalCharacter, CharacterVaultError> {
+        let clean_name = validate_name(&updated.name)?;
+        let idx = self
+            .characters
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| CharacterVaultError::NotFound(id.to_string()))?;
+        {
+            let ch = &mut self.characters[idx];
+            ch.name = clean_name;
+            let trimmed_system = updated.system_id.trim();
+            if !trimmed_system.is_empty() {
+                ch.system_id = trimmed_system.to_string();
+            }
+            ch.setup_selection = updated.setup_selection;
+            ch.edition = updated.edition;
+            ch.manifest_json = updated.manifest_json;
+            ch.script_src = updated.script_src;
+            ch.sheet_json = updated.sheet_json;
+            ch.dndbeyond_source = updated.dndbeyond_source;
+            if let Some(hash) = updated.portrait_asset_hash {
+                ch.portrait_asset_hash = Some(hash);
+            }
+            ch.local_rev += 1;
+            ch.updated_at = now;
+        }
+        self.save()?;
+        Ok(&self.characters[idx])
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, CharacterVaultError> {
@@ -679,6 +795,10 @@ impl CharacterVaultStore {
         fs::write(&self.path, json)?;
         Ok(())
     }
+}
+
+fn is_valid_asset_hash(hash: &str) -> bool {
+    !hash.is_empty() && hash.len() <= 128 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_name(raw: &str) -> Result<String, CharacterVaultError> {
@@ -981,5 +1101,170 @@ mod tests {
         assert_eq!(store.list_for_profile(GM_VAULT_PROFILE_ID).len(), 2);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_vault_json_without_ddb_fields_loads_with_none() {
+        let path = temp_vault_path();
+        let dir = path.parent().unwrap();
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+
+        let sel = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let (_, manifest_json, script_src) = assemble_pack(DEFAULT_SYSTEM_ID, &sel).unwrap();
+        let legacy = serde_json::json!({
+            "characters": [{
+                "id": "legacy1",
+                "profile_id": "prof_a",
+                "name": "Kestrel",
+                "system_id": DEFAULT_SYSTEM_ID,
+                "setup_selection": sel,
+                "edition": "2014",
+                "manifest_json": manifest_json,
+                "script_src": script_src,
+                "sheet_json": "{}",
+                "compendium_snapshots": [],
+                "local_rev": 2,
+                "links": [],
+                "created_at": 100,
+                "updated_at": 200
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = CharacterVaultStore::open(&path).unwrap();
+        let ch = store.get("legacy1").expect("legacy character should load");
+        assert!(ch.dndbeyond_source.is_none());
+        assert!(ch.portrait_asset_hash.is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dndbeyond_source_and_portrait_persist_duplicate_copy_and_update() {
+        let path = temp_vault_path();
+        let dir = path.parent().unwrap();
+        let _ = fs::remove_dir_all(dir);
+
+        let mut store = CharacterVaultStore::open(&path).unwrap();
+        let sel = default_pack_selection(DEFAULT_SYSTEM_ID).unwrap();
+        let created = store
+            .create("prof_a", "Kestrel", DEFAULT_SYSTEM_ID, sel, 10)
+            .unwrap()
+            .clone();
+
+        let portrait_bytes = b"png-bytes-fixture".to_vec();
+        let portrait_hash = blake3::hash(&portrait_bytes).to_hex().to_string();
+        let prepared = PreparedImage {
+            hash: portrait_hash.clone(),
+            mime: String::from("image/png"),
+            width: 64,
+            height: 64,
+            data: portrait_bytes.clone(),
+        };
+        let stored_hash = store.store_portrait(&prepared).unwrap();
+        assert_eq!(stored_hash, portrait_hash);
+        assert_eq!(
+            store.load_portrait(&portrait_hash).unwrap(),
+            Some(portrait_bytes.clone())
+        );
+        assert_eq!(store.load_portrait("../secret").unwrap(), None);
+        assert!(store
+            .store_portrait(&PreparedImage {
+                hash: String::from("../escape"),
+                mime: String::from("image/png"),
+                width: 1,
+                height: 1,
+                data: vec![1],
+            })
+            .is_err());
+
+        store
+            .bind_link(
+                &created.id,
+                "lobby_ddb",
+                "Frontier",
+                DEFAULT_SYSTEM_ID,
+                created.edition.as_deref(),
+                77,
+                3,
+                "Kestrel",
+                &created.sheet_json,
+                15,
+            )
+            .unwrap();
+
+        let mut updated = created.clone();
+        updated.name = String::from("Kestrel Updated");
+        updated.sheet_json = String::from(r#"{"level":4}"#);
+        updated.portrait_asset_hash = Some(portrait_hash.clone());
+        updated.dndbeyond_source = Some(DndBeyondSource {
+            character_id: 98765432,
+            campaign_id: Some(112233),
+            avatar_url: Some(String::from("https://www.dndbeyond.com/avatars/kestrel.png")),
+            last_synced_at: Some(20),
+            sync_outbound: true,
+            sync_inbound: true,
+        });
+        let applied = store
+            .apply_dndbeyond_update(&created.id, updated, 20)
+            .unwrap()
+            .clone();
+        assert_eq!(applied.local_rev, created.local_rev + 1);
+        assert_eq!(applied.created_at, created.created_at);
+        assert_eq!(applied.links.len(), 1);
+        assert_eq!(applied.links[0].actor_id, 77);
+        assert_eq!(
+            applied.portrait_asset_hash.as_deref(),
+            Some(portrait_hash.as_str())
+        );
+        assert_eq!(
+            store
+                .find_by_dndbeyond_id("prof_a", 98765432)
+                .map(|c| c.id.as_str()),
+            Some(created.id.as_str())
+        );
+        assert!(store.find_by_dndbeyond_id("prof_b", 98765432).is_none());
+
+        // Reload from disk and verify round-trip persistence.
+        let mut reloaded = CharacterVaultStore::open(&path).unwrap();
+        let persisted = reloaded.get(&created.id).unwrap().clone();
+        assert_eq!(persisted.dndbeyond_source, applied.dndbeyond_source);
+        assert_eq!(
+            persisted.portrait_asset_hash.as_deref(),
+            Some(portrait_hash.as_str())
+        );
+
+        // Duplicate clears dndbeyond_source and keeps portrait_asset_hash.
+        let dup = reloaded.duplicate(&created.id, 30).unwrap().clone();
+        assert!(dup.dndbeyond_source.is_none());
+        assert_eq!(
+            dup.portrait_asset_hash.as_deref(),
+            Some(portrait_hash.as_str())
+        );
+
+        // copy_to_profile preserves source metadata and resets sync flags to false.
+        let copied = reloaded
+            .copy_to_profile(&created.id, "prof_b", 40)
+            .unwrap()
+            .clone();
+        let copied_src = copied
+            .dndbeyond_source
+            .expect("copy_to_profile should preserve dndbeyond_source");
+        assert_eq!(copied_src.character_id, 98765432);
+        assert_eq!(copied_src.campaign_id, Some(112233));
+        assert_eq!(
+            copied_src.avatar_url.as_deref(),
+            Some("https://www.dndbeyond.com/avatars/kestrel.png")
+        );
+        assert_eq!(copied_src.last_synced_at, Some(20));
+        assert!(!copied_src.sync_outbound);
+        assert!(!copied_src.sync_inbound);
+        assert_eq!(
+            copied.portrait_asset_hash.as_deref(),
+            Some(portrait_hash.as_str())
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
