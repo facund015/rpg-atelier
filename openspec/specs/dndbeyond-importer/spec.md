@@ -169,3 +169,14 @@ For linked characters with the opt-in `Sync from D&D Beyond` (`sync_inbound`) to
 #### Scenario: Routing remote player inbound updates through GM authority
 - **WHEN** a remote player receives an inbound character update for an actor they strictly own while another peer does not own that actor
 - **THEN** only the owning peer fetches and applies the update, submitting it via GM-validated `UpdateActorSheet`, while the non-owning peer performs no fetch and sends no mutation
+
+### Requirement: Browse and import signed-in account characters from D&D Beyond
+When signed in with `ddb-auth` enabled, the import modal SHALL auto-load the account's characters once from `GET https://character-service.dndbeyond.com/character/v5/characters/list?userId={userId}` using Bearer auth with pagination and single `401` refresh. It SHALL show a Refresh button, empty state, and one-click Import rows with a collapsed manual URL/ID fallback, while preserving uncollapsed URL/ID input in update mode and zero-auth public or local `.json` import when signed out.
+
+#### Scenario: Auto-loading signed-in characters and importing with one click
+- **WHEN** a signed-in user opens `Import from D&D Beyond` and the character-list request returns one or more characters (including paginated results)
+- **THEN** the modal displays each character's name, level/class/campaign summary, `In Vault` badge if already imported, a Refresh button, an Import button that fetches the selected character, and a collapsed manual URL/ID fallback
+
+#### Scenario: Preserving zero-auth, update-mode, and error fallback behavior
+- **WHEN** the user is signed out, opens `Update from D&D Beyond`, switches profiles, or the character-list request returns empty or fails
+- **THEN** signed-out and update modes keep the URL/ID input uncollapsed without auto-loading, switching profiles clears the cached list, and empty or failed loads show a clear message with manual URL/ID and local `.json` import available
