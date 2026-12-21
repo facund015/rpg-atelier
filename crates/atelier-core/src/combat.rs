@@ -121,6 +121,15 @@ pub struct SheetAction {
     pub concentration: bool,
 }
 
+pub fn is_active_activation(activation: &str) -> bool {
+    let norm = activation.trim().to_ascii_lowercase();
+    !norm.is_empty()
+        && !matches!(
+            norm.as_str(),
+            "passive" | "none" | "no action" | "feature" | "trait" | "feat"
+        )
+}
+
 impl SheetAction {
     /// Enforces mutual exclusion: an action with an attack modifier cannot also carry a saving throw,
     /// and a saving-throw action cannot carry an attack modifier.
@@ -137,6 +146,52 @@ impl SheetAction {
             self.attack_bonus = None;
             self.attack_type = None;
         }
+    }
+
+    /// Returns true when this action can be actively used, cast, or attacked with.
+    pub fn is_active_ability(&self) -> bool {
+        let cat = self.category.trim().to_ascii_lowercase();
+        if matches!(
+            cat.as_str(),
+            "spell" | "attack" | "action" | "bonus_action" | "reaction" | "legendary_action"
+        ) {
+            return true;
+        }
+        if matches!(
+            self.source_array_key.as_deref(),
+            Some(
+                "sheet_spells"
+                    | "sheet_attacks"
+                    | "actions"
+                    | "bonus_actions"
+                    | "reactions"
+                    | "legendary_actions"
+            )
+        ) {
+            return true;
+        }
+        if self.id.starts_with("custom:") {
+            return true;
+        }
+        if self.attack_bonus.is_some()
+            || self
+                .attack_type
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .save_ability
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || !self.damage_parts.is_empty()
+            || self
+                .healing_formula
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.uses_max.is_some_and(|n| n > 0)
+        {
+            return true;
+        }
+        is_active_activation(&self.activation)
     }
 }
 
@@ -1264,5 +1319,103 @@ mod tests {
         assert_eq!(long24_sum.hit_dice_restored, 4); // 2024 restores full hit dice
         let l24: Map<String, Value> = serde_json::from_str(&long24_json).unwrap();
         assert_eq!(l24.get("hit_dice_remaining").and_then(Value::as_i64), Some(5));
+    }
+
+    #[test]
+    fn sheet_action_is_active_ability_distinguishes_active_from_passive() {
+        let base_feature = |id: &str, category: &str, activation: &str| SheetAction {
+            id: id.to_string(),
+            name: id.to_string(),
+            category: category.to_string(),
+            activation: activation.to_string(),
+            range: String::new(),
+            attack_bonus: None,
+            attack_type: None,
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: Vec::new(),
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: Some(String::from("sheet_features")),
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
+        };
+
+        // Spells (including utility spells) and attacks are always active.
+        let mut utility_spell = base_feature("ddb_spell_1", "spell", "");
+        utility_spell.source_array_key = Some(String::from("sheet_spells"));
+        assert!(utility_spell.is_active_ability());
+        let mut attack = base_feature("ddb_atk_1", "attack", "No Action");
+        attack.source_array_key = Some(String::from("sheet_attacks"));
+        assert!(attack.is_active_ability());
+
+        // Monster combat actions are active; passive monster traits are passive unless mechanical.
+        let mut monster_act = base_feature("actions:claw:0", "action", "");
+        monster_act.source_array_key = Some(String::from("actions"));
+        assert!(monster_act.is_active_ability());
+        let mut monster_trait = base_feature("traits:keen:0", "trait", "Passive");
+        monster_trait.source_array_key = Some(String::from("traits"));
+        assert!(!monster_trait.is_active_ability());
+        monster_trait.uses_max = Some(1);
+        assert!(monster_trait.is_active_ability());
+
+        // Custom user-created actions remain active even without dice/uses/activation.
+        assert!(base_feature("custom:signal:1", "feature", "").is_active_ability());
+
+        // Active activation labels without dice/uses are active.
+        for label in [
+            "Action",
+            "Bonus Action",
+            "Reaction",
+            "1 Minute",
+            "1 Hour",
+            "Special",
+        ] {
+            assert!(is_active_activation(label), "expected active: {label}");
+            assert!(
+                base_feature("ddb_act_1", "feature", label).is_active_ability(),
+                "expected active feature for activation={label}"
+            );
+        }
+
+        // Passive labels without mechanical fields are passive.
+        for label in ["", "No Action", "None", "Passive", "Feature", "Trait", "Feat"] {
+            assert!(!is_active_activation(label), "expected passive: {label}");
+            assert!(
+                !base_feature("ddb_feat_1", "feature", label).is_active_ability(),
+                "expected passive feature for activation={label}"
+            );
+        }
+
+        // Mechanical execution fields promote otherwise passive labels to active.
+        let mut with_uses = base_feature("ddb_act_uses", "feature", "No Action");
+        with_uses.uses_max = Some(2);
+        assert!(with_uses.is_active_ability());
+
+        let mut with_dmg = base_feature("ddb_act_dmg", "feature", "");
+        with_dmg.damage_parts.push(DamagePartSpec {
+            formula: String::from("1d6"),
+            damage_type: String::from("force"),
+        });
+        assert!(with_dmg.is_active_ability());
+
+        let mut with_save = base_feature("ddb_act_save", "feature", "Feature");
+        with_save.save_ability = Some(String::from("dex"));
+        assert!(with_save.is_active_ability());
+
+        let mut with_heal = base_feature("ddb_act_heal", "feature", "Trait");
+        with_heal.healing_formula = Some(String::from("1d4+1"));
+        assert!(with_heal.is_active_ability());
+
+        let mut with_atk = base_feature("ddb_act_atk", "feature", "Feat");
+        with_atk.attack_bonus = Some(5);
+        assert!(with_atk.is_active_ability());
     }
 }

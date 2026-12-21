@@ -39,6 +39,10 @@ The D&D Beyond importer SHALL populate `sheet_inventory`, `currency`, `sheet_att
 - **WHEN** a D&D Beyond JSON payload containing coins, weapons, magic gear with resistance modifiers, spells, features, racial traits, feats, and character defenses is parsed via `parse_dndbeyond_json` and toggled between editions via `set_imported_character_edition`
 - **THEN** the resulting character sheet contains the matching `currency`, `sheet_inventory`, `sheet_attacks`, `sheet_spells`, `sheet_features`, and defense arrays, and edition switching retains every structured field
 
+#### Scenario: Classifying active versus passive D&D Beyond features without hiding passive traits
+- **WHEN** a D&D Beyond payload includes active actions (active `activationType` or attack/save/damage/healing/uses), actions with missing/null/`No Action` activation and no mechanical fields, `hideInSheet: true` entries on `actions` or `feats`, and passive class features, racial traits, or feats
+- **THEN** `hideInSheet: true` entries are skipped, null/missing `activationType` stays empty rather than defaulting to `"Action"`, passive entries remain preserved in `sheet_features` (and enrich matching active actions), and the sheet UI separates passive abilities without a `Use` button
+
 ### Requirement: Merge D&D Beyond character re-imports while preserving local play state
 The importer SHALL provide an in-place update merge that refreshes D&D Beyond-sourced stats, classes, max HP, defenses, and DDB-managed entries while preserving clamped local HP, temp HP, death saves, clamped hit dice, currency, custom non-DDB actions and items, local notes, campaign links, and remaining limited-use counts matched by stable DDB IDs (with unambiguous name fallback for legacy imports), returning a diff summary for preview before saving.
 

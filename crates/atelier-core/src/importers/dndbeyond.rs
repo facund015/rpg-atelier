@@ -3154,38 +3154,43 @@ fn append_flat_bonus_to_formula(formula: &str, bonus: i64) -> String {
     }
 }
 
-fn format_activation(act_obj: Option<&Map<String, Value>>) -> String {
-    let Some(obj) = act_obj else {
-        return String::from("Action");
-    };
+fn format_activation_optional(act_obj: Option<&Map<String, Value>>) -> Option<String> {
+    let obj = act_obj?;
     let time = obj
         .get("activationTime")
         .and_then(Value::as_i64)
         .unwrap_or(1)
         .max(1);
     match obj.get("activationType").and_then(Value::as_i64) {
-        Some(1) => String::from("Action"),
-        Some(2) => String::from("No Action"),
-        Some(3) => String::from("Bonus Action"),
-        Some(4) => String::from("Reaction"),
-        Some(5) => format!("{time}s"),
+        Some(1) => Some(String::from("Action")),
+        Some(2) => Some(String::from("No Action")),
+        Some(3) => Some(String::from("Bonus Action")),
+        Some(4) => Some(String::from("Reaction")),
+        Some(5) => Some(format!("{time}s")),
         Some(6) => {
             if time == 1 {
-                String::from("1 Minute")
+                Some(String::from("1 Minute"))
             } else {
-                format!("{time} Minutes")
+                Some(format!("{time} Minutes"))
             }
         }
         Some(7) => {
             if time == 1 {
-                String::from("1 Hour")
+                Some(String::from("1 Hour"))
             } else {
-                format!("{time} Hours")
+                Some(format!("{time} Hours"))
             }
         }
-        Some(8) => String::from("Special"),
-        _ => String::from("Action"),
+        Some(8) => Some(String::from("Special")),
+        Some(9) => Some(String::from("Legendary Action")),
+        Some(10) => Some(String::from("Mythic Action")),
+        Some(11) => Some(String::from("Lair Action")),
+        _ => None,
     }
+}
+
+fn format_activation(act_obj: Option<&Map<String, Value>>) -> String {
+    format_activation_optional(act_obj).unwrap_or_else(|| String::from("Action"))
 }
 
 fn extract_external_ref(obj: &Map<String, Value>) -> Option<ExternalActionRef> {
@@ -4416,6 +4421,14 @@ fn push_or_enrich_feature(
         return;
     }
     if let Some(&existing_idx) = seen_index.get(&key) {
+        if !features[existing_idx].is_active_ability() && candidate.is_active_ability() {
+            if candidate.description.is_empty() && !features[existing_idx].description.is_empty() {
+                candidate.description = std::mem::take(&mut features[existing_idx].description);
+            }
+            candidate.normalize_resolution();
+            features[existing_idx] = candidate;
+            return;
+        }
         if features[existing_idx].description.is_empty() && !candidate.description.is_empty() {
             features[existing_idx].description = candidate.description;
         }
@@ -4448,6 +4461,9 @@ fn extract_actions_and_traits(
                 let Some(obj) = entry.as_object() else {
                     continue;
                 };
+                if obj.get("hideInSheet").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 let Some(name) = obj
                     .get("name")
                     .and_then(Value::as_str)
@@ -4529,9 +4545,12 @@ fn extract_actions_and_traits(
                     id: dedup_ddb_id(&mut used_feature_ids, base_act_id),
                     name: name.to_string(),
                     category: String::from("feature"),
-                    activation: format_activation(
-                        obj.get("activation").and_then(Value::as_object).or(Some(obj)),
-                    ),
+                    activation: obj
+                        .get("activation")
+                        .and_then(Value::as_object)
+                        .and_then(|a| format_activation_optional(Some(a)))
+                        .or_else(|| format_activation_optional(Some(obj)))
+                        .unwrap_or_default(),
                     range: String::new(),
                     attack_bonus: None,
                     attack_type: None,
@@ -4673,6 +4692,9 @@ fn extract_actions_and_traits(
             let Some(def) = def else {
                 continue;
             };
+            if def.get("hideInSheet").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             let Some(name) = def
                 .get("name")
                 .and_then(Value::as_str)
@@ -5360,6 +5382,22 @@ mod tests {
         assert_eq!(stances[0].uses_remaining, Some(2));
         assert_eq!(stances[0].recharge.as_deref(), Some("Short Rest"));
         assert_eq!(stances[0].description, "Gain parry stance.");
+        assert!(stances[0].is_active_ability());
+        assert!(!actions
+            .iter()
+            .find(|a| a.name == "Arcane Surge")
+            .unwrap()
+            .is_active_ability());
+        assert!(!actions
+            .iter()
+            .find(|a| a.name == "Ember Blood")
+            .unwrap()
+            .is_active_ability());
+        assert!(!actions
+            .iter()
+            .find(|a| a.name == "Battle Caster")
+            .unwrap()
+            .is_active_ability());
 
         // Edition toggle must retain all structured arrays, defenses, inventory, and currency.
         set_imported_character_edition(&mut res.character, "2024").unwrap();
@@ -6535,5 +6573,100 @@ mod tests {
             apply_ddb_inbound_live_sync(&res.updated_sheet_json, Some("2014"), incoming.as_bytes())
                 .unwrap();
         assert!(!second.changed);
+    }
+
+    #[test]
+    fn ddb_actions_and_traits_classify_active_and_passive_and_respect_hide_in_sheet() {
+        let payload = json!({
+            "success": true,
+            "data": {
+                "name": "Kestrel",
+                "classes": [{
+                    "level": 3,
+                    "definition": { "name": "Scout", "hitDice": 8 },
+                    "classFeatures": [
+                        { "definition": { "id": 10, "name": "Iron Resolve", "requiredLevel": 1, "snippet": "Passive class perk." } },
+                        { "definition": { "id": 11, "name": "Swift Step", "requiredLevel": 2, "snippet": "Class description fallback." } }
+                    ]
+                }],
+                "race": {
+                    "fullName": "Ashfolk",
+                    "racialTraits": [
+                        { "definition": { "id": 20, "name": "Ember Blood", "description": "Passive lineage perk." } }
+                    ]
+                },
+                "feats": [
+                    { "definition": { "id": 30, "name": "Keen Minded", "snippet": "Passive feat perk." } },
+                    { "definition": { "id": 31, "name": "Hidden Feat", "hideInSheet": true, "snippet": "Should be skipped." } }
+                ],
+                "actions": {
+                    "class": [
+                        { "id": 101, "entityTypeId": 222, "name": "Swift Step", "activationType": 3, "description": "" },
+                        { "id": 102, "entityTypeId": 222, "name": "Counter Ward", "activation": { "activationType": 4, "activationTime": 1 } },
+                        { "id": 103, "entityTypeId": 222, "name": "Null Wrapper Fallback", "activation": { "activationType": null }, "activationType": 3 },
+                        { "id": 104, "entityTypeId": 222, "name": "Used No Action", "activationType": 2, "limitedUse": { "maxUses": 1, "numberUsed": 0, "resetType": 1 } },
+                        { "id": 105, "entityTypeId": 222, "name": "Passive No Action", "activationType": 2 },
+                        { "id": 106, "entityTypeId": 222, "name": "Missing Activation" },
+                        { "id": 107, "entityTypeId": 222, "name": "Null Activation", "activationType": null },
+                        { "id": 108, "entityTypeId": 222, "name": "Hidden Action", "activationType": 1, "hideInSheet": true },
+                        { "id": 109, "entityTypeId": 222, "name": "Upgraded Echo", "activationType": 2, "description": "Echo details." }
+                    ],
+                    "race": [
+                        { "id": 209, "entityTypeId": 222, "name": "Upgraded Echo", "activationType": 3, "description": "" }
+                    ]
+                }
+            }
+        });
+
+        let parsed = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let sheet: Map<String, Value> = serde_json::from_str(&parsed.character.sheet_json).unwrap();
+        let features = parse_action_array(sheet.get("sheet_features"));
+        let by_name = |name: &str| {
+            features
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing feature '{name}'"))
+        };
+
+        assert!(!features.iter().any(|f| f.name == "Hidden Action"));
+        assert!(!features.iter().any(|f| f.name == "Hidden Feat"));
+
+        let swift = by_name("Swift Step");
+        assert_eq!(swift.activation, "Bonus Action");
+        assert!(swift.is_active_ability());
+        assert_eq!(swift.description, "Class description fallback.");
+
+        let counter = by_name("Counter Ward");
+        assert_eq!(counter.activation, "Reaction");
+        assert!(counter.is_active_ability());
+
+        let wrapper = by_name("Null Wrapper Fallback");
+        assert_eq!(wrapper.activation, "Bonus Action");
+        assert!(wrapper.is_active_ability());
+
+        let used_no_action = by_name("Used No Action");
+        assert_eq!(used_no_action.activation, "No Action");
+        assert!(used_no_action.is_active_ability());
+
+        let passive_no_action = by_name("Passive No Action");
+        assert_eq!(passive_no_action.activation, "No Action");
+        assert!(!passive_no_action.is_active_ability());
+
+        let missing = by_name("Missing Activation");
+        assert_eq!(missing.activation, "");
+        assert!(!missing.is_active_ability());
+
+        let null_act = by_name("Null Activation");
+        assert_eq!(null_act.activation, "");
+        assert!(!null_act.is_active_ability());
+
+        let echo = by_name("Upgraded Echo");
+        assert_eq!(echo.activation, "Bonus Action");
+        assert!(echo.is_active_ability());
+        assert_eq!(echo.description, "Echo details.");
+
+        assert!(!by_name("Iron Resolve").is_active_ability());
+        assert!(!by_name("Ember Blood").is_active_ability());
+        assert!(!by_name("Keen Minded").is_active_ability());
     }
 }

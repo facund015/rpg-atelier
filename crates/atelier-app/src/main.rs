@@ -19,7 +19,7 @@ use atelier_core::character_vault::{
 use atelier_core::combat::{
     apply_dnd5e_rest, damage_type_label, decrement_action_use, double_damage_dice_formula,
     extract_actor_ac, extract_actor_actions, extract_defense_profile, format_combat_log_entry,
-    parse_combat_log_content, remove_sheet_action, reset_action_uses,
+    is_active_activation, parse_combat_log_content, remove_sheet_action, reset_action_uses,
     resolve_damage_against_sheet, resolve_healing_against_sheet, set_defense_profile,
     upsert_custom_sheet_action, CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog,
     PendingSaveEffect, RestKind, RestSummary, SheetAction, DAMAGE_TYPES, SAVE_ABILITIES,
@@ -19986,10 +19986,23 @@ impl AtelierApp {
                         ui.add_space(6.0);
                     }
                     theme::show_full_width_subcard(ui, |ui| {
+                        let (active_actions, passive_abilities): (
+                            Vec<&SheetAction>,
+                            Vec<&SheetAction>,
+                        ) = sheet_actions.iter().partition(|act| act.is_active_ability());
+                        let card_title = if passive_abilities.is_empty() {
+                            format!("Actions, Spells & Features ({})", active_actions.len())
+                        } else {
+                            format!(
+                                "Actions, Spells & Features ({} active · {} passive)",
+                                active_actions.len(),
+                                passive_abilities.len()
+                            )
+                        };
                         ui.horizontal(|ui| {
                             ui.label(theme::section_icon_title(
                                 icons::SPARKLE,
-                                &format!("Actions, Spells & Features ({})", sheet_actions.len()),
+                                &card_title,
                             ));
                             if can_edit {
                                 ui.with_layout(
@@ -20396,8 +20409,12 @@ impl AtelierApp {
                             ui.label(theme::muted(
                                 "Pull spells, weapons, or features from Compendium, or add + Custom.",
                             ));
+                        } else if active_actions.is_empty() {
+                            ui.label(theme::muted(
+                                "No active actions, attacks, or spells yet.",
+                            ));
                         } else {
-                            for act in sheet_actions {
+                            for act in &active_actions {
                                 let mut tags = Vec::new();
                                 if act.category == "spell"
                                     || act.source_array_key.as_deref() == Some("sheet_spells")
@@ -20420,6 +20437,11 @@ impl AtelierApp {
                                     if act.concentration {
                                         tags.push(String::from("Conc"));
                                     }
+                                } else if (act.category == "feature"
+                                    || act.source_array_key.as_deref() == Some("sheet_features"))
+                                    && is_active_activation(&act.activation)
+                                {
+                                    tags.push(act.activation.trim().to_string());
                                 }
                                 if let Some(ab) = act.attack_bonus {
                                     let sign = if ab >= 0 { "+" } else { "" };
@@ -20517,7 +20539,7 @@ impl AtelierApp {
                                                     )
                                                     .clicked()
                                             {
-                                                ops.exec_action = Some(act.clone());
+                                                ops.exec_action = Some((*act).clone());
                                             }
                                         },
                                     );
@@ -20533,6 +20555,79 @@ impl AtelierApp {
                                     );
                                 }
                             }
+                        }
+
+                        if !passive_abilities.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(format!(
+                                "Passive Features & Traits ({})",
+                                passive_abilities.len()
+                            ))
+                            .id_salt(("actor_passive_features", updated_actor.id))
+                            .default_open(active_actions.is_empty())
+                            .show(ui, |ui| {
+                                for act in &passive_abilities {
+                                    let act_norm = act.activation.trim().to_ascii_lowercase();
+                                    let cat_norm = act.category.trim().to_ascii_lowercase();
+                                    let passive_kind = if act_norm == "feature" {
+                                        "Feature"
+                                    } else if act_norm == "trait" || cat_norm == "trait" {
+                                        "Trait"
+                                    } else if act_norm == "feat" {
+                                        "Feat"
+                                    } else {
+                                        "Passive"
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(&act.name);
+                                        ui.label(theme::muted(format!("· {passive_kind}")));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if can_edit
+                                                    && matches!(
+                                                        act.source_array_key.as_deref(),
+                                                        Some(
+                                                            "sheet_attacks"
+                                                                | "sheet_spells"
+                                                                | "sheet_features"
+                                                        )
+                                                    )
+                                                    && ui.add(theme::small_button("×")).clicked()
+                                                {
+                                                    ops.remove_action_op = Some((
+                                                        act.source_array_key
+                                                            .clone()
+                                                            .unwrap_or_default(),
+                                                        act.id.clone(),
+                                                    ));
+                                                }
+                                                if !act.description.is_empty()
+                                                    && ui.add(theme::small_button("?")).clicked()
+                                                {
+                                                    if self.expanded_action_id.as_deref()
+                                                        == Some(act.id.as_str())
+                                                    {
+                                                        self.expanded_action_id = None;
+                                                    } else {
+                                                        self.expanded_action_id =
+                                                            Some(act.id.clone());
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if self.expanded_action_id.as_deref() == Some(act.id.as_str())
+                                        && !act.description.is_empty()
+                                    {
+                                        ui.add(
+                                            egui::Label::new(theme::muted(&act.description)).wrap(),
+                                        );
+                                    }
+                                }
+                            });
                         }
 
                         ui.add_space(4.0);
@@ -37365,6 +37460,172 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn character_sheet_separates_active_actions_from_passive_features_without_use_button() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_active_passive_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Passive Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            new_actor_name: String::from("Kestrel"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        app.drawer_tab = DrawerTab::Characters;
+
+        let payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "name": "Kestrel",
+                "baseHitPoints": 18,
+                "classes": [{
+                    "level": 3,
+                    "isStartingClass": true,
+                    "definition": { "name": "Scout", "hitDice": 8 },
+                    "classFeatures": [
+                        { "definition": { "id": 10, "name": "Iron Resolve", "requiredLevel": 1, "snippet": "Steady passive grit." } }
+                    ]
+                }],
+                "race": {
+                    "fullName": "Ashfolk",
+                    "racialTraits": [
+                        { "definition": { "id": 20, "name": "Ember Blood", "description": "Innate heat resilience." } }
+                    ]
+                },
+                "actions": {
+                    "class": [
+                        { "id": 101, "entityTypeId": 222, "name": "Swift Step", "activationType": 3 },
+                        { "id": 102, "entityTypeId": 222, "name": "Arcane Surge", "limitedUse": { "maxUses": 2, "numberUsed": 0, "resetType": 1 } }
+                    ]
+                }
+            }
+        });
+        let imported = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let mut updated = app.snapshot.as_ref().unwrap().actors[0].clone();
+        updated.sheet_json = imported.character.sheet_json;
+        app.apply_actor_update(updated);
+        app.char_sheet_cache = None;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1400.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let find_text_rect = |out: &egui::FullOutput, needle: &str| -> egui::Rect {
+            out.shapes
+                .iter()
+                .find_map(|cs| {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        if t.galley.text().contains(needle) {
+                            return Some(t.visual_bounding_rect());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let find_row_button = |out: &egui::FullOutput, anchor: egui::Rect, label: &str| {
+            out.shapes
+                .iter()
+                .filter_map(|cs| {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        if t.galley.text().trim() == label
+                            || t.galley.text().trim().ends_with(label)
+                        {
+                            let r = t.visual_bounding_rect();
+                            if (r.center().y - anchor.center().y).abs() <= 16.0
+                                && r.left() >= anchor.right() - 2.0
+                            {
+                                return Some(r);
+                            }
+                        }
+                    }
+                    None
+                })
+                .min_by(|a, b| a.left().total_cmp(&b.left()))
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let initial = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let initial_texts = collect_rendered_texts(&initial);
+        assert!(
+            initial_texts
+                .iter()
+                .any(|t| t.contains("Actions, Spells & Features (2 active · 2 passive)")),
+            "expected split active/passive title in {initial_texts:?}"
+        );
+        let passive_hdr = find_text_rect(&initial, "Passive Features & Traits (2)");
+        let swift_rect = find_text_rect(&initial, "Swift Step");
+        let surge_rect = find_text_rect(&initial, "Arcane Surge");
+        assert!(find_row_button(&initial, swift_rect, "Use").is_some());
+        assert!(find_row_button(&initial, surge_rect, "Use").is_some());
+
+        // Expand Passive Features & Traits header.
+        let _ = ctx.run_ui(click(passive_hdr.center()), |ui| app.render_ui(ui));
+        let expanded = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let expanded_texts = collect_rendered_texts(&expanded);
+        assert!(expanded_texts.iter().any(|t| t.contains("· Feature")));
+        assert!(expanded_texts.iter().any(|t| t.contains("· Trait")));
+
+        let iron_rect = find_text_rect(&expanded, "Iron Resolve");
+        let ember_rect = find_text_rect(&expanded, "Ember Blood");
+        for btn in ["Use", "Cast", "Attack", "Heal"] {
+            assert!(
+                find_row_button(&expanded, iron_rect, btn).is_none(),
+                "passive feature must not render '{btn}' button"
+            );
+            assert!(
+                find_row_button(&expanded, ember_rect, btn).is_none(),
+                "passive trait must not render '{btn}' button"
+            );
+        }
+
+        // Clicking '?' on Iron Resolve reveals its description.
+        let help_rect = find_row_button(&expanded, iron_rect, "?")
+            .expect("expected '?' button on passive feature with description");
+        let _ = ctx.run_ui(click(help_rect.center()), |ui| app.render_ui(ui));
+        let desc_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let desc_texts = collect_rendered_texts(&desc_out);
+        assert!(
+            desc_texts.iter().any(|t| t.contains("Steady passive grit.")),
+            "expected passive description after clicking '?'"
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "ddb-auth")]
