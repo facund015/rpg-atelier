@@ -77,8 +77,8 @@ use atelier_net::ddb_inbound::{
 use atelier_net::ddb_sync::{DdbOutboundSyncWorker, DdbSyncSnapshot, DdbSyncStatus};
 #[cfg(feature = "ddb-auth")]
 use atelier_net::dndbeyond::{
-    spawn_authenticated_dndbeyond_fetch, spawn_fetch_active_campaigns, DdbActiveCampaignsTask,
-    DdbCampaignSummary,
+    spawn_authenticated_dndbeyond_fetch, spawn_fetch_active_campaigns, spawn_fetch_user_characters,
+    DdbActiveCampaignsTask, DdbCampaignSummary, DdbCharacterSummary, DdbUserCharactersTask,
 };
 use atelier_net::dndbeyond::{
     spawn_dndbeyond_avatar_fetch, spawn_public_dndbeyond_fetch, DndBeyondAvatarError,
@@ -753,6 +753,16 @@ struct AtelierApp {
     ddb_campaigns_error: Option<String>,
     #[cfg(feature = "ddb-auth")]
     pending_ddb_campaigns_fetch: Option<DdbActiveCampaignsTask>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_user_characters: Vec<DdbCharacterSummary>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_characters_loaded: bool,
+    #[cfg(feature = "ddb-auth")]
+    ddb_characters_error: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    pending_ddb_characters_fetch: Option<DdbUserCharactersTask>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_characters_profile_id: Option<String>,
     #[cfg(all(test, feature = "ddb-auth"))]
     recorded_ddb_gamelog_events: Vec<GameLogEvent>,
     vault_portrait_textures: HashMap<String, egui::TextureHandle>,
@@ -1067,6 +1077,16 @@ impl AtelierApp {
             ddb_campaigns_error: None,
             #[cfg(feature = "ddb-auth")]
             pending_ddb_campaigns_fetch: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_user_characters: Vec::new(),
+            #[cfg(feature = "ddb-auth")]
+            ddb_characters_loaded: false,
+            #[cfg(feature = "ddb-auth")]
+            ddb_characters_error: None,
+            #[cfg(feature = "ddb-auth")]
+            pending_ddb_characters_fetch: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_characters_profile_id: None,
             #[cfg(all(test, feature = "ddb-auth"))]
             recorded_ddb_gamelog_events: Vec::new(),
             vault_portrait_textures: HashMap::new(),
@@ -1779,6 +1799,40 @@ impl AtelierApp {
             ));
         }
         self.ddb_gamelog.as_ref().expect("ddb_gamelog initialized")
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn clear_ddb_user_characters_cache(&mut self) {
+        self.ddb_user_characters.clear();
+        self.ddb_characters_loaded = false;
+        self.ddb_characters_error = None;
+        self.pending_ddb_characters_fetch = None;
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn should_auto_load_ddb_characters(&self, signed_in: bool, is_update_mode: bool) -> bool {
+        signed_in
+            && !is_update_mode
+            && !self.ddb_characters_loaded
+            && self.pending_ddb_characters_fetch.is_none()
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn start_ddb_user_characters_fetch(&mut self) {
+        if self.pending_ddb_characters_fetch.is_some() {
+            return;
+        }
+        let profile_id = self.active_vault_profile_id();
+        if !self.ddb_auth.has_saved_session(&profile_id) {
+            return;
+        }
+        self.ddb_characters_profile_id = Some(profile_id.clone());
+        self.ddb_characters_error = None;
+        self.pending_ddb_characters_fetch = Some(spawn_fetch_user_characters(
+            Arc::clone(&self.ddb_auth),
+            profile_id,
+            Arc::clone(&self.repaint),
+        ));
     }
 
     fn reset_ddb_campaign_ui_state(&mut self) {
@@ -2596,6 +2650,7 @@ impl AtelierApp {
                             self.ddb_active_campaigns.clear();
                             self.ddb_campaigns_error = None;
                             self.pending_ddb_campaigns_fetch = None;
+                            self.clear_ddb_user_characters_cache();
                             self.status_message =
                                 String::from("Signed in to D&D Beyond. Verifying session...");
                             self.start_ddb_verify_session(&profile_id);
@@ -2668,6 +2723,26 @@ impl AtelierApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending_ddb_campaigns_fetch = None;
                     self.ddb_campaigns_loaded = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(task) = self.pending_ddb_characters_fetch.as_ref() {
+            match task.try_recv() {
+                Ok(Ok(characters)) => {
+                    self.pending_ddb_characters_fetch = None;
+                    self.ddb_characters_loaded = true;
+                    self.ddb_characters_error = None;
+                    self.ddb_user_characters = characters;
+                }
+                Ok(Err(err)) => {
+                    self.pending_ddb_characters_fetch = None;
+                    self.ddb_characters_loaded = true;
+                    self.ddb_characters_error = Some(err.to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_ddb_characters_fetch = None;
+                    self.ddb_characters_loaded = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -2832,6 +2907,7 @@ impl AtelierApp {
                 self.ddb_active_campaigns.clear();
                 self.ddb_campaigns_error = None;
                 self.pending_ddb_campaigns_fetch = None;
+                self.clear_ddb_user_characters_cache();
                 self.status_message =
                     String::from("Saved D&D Beyond session cookie to OS keychain.");
                 self.start_ddb_verify_session(profile_id);
@@ -2857,6 +2933,8 @@ impl AtelierApp {
         self.ddb_campaigns_loaded = false;
         self.ddb_campaigns_error = None;
         self.pending_ddb_campaigns_fetch = None;
+        self.clear_ddb_user_characters_cache();
+        self.ddb_characters_profile_id = None;
         self.ddb_inbound_last_config = None;
         if let Some(worker) = self.ddb_inbound.as_ref() {
             worker.configure(None);
@@ -12769,6 +12847,10 @@ impl AtelierApp {
         let mut save_clicked = false;
         let mut back_clicked = false;
         let mut switch_edition: Option<String> = None;
+        #[cfg(feature = "ddb-auth")]
+        let mut load_characters = false;
+        #[cfg(feature = "ddb-auth")]
+        let mut pick_character_id: Option<u64> = None;
 
         let modal_title = if is_update_mode {
             "Update from D&D Beyond"
@@ -12848,132 +12930,319 @@ impl AtelierApp {
                         }
 
                         if self.dndbeyond_review.is_none() {
-                            #[cfg(feature = "ddb-auth")]
-                            {
-                                let acct_profile_id = self.active_vault_profile_id();
-                                let scope_label = if self.is_gm_vault_context() {
-                                    "GM Vault"
-                                } else {
-                                    "Player Profile"
-                                };
-                                self.render_ddb_account_card(ui, &acct_profile_id, scope_label);
-                                ui.add_space(8.0);
-                            }
-                            #[cfg(feature = "ddb-auth")]
-                            let signed_in_ddb = self
-                                .ddb_auth
-                                .has_saved_session(&self.active_vault_profile_id());
-                            #[cfg(not(feature = "ddb-auth"))]
-                            let signed_in_ddb = false;
-                            theme::show_full_width_subcard(ui, |ui| {
-                                ui.label(theme::section_title(if signed_in_ddb {
-                                    "Character URL or ID (Public or Private)"
-                                } else {
-                                    "Public Character URL or ID"
-                                }));
-                                ui.add_space(4.0);
-                                ui.label(theme::muted(if signed_in_ddb {
-                                    "Paste a dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID."
-                                } else {
-                                    "Paste a public dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID (no cookies or login required)."
-                                }));
-                                ui.add_space(6.0);
-                                let enter_submitted = ui
-                                    .add_enabled(
-                                        !is_fetching,
-                                        egui::TextEdit::singleline(&mut self.dndbeyond_url_input)
-                                            .hint_text("https://www.dndbeyond.com/characters/12345678 or 12345678")
-                                            .desired_width(ui.available_width()),
-                                    )
-                                    .lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if enter_submitted && !is_fetching {
-                                    fetch_clicked = true;
-                                }
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    let fetch_btn_label = if signed_in_ddb {
-                                        "Fetch Character"
-                                    } else {
-                                        "Fetch Public Character"
-                                    };
-                                    if ui
-                                        .add_enabled(
-                                            !is_fetching
-                                                && !self.dndbeyond_url_input.trim().is_empty(),
-                                            theme::primary_button(
-                                                icons::DOWNLOAD,
-                                                fetch_btn_label,
-                                            ),
-                                        )
-                                        .clicked()
+                            let source_scroll_h = (ui.available_height() - 4.0).max(160.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("dndbeyond_import_source_scroll")
+                                .max_height(source_scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    #[cfg(feature = "ddb-auth")]
+                                    let acct_profile_id = self.active_vault_profile_id();
+                                    #[cfg(feature = "ddb-auth")]
                                     {
-                                        fetch_clicked = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !is_fetching && normalized_target.is_some(),
-                                            theme::secondary_accent_button(
-                                                icons::FOLDER_OPEN,
-                                                "Open JSON in Browser",
-                                            ),
-                                        )
-                                        .on_hover_text(
-                                            "Open the D&D Beyond JSON endpoint in your browser to save and load offline",
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Some(target) = normalized_target.as_ref() {
-                                            open_json_browser_id = Some(target.character_id);
+                                        if self.ddb_characters_profile_id.as_deref()
+                                            != Some(acct_profile_id.as_str())
+                                        {
+                                            self.clear_ddb_user_characters_cache();
+                                            self.ddb_characters_profile_id =
+                                                Some(acct_profile_id.clone());
                                         }
+                                        let scope_label = if self.is_gm_vault_context() {
+                                            "GM Vault"
+                                        } else {
+                                            "Player Profile"
+                                        };
+                                        self.render_ddb_account_card(
+                                            ui,
+                                            &acct_profile_id,
+                                            scope_label,
+                                        );
+                                        ui.add_space(8.0);
                                     }
-                                    if is_fetching {
-                                        ui.add(egui::Spinner::new());
-                                        ui.label(theme::muted("Fetching from D&D Beyond..."));
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
+                                    #[cfg(feature = "ddb-auth")]
+                                    let signed_in_ddb =
+                                        self.ddb_auth.has_saved_session(&acct_profile_id);
+                                    #[cfg(not(feature = "ddb-auth"))]
+                                    let signed_in_ddb = false;
+
+                                    #[cfg(feature = "ddb-auth")]
+                                    if signed_in_ddb && !is_update_mode {
+                                        if self.should_auto_load_ddb_characters(
+                                            signed_in_ddb,
+                                            is_update_mode,
+                                        ) {
+                                            load_characters = true;
+                                        }
+                                        let is_loading_chars =
+                                            self.pending_ddb_characters_fetch.is_some();
+                                        theme::show_full_width_subcard(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(theme::section_title(
+                                                    "My D&D Beyond Characters",
+                                                ));
+                                                let btn_label = if is_loading_chars {
+                                                    "Loading..."
+                                                } else {
+                                                    "Refresh"
+                                                };
                                                 if ui
-                                                    .add(theme::danger_button(
-                                                        icons::X,
-                                                        "Cancel",
-                                                    ))
+                                                    .add_enabled(
+                                                        !is_loading_chars,
+                                                        theme::small_button(btn_label),
+                                                    )
                                                     .clicked()
                                                 {
-                                                    cancel_fetch_clicked = true;
+                                                    load_characters = true;
                                                 }
-                                            },
-                                        );
+                                                if is_loading_chars {
+                                                    ui.add(egui::Spinner::new());
+                                                }
+                                            });
+                                            if let Some(err) = self.ddb_characters_error.as_deref()
+                                            {
+                                                ui.add_space(2.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(err)
+                                                            .color(theme::STATUS_DANGER),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if !self.ddb_user_characters.is_empty() {
+                                                ui.add_space(4.0);
+                                                for ch in &self.ddb_user_characters {
+                                                    let in_vault = self
+                                                        .character_vault
+                                                        .find_by_dndbeyond_id(
+                                                            &acct_profile_id,
+                                                            ch.id,
+                                                        )
+                                                        .is_some();
+                                                    let mut meta_parts = Vec::new();
+                                                    if let Some(lvl) = ch.level {
+                                                        meta_parts.push(format!("Lv {lvl}"));
+                                                    }
+                                                    if let Some(cls) =
+                                                        ch.class_description.as_deref()
+                                                    {
+                                                        meta_parts.push(cls.to_string());
+                                                    }
+                                                    if let Some(race) = ch.race_name.as_deref() {
+                                                        meta_parts.push(race.to_string());
+                                                    }
+                                                    if let Some(camp) = ch.campaign_name.as_deref()
+                                                    {
+                                                        meta_parts.push(camp.to_string());
+                                                    }
+                                                    if !ch.is_ready {
+                                                        meta_parts.push(String::from("Draft"));
+                                                    }
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.strong(&ch.name);
+                                                        if !meta_parts.is_empty() {
+                                                            ui.label(theme::muted(
+                                                                meta_parts.join(" · "),
+                                                            ));
+                                                        }
+                                                        if in_vault {
+                                                            ui.label(
+                                                                egui::RichText::new("In Vault")
+                                                                    .color(theme::STATUS_OK)
+                                                                    .small(),
+                                                            );
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_fetching,
+                                                                theme::small_button("Import"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pick_character_id = Some(ch.id);
+                                                        }
+                                                    });
+                                                }
+                                            } else if self.ddb_characters_loaded
+                                                && !is_loading_chars
+                                                && self.ddb_characters_error.is_none()
+                                            {
+                                                ui.add_space(2.0);
+                                                ui.label(theme::muted(
+                                                    "No D&D Beyond characters found on this account.",
+                                                ));
+                                            }
+                                            if is_fetching {
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.add(egui::Spinner::new());
+                                                    ui.label(theme::muted(
+                                                        "Fetching from D&D Beyond...",
+                                                    ));
+                                                    if ui
+                                                        .add(theme::danger_button(
+                                                            icons::X,
+                                                            "Cancel",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        cancel_fetch_clicked = true;
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        ui.add_space(8.0);
                                     }
-                                });
-                            });
 
-                            ui.add_space(8.0);
-                            theme::show_full_width_subcard(ui, |ui| {
-                                ui.label(theme::section_title("Local Character JSON File"));
-                                ui.add_space(4.0);
-                                ui.label(theme::muted(
-                                    "Works completely offline, or drop a saved character .json file onto this window.",
-                                ));
-                                ui.add_space(6.0);
-                                let pick_label = if is_picking {
-                                    "Selecting..."
-                                } else {
-                                    "Load Local JSON..."
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !is_fetching && !is_picking,
-                                        theme::secondary_accent_button(
-                                            icons::FOLDER_OPEN,
-                                            pick_label,
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    load_file_clicked = true;
-                                }
-                            });
+                                    let collapse_manual = signed_in_ddb && !is_update_mode;
+                                    let render_manual_inputs =
+                                        |ui: &mut egui::Ui,
+                                         url_input: &mut String,
+                                         fetch_clicked: &mut bool,
+                                         cancel_fetch_clicked: &mut bool,
+                                         open_json_browser_id: &mut Option<u64>| {
+                                            ui.label(theme::muted(if signed_in_ddb {
+                                                "Paste a dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID."
+                                            } else {
+                                                "Paste a public dndbeyond.com, ddb.ac, or sheet-pdfs character URL or numeric ID (no cookies or login required)."
+                                            }));
+                                            ui.add_space(6.0);
+                                            let enter_submitted = ui
+                                                .add_enabled(
+                                                    !is_fetching,
+                                                    egui::TextEdit::singleline(url_input)
+                                                        .hint_text("https://www.dndbeyond.com/characters/12345678 or 12345678")
+                                                        .desired_width(ui.available_width()),
+                                                )
+                                                .lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if enter_submitted && !is_fetching {
+                                                *fetch_clicked = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let fetch_btn_label = if signed_in_ddb {
+                                                    "Fetch Character"
+                                                } else {
+                                                    "Fetch Public Character"
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_fetching
+                                                            && !url_input.trim().is_empty(),
+                                                        theme::primary_button(
+                                                            icons::DOWNLOAD,
+                                                            fetch_btn_label,
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *fetch_clicked = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_fetching && normalized_target.is_some(),
+                                                        theme::secondary_accent_button(
+                                                            icons::FOLDER_OPEN,
+                                                            "Open JSON in Browser",
+                                                        ),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Open the D&D Beyond JSON endpoint in your browser to save and load offline",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(target) = normalized_target.as_ref()
+                                                    {
+                                                        *open_json_browser_id =
+                                                            Some(target.character_id);
+                                                    }
+                                                }
+                                                if is_fetching && !collapse_manual {
+                                                    ui.add(egui::Spinner::new());
+                                                    ui.label(theme::muted(
+                                                        "Fetching from D&D Beyond...",
+                                                    ));
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .add(theme::danger_button(
+                                                                    icons::X,
+                                                                    "Cancel",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                *cancel_fetch_clicked = true;
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        };
+
+                                    theme::show_full_width_subcard(ui, |ui| {
+                                        if collapse_manual {
+                                            egui::CollapsingHeader::new(
+                                                "Manual character URL or ID",
+                                            )
+                                            .id_salt("ddb_char_manual_fallback")
+                                            .default_open(self.dndbeyond_error.is_some())
+                                            .show(ui, |ui| {
+                                                render_manual_inputs(
+                                                    ui,
+                                                    &mut self.dndbeyond_url_input,
+                                                    &mut fetch_clicked,
+                                                    &mut cancel_fetch_clicked,
+                                                    &mut open_json_browser_id,
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(theme::section_title(if signed_in_ddb {
+                                                "Character URL or ID (Public or Private)"
+                                            } else {
+                                                "Public Character URL or ID"
+                                            }));
+                                            ui.add_space(4.0);
+                                            render_manual_inputs(
+                                                ui,
+                                                &mut self.dndbeyond_url_input,
+                                                &mut fetch_clicked,
+                                                &mut cancel_fetch_clicked,
+                                                &mut open_json_browser_id,
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    theme::show_full_width_subcard(ui, |ui| {
+                                        ui.label(theme::section_title("Local Character JSON File"));
+                                        ui.add_space(4.0);
+                                        ui.label(theme::muted(
+                                            "Works completely offline, or drop a saved character .json file onto this window.",
+                                        ));
+                                        ui.add_space(6.0);
+                                        let pick_label = if is_picking {
+                                            "Selecting..."
+                                        } else {
+                                            "Load Local JSON..."
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                !is_fetching && !is_picking,
+                                                theme::secondary_accent_button(
+                                                    icons::FOLDER_OPEN,
+                                                    pick_label,
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            load_file_clicked = true;
+                                        }
+                                    });
+                                });
                         } else {
                             let scroll_h = (ui.available_height() - 40.0).max(120.0);
                             egui::ScrollArea::vertical()
@@ -13195,8 +13464,20 @@ impl AtelierApp {
         if cancel_fetch_clicked {
             self.cancel_dndbeyond_fetch();
         }
+        #[cfg(feature = "ddb-auth")]
+        if let Some(char_id) = pick_character_id {
+            self.dndbeyond_url_input = char_id.to_string();
+            self.start_dndbeyond_fetch();
+        } else if fetch_clicked {
+            self.start_dndbeyond_fetch();
+        }
+        #[cfg(not(feature = "ddb-auth"))]
         if fetch_clicked {
             self.start_dndbeyond_fetch();
+        }
+        #[cfg(feature = "ddb-auth")]
+        if load_characters {
+            self.start_ddb_user_characters_fetch();
         }
         if let Some(character_id) = open_json_browser_id {
             if let Err(err) = open_dndbeyond_json_in_browser(character_id) {
@@ -37082,5 +37363,144 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_import_modal_character_picker_auto_loads_lists_and_collapses_manual_fallback() {
+        let mut app = AtelierApp::default();
+        app.dndbeyond_modal_open = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let render_texts = |app: &mut AtelierApp| {
+            let _ = ctx.run_ui(input.clone(), |_| {
+                app.render_dndbeyond_import_modal(&ctx);
+            });
+            let out = ctx.run_ui(input.clone(), |_| {
+                app.render_dndbeyond_import_modal(&ctx);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Signed out: no auto-load, uncollapsed public URL input and local JSON card.
+        assert!(!app.should_auto_load_ddb_characters(false, false));
+        let signed_out_texts = render_texts(&mut app);
+        assert!(signed_out_texts
+            .iter()
+            .any(|t| t.contains("Public Character URL or ID")));
+        assert!(signed_out_texts
+            .iter()
+            .any(|t| t.contains("Local Character JSON File")));
+        assert!(!signed_out_texts
+            .iter()
+            .any(|t| t.contains("My D&D Beyond Characters")));
+
+        // 2. Signed in (import mode): auto-load predicate true, empty state renders cleanly,
+        //    manual fallback is collapsed.
+        let profile_id = app.active_vault_profile_id();
+        app.ddb_auth
+            .save_session(&profile_id, "synthetic-cookie")
+            .unwrap();
+        assert!(app.should_auto_load_ddb_characters(true, false));
+        app.ddb_characters_profile_id = Some(profile_id.clone());
+        app.ddb_characters_loaded = true;
+        app.ddb_user_characters.clear();
+        let empty_texts = render_texts(&mut app);
+        assert!(empty_texts
+            .iter()
+            .any(|t| t.contains("My D&D Beyond Characters")));
+        assert!(empty_texts
+            .iter()
+            .any(|t| t.contains("No D&D Beyond characters found on this account.")));
+        assert!(empty_texts.iter().any(|t| t.contains("Refresh")));
+        assert!(empty_texts
+            .iter()
+            .any(|t| t.contains("Manual character URL or ID")));
+
+        // 3. Populated character list shows metadata, In Vault badge, and Import buttons.
+        let kestrel_v5 = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 1001,
+                "name": "Kestrel",
+                "baseHitPoints": 28,
+                "removedHitPoints": 0,
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 14 }, { "id": 3, "value": 12 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 5, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }]
+            }
+        })
+        .to_string();
+        let parsed = parse_dndbeyond_json(kestrel_v5.as_bytes()).unwrap();
+        app.character_vault
+            .insert_character(parsed.character, &profile_id, 1)
+            .unwrap();
+        app.ddb_user_characters = vec![
+            DdbCharacterSummary {
+                id: 1001,
+                name: String::from("Kestrel"),
+                level: Some(5),
+                race_name: Some(String::from("Elf")),
+                class_description: Some(String::from("Scout 5")),
+                campaign_id: Some(884201),
+                campaign_name: Some(String::from("Northwind Keep")),
+                avatar_url: None,
+                is_ready: true,
+            },
+            DdbCharacterSummary {
+                id: 1002,
+                name: String::from("Rowan"),
+                level: Some(2),
+                race_name: Some(String::from("Human")),
+                class_description: Some(String::from("Warden 2")),
+                campaign_id: None,
+                campaign_name: None,
+                avatar_url: None,
+                is_ready: false,
+            },
+        ];
+        let list_texts = render_texts(&mut app);
+        assert!(list_texts.iter().any(|t| t.contains("Kestrel")));
+        assert!(list_texts.iter().any(|t| t.contains("Northwind Keep")));
+        assert!(list_texts.iter().any(|t| t.contains("In Vault")));
+        assert!(list_texts.iter().any(|t| t.contains("Rowan")));
+        assert!(list_texts.iter().any(|t| t.contains("Draft")));
+        assert!(list_texts.iter().any(|t| t == "Import"));
+
+        // 4. Update mode keeps URL/ID input uncollapsed and hides picker.
+        assert!(!app.should_auto_load_ddb_characters(true, true));
+        app.dndbeyond_update_target_id = Some(String::from("local-kestrel"));
+        let update_texts = render_texts(&mut app);
+        assert!(!update_texts
+            .iter()
+            .any(|t| t.contains("My D&D Beyond Characters")));
+        assert!(update_texts
+            .iter()
+            .any(|t| t.contains("Character URL or ID (Public or Private)")));
+
+        // 5. Switching active profile clears cached character list.
+        app.dndbeyond_update_target_id = None;
+        app.ddb_characters_profile_id = Some(String::from("other-profile"));
+        let _ = render_texts(&mut app);
+        assert_eq!(
+            app.ddb_characters_profile_id.as_deref(),
+            Some(profile_id.as_str())
+        );
+        assert!(app.ddb_user_characters.is_empty());
     }
 }
