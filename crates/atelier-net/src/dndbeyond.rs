@@ -197,7 +197,24 @@ pub const DDB_CHAR_SERVICE_BASE: &str = "https://character-service.dndbeyond.com
 pub const DDB_ACTIVE_CAMPAIGNS_URL: &str =
     "https://www.dndbeyond.com/api/campaign/stt/active-campaigns";
 #[cfg(feature = "ddb-auth")]
+pub const DDB_CHARACTER_LIST_URL: &str =
+    "https://character-service.dndbeyond.com/character/v5/characters/list";
+#[cfg(feature = "ddb-auth")]
 pub const DDB_SCDS_URL: &str = "https://character-service-scds.dndbeyond.com/v2/characters";
+
+#[cfg(feature = "ddb-auth")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdbCharacterSummary {
+    pub id: u64,
+    pub name: String,
+    pub level: Option<u32>,
+    pub race_name: Option<String>,
+    pub class_description: Option<String>,
+    pub campaign_id: Option<u64>,
+    pub campaign_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_ready: bool,
+}
 
 #[cfg(feature = "ddb-auth")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,6 +553,196 @@ pub(crate) async fn fetch_active_campaigns_from_url(
             });
         }
     }
+    Ok(out)
+}
+
+#[cfg(feature = "ddb-auth")]
+pub async fn fetch_user_characters(
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<Vec<DdbCharacterSummary>, DdbWriteError> {
+    fetch_user_characters_from_url(DDB_CHARACTER_LIST_URL, auth, profile_id).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub struct DdbUserCharactersTask {
+    rx: std_mpsc::Receiver<Result<Vec<DdbCharacterSummary>, DdbWriteError>>,
+}
+
+#[cfg(feature = "ddb-auth")]
+impl DdbUserCharactersTask {
+    pub fn try_recv(
+        &self,
+    ) -> Result<Result<Vec<DdbCharacterSummary>, DdbWriteError>, std_mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+/// Spawns a background thread to fetch the signed-in account's D&D Beyond characters without
+/// blocking the UI thread.
+#[cfg(feature = "ddb-auth")]
+pub fn spawn_fetch_user_characters(
+    auth: Arc<crate::ddb_auth::DdbAuthManager>,
+    profile_id: String,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) -> DdbUserCharactersTask {
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(fetch_user_characters(&auth, &profile_id)),
+            Err(err) => Err(DdbWriteError::Network(err.to_string())),
+        };
+        let _ = tx.send(outcome);
+        (on_done)();
+    });
+    DdbUserCharactersTask { rx }
+}
+
+#[cfg(feature = "ddb-auth")]
+fn opt_non_empty_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[cfg(feature = "ddb-auth")]
+fn append_character_summaries(
+    val: &serde_json::Value,
+    out: &mut Vec<DdbCharacterSummary>,
+    seen: &mut std::collections::HashSet<u64>,
+) -> usize {
+    let Some(arr) = val
+        .get("data")
+        .and_then(|d| d.get("characters"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return 0;
+    };
+    let mut added = 0usize;
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(serde_json::Value::as_u64).filter(|&id| id > 0) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let name = opt_non_empty_str(obj, "name").unwrap_or_else(|| format!("Character #{id}"));
+        let level = obj
+            .get("level")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as u32);
+        let race_name = opt_non_empty_str(obj, "raceName");
+        let class_description = opt_non_empty_str(obj, "classDescription")
+            .or_else(|| opt_non_empty_str(obj, "characterSecondaryInfo"));
+        let campaign_id = obj
+            .get("campaignId")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&cid| cid > 0);
+        let campaign_name = opt_non_empty_str(obj, "campaignName");
+        let avatar_url = opt_non_empty_str(obj, "avatarUrl");
+        let is_ready = obj
+            .get("isReady")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        out.push(DdbCharacterSummary {
+            id,
+            name,
+            level,
+            race_name,
+            class_description,
+            campaign_id,
+            campaign_name,
+            avatar_url,
+            is_ready,
+        });
+        added += 1;
+    }
+    added
+}
+
+#[cfg(feature = "ddb-auth")]
+pub(crate) async fn fetch_user_characters_from_url(
+    base_url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<Vec<DdbCharacterSummary>, DdbWriteError> {
+    let token = auth
+        .bearer_token(profile_id)
+        .await
+        .map_err(map_auth_err_to_write)?;
+    let user_id = token
+        .identity
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DdbWriteError::ClientError(0, String::from("D&D Beyond token missing user id"))
+        })?
+        .to_string();
+
+    let client = build_ddb_http_client()?;
+    let first_url = format!("{base_url}?userId={user_id}");
+    let first = send_bearer_json_with_retry(
+        &client,
+        reqwest::Method::GET,
+        &first_url,
+        None,
+        auth,
+        profile_id,
+    )
+    .await?;
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let _ = append_character_summaries(&first, &mut out, &mut seen);
+
+    let pagination = first.get("pagination").and_then(serde_json::Value::as_object);
+    let total = pagination
+        .and_then(|p| p.get("total"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(out.len() as u64) as usize;
+    let take = pagination
+        .and_then(|p| p.get("take"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut next_skip = pagination
+        .and_then(|p| p.get("skip"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize
+        + out.len();
+
+    let mut page = 1usize;
+    while out.len() < total && take > 0 && page < 10 {
+        let page_url = format!("{base_url}?userId={user_id}&skip={next_skip}&take={take}");
+        let Ok(val) = send_bearer_json_with_retry(
+            &client,
+            reqwest::Method::GET,
+            &page_url,
+            None,
+            auth,
+            profile_id,
+        )
+        .await
+        else {
+            break;
+        };
+        let added = append_character_summaries(&val, &mut out, &mut seen);
+        if added == 0 {
+            break;
+        }
+        next_skip += take;
+        page += 1;
+    }
+
     Ok(out)
 }
 
@@ -1561,6 +1768,123 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&list[5].body).unwrap(),
                 serde_json::json!({ "cp": 1, "sp": 2, "ep": 3, "gp": 4, "pp": 5, "characterId": 42 })
             );
+        }
+
+        #[tokio::test]
+        async fn fetch_user_characters_parses_paginates_retries_401_and_handles_empty() {
+            let tok1 = make_jwt("old-list");
+            let tok2 = make_jwt("new-list");
+            let (auth_base, _) = spawn_seq_server(vec![
+                ("200 OK", "", serde_json::json!({ "token": tok1, "ttl": 300 }).to_string()),
+                ("200 OK", "", serde_json::json!({ "token": tok2, "ttl": 300 }).to_string()),
+            ]);
+            let page1 = serde_json::json!({
+                "success": true,
+                "pagination": { "skip": 0, "take": 2, "total": 3 },
+                "data": {
+                    "characters": [
+                        {
+                            "id": 1001,
+                            "name": "Kestrel",
+                            "level": 5,
+                            "raceName": "Elf",
+                            "classDescription": "Scout 5",
+                            "campaignId": 884201,
+                            "campaignName": "Northwind Keep",
+                            "avatarUrl": "https://www.dndbeyond.com/avatars/kestrel.png",
+                            "isReady": true
+                        },
+                        {
+                            "id": 1002,
+                            "name": "Rowan",
+                            "level": 2,
+                            "raceName": "Human",
+                            "characterSecondaryInfo": "Warden 2",
+                            "campaignId": null,
+                            "campaignName": null,
+                            "isReady": false
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            let page2 = serde_json::json!({
+                "success": true,
+                "pagination": { "skip": 2, "take": 2, "total": 3 },
+                "data": {
+                    "characters": [
+                        {
+                            "id": 1002,
+                            "name": "Rowan",
+                            "level": 2,
+                            "isReady": false
+                        },
+                        {
+                            "id": 1003,
+                            "name": "Bram",
+                            "level": 4,
+                            "raceName": "Dwarf",
+                            "classDescription": "Delver 4",
+                            "isReady": true
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            let empty = serde_json::json!({
+                "success": true,
+                "pagination": { "skip": 0, "take": 20, "total": 0 },
+                "data": { "characters": [] }
+            })
+            .to_string();
+
+            let (api_base, reqs) = spawn_seq_server(vec![
+                ("401 Unauthorized", "", "expired".to_string()),
+                ("200 OK", "", page1),
+                ("200 OK", "", page2),
+                ("200 OK", "", empty),
+            ]);
+
+            let store = Arc::new(MemoryCredentialStore::default());
+            let auth = DdbAuthManager::with_auth_url(store, format!("{auth_base}/v1/cobalt-token"));
+            auth.save_session("prof-l", "cookie-l").unwrap();
+
+            let chars = fetch_user_characters_from_url(
+                &format!("{api_base}/character/v5/characters/list"),
+                &auth,
+                "prof-l",
+            )
+            .await
+            .unwrap();
+            assert_eq!(chars.len(), 3);
+            assert_eq!(chars[0].id, 1001);
+            assert_eq!(chars[0].name, "Kestrel");
+            assert_eq!(chars[0].level, Some(5));
+            assert_eq!(chars[0].race_name.as_deref(), Some("Elf"));
+            assert_eq!(chars[0].class_description.as_deref(), Some("Scout 5"));
+            assert_eq!(chars[0].campaign_id, Some(884201));
+            assert_eq!(chars[0].campaign_name.as_deref(), Some("Northwind Keep"));
+            assert!(chars[0].is_ready);
+            assert_eq!(chars[1].id, 1002);
+            assert_eq!(chars[1].class_description.as_deref(), Some("Warden 2"));
+            assert!(!chars[1].is_ready);
+            assert_eq!(chars[2].id, 1003);
+            assert_eq!(chars[2].name, "Bram");
+
+            let empty_chars = fetch_user_characters_from_url(
+                &format!("{api_base}/character/v5/characters/list"),
+                &auth,
+                "prof-l",
+            )
+            .await
+            .unwrap();
+            assert!(empty_chars.is_empty());
+
+            let list = reqs.lock().unwrap();
+            assert_eq!(list[0].auth_header.as_deref(), Some(format!("Bearer {tok1}")).as_deref());
+            assert_eq!(list[1].auth_header.as_deref(), Some(format!("Bearer {tok2}")).as_deref());
+            assert!(list[1].path.contains("userId="));
+            assert!(list[2].path.contains("skip=2&take=2"));
         }
     }
 }
