@@ -1,11 +1,16 @@
 use crate::dice::{parse_expression, BinOp, DiceMod, DieRoll, ExprNode, RollOutcome, UnaryOp};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DDB_EVENT_SOURCE: &str = "rpg-atelier";
 pub const DDB_EVENT_TYPE_ROLL_FULFILLED: &str = "dice/roll/fulfilled";
+pub const DDB_EVENT_TYPE_ROLL_PENDING: &str = "dice/roll/pending";
+pub const DDB_EVENT_TYPE_CHARACTER_UPDATE_FULFILLED: &str =
+    "character-sheet/character-update/fulfilled";
 pub const DDB_DEFAULT_SET_ID: &str = "00102";
+pub const DEFAULT_EVENT_DEDUP_CAPACITY: usize = 512;
 pub const SUPPORTED_DDB_DIE_SIZES: [u32; 7] = [4, 6, 8, 10, 12, 20, 100];
 
 /// Generates a random RFC 4122 version 4 UUID formatted in lowercase hex.
@@ -35,7 +40,7 @@ pub fn generate_uuid_v4() -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DdbRollType {
     #[serde(rename = "roll")]
     Roll,
@@ -55,8 +60,31 @@ pub enum DdbRollType {
     Recharge,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for DdbRollType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        let normalized = raw.trim().to_ascii_lowercase();
+        Ok(match normalized.as_str() {
+            "" | "roll" => Self::Roll,
+            "to hit" | "to-hit" | "tohit" => Self::ToHit,
+            "damage" => Self::Damage,
+            "heal" | "healing" => Self::Heal,
+            "spell" => Self::Spell,
+            "save" => Self::Save,
+            "check" => Self::Check,
+            "recharge" => Self::Recharge,
+            // D&D Beyond emits damage-type labels (e.g. "fire", "slashing") in rollType.
+            _ => Self::Damage,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum DdbRollKind {
+    #[default]
     #[serde(rename = "")]
     None,
     #[serde(rename = "advantage")]
@@ -67,9 +95,26 @@ pub enum DdbRollKind {
     CriticalHit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for DdbRollKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        let normalized = raw.trim().to_ascii_lowercase();
+        Ok(match normalized.as_str() {
+            "advantage" => Self::Advantage,
+            "disadvantage" => Self::Disadvantage,
+            "critical hit" | "critical" | "crit" => Self::CriticalHit,
+            _ => Self::None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(into = "u8", try_from = "u8")]
 pub enum DdbDiceOperation {
+    #[default]
     Sum = 0,
     Min = 1,
     Max = 2,
@@ -107,21 +152,27 @@ pub struct DdbDieTerm {
     pub count: u32,
     #[serde(rename = "dieType")]
     pub die_type: String,
+    #[serde(default)]
     pub operation: DdbDiceOperation,
     pub operand: Option<u32>,
+    #[serde(default)]
     pub dice: Vec<DdbDie>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DdbDiceNotation {
+    #[serde(default)]
     pub set: Vec<DdbDieTerm>,
+    #[serde(default)]
     pub constant: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DdbRollResult {
+    #[serde(default)]
     pub values: Vec<i32>,
     pub total: i32,
+    #[serde(default)]
     pub constant: i32,
 }
 
@@ -129,11 +180,15 @@ pub struct DdbRollResult {
 pub struct DdbRollEntry {
     #[serde(rename = "diceNotation")]
     pub dice_notation: DdbDiceNotation,
-    #[serde(rename = "rollType")]
+    #[serde(rename = "rollType", default = "default_roll_type")]
     pub roll_type: DdbRollType,
-    #[serde(rename = "rollKind")]
+    #[serde(rename = "rollKind", default)]
     pub roll_kind: DdbRollKind,
     pub result: DdbRollResult,
+}
+
+fn default_roll_type() -> DdbRollType {
+    DdbRollType::Roll
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,12 +204,15 @@ pub struct DdbRollContext {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DdbRollRequest {
+    #[serde(default)]
     pub action: String,
+    #[serde(default)]
     pub rolls: Vec<DdbRollEntry>,
+    #[serde(default)]
     pub context: DdbRollContext,
-    #[serde(rename = "rollId")]
+    #[serde(rename = "rollId", default)]
     pub roll_id: String,
-    #[serde(rename = "setId")]
+    #[serde(rename = "setId", default)]
     pub set_id: String,
 }
 
@@ -555,6 +613,315 @@ pub fn roll_entry_from_outcome(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundRollEvent {
+    pub event_id: String,
+    pub game_id: Option<u64>,
+    pub user_id: String,
+    pub source: String,
+    pub entity_id: Option<u64>,
+    pub entity_type: Option<String>,
+    pub message_scope: Option<GameLogMessageScope>,
+    pub request: DdbRollRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundGameLogEvent {
+    DiceRollFulfilled(InboundRollEvent),
+    CharacterUpdateFulfilled {
+        event_id: String,
+        game_id: Option<u64>,
+        user_id: String,
+        source: String,
+        character_id: u64,
+    },
+}
+
+fn json_value_to_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_value_to_string(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Parses an inbound D&D Beyond Game Log WebSocket text frame.
+///
+/// Filters out self-echoes (`source == "rpg-atelier"`), `dice/roll/pending`, empty roll lists,
+/// and unrecognized event types cleanly by returning `Ok(None)`.
+pub fn parse_inbound_gamelog_frame(raw: &str) -> Result<Option<InboundGameLogEvent>, String> {
+    let envelope: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid game log JSON: {e}"))?;
+    let Some(obj) = envelope.as_object() else {
+        return Err(String::from("game log frame is not a JSON object"));
+    };
+    let event_type = obj
+        .get("eventType")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let event_id = json_value_to_string(obj.get("id"));
+    let game_id = json_value_to_u64(obj.get("gameId"));
+    let user_id = json_value_to_string(obj.get("userId"));
+    let source = obj
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let entity_id = json_value_to_u64(obj.get("entityId"));
+    let entity_type = obj
+        .get("entityType")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match event_type {
+        DDB_EVENT_TYPE_ROLL_FULFILLED => {
+            if source.eq_ignore_ascii_case(DDB_EVENT_SOURCE) {
+                return Ok(None);
+            }
+            let Some(data) = obj.get("data") else {
+                return Ok(None);
+            };
+            let request: DdbRollRequest = serde_json::from_value(data.clone())
+                .map_err(|e| format!("invalid dice/roll/fulfilled payload: {e}"))?;
+            if request.rolls.is_empty() {
+                return Ok(None);
+            }
+            let message_scope = obj
+                .get("messageScope")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| match s.trim() {
+                    "gameId" => Some(GameLogMessageScope::GameId),
+                    "userId" => Some(GameLogMessageScope::UserId),
+                    _ => None,
+                });
+            let resolved_entity_id = entity_id.or_else(|| {
+                request
+                    .context
+                    .entity_id
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+            Ok(Some(InboundGameLogEvent::DiceRollFulfilled(
+                InboundRollEvent {
+                    event_id,
+                    game_id,
+                    user_id,
+                    source,
+                    entity_id: resolved_entity_id,
+                    entity_type,
+                    message_scope,
+                    request,
+                },
+            )))
+        }
+        DDB_EVENT_TYPE_CHARACTER_UPDATE_FULFILLED => {
+            let char_id = obj
+                .get("data")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|d| json_value_to_u64(d.get("characterId")))
+                .or_else(|| match entity_type.as_deref() {
+                    None => entity_id,
+                    Some(t) if t.eq_ignore_ascii_case("character") => entity_id,
+                    Some(_) => None,
+                });
+            let Some(character_id) = char_id.filter(|id| *id > 0) else {
+                return Ok(None);
+            };
+            Ok(Some(InboundGameLogEvent::CharacterUpdateFulfilled {
+                event_id,
+                game_id,
+                user_id,
+                source,
+                character_id,
+            }))
+        }
+        DDB_EVENT_TYPE_ROLL_PENDING => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+fn roll_type_label(roll_type: DdbRollType) -> &'static str {
+    match roll_type {
+        DdbRollType::Roll => "Roll",
+        DdbRollType::ToHit => "To Hit",
+        DdbRollType::Damage => "Damage",
+        DdbRollType::Heal => "Heal",
+        DdbRollType::Spell => "Spell",
+        DdbRollType::Save => "Save",
+        DdbRollType::Check => "Check",
+        DdbRollType::Recharge => "Recharge",
+    }
+}
+
+fn roll_kind_tag(roll_kind: DdbRollKind) -> &'static str {
+    match roll_kind {
+        DdbRollKind::None => "",
+        DdbRollKind::Advantage => " (Adv)",
+        DdbRollKind::Disadvantage => " (Disadv)",
+        DdbRollKind::CriticalHit => " (Crit)",
+    }
+}
+
+fn format_dice_notation(notation: &DdbDiceNotation) -> String {
+    let mut parts = Vec::new();
+    for term in &notation.set {
+        let count = if term.count > 0 {
+            term.count
+        } else {
+            term.dice.len() as u32
+        };
+        let op_suffix = match term.operation {
+            DdbDiceOperation::Sum => String::new(),
+            DdbDiceOperation::Max => format!("kh{}", term.operand.unwrap_or(1)),
+            DdbDiceOperation::Min => format!("kl{}", term.operand.unwrap_or(1)),
+        };
+        let values: Vec<String> = term.dice.iter().map(|d| d.die_value.to_string()).collect();
+        if values.is_empty() {
+            parts.push(format!("{count}{}{op_suffix}", term.die_type));
+        } else {
+            parts.push(format!(
+                "{count}{}{op_suffix}[{}]",
+                term.die_type,
+                values.join(", ")
+            ));
+        }
+    }
+    if parts.is_empty() {
+        notation.constant.to_string()
+    } else if notation.constant > 0 {
+        format!("{} + {}", parts.join(" + "), notation.constant)
+    } else if notation.constant < 0 {
+        format!("{} - {}", parts.join(" + "), notation.constant.unsigned_abs())
+    } else {
+        parts.join(" + ")
+    }
+}
+
+/// Formats an inbound D&D Beyond `DdbRollRequest` into `(actor_name, summary)` with `(DDB)`
+/// attribution compatible with RPG Atelier's roll log panel.
+pub fn format_inbound_ddb_roll_summary(request: &DdbRollRequest) -> (String, String) {
+    let actor_name = request
+        .context
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("D&D Beyond")
+        .to_string();
+    let action = if request.action.trim().is_empty() {
+        String::from("Roll")
+    } else {
+        request.action.trim().to_string()
+    };
+
+    if request.rolls.len() == 1 {
+        let entry = &request.rolls[0];
+        let type_suffix = match entry.roll_type {
+            DdbRollType::Roll => String::new(),
+            other => format!(" {}", roll_type_label(other)),
+        };
+        let breakdown = format_dice_notation(&entry.dice_notation);
+        let summary = format!(
+            "[{action}{type_suffix} (DDB)] {}{} | Dice: {breakdown}",
+            entry.result.total,
+            roll_kind_tag(entry.roll_kind),
+        );
+        return (actor_name, summary);
+    }
+
+    let parts: Vec<String> = request
+        .rolls
+        .iter()
+        .map(|entry| {
+            let breakdown = format_dice_notation(&entry.dice_notation);
+            format!(
+                "{}: {}{} ({breakdown})",
+                roll_type_label(entry.roll_type),
+                entry.result.total,
+                roll_kind_tag(entry.roll_kind),
+            )
+        })
+        .collect();
+    let summary = format!("[{action} (DDB)] {}", parts.join(" | "));
+    (actor_name, summary)
+}
+
+/// Bounded FIFO set for deduplicating inbound Game Log `event.id` values.
+#[derive(Debug, Clone)]
+pub struct EventIdDeduplicator {
+    capacity: usize,
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl Default for EventIdDeduplicator {
+    fn default() -> Self {
+        Self::new(DEFAULT_EVENT_DEDUP_CAPACITY)
+    }
+}
+
+impl EventIdDeduplicator {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Inserts `event_id` and returns `true` when it is non-empty and had not been seen yet.
+    pub fn insert_if_new(&mut self, event_id: &str) -> bool {
+        let trimmed = event_id.trim();
+        if trimmed.is_empty() || self.seen.contains(trimmed) {
+            return false;
+        }
+        if self.order.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        let owned = trimmed.to_string();
+        self.order.push_back(owned.clone());
+        self.seen.insert(owned);
+        true
+    }
+
+    pub fn contains(&self, event_id: &str) -> bool {
+        self.seen.contains(event_id.trim())
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.seen.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,5 +1140,242 @@ mod tests {
         assert_eq!(id.as_bytes()[14], b'4');
         let roundtrip: GameLogEvent = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, ev);
+    }
+
+    #[test]
+    fn tolerant_deserialize_maps_damage_types_and_healing_without_changing_serialize() {
+        assert_eq!(
+            serde_json::from_str::<DdbRollType>("\"healing\"").unwrap(),
+            DdbRollType::Heal
+        );
+        assert_eq!(
+            serde_json::from_str::<DdbRollType>("\"fire\"").unwrap(),
+            DdbRollType::Damage
+        );
+        assert_eq!(
+            serde_json::from_str::<DdbRollType>("\"slashing\"").unwrap(),
+            DdbRollType::Damage
+        );
+        assert_eq!(
+            serde_json::from_str::<DdbRollType>("\"TO HIT\"").unwrap(),
+            DdbRollType::ToHit
+        );
+        assert_eq!(
+            serde_json::from_str::<DdbRollKind>("\"unexpected-kind\"").unwrap(),
+            DdbRollKind::None
+        );
+        assert_eq!(
+            serde_json::to_string(&DdbRollType::ToHit).unwrap(),
+            "\"to hit\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DdbRollType::Heal).unwrap(),
+            "\"heal\""
+        );
+    }
+
+    #[test]
+    fn parses_inbound_events_filters_self_echo_and_pending_and_handles_character_updates() {
+        let echo = serde_json::json!({
+            "id": "evt-self",
+            "gameId": "884201",
+            "userId": "5501",
+            "source": "rpg-atelier",
+            "eventType": "dice/roll/fulfilled",
+            "data": {
+                "action": "Stealth",
+                "rolls": [{
+                    "diceNotation": { "set": [{ "count": 1, "dieType": "d20", "operation": 0, "operand": null, "dice": [{ "dieType": "d20", "dieValue": 14 }] }], "constant": 4 },
+                    "rollType": "check",
+                    "rollKind": "",
+                    "result": { "values": [14], "total": 18, "constant": 4 }
+                }]
+            }
+        });
+        assert_eq!(
+            parse_inbound_gamelog_frame(&echo.to_string()).unwrap(),
+            None
+        );
+
+        let pending = serde_json::json!({
+            "id": "evt-pend",
+            "source": "web",
+            "eventType": "dice/roll/pending",
+            "data": {}
+        });
+        assert_eq!(
+            parse_inbound_gamelog_frame(&pending.to_string()).unwrap(),
+            None
+        );
+
+        let unknown = serde_json::json!({
+            "id": "evt-unk",
+            "source": "web",
+            "eventType": "campaign/custom/event",
+            "data": {}
+        });
+        assert_eq!(
+            parse_inbound_gamelog_frame(&unknown.to_string()).unwrap(),
+            None
+        );
+
+        let roll_frame = serde_json::json!({
+            "id": "evt-web-1",
+            "gameId": "884201",
+            "userId": 9901,
+            "source": "web",
+            "eventType": "dice/roll/fulfilled",
+            "entityId": "445566",
+            "entityType": "character",
+            "messageScope": "gameId",
+            "data": {
+                "action": "Ember Ray",
+                "context": { "name": "Kestrel" },
+                "rolls": [{
+                    "diceNotation": { "set": [{ "count": 1, "dieType": "d8", "operation": 0, "operand": null, "dice": [{ "dieType": "d8", "dieValue": 6 }] }], "constant": 3 },
+                    "rollType": "fire",
+                    "rollKind": "critical hit",
+                    "result": { "values": [6], "total": 9, "constant": 3 }
+                }]
+            }
+        });
+        let parsed = parse_inbound_gamelog_frame(&roll_frame.to_string())
+            .unwrap()
+            .expect("expected roll event");
+        match parsed {
+            InboundGameLogEvent::DiceRollFulfilled(ev) => {
+                assert_eq!(ev.event_id, "evt-web-1");
+                assert_eq!(ev.user_id, "9901");
+                assert_eq!(ev.entity_id, Some(445566));
+                assert_eq!(ev.request.rolls[0].roll_type, DdbRollType::Damage);
+                assert_eq!(ev.request.rolls[0].roll_kind, DdbRollKind::CriticalHit);
+                let (actor, summary) = format_inbound_ddb_roll_summary(&ev.request);
+                assert_eq!(actor, "Kestrel");
+                assert_eq!(summary, "[Ember Ray Damage (DDB)] 9 (Crit) | Dice: 1d8[6] + 3");
+                let log_parsed = crate::dice::parse_roll_log_content(&summary)
+                    .expect("single-roll DDB summary should parse in roll log");
+                assert_eq!(log_parsed.headline_total, "9");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let char_upd_data = serde_json::json!({
+            "id": "evt-upd-1",
+            "gameId": "884201",
+            "userId": "9901",
+            "source": "scds",
+            "eventType": "character-sheet/character-update/fulfilled",
+            "data": { "characterId": 445566 }
+        });
+        assert_eq!(
+            parse_inbound_gamelog_frame(&char_upd_data.to_string()).unwrap(),
+            Some(InboundGameLogEvent::CharacterUpdateFulfilled {
+                event_id: String::from("evt-upd-1"),
+                game_id: Some(884201),
+                user_id: String::from("9901"),
+                source: String::from("scds"),
+                character_id: 445566,
+            })
+        );
+
+        let char_upd_fallback = serde_json::json!({
+            "id": "evt-upd-2",
+            "entityId": "778899",
+            "entityType": "character",
+            "source": "scds",
+            "eventType": "character-sheet/character-update/fulfilled",
+            "data": {}
+        });
+        assert_eq!(
+            parse_inbound_gamelog_frame(&char_upd_fallback.to_string()).unwrap(),
+            Some(InboundGameLogEvent::CharacterUpdateFulfilled {
+                event_id: String::from("evt-upd-2"),
+                game_id: None,
+                user_id: String::new(),
+                source: String::from("scds"),
+                character_id: 778899,
+            })
+        );
+    }
+
+    #[test]
+    fn formats_multi_roll_and_evicts_oldest_event_ids_at_capacity() {
+        let multi = DdbRollRequest {
+            action: String::from("Sun Blade"),
+            rolls: vec![
+                DdbRollEntry {
+                    dice_notation: DdbDiceNotation {
+                        set: vec![DdbDieTerm {
+                            count: 2,
+                            die_type: String::from("d20"),
+                            operation: DdbDiceOperation::Max,
+                            operand: Some(1),
+                            dice: vec![
+                                DdbDie {
+                                    die_type: String::from("d20"),
+                                    die_value: 7,
+                                },
+                                DdbDie {
+                                    die_type: String::from("d20"),
+                                    die_value: 18,
+                                },
+                            ],
+                        }],
+                        constant: 5,
+                    },
+                    roll_type: DdbRollType::ToHit,
+                    roll_kind: DdbRollKind::Advantage,
+                    result: DdbRollResult {
+                        values: vec![7, 18],
+                        total: 23,
+                        constant: 5,
+                    },
+                },
+                DdbRollEntry {
+                    dice_notation: DdbDiceNotation {
+                        set: vec![DdbDieTerm {
+                            count: 1,
+                            die_type: String::from("d8"),
+                            operation: DdbDiceOperation::Sum,
+                            operand: None,
+                            dice: vec![DdbDie {
+                                die_type: String::from("d8"),
+                                die_value: 6,
+                            }],
+                        }],
+                        constant: 3,
+                    },
+                    roll_type: DdbRollType::Damage,
+                    roll_kind: DdbRollKind::None,
+                    result: DdbRollResult {
+                        values: vec![6],
+                        total: 9,
+                        constant: 3,
+                    },
+                },
+            ],
+            context: DdbRollContext::default(),
+            roll_id: String::new(),
+            set_id: String::new(),
+        };
+        let (actor, summary) = format_inbound_ddb_roll_summary(&multi);
+        assert_eq!(actor, "D&D Beyond");
+        assert_eq!(
+            summary,
+            "[Sun Blade (DDB)] To Hit: 23 (Adv) (2d20kh1[7, 18] + 5) | Damage: 9 (1d8[6] + 3)"
+        );
+
+        let mut dedup = EventIdDeduplicator::new(512);
+        assert!(!dedup.insert_if_new(""));
+        for i in 0..512 {
+            assert!(dedup.insert_if_new(&format!("evt-{i}")));
+        }
+        assert_eq!(dedup.len(), 512);
+        assert!(!dedup.insert_if_new("evt-0"));
+        assert!(dedup.insert_if_new("evt-512"));
+        assert_eq!(dedup.len(), 512);
+        assert!(!dedup.contains("evt-0"));
+        assert!(dedup.contains("evt-1"));
+        assert!(dedup.contains("evt-512"));
     }
 }
