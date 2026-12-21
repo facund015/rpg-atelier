@@ -5256,7 +5256,7 @@ impl AtelierApp {
                     edition: local.edition,
                 },
             ));
-            self.status_message = format!("Pushed '{}' to GM for sync...", local.name);
+            self.status_message = format!("Sent '{}' from Vault to GM for sync...", local.name);
             return true;
         }
 
@@ -5280,7 +5280,7 @@ impl AtelierApp {
             &saved.sheet_json,
             current_unix_seconds(),
         );
-        self.status_message = format!("Pushed '{}' to campaign (rev {}).", saved.name, saved.rev);
+        self.status_message = format!("Loaded '{}' from Vault into campaign (rev {}).", saved.name, saved.rev);
         true
     }
 
@@ -5299,11 +5299,11 @@ impl AtelierApp {
         ) {
             Ok(updated) => {
                 self.status_message =
-                    format!("Pulled '{}' (rev {}) into Vault.", updated.name, actor.rev);
+                    format!("Saved '{}' (rev {}) to Vault.", updated.name, actor.rev);
                 true
             }
             Err(err) => {
-                self.status_message = format!("Pull to Vault error: {err}");
+                self.status_message = format!("Save to Vault error: {err}");
                 false
             }
         }
@@ -19226,9 +19226,12 @@ impl AtelierApp {
                                         .add(
                                             theme::secondary_accent_button(
                                                 icons::UPLOAD,
-                                                "Push to Campaign",
+                                                "Load from Vault",
                                             )
                                             .min_size(egui::vec2(half_w, row_h)),
+                                        )
+                                        .on_hover_text(
+                                            "Copy your local Vault sheet into this campaign character",
                                         )
                                         .clicked()
                                     {
@@ -19241,12 +19244,15 @@ impl AtelierApp {
                                         .add(
                                             egui::Button::new(theme::icon_text(
                                                 icons::DOWNLOAD,
-                                                "Pull to Vault",
+                                                "Save to Vault",
                                             ))
                                             .min_size(egui::vec2(
                                                 ui.available_width().max(80.0),
                                                 row_h,
                                             )),
+                                        )
+                                        .on_hover_text(
+                                            "Save this campaign character's current sheet into your local Vault",
                                         )
                                         .clicked()
                                     {
@@ -19257,6 +19263,16 @@ impl AtelierApp {
                                     }
                                 });
                             });
+                            #[cfg(feature = "ddb-auth")]
+                            if pack_opt.is_some_and(|p| p.manifest.id == DEFAULT_SYSTEM_ID)
+                                && self
+                                    .character_vault
+                                    .get(&linked.id)
+                                    .is_some_and(|c| c.dndbeyond_source.is_some())
+                            {
+                                ui.add_space(6.0);
+                                self.render_ddb_sync_bar(ui, &linked.id, "live");
+                            }
                         } else if strict_owner_or_gm
                             && !compatible_vault_chars.is_empty()
                             && (self.is_remote_player || !updated_actor.vault_linked)
@@ -19318,14 +19334,26 @@ impl AtelierApp {
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            if ui.add(theme::small_button("Link & Push")).clicked() {
+                                            if ui
+                                                .add(theme::small_button("Link & Load Vault"))
+                                                .on_hover_text(
+                                                    "Link this Vault character and copy its sheet into the campaign",
+                                                )
+                                                .clicked()
+                                            {
                                                 ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
                                                     push_after: true,
                                                 });
                                             }
-                                            if ui.add(theme::small_button("Link & Pull")).clicked() {
+                                            if ui
+                                                .add(theme::small_button("Link & Save to Vault"))
+                                                .on_hover_text(
+                                                    "Link this Vault character and overwrite it with the campaign sheet",
+                                                )
+                                                .clicked()
+                                            {
                                                 ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
@@ -19665,32 +19693,6 @@ impl AtelierApp {
                         ui.add_space(6.0);
                     }
                     if pack.manifest.id == DEFAULT_SYSTEM_ID {
-                        #[cfg(feature = "ddb-auth")]
-                        {
-                            let linked_ddb_local_id = if self.can_edit_actor(updated_actor) {
-                                let profile_id = self.active_vault_profile_id();
-                                let lobby_id_opt = if self.is_remote_player {
-                                    self.connected_lobby_id.clone()
-                                } else {
-                                    self.store
-                                        .as_ref()
-                                        .and_then(|s| s.host_secret_key().ok())
-                                        .map(|k| peer_id_for_secret_key(&k))
-                                };
-                                lobby_id_opt.and_then(|lid| {
-                                    self.character_vault
-                                        .find_by_link(&profile_id, &lid, updated_actor.id)
-                                        .filter(|c| c.dndbeyond_source.is_some())
-                                        .map(|c| c.id.clone())
-                                })
-                            } else {
-                                None
-                            };
-                            if let Some(local_id) = linked_ddb_local_id {
-                                self.render_ddb_sync_bar(ui, &local_id, "live");
-                                ui.add_space(6.0);
-                            }
-                        }
                         render_dnd5e_slots_and_rests_bar(
                             ui,
                             sheet,
@@ -31126,12 +31128,12 @@ mod tests {
             "missing Syncing... badge in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("Push to Campaign")),
-            "missing Push to Campaign in {texts:?}"
+            texts.iter().any(|t| t.contains("Load from Vault")),
+            "missing Load from Vault in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("Pull to Vault")),
-            "missing Pull to Vault in {texts:?}"
+            texts.iter().any(|t| t.contains("Save to Vault")),
+            "missing Save to Vault in {texts:?}"
         );
 
         // GM processes auto-submitted diverged draft -> MergeThreeWay -> Player synced with hp=5 and str=16.
@@ -37077,6 +37079,136 @@ mod tests {
             assert!(
                 texts.iter().any(|t| t.contains(expected_label)),
                 "expected status pill '{expected_label}' in {texts:?}"
+            );
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_sync_bar_renders_immediately_below_vault_link_in_character_view() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_issue85_layout_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("northwind.sqlite");
+        let store = CampaignStore::create(&db_path, "Northwind Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let raw_v5 = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 775599,
+                "name": "Kestrel",
+                "baseHitPoints": 24,
+                "removedHitPoints": 0,
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 14 }, { "id": 3, "value": 12 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 3, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }]
+            }
+        })
+        .to_string();
+        let parsed = parse_dndbeyond_json(raw_v5.as_bytes()).unwrap();
+        let actor = store
+            .create_actor("Kestrel", None, &parsed.character.sheet_json)
+            .unwrap();
+        let snap = store.load_snapshot().unwrap();
+        let pack = builtin_pack(DEFAULT_SYSTEM_ID).unwrap();
+
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_active_pack(Some(pack));
+        app.selected_actor_id = Some(actor.id);
+
+        let profile_id = app.active_vault_profile_id();
+        let saved_local = app
+            .character_vault
+            .insert_character(parsed.character, &profile_id, 1)
+            .unwrap()
+            .clone();
+        let lobby_id = app.current_campaign_lobby_id().unwrap();
+        app.character_vault
+            .bind_link(
+                &saved_local.id,
+                &lobby_id,
+                "Northwind Keep",
+                DEFAULT_SYSTEM_ID,
+                Some("2014"),
+                actor.id,
+                actor.rev,
+                &actor.name,
+                &actor.sheet_json,
+                1,
+            )
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for panel_w in [360.0_f32, 720.0_f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let panel_id = format!("issue85_panel_{}", panel_w as u32);
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::right(panel_id.clone())
+                    .exact_size(panel_w)
+                    .show_inside(ui, |ui| {
+                        app.render_characters_tab(ui);
+                    });
+            });
+            let out = ctx.run_ui(input, |ui| {
+                egui::Panel::right(panel_id.clone())
+                    .exact_size(panel_w)
+                    .show_inside(ui, |ui| {
+                        app.render_characters_tab(ui);
+                    });
+            });
+            let positioned: Vec<(f32, f32, String)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.pos.x, t.pos.y, t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+            let vault_pos = positioned
+                .iter()
+                .find(|(_, _, txt)| txt.contains("Vault Link"))
+                .expect("Vault Link label missing");
+            let ddb_pos = positioned
+                .iter()
+                .find(|(_, _, txt)| txt.contains("Sync to D&D Beyond"))
+                .expect("Sync to D&D Beyond label missing");
+            let checks_pos = positioned
+                .iter()
+                .find(|(_, _, txt)| txt.contains("Checks & Rolls"))
+                .expect("Checks & Rolls label missing");
+            assert!(
+                vault_pos.1 < ddb_pos.1,
+                "panel_w={panel_w}: expected Vault Link (y={}) above D&D Beyond sync (y={})",
+                vault_pos.1,
+                ddb_pos.1
+            );
+            assert!(
+                ddb_pos.1 < checks_pos.1,
+                "panel_w={panel_w}: expected D&D Beyond sync (y={}) above Checks & Rolls (y={})",
+                ddb_pos.1,
+                checks_pos.1
+            );
+            assert!(
+                (ddb_pos.0 - vault_pos.0).abs() < 40.0,
+                "panel_w={panel_w}: expected same column (vault x={}, ddb x={})",
+                vault_pos.0,
+                ddb_pos.0
             );
         }
 
