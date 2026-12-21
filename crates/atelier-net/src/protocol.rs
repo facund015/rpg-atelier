@@ -1,7 +1,8 @@
 use atelier_core::campaign::{
-    ActorRecord, CampaignSnapshot, CompendiumSnapshot, InitiativeState, LogEntry,
+    ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, InitiativeState, LogEntry,
     OppositionChallenge, SceneRecord, TokenRecord,
 };
+use atelier_core::importers::ddb_gamelog::DdbRollRequest;
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -231,6 +232,15 @@ pub enum ServerBroadcast {
         target_peer_id: Option<String>,
         title: String,
         body: String,
+    },
+    CampaignMetadataUpdated {
+        metadata: CampaignMetadata,
+    },
+    RollFulfilled {
+        target_peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<i64>,
+        request: DdbRollRequest,
     },
     CompendiumSnapshotUpserted { snapshot: CompendiumSnapshot },
     CompendiumSnapshotDeleted { snapshot_id: String },
