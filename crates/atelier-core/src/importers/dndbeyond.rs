@@ -273,6 +273,88 @@ pub fn normalize_dndbeyond_target(
     })
 }
 
+/// Validates a numeric D&D Beyond campaign ID or trusted HTTPS / schemeless campaign URL
+/// (`/campaigns/<id>` or `/campaigns/join/<id>`) and returns a positive `i64`-representable ID.
+pub fn normalize_dndbeyond_campaign_id(input: &str) -> Result<u64, DndBeyondImportError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "enter a numeric campaign ID or D&D Beyond campaign URL",
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "campaign link must not contain whitespace or control characters",
+        )));
+    }
+
+    let validate_i64_id = |raw: &str| -> Result<u64, DndBeyondImportError> {
+        let id = parse_nonzero_id(raw)?;
+        if id > i64::MAX as u64 {
+            return Err(DndBeyondImportError::InvalidTarget(String::from(
+                "campaign ID exceeds supported range",
+            )));
+        }
+        Ok(id)
+    };
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return validate_i64_id(trimmed);
+    }
+
+    let without_scheme = if let Some(rest) = strip_prefix_ignore_case(trimmed, "https://") {
+        rest
+    } else if strip_prefix_ignore_case(trimmed, "http://").is_some() {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "campaign URL must use https://",
+        )));
+    } else {
+        trimmed
+    };
+
+    let (authority, raw_path) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx + 1..]),
+        None => {
+            return Err(DndBeyondImportError::InvalidTarget(String::from(
+                "URL must include a /campaigns/<id> path",
+            )));
+        }
+    };
+
+    if authority.contains('@') || authority.contains(':') {
+        return Err(DndBeyondImportError::InvalidTarget(String::from(
+            "URL authority must not contain userinfo or custom ports",
+        )));
+    }
+
+    let host = authority.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "dndbeyond.com" | "www.dndbeyond.com" | "ddb.ac" | "www.ddb.ac"
+    ) {
+        return Err(DndBeyondImportError::InvalidTarget(format!(
+            "unsupported host '{host}'; only dndbeyond.com and ddb.ac campaign links are allowed"
+        )));
+    }
+
+    let path_no_query = raw_path.split(['?', '#']).next().unwrap_or_default();
+    let segments: Vec<&str> = path_no_query
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let id_str = match segments.as_slice() {
+        ["campaigns", "join", id, ..] => *id,
+        ["campaigns", id, ..] => *id,
+        _ => {
+            return Err(DndBeyondImportError::InvalidTarget(String::from(
+                "expected a dndbeyond.com/campaigns/<id> or /campaigns/join/<id> URL",
+            )));
+        }
+    };
+
+    validate_i64_id(id_str)
+}
+
 fn parse_sheet_pdf_id(filename: &str) -> Result<&str, DndBeyondImportError> {
     let suffix_len = 4;
     if filename.len() <= suffix_len
@@ -5997,5 +6079,56 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("advantage: death-saving-throws")));
+    }
+
+    #[test]
+    fn normalize_dndbeyond_campaign_id_validates_links_and_rejects_untrusted() {
+        assert_eq!(normalize_dndbeyond_campaign_id("884201").unwrap(), 884201);
+        assert_eq!(
+            normalize_dndbeyond_campaign_id("  884201  ").unwrap(),
+            884201
+        );
+        assert_eq!(
+            normalize_dndbeyond_campaign_id("https://www.dndbeyond.com/campaigns/884201").unwrap(),
+            884201
+        );
+        assert_eq!(
+            normalize_dndbeyond_campaign_id(
+                "https://www.dndbeyond.com/campaigns/join/884201?ref=invite#top"
+            )
+            .unwrap(),
+            884201
+        );
+        assert_eq!(
+            normalize_dndbeyond_campaign_id("www.dndbeyond.com/campaigns/884201").unwrap(),
+            884201
+        );
+        assert_eq!(
+            normalize_dndbeyond_campaign_id("https://ddb.ac/campaigns/884201").unwrap(),
+            884201
+        );
+        assert_eq!(
+            normalize_dndbeyond_campaign_id("https://ddb.ac/campaigns/join/884201").unwrap(),
+            884201
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "0",
+            "http://www.dndbeyond.com/campaigns/884201",
+            "https://example.com/campaigns/884201",
+            "https://user@www.dndbeyond.com/campaigns/884201",
+            "https://www.dndbeyond.com:8443/campaigns/884201",
+            "https://www.dndbeyond.com/campaigns/not-a-number",
+            "https://www.dndbeyond.com/characters/884201",
+            "https://www.dndbeyond.com",
+            "9223372036854775808",
+        ] {
+            assert!(
+                normalize_dndbeyond_campaign_id(invalid).is_err(),
+                "expected rejection for '{invalid}'"
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Error)]
@@ -52,6 +52,8 @@ pub struct CampaignMetadata {
     pub created_at: i64,
     #[serde(default = "default_system_id")]
     pub system_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddb_campaign_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -665,7 +667,8 @@ impl CampaignStore {
                 created_at INTEGER NOT NULL,
                 host_secret_key BLOB,
                 system_id TEXT NOT NULL,
-                active_scene_id INTEGER
+                active_scene_id INTEGER,
+                ddb_campaign_id INTEGER
             );
             CREATE TABLE IF NOT EXISTS system_config (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -888,6 +891,9 @@ impl CampaignStore {
         if version < 13 {
             migrate_v12_to_v13(&mut conn)?;
         }
+        if version < 14 {
+            migrate_v13_to_v14(&mut conn)?;
+        }
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
@@ -919,9 +925,48 @@ impl CampaignStore {
         Ok(key)
     }
 
+    /// Updates or clears the optional D&D Beyond campaign ID linked to this campaign.
+    pub fn set_ddb_campaign_id(
+        &self,
+        ddb_campaign_id: Option<u64>,
+    ) -> Result<CampaignMetadata, StorageError> {
+        let sql_id: Option<i64> = match ddb_campaign_id {
+            None => None,
+            Some(0) => {
+                return Err(StorageError::InvalidDatabase(String::from(
+                    "D&D Beyond campaign ID must be positive",
+                )));
+            }
+            Some(id) => Some(i64::try_from(id).map_err(|_| {
+                StorageError::InvalidDatabase(String::from(
+                    "D&D Beyond campaign ID exceeds signed 64-bit range",
+                ))
+            })?),
+        };
+        self.conn.execute(
+            "UPDATE campaigns SET ddb_campaign_id = ?1 WHERE id = 1",
+            params![sql_id],
+        )?;
+        self.conn.query_row(
+            "SELECT id, name, created_at, system_id, ddb_campaign_id FROM campaigns WHERE id = 1",
+            [],
+            |r| {
+                Ok(CampaignMetadata {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    system_id: r.get(3)?,
+                    ddb_campaign_id: r
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|v| (v > 0).then_some(v as u64)),
+                })
+            },
+        ).map_err(StorageError::from)
+    }
+
     pub fn load_snapshot(&self) -> Result<CampaignSnapshot, StorageError> {
         let (metadata, raw_active_scene_id) = self.conn.query_row(
-            "SELECT id, name, created_at, system_id, active_scene_id FROM campaigns WHERE id = 1",
+            "SELECT id, name, created_at, system_id, active_scene_id, ddb_campaign_id FROM campaigns WHERE id = 1",
             [],
             |r| {
                 Ok((
@@ -930,6 +975,9 @@ impl CampaignStore {
                         name: r.get(1)?,
                         created_at: r.get(2)?,
                         system_id: r.get(3)?,
+                        ddb_campaign_id: r
+                            .get::<_, Option<i64>>(5)?
+                            .and_then(|v| (v > 0).then_some(v as u64)),
                     },
                     r.get::<_, Option<i64>>(4)?,
                 ))
@@ -2079,6 +2127,24 @@ fn migrate_v12_to_v13(conn: &mut Connection) -> Result<(), StorageError> {
         INSERT INTO schema_meta (version) VALUES (13);
         ",
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v13_to_v14(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    let has_col = {
+        let mut stmt = tx.prepare("PRAGMA table_info(campaigns)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "ddb_campaign_id")
+    };
+    if !has_col {
+        tx.execute_batch("ALTER TABLE campaigns ADD COLUMN ddb_campaign_id INTEGER;")?;
+    }
+    tx.execute("DELETE FROM schema_meta", [])?;
+    tx.execute("INSERT INTO schema_meta (version) VALUES (14)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -3852,6 +3918,7 @@ mod tests {
                 name: String::from("Targets"),
                 created_at: 1,
                 system_id: String::from("dnd5e"),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![SceneRecord {
@@ -3982,7 +4049,7 @@ mod tests {
             .conn
             .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13);
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let snap0 = reopened.load_snapshot().unwrap();
         assert!(!snap0.initiative.active);
@@ -4089,5 +4156,167 @@ mod tests {
 
         drop(reopened2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ddb_campaign_id_persists_validates_and_unlinks() {
+        let path = temp_db_path("ddb_campaign_id_persist");
+        let _ = fs::remove_file(&path);
+
+        let store = CampaignStore::create(&path, "Northwind Keep", "dnd5e").unwrap();
+        assert_eq!(store.load_snapshot().unwrap().metadata.ddb_campaign_id, None);
+
+        assert!(store.set_ddb_campaign_id(Some(0)).is_err());
+        assert!(store.set_ddb_campaign_id(Some(i64::MAX as u64 + 1)).is_err());
+        assert_eq!(store.load_snapshot().unwrap().metadata.ddb_campaign_id, None);
+
+        let linked = store.set_ddb_campaign_id(Some(884201)).unwrap();
+        assert_eq!(linked.ddb_campaign_id, Some(884201));
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.load_snapshot().unwrap().metadata.ddb_campaign_id,
+            Some(884201)
+        );
+
+        let unlinked = reopened.set_ddb_campaign_id(None).unwrap();
+        assert_eq!(unlinked.ddb_campaign_id, None);
+        drop(reopened);
+
+        let reopened2 = CampaignStore::open(&path).unwrap();
+        assert_eq!(
+            reopened2.load_snapshot().unwrap().metadata.ddb_campaign_id,
+            None
+        );
+
+        drop(reopened2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v13_database_to_v14_preserving_rows() {
+        let path = temp_db_path("migrate_v13_v14");
+        let _ = fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (13);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL DEFAULT 'dnd5e',
+                active_scene_id INTEGER
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 5.0,
+                unit_label TEXT NOT NULL DEFAULT 'ft',
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER,
+                image_asset_hash TEXT,
+                visible_to_players INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                owner_name TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                vault_linked INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE compendium_snapshots (
+                id TEXT PRIMARY KEY,
+                source_pack_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+            CREATE TABLE initiative_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                active INTEGER NOT NULL DEFAULT 0,
+                round INTEGER NOT NULL DEFAULT 1,
+                active_entry_id INTEGER
+            );
+            CREATE TABLE initiative_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                token_id INTEGER,
+                name TEXT NOT NULL,
+                initiative INTEGER NOT NULL DEFAULT 0,
+                tiebreaker INTEGER NOT NULL DEFAULT 0,
+                actor_kind TEXT NOT NULL DEFAULT 'pc',
+                hidden_from_players INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+                VALUES (1, 'Legacy V13', 100, zeroblob(32), 'dnd5e', 1);
+            INSERT INTO scenes (id, name) VALUES (1, 'Watchtower');
+            INSERT INTO actors (id, name, sheet_json, created_at, updated_at)
+                VALUES (1, 'Kestrel', '{\"hp\":18,\"max_hp\":20}', 100, 100);
+            INSERT INTO tokens (id, scene_id, label, actor_id)
+                VALUES (1, 1, 'Kestrel', 1);
+            INSERT INTO log_entries (id, kind, actor, content, created_at)
+                VALUES (1, 'roll', 'Kestrel', '15', 101);
+            INSERT INTO initiative_state (id, active, round, active_entry_id)
+                VALUES (1, 1, 2, NULL);
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = CampaignStore::open(&path).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.metadata.name, "Legacy V13");
+        assert_eq!(snap.metadata.ddb_campaign_id, None);
+        assert_eq!(snap.scenes.len(), 1);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.tokens.len(), 1);
+        assert_eq!(snap.log_entries.len(), 1);
+        assert_eq!(snap.initiative.round, 2);
+        let ver: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let legacy_json = r#"{"id":1,"name":"Legacy","created_at":1,"system_id":"dnd5e"}"#;
+        let parsed: CampaignMetadata = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.ddb_campaign_id, None);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
     }
 }
