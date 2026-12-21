@@ -583,6 +583,32 @@ impl HostShared {
                     ));
                 }
             }
+            ServerBroadcast::CampaignMetadataUpdated { metadata } => {
+                {
+                    let mut snap = self.snapshot.write().await;
+                    snap.metadata = metadata.clone();
+                }
+                self.broadcast_all(WireMessage::Broadcast(
+                    ServerBroadcast::CampaignMetadataUpdated { metadata },
+                ))
+                .await;
+            }
+            ServerBroadcast::RollFulfilled {
+                target_peer_id,
+                actor_id,
+                request,
+            } => {
+                let peers = self.peers.lock().await;
+                if let Some(peer) = peers.get(&target_peer_id) {
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::RollFulfilled {
+                            target_peer_id,
+                            actor_id,
+                            request,
+                        },
+                    ));
+                }
+            }
             ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
                 {
                     let mut snap = self.snapshot.write().await;
@@ -1661,6 +1687,7 @@ mod tests {
                 name: String::from("Loopback Campaign"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![SceneRecord {
@@ -1822,6 +1849,7 @@ mod tests {
                 name: String::from("Auth Guard"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -1907,6 +1935,7 @@ mod tests {
                 name: String::from("Persistent Host"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -1951,6 +1980,7 @@ mod tests {
                 name: String::from("Profile Identity"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -2054,6 +2084,7 @@ mod tests {
                 name: String::from("Actor Ownership"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -2507,6 +2538,7 @@ mod tests {
                 name: String::from("Snapshot Sync"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -2673,6 +2705,7 @@ mod tests {
                 name: String::from("Vault Sync Host"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -2962,6 +2995,7 @@ mod tests {
                 name: String::from("Leave Notify"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -3092,6 +3126,7 @@ mod tests {
                 name: String::from("HP Privacy"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![],
@@ -3247,6 +3282,7 @@ mod tests {
                 name: String::from("Visibility Sync"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![],
@@ -3470,6 +3506,7 @@ mod tests {
                 name: String::from("Public Targets"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![atelier_core::campaign::SceneRecord {
@@ -3709,6 +3746,7 @@ mod tests {
                 name: String::from("Initiative Sync Host"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![SceneRecord {
@@ -3959,6 +3997,7 @@ mod tests {
                 name: String::from("Inventory Net Host"),
                 created_at: 1,
                 system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -4140,6 +4179,207 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(bob_rejected && host_got_transfer);
+
+        let _ = cmd_a_tx.send(ClientCommand::Disconnect);
+        let _ = cmd_b_tx.send(ClientCommand::Disconnect);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn campaign_metadata_updated_and_roll_fulfilled_route_correctly() {
+        use atelier_core::importers::ddb_gamelog::{
+            DdbRollContext, DdbRollKind, DdbRollRequest, DdbRollType, roll_entry_from_outcome,
+        };
+
+        let alice_secret = [95u8; 32];
+        let alice_peer = crate::protocol::peer_id_for_secret_key(&alice_secret);
+        let bob_secret = [96u8; 32];
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Northwind Keep"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [97u8; 32],
+            snapshot,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cache_a = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_route_a_{}",
+            std::process::id()
+        ));
+        let cache_b = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_route_b_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
+
+        let (cmd_a_tx, mut cmd_a_rx) = tokio_mpsc::unbounded_channel();
+        let (ev_a_tx, ev_a_rx) = std_mpsc::channel();
+        let task_a = tokio::spawn({
+            let cache_a = cache_a.clone();
+            let addr = host_addr.clone();
+            let repaint = repaint.clone();
+            async move {
+                run_client_with_preset(
+                    String::from("Alice"),
+                    String::from("#22c55e"),
+                    alice_secret,
+                    InviteTarget::Addr(addr),
+                    cache_a,
+                    1024 * 1024,
+                    &mut cmd_a_rx,
+                    ev_a_tx,
+                    repaint,
+                    false,
+                )
+                .await
+            }
+        });
+
+        let mut a_connected = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !a_connected {
+            while let Ok(ev) = ev_a_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    assert_eq!(snapshot.metadata.ddb_campaign_id, None);
+                    a_connected = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(a_connected);
+
+        let updated_meta = CampaignMetadata {
+            id: 1,
+            name: String::from("Northwind Keep"),
+            created_at: 1,
+            system_id: String::from(DEFAULT_SYSTEM_ID),
+            ddb_campaign_id: Some(884201),
+        };
+        host.shared
+            .broadcast_server_message(ServerBroadcast::CampaignMetadataUpdated {
+                metadata: updated_meta.clone(),
+            })
+            .await;
+
+        let mut a_got_meta = false;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl2 && !a_got_meta {
+            while let Ok(ev) = ev_a_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::CampaignMetadataUpdated {
+                    metadata,
+                }) = ev
+                {
+                    assert_eq!(metadata.ddb_campaign_id, Some(884201));
+                    a_got_meta = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(a_got_meta);
+
+        // Connect Bob after update: Welcome must carry ddb_campaign_id.
+        let (cmd_b_tx, mut cmd_b_rx) = tokio_mpsc::unbounded_channel();
+        let (ev_b_tx, ev_b_rx) = std_mpsc::channel();
+        let task_b = tokio::spawn({
+            let cache_b = cache_b.clone();
+            let addr = host_addr.clone();
+            async move {
+                run_client_with_preset(
+                    String::from("Bob"),
+                    String::from("#3b82f6"),
+                    bob_secret,
+                    InviteTarget::Addr(addr),
+                    cache_b,
+                    1024 * 1024,
+                    &mut cmd_b_rx,
+                    ev_b_tx,
+                    repaint,
+                    false,
+                )
+                .await
+            }
+        });
+
+        let mut b_connected = false;
+        let dl3 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl3 && !b_connected {
+            while let Ok(ev) = ev_b_rx.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    assert_eq!(snapshot.metadata.ddb_campaign_id, Some(884201));
+                    b_connected = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(b_connected);
+
+        let out = atelier_core::dice::evaluate("1d20+3").unwrap();
+        let entry = roll_entry_from_outcome(&out, DdbRollType::Check, DdbRollKind::None);
+        let req = DdbRollRequest::new(String::from("Perception"), vec![entry], DdbRollContext::default());
+        host.shared
+            .broadcast_server_message(ServerBroadcast::RollFulfilled {
+                target_peer_id: alice_peer.clone(),
+                actor_id: Some(7),
+                request: req.clone(),
+            })
+            .await;
+
+        let mut a_got_roll = false;
+        let mut b_got_roll = false;
+        let dl4 = tokio::time::Instant::now() + std::time::Duration::from_millis(800);
+        while tokio::time::Instant::now() < dl4 {
+            while let Ok(ev) = ev_a_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::RollFulfilled {
+                    actor_id,
+                    request,
+                    ..
+                }) = ev
+                {
+                    assert_eq!(actor_id, Some(7));
+                    assert_eq!(request.roll_id, req.roll_id);
+                    a_got_roll = true;
+                }
+            }
+            while let Ok(ev) = ev_b_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientBroadcast(ServerBroadcast::RollFulfilled { .. })) {
+                    b_got_roll = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(a_got_roll, "target peer Alice must receive RollFulfilled");
+        assert!(!b_got_roll, "other peer Bob must never receive Alice's RollFulfilled");
 
         let _ = cmd_a_tx.send(ClientCommand::Disconnect);
         let _ = cmd_b_tx.send(ClientCommand::Disconnect);

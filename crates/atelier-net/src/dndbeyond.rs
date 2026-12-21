@@ -254,7 +254,7 @@ fn map_auth_err_to_fetch(err: crate::ddb_auth::DdbAuthError) -> DndBeyondFetchEr
 }
 
 #[cfg(feature = "ddb-auth")]
-fn map_auth_err_to_write(err: crate::ddb_auth::DdbAuthError) -> DdbWriteError {
+pub(crate) fn map_auth_err_to_write(err: crate::ddb_auth::DdbAuthError) -> DdbWriteError {
     match err {
         crate::ddb_auth::DdbAuthError::NotSignedIn
         | crate::ddb_auth::DdbAuthError::SessionRejected(_) => {
@@ -339,7 +339,7 @@ pub fn spawn_authenticated_dndbeyond_fetch(
 }
 
 #[cfg(feature = "ddb-auth")]
-async fn send_bearer_json_with_retry(
+pub(crate) async fn send_bearer_json_with_retry(
     client: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
@@ -417,7 +417,7 @@ async fn send_bearer_json_with_retry(
 }
 
 #[cfg(feature = "ddb-auth")]
-fn build_ddb_http_client() -> Result<reqwest::Client, DdbWriteError> {
+pub(crate) fn build_ddb_http_client() -> Result<reqwest::Client, DdbWriteError> {
     reqwest::Client::builder()
         .timeout(DNDBEYOND_FETCH_TIMEOUT)
         .user_agent(USER_AGENT)
@@ -432,6 +432,40 @@ pub async fn fetch_active_campaigns(
     profile_id: &str,
 ) -> Result<Vec<DdbCampaignSummary>, DdbWriteError> {
     fetch_active_campaigns_from_url(DDB_ACTIVE_CAMPAIGNS_URL, auth, profile_id).await
+}
+
+#[cfg(feature = "ddb-auth")]
+pub struct DdbActiveCampaignsTask {
+    rx: std_mpsc::Receiver<Result<Vec<DdbCampaignSummary>, DdbWriteError>>,
+}
+
+#[cfg(feature = "ddb-auth")]
+impl DdbActiveCampaignsTask {
+    pub fn try_recv(&self) -> Result<Result<Vec<DdbCampaignSummary>, DdbWriteError>, std_mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+/// Spawns a background thread to fetch D&D Beyond active campaigns without blocking the UI thread.
+#[cfg(feature = "ddb-auth")]
+pub fn spawn_fetch_active_campaigns(
+    auth: Arc<crate::ddb_auth::DdbAuthManager>,
+    profile_id: String,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) -> DdbActiveCampaignsTask {
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(fetch_active_campaigns(&auth, &profile_id)),
+            Err(err) => Err(DdbWriteError::Network(err.to_string())),
+        };
+        let _ = tx.send(outcome);
+        (on_done)();
+    });
+    DdbActiveCampaignsTask { rx }
 }
 
 #[cfg(feature = "ddb-auth")]

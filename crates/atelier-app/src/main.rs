@@ -32,10 +32,17 @@ use atelier_core::compendium::{
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
+use atelier_core::importers::ddb_gamelog::{
+    infer_roll_kind, roll_entry_from_outcome, DdbRollContext, DdbRollEntry, DdbRollKind,
+    DdbRollRequest, DdbRollType,
+};
+#[cfg(feature = "ddb-auth")]
+use atelier_core::importers::ddb_gamelog::{GameLogEvent, GameLogMessageScope};
 use atelier_core::importers::dndbeyond::{
     dndbeyond_v5_json_url, enrich_character_from_compendium, merge_dndbeyond_update,
-    normalize_dndbeyond_target, parse_dndbeyond_json, set_imported_character_edition,
-    validate_dndbeyond_avatar_url, DndBeyondUpdateDiff, ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
+    normalize_dndbeyond_campaign_id, normalize_dndbeyond_target, parse_dndbeyond_json,
+    set_imported_character_edition, validate_dndbeyond_avatar_url, DndBeyondUpdateDiff,
+    ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
 };
 use atelier_core::inventory::{
     attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
@@ -57,9 +64,14 @@ use atelier_net::ddb_auth::{
     CredentialStore, DdbAuthManager, DdbUserIdentity, KeyringCredentialStore, MemoryCredentialStore,
 };
 #[cfg(feature = "ddb-auth")]
+use atelier_net::ddb_gamelog::{DdbGameLogDispatcher, DdbGameLogStatus};
+#[cfg(feature = "ddb-auth")]
 use atelier_net::ddb_sync::{DdbOutboundSyncWorker, DdbSyncSnapshot, DdbSyncStatus};
 #[cfg(feature = "ddb-auth")]
-use atelier_net::dndbeyond::spawn_authenticated_dndbeyond_fetch;
+use atelier_net::dndbeyond::{
+    spawn_authenticated_dndbeyond_fetch, spawn_fetch_active_campaigns, DdbActiveCampaignsTask,
+    DdbCampaignSummary,
+};
 use atelier_net::dndbeyond::{
     spawn_dndbeyond_avatar_fetch, spawn_public_dndbeyond_fetch, DndBeyondAvatarError,
     DndBeyondAvatarFetchMessage, DndBeyondAvatarFetchTask, DndBeyondFetchMessage,
@@ -711,6 +723,23 @@ struct AtelierApp {
     pending_ddb_login: Option<DdbLoginTask>,
     #[cfg(feature = "ddb-auth")]
     pending_ddb_verify: Option<DdbVerifyTask>,
+    ddb_campaign_id_input: String,
+    ddb_campaign_link_error: Option<String>,
+    dismissed_ddb_campaign_prompts: HashSet<u64>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_gamelog: Option<DdbGameLogDispatcher>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_gamelog_status: Option<DdbGameLogStatus>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_active_campaigns: Vec<DdbCampaignSummary>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_campaigns_loaded: bool,
+    #[cfg(feature = "ddb-auth")]
+    ddb_campaigns_error: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    pending_ddb_campaigns_fetch: Option<DdbActiveCampaignsTask>,
+    #[cfg(all(test, feature = "ddb-auth"))]
+    recorded_ddb_gamelog_events: Vec<GameLogEvent>,
     vault_portrait_textures: HashMap<String, egui::TextureHandle>,
     failed_vault_portrait_hashes: HashSet<String>,
     compendiums_dir: PathBuf,
@@ -1001,6 +1030,23 @@ impl AtelierApp {
             pending_ddb_login: None,
             #[cfg(feature = "ddb-auth")]
             pending_ddb_verify: None,
+            ddb_campaign_id_input: String::new(),
+            ddb_campaign_link_error: None,
+            dismissed_ddb_campaign_prompts: HashSet::new(),
+            #[cfg(feature = "ddb-auth")]
+            ddb_gamelog: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_gamelog_status: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_active_campaigns: Vec::new(),
+            #[cfg(feature = "ddb-auth")]
+            ddb_campaigns_loaded: false,
+            #[cfg(feature = "ddb-auth")]
+            ddb_campaigns_error: None,
+            #[cfg(feature = "ddb-auth")]
+            pending_ddb_campaigns_fetch: None,
+            #[cfg(all(test, feature = "ddb-auth"))]
+            recorded_ddb_gamelog_events: Vec::new(),
             vault_portrait_textures: HashMap::new(),
             failed_vault_portrait_hashes: HashSet::new(),
             compendiums_dir,
@@ -1096,6 +1142,7 @@ impl AtelierApp {
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
         self.reset_session_map_state();
+        self.reset_ddb_campaign_ui_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1229,6 +1276,7 @@ impl AtelierApp {
         let gen = self.campaign_load_gen;
         self.pending_campaign_load = None;
         self.reset_session_map_state();
+        self.reset_ddb_campaign_ui_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1701,6 +1749,525 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
+    fn ensure_ddb_gamelog_dispatcher(&mut self) -> &DdbGameLogDispatcher {
+        if self.ddb_gamelog.is_none() {
+            self.ddb_gamelog = Some(DdbGameLogDispatcher::spawn(
+                Arc::clone(&self.ddb_auth),
+                Arc::clone(&self.repaint),
+            ));
+        }
+        self.ddb_gamelog.as_ref().expect("ddb_gamelog initialized")
+    }
+
+    fn reset_ddb_campaign_ui_state(&mut self) {
+        self.ddb_campaign_id_input.clear();
+        self.ddb_campaign_link_error = None;
+        self.dismissed_ddb_campaign_prompts.clear();
+        #[cfg(feature = "ddb-auth")]
+        {
+            self.ddb_gamelog_status = None;
+            self.ddb_active_campaigns.clear();
+            self.ddb_campaigns_loaded = false;
+            self.ddb_campaigns_error = None;
+            self.pending_ddb_campaigns_fetch = None;
+        }
+    }
+
+    fn set_campaign_ddb_campaign_id(&mut self, ddb_campaign_id: Option<u64>) -> bool {
+        if self.is_remote_player {
+            return false;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return false;
+        };
+        match store.set_ddb_campaign_id(ddb_campaign_id) {
+            Ok(updated_meta) => {
+                snap.metadata = updated_meta.clone();
+                self.ddb_campaign_link_error = None;
+                self.ddb_campaign_id_input.clear();
+                self.status_message = match ddb_campaign_id {
+                    Some(cid) => format!("Linked D&D Beyond campaign #{cid}."),
+                    None => String::from("Unlinked D&D Beyond campaign."),
+                };
+                if self.net.is_hosting() {
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::CampaignMetadataUpdated {
+                            metadata: updated_meta,
+                        },
+                    ));
+                }
+                true
+            }
+            Err(err) => {
+                self.ddb_campaign_link_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    fn detected_suggested_ddb_campaign(&self) -> Option<(u64, String)> {
+        if self.is_remote_player {
+            return None;
+        }
+        let snap = self.snapshot.as_ref()?;
+        if snap.metadata.system_id != DEFAULT_SYSTEM_ID || snap.metadata.ddb_campaign_id.is_some() {
+            return None;
+        }
+        let lobby_id = self.current_campaign_lobby_id()?;
+        let profile_id = self.active_vault_profile_id();
+        for ch in self.character_vault.list_for_profile(&profile_id) {
+            let Some(src) = ch.dndbeyond_source.as_ref() else {
+                continue;
+            };
+            let Some(cid) = src.campaign_id else {
+                continue;
+            };
+            if cid == 0 || self.dismissed_ddb_campaign_prompts.contains(&cid) {
+                continue;
+            }
+            if ch.links.iter().any(|l| l.lobby_id == lobby_id) {
+                return Some((cid, ch.name.clone()));
+            }
+        }
+        None
+    }
+
+    fn render_ddb_campaign_auto_prompt(&mut self, ui: &mut egui::Ui, id_scope: &str) {
+        let Some((cid, char_name)) = self.detected_suggested_ddb_campaign() else {
+            return;
+        };
+        let mut link_now = false;
+        let mut dismiss_now = false;
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.push_id((id_scope, "ddb_campaign_prompt", cid), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::muted(format!(
+                        "Detected D&D Beyond campaign #{cid} from {char_name}."
+                    )));
+                    if ui
+                        .add(theme::small_button(format!("Link #{cid}")))
+                        .clicked()
+                    {
+                        link_now = true;
+                    }
+                    if ui.add(theme::small_button("Dismiss")).clicked() {
+                        dismiss_now = true;
+                    }
+                });
+            });
+        });
+        if link_now {
+            self.set_campaign_ddb_campaign_id(Some(cid));
+        } else if dismiss_now {
+            self.dismissed_ddb_campaign_prompts.insert(cid);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn should_auto_load_ddb_campaigns(&self, signed_in: bool, linked_id: Option<u64>) -> bool {
+        signed_in
+            && linked_id.is_none()
+            && !self.ddb_campaigns_loaded
+            && self.pending_ddb_campaigns_fetch.is_none()
+    }
+
+    fn render_ddb_campaign_link_card(&mut self, ui: &mut egui::Ui) {
+        if self.is_remote_player {
+            return;
+        }
+        let Some(snap) = self.snapshot.as_ref() else {
+            return;
+        };
+        if snap.metadata.system_id != DEFAULT_SYSTEM_ID {
+            return;
+        }
+        let linked_id = snap.metadata.ddb_campaign_id;
+
+        #[cfg(feature = "ddb-auth")]
+        let mut link_target: Option<u64> = None;
+        #[cfg(not(feature = "ddb-auth"))]
+        let link_target: Option<u64> = None;
+        let mut unlink_clicked = false;
+        let mut manual_submit = false;
+        #[cfg(feature = "ddb-auth")]
+        let mut load_campaigns = false;
+        #[cfg(feature = "ddb-auth")]
+        let mut open_account = false;
+        #[cfg(feature = "ddb-auth")]
+        let profile_id = self.active_vault_profile_id();
+        #[cfg(feature = "ddb-auth")]
+        let signed_in = self.ddb_auth.has_saved_session(&profile_id);
+        #[cfg(feature = "ddb-auth")]
+        let is_loading_campaigns = self.pending_ddb_campaigns_fetch.is_some();
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.label(theme::section_icon_title(
+                icons::BROADCAST,
+                "D&D Beyond Game Log",
+            ));
+            ui.add_space(4.0);
+
+            if let Some(cid) = linked_id {
+                #[cfg(feature = "ddb-auth")]
+                let campaign_label = self
+                    .ddb_active_campaigns
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| format!("{} (#{cid})", c.name))
+                    .unwrap_or_else(|| format!("Campaign #{cid}"));
+                #[cfg(not(feature = "ddb-auth"))]
+                let campaign_label = format!("Campaign #{cid}");
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("● Linked: {campaign_label}"))
+                            .color(theme::STATUS_OK),
+                    );
+                    if ui.add(theme::small_button("Unlink")).clicked() {
+                        unlink_clicked = true;
+                    }
+                });
+                #[cfg(feature = "ddb-auth")]
+                {
+                    if !signed_in {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::muted("Sign in to post rolls."));
+                            if ui.add(theme::small_button("Sign in")).clicked() {
+                                open_account = true;
+                            }
+                        });
+                    } else if let Some(status) = self.ddb_gamelog_status.as_ref() {
+                        match status {
+                            DdbGameLogStatus::Sent { action, .. } => {
+                                ui.label(theme::muted(format!("Last roll sent: {action}")));
+                            }
+                            DdbGameLogStatus::AuthRequired { .. } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Re-auth needed to post rolls.")
+                                            .color(theme::STATUS_DANGER),
+                                    );
+                                    if ui.add(theme::small_button("Sign in")).clicked() {
+                                        open_account = true;
+                                    }
+                                });
+                            }
+                            DdbGameLogStatus::Forbidden { detail }
+                            | DdbGameLogStatus::Failed { detail } => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("Game Log error: {detail}"))
+                                            .color(theme::STATUS_DANGER),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    } else {
+                        ui.label(theme::muted("Ready to mirror rolls."));
+                    }
+                }
+            } else {
+                #[cfg(feature = "ddb-auth")]
+                if self.should_auto_load_ddb_campaigns(signed_in, linked_id) {
+                    load_campaigns = true;
+                }
+                #[cfg(feature = "ddb-auth")]
+                if signed_in {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Active D&D Beyond Campaigns");
+                        let btn_label = if is_loading_campaigns {
+                            "Loading..."
+                        } else {
+                            "Refresh"
+                        };
+                        if ui
+                            .add_enabled(
+                                !is_loading_campaigns,
+                                theme::small_button(btn_label),
+                            )
+                            .clicked()
+                        {
+                            load_campaigns = true;
+                        }
+                        if is_loading_campaigns {
+                            ui.add(egui::Spinner::new());
+                        }
+                    });
+                    if let Some(err) = self.ddb_campaigns_error.as_deref() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(err).color(theme::STATUS_DANGER),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !self.ddb_active_campaigns.is_empty() {
+                        ui.add_space(2.0);
+                        for camp in &self.ddb_active_campaigns {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("{} (#{})", camp.name, camp.id));
+                                if let Some(count) = camp.player_count {
+                                    ui.label(theme::muted(format!("{count} players")));
+                                }
+                                if ui.add(theme::small_button("Link")).clicked() {
+                                    link_target = Some(camp.id);
+                                }
+                            });
+                        }
+                    } else if self.ddb_campaigns_loaded
+                        && !is_loading_campaigns
+                        && self.ddb_campaigns_error.is_none()
+                    {
+                        ui.label(theme::muted(
+                            "No active D&D Beyond campaigns found on this account.",
+                        ));
+                    }
+                } else {
+                    ui.label(theme::muted("Not linked. Rolls stay local until linked."));
+                }
+                #[cfg(not(feature = "ddb-auth"))]
+                ui.label(theme::muted("Not linked. Rolls stay local until linked."));
+
+                ui.add_space(4.0);
+                #[cfg(feature = "ddb-auth")]
+                let fallback_open = !signed_in || self.ddb_campaign_link_error.is_some();
+                #[cfg(not(feature = "ddb-auth"))]
+                let fallback_open = true;
+                egui::CollapsingHeader::new("Manual campaign ID / URL")
+                    .id_salt("ddb_campaign_manual_fallback")
+                    .default_open(fallback_open)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.ddb_campaign_id_input)
+                                    .hint_text("Campaign ID or dndbeyond.com/campaigns/<id>")
+                                    .desired_width((ui.available_width() - 62.0).max(120.0)),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                manual_submit = true;
+                            }
+                            if ui.add(theme::small_button("Link")).clicked() {
+                                manual_submit = true;
+                            }
+                        });
+                        if let Some(err) = self.ddb_campaign_link_error.as_deref() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).color(theme::STATUS_DANGER),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
+        });
+
+        if unlink_clicked {
+            self.set_campaign_ddb_campaign_id(None);
+        } else if let Some(cid) = link_target {
+            self.set_campaign_ddb_campaign_id(Some(cid));
+        } else if manual_submit {
+            let raw = self.ddb_campaign_id_input.clone();
+            match normalize_dndbeyond_campaign_id(&raw) {
+                Ok(cid) => {
+                    self.set_campaign_ddb_campaign_id(Some(cid));
+                }
+                Err(err) => {
+                    self.ddb_campaign_link_error = Some(err.to_string());
+                }
+            }
+        }
+        #[cfg(feature = "ddb-auth")]
+        {
+            if load_campaigns && self.pending_ddb_campaigns_fetch.is_none() {
+                self.ddb_campaigns_loaded = true;
+                self.ddb_campaigns_error = None;
+                self.pending_ddb_campaigns_fetch = Some(spawn_fetch_active_campaigns(
+                    Arc::clone(&self.ddb_auth),
+                    profile_id,
+                    Arc::clone(&self.repaint),
+                ));
+            }
+            if open_account {
+                self.ddb_account_modal_open = true;
+            }
+        }
+
+        if linked_id.is_none() {
+            self.render_ddb_campaign_auto_prompt(ui, "play_tab");
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn is_actor_hidden_from_players(&self, actor_id: i64) -> bool {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let Some(scene_id) = snap.active_scene().map(|s| s.id) else {
+            return false;
+        };
+        let mut found_any = false;
+        for tok in snap
+            .tokens
+            .iter()
+            .filter(|t| t.scene_id == scene_id && t.actor_id == Some(actor_id))
+        {
+            found_any = true;
+            if tok.visible_to_players {
+                return false;
+            }
+        }
+        found_any
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn resolve_local_ddb_roll_context(&self, actor_id: Option<i64>) -> (Option<u64>, DdbRollContext) {
+        let Some(aid) = actor_id else {
+            let roller_name = if self.is_remote_player {
+                self.user_profiles.active().display_name.clone()
+            } else if !self.actor_input.trim().is_empty() {
+                self.actor_input.trim().to_string()
+            } else {
+                String::from("GM")
+            };
+            return (
+                None,
+                DdbRollContext {
+                    entity_id: None,
+                    entity_type: None,
+                    name: Some(roller_name),
+                    avatar_url: None,
+                },
+            );
+        };
+        let Some(snap) = self.snapshot.as_ref() else {
+            return (None, DdbRollContext::default());
+        };
+        let Some(actor) = snap.actors.iter().find(|a| a.id == aid) else {
+            return (None, DdbRollContext::default());
+        };
+        let owns_actor = if self.is_remote_player {
+            actor.owner_peer_id.as_deref() == Some(self.local_peer_id().as_str())
+        } else {
+            actor.owner_peer_id.is_none()
+        };
+        if !owns_actor {
+            return (
+                None,
+                DdbRollContext {
+                    entity_id: None,
+                    entity_type: None,
+                    name: Some(actor.name.clone()),
+                    avatar_url: None,
+                },
+            );
+        }
+        let source = self.current_campaign_lobby_id().and_then(|lobby_id| {
+            let profile_id = self.active_vault_profile_id();
+            self.character_vault
+                .find_by_link(&profile_id, &lobby_id, aid)
+                .and_then(|c| c.dndbeyond_source.clone())
+        });
+        match source {
+            Some(src) if src.character_id > 0 => (
+                Some(src.character_id),
+                DdbRollContext {
+                    entity_id: Some(src.character_id.to_string()),
+                    entity_type: Some(String::from("character")),
+                    name: Some(actor.name.clone()),
+                    avatar_url: src.avatar_url,
+                },
+            ),
+            _ => (
+                None,
+                DdbRollContext {
+                    entity_id: None,
+                    entity_type: None,
+                    name: Some(actor.name.clone()),
+                    avatar_url: None,
+                },
+            ),
+        }
+    }
+
+    fn dispatch_ddb_roll_request(
+        &mut self,
+        initiator_peer_id: Option<&str>,
+        actor_id: Option<i64>,
+        mut request: DdbRollRequest,
+    ) {
+        if request.rolls.is_empty() {
+            return;
+        }
+        let Some((system_id, ddb_campaign_id)) = self
+            .snapshot
+            .as_ref()
+            .map(|s| (s.metadata.system_id.clone(), s.metadata.ddb_campaign_id))
+        else {
+            return;
+        };
+        if system_id != DEFAULT_SYSTEM_ID {
+            return;
+        }
+        let Some(campaign_id) = ddb_campaign_id else {
+            return;
+        };
+
+        if let Some(peer_id) = initiator_peer_id {
+            if self.net.is_hosting() {
+                self.net.send_host(HostCommand::Broadcast(
+                    ServerBroadcast::RollFulfilled {
+                        target_peer_id: peer_id.to_string(),
+                        actor_id,
+                        request,
+                    },
+                ));
+            }
+            return;
+        }
+
+        #[cfg(feature = "ddb-auth")]
+        {
+            let profile_id = self.active_vault_profile_id();
+            if !self.ddb_auth.has_saved_session(&profile_id) {
+                return;
+            }
+            let scope = if !self.is_remote_player
+                && actor_id.is_some_and(|aid| self.is_actor_hidden_from_players(aid))
+            {
+                GameLogMessageScope::UserId
+            } else {
+                GameLogMessageScope::GameId
+            };
+            let (entity_id, context) = self.resolve_local_ddb_roll_context(actor_id);
+            request.context = context;
+            let event = GameLogEvent::dice_roll_fulfilled(
+                campaign_id,
+                String::new(),
+                scope,
+                entity_id,
+                request,
+            );
+            #[cfg(test)]
+            {
+                self.recorded_ddb_gamelog_events.push(event.clone());
+                if self.ddb_gamelog.is_none() {
+                    return;
+                }
+            }
+            self.ensure_ddb_gamelog_dispatcher()
+                .enqueue(profile_id, event);
+        }
+        #[cfg(not(feature = "ddb-auth"))]
+        {
+            let _ = (campaign_id, actor_id, &mut request);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
     fn poll_ddb_auth_and_sync(&mut self) {
         if let Some(task) = self.pending_ddb_login.as_ref() {
             match task.rx.try_recv() {
@@ -1714,6 +2281,10 @@ impl AtelierApp {
                                 .entry(profile_id.clone())
                                 .or_default();
                             state.error = None;
+                            self.ddb_campaigns_loaded = false;
+                            self.ddb_active_campaigns.clear();
+                            self.ddb_campaigns_error = None;
+                            self.pending_ddb_campaigns_fetch = None;
                             self.status_message =
                                 String::from("Signed in to D&D Beyond. Verifying session...");
                             self.start_ddb_verify_session(&profile_id);
@@ -1768,6 +2339,31 @@ impl AtelierApp {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(task) = self.pending_ddb_campaigns_fetch.as_ref() {
+            match task.try_recv() {
+                Ok(Ok(campaigns)) => {
+                    self.pending_ddb_campaigns_fetch = None;
+                    self.ddb_campaigns_loaded = true;
+                    self.ddb_campaigns_error = None;
+                    self.ddb_active_campaigns = campaigns;
+                }
+                Ok(Err(err)) => {
+                    self.pending_ddb_campaigns_fetch = None;
+                    self.ddb_campaigns_loaded = true;
+                    self.ddb_campaigns_error = Some(err.to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_ddb_campaigns_fetch = None;
+                    self.ddb_campaigns_loaded = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(dispatcher) = self.ddb_gamelog.as_ref() {
+            while let Some(status) = dispatcher.try_recv_status() {
+                self.ddb_gamelog_status = Some(status);
             }
         }
         if let Some(worker) = self.ddb_sync.as_ref() {
@@ -1895,6 +2491,10 @@ impl AtelierApp {
                     .entry(profile_id.to_string())
                     .or_default();
                 state.error = None;
+                self.ddb_campaigns_loaded = false;
+                self.ddb_active_campaigns.clear();
+                self.ddb_campaigns_error = None;
+                self.pending_ddb_campaigns_fetch = None;
                 self.status_message =
                     String::from("Saved D&D Beyond session cookie to OS keychain.");
                 self.start_ddb_verify_session(profile_id);
@@ -1916,6 +2516,10 @@ impl AtelierApp {
         let _ = self.ddb_auth.sign_out(profile_id);
         self.ddb_account_states.remove(profile_id);
         self.ddb_cookie_input.clear();
+        self.ddb_active_campaigns.clear();
+        self.ddb_campaigns_loaded = false;
+        self.ddb_campaigns_error = None;
+        self.pending_ddb_campaigns_fetch = None;
         self.status_message = String::from("Signed out of D&D Beyond for this profile.");
     }
 
@@ -1967,7 +2571,7 @@ impl AtelierApp {
         let screen_rect = ctx.content_rect();
         let modal_w = (screen_rect.width() - 64.0).clamp(380.0, 520.0);
         let modal_rect =
-            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, 260.0));
+            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, 290.0));
         let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
 
         egui::Area::new(egui::Id::new("ddb_account_modal_overlay"))
@@ -2023,6 +2627,16 @@ impl AtelierApp {
                             self.user_profiles.active().display_name.clone()
                         };
                         self.render_ddb_account_card(ui, &profile_id, &scope_label);
+                        if let Some(snap) = self.snapshot.as_ref() {
+                            if snap.metadata.system_id == DEFAULT_SYSTEM_ID {
+                                ui.add_space(6.0);
+                                let status = match snap.metadata.ddb_campaign_id {
+                                    Some(cid) => format!("Campaign Game Log: Linked (#{cid})"),
+                                    None => String::from("Campaign Game Log: Not linked"),
+                                };
+                                ui.label(theme::muted(status));
+                            }
+                        }
                     });
                 });
             });
@@ -2868,6 +3482,7 @@ impl AtelierApp {
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
         self.reset_session_map_state();
+        self.reset_ddb_campaign_ui_state();
         self.status_message = String::from("Left P2P lobby.");
     }
 
@@ -2877,6 +3492,7 @@ impl AtelierApp {
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
         self.reset_session_map_state();
+        self.reset_ddb_campaign_ui_state();
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -4805,6 +5421,22 @@ impl AtelierApp {
             }
         }
         if let Some(outcome) = evaluated_outcome {
+            let roll_type = if is_save_challenge
+                || action_id.starts_with("save_")
+                || label.to_ascii_lowercase().contains("save")
+            {
+                DdbRollType::Save
+            } else {
+                DdbRollType::Check
+            };
+            let entry = roll_entry_from_outcome(
+                &outcome,
+                roll_type,
+                infer_roll_kind(&outcome, Some(&mode_id), false),
+            );
+            let req = DdbRollRequest::new(label.clone(), vec![entry], DdbRollContext::default());
+            self.dispatch_ddb_roll_request(None, Some(actor.id), req);
+
             if let Some(ch) = &matched_challenge {
                 if ch.pending_save.is_some() {
                     self.resolve_pending_save_for_actor(actor.id, ch, &outcome);
@@ -4851,7 +5483,11 @@ impl AtelierApp {
         }
     }
 
-    fn roll_actor_initiative_values(&self, actor: &ActorRecord, roll_mode_id: &str) -> (i32, i32, String) {
+    fn roll_actor_initiative_values(
+        &self,
+        actor: &ActorRecord,
+        roll_mode_id: &str,
+    ) -> (i32, i32, String, Option<dice::RollOutcome>) {
         let (sheet, derived) = if let Some(pack) = &self.active_pack {
             let s = pack.parse_sheet(&actor.sheet_json);
             let d = derived_json_map(pack, &s);
@@ -4902,8 +5538,12 @@ impl AtelierApp {
                 }
             });
         match dice::evaluate(&expr) {
-            Ok(out) => (out.total, tiebreaker, Self::format_compact_dice_note(&out)),
-            Err(_) => (10 + tiebreaker, tiebreaker, String::from("10")),
+            Ok(out) => {
+                let total = out.total;
+                let note = Self::format_compact_dice_note(&out);
+                (total, tiebreaker, note, Some(out))
+            }
+            Err(_) => (10 + tiebreaker, tiebreaker, String::from("10"), None),
         }
     }
 
@@ -5003,7 +5643,13 @@ impl AtelierApp {
         }
     }
 
-    fn enroll_actor_in_initiative(&mut self, actor_id: i64, roll_mode_id: &str, log_roll: bool) {
+    fn enroll_actor_in_initiative(
+        &mut self,
+        actor_id: i64,
+        roll_mode_id: &str,
+        log_roll: bool,
+        initiator_peer_id: Option<&str>,
+    ) {
         if self.is_remote_player {
             return;
         }
@@ -5014,9 +5660,22 @@ impl AtelierApp {
         let Some(actor) = actor else {
             return;
         };
-        let (total, tiebreaker, dice_note) =
+        let (total, tiebreaker, dice_note, outcome_opt) =
             self.roll_actor_initiative_values(&actor, roll_mode_id);
         self.sync_rolled_actor_initiative(&actor, total, tiebreaker, Some(&dice_note), log_roll);
+        if let Some(outcome) = outcome_opt {
+            let entry = roll_entry_from_outcome(
+                &outcome,
+                DdbRollType::Check,
+                infer_roll_kind(&outcome, Some(roll_mode_id), false),
+            );
+            let req = DdbRollRequest::new(
+                String::from("Initiative"),
+                vec![entry],
+                DdbRollContext::default(),
+            );
+            self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
+        }
     }
 
     fn enroll_scene_tokens_in_initiative(&mut self) {
@@ -5053,7 +5712,7 @@ impl AtelierApp {
                 continue;
             }
             if let Some(actor) = tok.actor_id.and_then(|aid| actors.iter().find(|a| a.id == aid)) {
-                let (total, tiebreaker, _) = self.roll_actor_initiative_values(actor, &roll_mode);
+                let (total, tiebreaker, _, _) = self.roll_actor_initiative_values(actor, &roll_mode);
                 new_entries.push(InitiativeEntry {
                     id: 0,
                     actor_id: Some(actor.id),
@@ -5116,7 +5775,7 @@ impl AtelierApp {
         }
         let mut new_entries = Vec::new();
         for pc in &pcs {
-            let (total, tiebreaker, _) = self.roll_actor_initiative_values(pc, &roll_mode);
+            let (total, tiebreaker, _, _) = self.roll_actor_initiative_values(pc, &roll_mode);
             let linked_tok = active_scene_id.and_then(|sid| {
                 tokens
                     .iter()
@@ -5160,7 +5819,7 @@ impl AtelierApp {
                 .actor_id
                 .and_then(|aid| actors.iter().find(|a| a.id == aid))
             {
-                let (total, tiebreaker, _) = self.roll_actor_initiative_values(actor, &roll_mode);
+                let (total, tiebreaker, _, _) = self.roll_actor_initiative_values(actor, &roll_mode);
                 entry.name = actor.name.clone();
                 entry.initiative = total;
                 entry.tiebreaker = tiebreaker;
@@ -5435,15 +6094,15 @@ impl AtelierApp {
         }
     }
 
-    fn evaluate_formula_amount(formula: &str) -> i64 {
+    fn evaluate_formula_outcome(formula: &str) -> (i64, Option<dice::RollOutcome>) {
         let trimmed = formula.trim();
         if trimmed.is_empty() {
-            return 0;
+            return (0, None);
         }
         if let Ok(outcome) = dice::evaluate(trimmed) {
-            return i64::from(outcome.total).max(0);
+            return (i64::from(outcome.total).max(0), Some(outcome));
         }
-        trimmed.parse::<i64>().unwrap_or(0).max(0)
+        (trimmed.parse::<i64>().unwrap_or(0).max(0), None)
     }
 
     fn compute_actor_save_expression(
@@ -5691,7 +6350,7 @@ impl AtelierApp {
             ));
             return;
         }
-        self.execute_actor_action_authoritative(actor.id, action, target_actor_ids, &mode_id);
+        self.execute_actor_action_authoritative(actor.id, action, target_actor_ids, &mode_id, None);
     }
 
     fn execute_actor_action_authoritative(
@@ -5700,6 +6359,7 @@ impl AtelierApp {
         action: &SheetAction,
         target_actor_ids: &[i64],
         roll_mode_id: &str,
+        initiator_peer_id: Option<&str>,
     ) {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
@@ -5742,12 +6402,28 @@ impl AtelierApp {
         if let Some(save_ability) = action.save_ability.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let dc = action.save_dc.unwrap_or(10).max(1);
             let mut packets = Vec::new();
+            let mut ddb_rolls: Vec<DdbRollEntry> = Vec::new();
             for part in &action.damage_parts {
-                let amt = Self::evaluate_formula_amount(&part.formula);
+                let (amt, out_opt) = Self::evaluate_formula_outcome(&part.formula);
+                if let Some(out) = out_opt {
+                    ddb_rolls.push(roll_entry_from_outcome(
+                        &out,
+                        DdbRollType::Damage,
+                        DdbRollKind::None,
+                    ));
+                }
                 packets.push(DamagePacket {
                     amount: amt,
                     damage_type: part.damage_type.clone(),
                 });
+            }
+            if !ddb_rolls.is_empty() {
+                let req = DdbRollRequest::new(
+                    action.name.clone(),
+                    ddb_rolls,
+                    DdbRollContext::default(),
+                );
+                self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
             }
             let dmg_summary: Vec<String> = packets
                 .iter()
@@ -5854,13 +6530,25 @@ impl AtelierApp {
                         .any(|r| r.kept && r.sides == 20 && r.value == 20);
                     let mut total_dmg = 0i64;
                     let mut dmg_parts = Vec::new();
+                    let mut ddb_rolls: Vec<DdbRollEntry> = vec![roll_entry_from_outcome(
+                        &atk_out,
+                        DdbRollType::ToHit,
+                        infer_roll_kind(&atk_out, Some(roll_mode_id), false),
+                    )];
                     for part in &action.damage_parts {
                         let formula = if is_crit {
                             double_damage_dice_formula(&part.formula)
                         } else {
                             part.formula.clone()
                         };
-                        let amt = Self::evaluate_formula_amount(&formula);
+                        let (amt, out_opt) = Self::evaluate_formula_outcome(&formula);
+                        if let Some(out) = out_opt {
+                            ddb_rolls.push(roll_entry_from_outcome(
+                                &out,
+                                DdbRollType::Damage,
+                                infer_roll_kind(&out, None, is_crit),
+                            ));
+                        }
                         total_dmg = total_dmg.saturating_add(amt);
                         dmg_parts.push(format!(
                             "{amt}{}",
@@ -5871,6 +6559,12 @@ impl AtelierApp {
                             }
                         ));
                     }
+                    let req = DdbRollRequest::new(
+                        action.name.clone(),
+                        ddb_rolls,
+                        DdbRollContext::default(),
+                    );
+                    self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
                     let mut notes = vec![Self::format_compact_dice_note(&atk_out)];
                     if !dmg_parts.is_empty() {
                         notes.push(dmg_parts.join(", "));
@@ -5924,7 +6618,18 @@ impl AtelierApp {
                         None => format!("Roll {}", atk_out.total),
                     };
                     let dice_note = Self::format_compact_dice_note(&atk_out);
+                    let mut ddb_rolls: Vec<DdbRollEntry> = vec![roll_entry_from_outcome(
+                        &atk_out,
+                        DdbRollType::ToHit,
+                        infer_roll_kind(&atk_out, Some(roll_mode_id), false),
+                    )];
                     if !hits {
+                        let req = DdbRollRequest::new(
+                            action.name.clone(),
+                            ddb_rolls,
+                            DdbRollContext::default(),
+                        );
+                        self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
                         status_parts.push(format!("{}: MISS ({roll_detail})", tgt.name));
                         log_rows.push(CombatLogRow {
                             subject: tgt.name,
@@ -5942,11 +6647,25 @@ impl AtelierApp {
                         } else {
                             part.formula.clone()
                         };
+                        let (amt, out_opt) = Self::evaluate_formula_outcome(&formula);
+                        if let Some(out) = out_opt {
+                            ddb_rolls.push(roll_entry_from_outcome(
+                                &out,
+                                DdbRollType::Damage,
+                                infer_roll_kind(&out, None, is_crit),
+                            ));
+                        }
                         packets.push(DamagePacket {
-                            amount: Self::evaluate_formula_amount(&formula),
+                            amount: amt,
                             damage_type: part.damage_type.clone(),
                         });
                     }
+                    let req = DdbRollRequest::new(
+                        action.name.clone(),
+                        ddb_rolls,
+                        DdbRollContext::default(),
+                    );
+                    self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
                     let hit_tag = if is_crit { "CRIT" } else { "HIT" };
                     if packets.is_empty() {
                         status_parts.push(format!("{}: {hit_tag} ({roll_detail})", tgt.name));
@@ -5986,17 +6705,41 @@ impl AtelierApp {
         } else {
             // 3. Direct damage and/or healing without attack roll or save.
             let mut dmg_packets = Vec::new();
+            let mut ddb_rolls: Vec<DdbRollEntry> = Vec::new();
             for part in &action.damage_parts {
+                let (amt, out_opt) = Self::evaluate_formula_outcome(&part.formula);
+                if let Some(out) = out_opt {
+                    ddb_rolls.push(roll_entry_from_outcome(
+                        &out,
+                        DdbRollType::Damage,
+                        DdbRollKind::None,
+                    ));
+                }
                 dmg_packets.push(DamagePacket {
-                    amount: Self::evaluate_formula_amount(&part.formula),
+                    amount: amt,
                     damage_type: part.damage_type.clone(),
                 });
             }
-            let heal_amt = action
+            let (heal_amt, heal_out_opt) = action
                 .healing_formula
                 .as_deref()
-                .map(Self::evaluate_formula_amount)
-                .unwrap_or(0);
+                .map(Self::evaluate_formula_outcome)
+                .unwrap_or((0, None));
+            if let Some(out) = heal_out_opt {
+                ddb_rolls.push(roll_entry_from_outcome(
+                    &out,
+                    DdbRollType::Heal,
+                    DdbRollKind::None,
+                ));
+            }
+            if !ddb_rolls.is_empty() {
+                let req = DdbRollRequest::new(
+                    action.name.clone(),
+                    ddb_rolls,
+                    DdbRollContext::default(),
+                );
+                self.dispatch_ddb_roll_request(initiator_peer_id, Some(actor.id), req);
+            }
             let effective_targets: Vec<i64> = if target_actor_ids.is_empty() && heal_amt > 0 {
                 vec![actor.id]
             } else {
@@ -7521,6 +8264,12 @@ impl AtelierApp {
         match dice::evaluate(&self.dice_input) {
             Ok(outcome) => {
                 let summary = outcome.summary();
+                let trimmed_expr = self.dice_input.trim();
+                let action_name = if trimmed_expr.len() <= 40 {
+                    trimmed_expr.to_string()
+                } else {
+                    String::from("Custom Roll")
+                };
                 match store.append_log("roll", actor, &summary) {
                     Ok(entry) => {
                         if let Some(snap) = &mut self.snapshot {
@@ -7533,6 +8282,17 @@ impl AtelierApp {
                                 ));
                             }
                         }
+                        let ddb_entry = roll_entry_from_outcome(
+                            &outcome,
+                            DdbRollType::Roll,
+                            infer_roll_kind(&outcome, None, false),
+                        );
+                        let req = DdbRollRequest::new(
+                            action_name,
+                            vec![ddb_entry],
+                            DdbRollContext::default(),
+                        );
+                        self.dispatch_ddb_roll_request(None, None, req);
                         self.status_message = format!("Rolled {summary}");
                     }
                     Err(err) => self.status_message = format!("Failed to save roll: {err}"),
@@ -7618,13 +8378,14 @@ impl AtelierApp {
                 }
             }
             NetEvent::RemoteRollDice {
+                peer_id,
                 nickname,
                 expression,
-                ..
             } => {
                 if self.is_remote_player {
                     return;
                 }
+                let mut ddb_req: Option<DdbRollRequest> = None;
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     match dice::evaluate(&expression) {
                         Ok(outcome) => {
@@ -7636,6 +8397,22 @@ impl AtelierApp {
                                 self.net.send_host(HostCommand::Broadcast(
                                     ServerBroadcast::LogAppended { entry },
                                 ));
+                                let trimmed_expr = expression.trim();
+                                let action_name = if trimmed_expr.len() <= 40 {
+                                    trimmed_expr.to_string()
+                                } else {
+                                    String::from("Custom Roll")
+                                };
+                                let ddb_entry = roll_entry_from_outcome(
+                                    &outcome,
+                                    DdbRollType::Roll,
+                                    infer_roll_kind(&outcome, None, false),
+                                );
+                                ddb_req = Some(DdbRollRequest::new(
+                                    action_name,
+                                    vec![ddb_entry],
+                                    DdbRollContext::default(),
+                                ));
                                 self.status_message = format!("{nickname} rolled {summary}");
                             }
                         }
@@ -7643,6 +8420,9 @@ impl AtelierApp {
                             self.status_message = format!("{nickname} invalid roll '{expression}': {err}");
                         }
                     }
+                }
+                if let Some(req) = ddb_req {
+                    self.dispatch_ddb_roll_request(Some(&peer_id), None, req);
                 }
             }
             NetEvent::RemoteCreateActor {
@@ -7847,6 +8627,7 @@ impl AtelierApp {
                 let mut queue_changed = false;
                 let mut contest_payload = None;
                 let mut save_payload = None;
+                let mut ddb_req: Option<DdbRollRequest> = None;
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     if let Some(actor) = snap
                         .actors
@@ -7873,6 +8654,23 @@ impl AtelierApp {
                             .as_ref()
                             .is_some_and(|c| c.pending_save.is_some());
                         if let Ok(outcome) = dice::evaluate(&expression) {
+                            let roll_type = if is_save_challenge
+                                || action_label.to_ascii_lowercase().contains("save")
+                            {
+                                DdbRollType::Save
+                            } else {
+                                DdbRollType::Check
+                            };
+                            let ddb_entry = roll_entry_from_outcome(
+                                &outcome,
+                                roll_type,
+                                infer_roll_kind(&outcome, None, false),
+                            );
+                            ddb_req = Some(DdbRollRequest::new(
+                                action_label.clone(),
+                                vec![ddb_entry],
+                                DdbRollContext::default(),
+                            ));
                             if let Some(ch) = &matched_challenge {
                                 snap.opposition_queue.retain(|c| c.id != ch.id);
                                 queue_changed = true;
@@ -7907,6 +8705,9 @@ impl AtelierApp {
                             }
                         }
                     }
+                }
+                if let Some(req) = ddb_req {
+                    self.dispatch_ddb_roll_request(Some(&peer_id), Some(actor_id), req);
                 }
                 if let Some((ch, outcome)) = save_payload {
                     self.resolve_pending_save_for_actor(actor_id, &ch, &outcome);
@@ -7962,6 +8763,7 @@ impl AtelierApp {
                         &action,
                         &targets,
                         &roll_mode_id,
+                        Some(&peer_id),
                     );
                 }
             }
@@ -7979,7 +8781,7 @@ impl AtelierApp {
                         .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
                 });
                 if allowed {
-                    self.enroll_actor_in_initiative(actor_id, &roll_mode_id, true);
+                    self.enroll_actor_in_initiative(actor_id, &roll_mode_id, true, Some(&peer_id));
                 }
             }
             NetEvent::RemoteEndActorTurn { peer_id, actor_id } => {
@@ -8361,6 +9163,16 @@ impl AtelierApp {
                     ServerBroadcast::Notification { title, body, .. } => {
                         self.push_local_notification(title, body);
                     }
+                    ServerBroadcast::CampaignMetadataUpdated { metadata } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.metadata = metadata;
+                        }
+                    }
+                    ServerBroadcast::RollFulfilled {
+                        actor_id, request, ..
+                    } => {
+                        self.dispatch_ddb_roll_request(None, actor_id, request);
+                    }
                     ServerBroadcast::CompendiumSnapshotUpserted { snapshot } => {
                         if let Some(snap) = &mut self.snapshot {
                             upsert_snapshot_in_memory(&mut snap.compendium_snapshots, snapshot);
@@ -8387,6 +9199,7 @@ impl AtelierApp {
                         self.connected_lobby_id = None;
                         self.pending_vault_create_link = None;
                         self.pending_vault_pushes.clear();
+                        self.reset_ddb_campaign_ui_state();
                         self.snapshot = None;
                         self.set_active_pack(None);
                         self.gm_sheet.clear();
@@ -8418,6 +9231,7 @@ impl AtelierApp {
                 if self.is_remote_player {
                     self.is_remote_player = false;
                     self.connected_lobby_id = None;
+                    self.reset_ddb_campaign_ui_state();
                     self.snapshot = None;
                     self.peers.clear();
                     self.remote_assets.clear();
@@ -15403,7 +16217,7 @@ impl AtelierApp {
                 self.enroll_all_pcs_in_initiative();
             } else if let Some(aid) = enroll_single_actor {
                 let mode = self.actor_roll_mode_id.clone();
-                self.enroll_actor_in_initiative(aid, &mode, true);
+                self.enroll_actor_in_initiative(aid, &mode, true, None);
             } else if add_custom {
                 let name = self.initiative_custom_name.trim().to_string();
                 let score = self.initiative_custom_score;
@@ -15617,7 +16431,7 @@ impl AtelierApp {
         }
         if let Some(aid) = reroll_actor {
             let mode = self.actor_roll_mode_id.clone();
-            self.enroll_actor_in_initiative(aid, &mode, true);
+            self.enroll_actor_in_initiative(aid, &mode, true, None);
         }
         if let Some(eid) = remove_entry_id {
             if let Some(snap) = &mut self.snapshot {
@@ -15983,6 +16797,8 @@ impl AtelierApp {
                     }
                 });
             });
+            ui.add_space(8.0);
+            self.render_ddb_campaign_link_card(ui);
             ui.add_space(8.0);
             self.render_gm_add_monster_subcard(ui);
         }
@@ -16872,6 +17688,9 @@ impl AtelierApp {
 
     fn render_characters_tab(&mut self, ui: &mut egui::Ui) {
         let actors = self.visible_actors();
+        if !self.is_remote_player {
+            self.render_ddb_campaign_auto_prompt(ui, "chars_tab");
+        }
         if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
             self.render_draft_conflicts_card(ui);
             ui.add_space(8.0);
@@ -24971,6 +25790,7 @@ mod tests {
                 name: String::from("Remote Table"),
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![SceneRecord {
@@ -25068,6 +25888,7 @@ mod tests {
                 name: String::from("Harbor Watch"),
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
+                ddb_campaign_id: None,
             },
             active_scene_id: None,
             scenes: vec![],
@@ -31269,6 +32090,7 @@ mod tests {
                 name: String::from("Remote Table"),
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
             scenes: vec![scene1, scene2.clone()],
@@ -31327,6 +32149,7 @@ mod tests {
                 name: String::from("Uncentered Map"),
                 system_id: String::from(DEFAULT_SYSTEM_ID),
                 created_at: 1,
+                ddb_campaign_id: None,
             },
             active_scene_id: Some(3),
             scenes: vec![SceneRecord {
@@ -34989,5 +35812,480 @@ mod tests {
                 assert!(signed_texts.iter().any(|t| t.contains("● D&D Beyond")));
             }
         }
+    }
+
+    #[test]
+    fn ddb_campaign_link_ui_and_auto_prompt() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_link_ui_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("northwind.sqlite");
+
+        let store = CampaignStore::create(&db_path, "Northwind Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let actor = store
+            .create_actor("Kestrel", None, r#"{"level":3,"hp":22,"max_hp":22}"#)
+            .unwrap();
+        let snap = store.load_snapshot().unwrap();
+        let pack = atelier_core::system_pack::builtin_pack(DEFAULT_SYSTEM_ID).unwrap();
+
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_active_pack(Some(pack));
+
+        let lobby_id = app.current_campaign_lobby_id().unwrap();
+        let profile_id = app.active_vault_profile_id();
+        let ddb_json = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 12345678,
+                "name": "Kestrel",
+                "baseHitPoints": 22,
+                "campaign": { "id": 884201 },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Scholar", "hitDice": 6 } }],
+                "stats": [{ "id": 1, "value": 10 }, { "id": 2, "value": 14 }, { "id": 3, "value": 12 }]
+            }
+        });
+        let mut parsed = parse_dndbeyond_json(&serde_json::to_vec(&ddb_json).unwrap()).unwrap();
+        if let Some(src) = parsed.character.dndbeyond_source.as_mut() {
+            src.campaign_id = Some(884201);
+            src.avatar_url = Some(String::from("https://www.dndbeyond.com/avatars/kestrel.png"));
+        }
+        let saved_local = app
+            .character_vault
+            .insert_character(parsed.character, &profile_id, 100)
+            .unwrap()
+            .clone();
+        app.character_vault
+            .bind_link(
+                &saved_local.id,
+                &lobby_id,
+                "Northwind Keep",
+                DEFAULT_SYSTEM_ID,
+                Some("2014"),
+                actor.id,
+                actor.rev,
+                &actor.name,
+                &actor.sheet_json,
+                100,
+            )
+            .unwrap();
+
+        assert_eq!(
+            app.detected_suggested_ddb_campaign(),
+            Some((884201, String::from("Kestrel")))
+        );
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(960.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            app.render_ddb_campaign_link_card(ui);
+            app.render_ddb_campaign_auto_prompt(ui, "test_chars");
+        });
+        let out = ctx.run_ui(input.clone(), |ui| {
+            app.render_ddb_campaign_link_card(ui);
+            app.render_ddb_campaign_auto_prompt(ui, "test_chars");
+        });
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("D&D Beyond Game Log")));
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("Detected D&D Beyond campaign #884201")));
+
+        // Dismiss hides the auto-prompt banner.
+        app.dismissed_ddb_campaign_prompts.insert(884201);
+        assert_eq!(app.detected_suggested_ddb_campaign(), None);
+
+        // Invalid URL shows validation error and leaves campaign unlinked.
+        assert!(normalize_dndbeyond_campaign_id("https://example.com/campaigns/884201").is_err());
+        app.ddb_campaign_id_input = String::from("https://example.com/campaigns/884201");
+        app.ddb_campaign_link_error = Some(
+            normalize_dndbeyond_campaign_id(&app.ddb_campaign_id_input)
+                .unwrap_err()
+                .to_string(),
+        );
+        assert!(app.ddb_campaign_link_error.is_some());
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().metadata.ddb_campaign_id,
+            None
+        );
+
+        #[cfg(feature = "ddb-auth")]
+        {
+            // Verify one-shot auto-load gating, empty state, campaign list, and collapsed fallback.
+            app.ddb_campaign_link_error = None;
+            assert!(!app.should_auto_load_ddb_campaigns(false, None));
+            app.ddb_auth
+                .save_session(&profile_id, "synthetic-gm-picker-cookie")
+                .unwrap();
+            assert!(app.should_auto_load_ddb_campaigns(true, None));
+            assert!(!app.should_auto_load_ddb_campaigns(true, Some(884201)));
+            app.ddb_campaigns_loaded = true;
+            assert!(!app.should_auto_load_ddb_campaigns(true, None));
+
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ddb_campaign_link_card(ui));
+            let empty_out = ctx.run_ui(input.clone(), |ui| app.render_ddb_campaign_link_card(ui));
+            let empty_texts = collect_rendered_texts(&empty_out);
+            assert!(empty_texts.iter().any(|t| t.contains("Refresh")));
+            assert!(empty_texts
+                .iter()
+                .any(|t| t.contains("No active D&D Beyond campaigns found on this account.")));
+            assert!(empty_texts
+                .iter()
+                .any(|t| t.contains("Manual campaign ID / URL")));
+            assert!(
+                !empty_texts
+                    .iter()
+                    .any(|t| t.contains("Campaign ID or dndbeyond.com/campaigns/<id>")),
+                "manual fallback input should stay collapsed by default when signed in"
+            );
+
+            app.ddb_active_campaigns.push(DdbCampaignSummary {
+                id: 884201,
+                name: String::from("Northwind Keep"),
+                dm_id: Some(42),
+                dm_username: Some(String::from("kestrel_gm")),
+                player_count: Some(4),
+            });
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ddb_campaign_link_card(ui));
+            let list_out = ctx.run_ui(input.clone(), |ui| app.render_ddb_campaign_link_card(ui));
+            let list_texts = collect_rendered_texts(&list_out);
+            assert!(list_texts
+                .iter()
+                .any(|t| t.contains("Northwind Keep (#884201)")));
+            assert!(list_texts.iter().any(|t| t.contains("Link")));
+        }
+
+        // Valid link persists to SQLite and shows in Account modal.
+        assert!(app.set_campaign_ddb_campaign_id(Some(884201)));
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().metadata.ddb_campaign_id,
+            Some(884201)
+        );
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .load_snapshot()
+                .unwrap()
+                .metadata
+                .ddb_campaign_id,
+            Some(884201)
+        );
+
+        #[cfg(feature = "ddb-auth")]
+        {
+            app.ddb_account_modal_open = true;
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ddb_account_modal(ui));
+            let modal_out = ctx.run_ui(input, |ui| app.render_ddb_account_modal(ui));
+            let modal_texts = collect_rendered_texts(&modal_out);
+            assert!(
+                modal_texts
+                    .iter()
+                    .any(|t| t.contains("Campaign Game Log: Linked (#884201)")),
+                "expected linked campaign status in modal, got: {modal_texts:?}"
+            );
+        }
+
+        // Unlink clears persisted ID.
+        assert!(app.set_campaign_ddb_campaign_id(None));
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .load_snapshot()
+                .unwrap()
+                .metadata
+                .ddb_campaign_id,
+            None
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_gamelog_roll_scoping_and_ownership_isolation() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_roll_wire_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("watchtower.sqlite");
+
+        let store = CampaignStore::create(&db_path, "Watchtower", DEFAULT_SYSTEM_ID).unwrap();
+        let meta = store.set_ddb_campaign_id(Some(884201)).unwrap();
+        assert_eq!(meta.ddb_campaign_id, Some(884201));
+        let actor = store
+            .create_actor(
+                "Bram",
+                None,
+                r#"{"actor_kind":"monster","dex":14,"hp":20,"max_hp":20,"ac":12}"#,
+            )
+            .unwrap();
+        let mut snap = store.load_snapshot().unwrap();
+        let scene_id = snap.active_scene_id.unwrap();
+        let tok = store
+            .create_token(scene_id, "Bram", 64.0, 64.0, 1.0, "#ef4444")
+            .unwrap();
+        let mut hidden_tok = tok;
+        hidden_tok.actor_id = Some(actor.id);
+        hidden_tok.visible_to_players = false;
+        store.update_token(&hidden_tok).unwrap();
+        snap = store.load_snapshot().unwrap();
+
+        let pack = atelier_core::system_pack::builtin_pack(DEFAULT_SYSTEM_ID).unwrap();
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_active_pack(Some(pack));
+
+        let gm_profile = app.active_vault_profile_id();
+        app.ddb_auth
+            .save_session(&gm_profile, "synthetic-gm-cookie")
+            .unwrap();
+
+        // 1. Freeform GM RollDice -> GameId scope with roller name and no entityId.
+        app.actor_input = String::from("Table GM");
+        app.dice_input = String::from("1d20+3");
+        app.submit_roll();
+        assert_eq!(app.recorded_ddb_gamelog_events.len(), 1);
+        let e0 = &app.recorded_ddb_gamelog_events[0];
+        assert_eq!(e0.source, "rpg-atelier");
+        assert_eq!(e0.game_id, "884201");
+        assert_eq!(e0.message_scope, GameLogMessageScope::GameId);
+        assert_eq!(e0.entity_id, None);
+        assert_eq!(e0.data.context.name.as_deref(), Some("Table GM"));
+
+        // 2. Hidden-token GM check -> UserId scope.
+        app.trigger_actor_check(&actor, "check_dex", "DEX Check");
+        assert_eq!(app.recorded_ddb_gamelog_events.len(), 2);
+        assert_eq!(
+            app.recorded_ddb_gamelog_events[1].message_scope,
+            GameLogMessageScope::UserId
+        );
+
+        // 3. Reveal token -> Initiative & Attack action use GameId scope and count == dice.len().
+        hidden_tok.visible_to_players = true;
+        app.store
+            .as_ref()
+            .unwrap()
+            .update_token(&hidden_tok)
+            .unwrap();
+        app.snapshot = Some(app.store.as_ref().unwrap().load_snapshot().unwrap());
+        app.enroll_actor_in_initiative(actor.id, "normal", true, None);
+        assert_eq!(app.recorded_ddb_gamelog_events.len(), 3);
+        assert_eq!(
+            app.recorded_ddb_gamelog_events[2].message_scope,
+            GameLogMessageScope::GameId
+        );
+        assert_eq!(app.recorded_ddb_gamelog_events[2].data.action, "Initiative");
+
+        let action = SheetAction {
+            id: String::from("slash"),
+            name: String::from("Iron Slash"),
+            category: String::from("attack"),
+            activation: String::from("1 action"),
+            range: String::from("5 ft."),
+            attack_bonus: Some(5),
+            attack_type: Some(String::from("melee_weapon")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![atelier_core::combat::DamagePartSpec {
+                formula: String::from("1d8+3"),
+                damage_type: String::from("slashing"),
+            }],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: None,
+            external_ref: None,
+            spell_level: None,
+            prepared: None,
+            ritual: false,
+            concentration: false,
+        };
+        app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None);
+        assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
+        let e3 = &app.recorded_ddb_gamelog_events[3];
+        assert_eq!(e3.message_scope, GameLogMessageScope::GameId);
+        assert_eq!(e3.data.rolls.len(), 2);
+        for roll in &e3.data.rolls {
+            for term in &roll.dice_notation.set {
+                assert_eq!(term.count as usize, term.dice.len());
+            }
+        }
+
+        // 4. Remote player RollFulfilled attaches entity metadata strictly for owned linked actor.
+        let mut player_app = AtelierApp::default();
+        player_app.is_remote_player = true;
+        player_app.connected_lobby_id = Some(String::from("lobby-1"));
+        let my_peer = player_app.local_peer_id();
+        let player_profile = player_app.active_vault_profile_id();
+        player_app
+            .ddb_auth
+            .save_session(&player_profile, "synthetic-player-cookie")
+            .unwrap();
+
+        let owned_actor = ActorRecord {
+            id: 50,
+            name: String::from("Kestrel"),
+            owner_peer_id: Some(my_peer),
+            owner_name: None,
+            sheet_json: String::from("{}"),
+            rev: 1,
+            vault_linked: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let other_actor = ActorRecord {
+            id: 51,
+            name: String::from("Rowan"),
+            owner_peer_id: Some(String::from("other-peer-id")),
+            owner_name: None,
+            sheet_json: String::from("{}"),
+            rev: 1,
+            vault_linked: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        player_app.snapshot = Some(CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Watchtower"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![owned_actor, other_actor],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        });
+        let player_ddb_json = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 12345678,
+                "name": "Kestrel",
+                "baseHitPoints": 22,
+                "campaign": { "id": 884201 },
+                "classes": [{ "level": 3, "isStartingClass": true, "definition": { "name": "Scholar", "hitDice": 6 } }],
+                "stats": [{ "id": 1, "value": 10 }, { "id": 2, "value": 14 }, { "id": 3, "value": 12 }]
+            }
+        });
+        let mut parsed_player =
+            parse_dndbeyond_json(&serde_json::to_vec(&player_ddb_json).unwrap()).unwrap();
+        if let Some(src) = parsed_player.character.dndbeyond_source.as_mut() {
+            src.campaign_id = Some(884201);
+            src.avatar_url = Some(String::from("https://www.dndbeyond.com/avatars/kestrel.png"));
+        }
+        let saved_player_char = player_app
+            .character_vault
+            .insert_character(parsed_player.character, &player_profile, 100)
+            .unwrap()
+            .clone();
+        player_app
+            .character_vault
+            .bind_link(
+                &saved_player_char.id,
+                "lobby-1",
+                "Watchtower",
+                DEFAULT_SYSTEM_ID,
+                Some("2014"),
+                50,
+                1,
+                "Kestrel",
+                "{}",
+                100,
+            )
+            .unwrap();
+
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::CampaignMetadataUpdated {
+                metadata: CampaignMetadata {
+                    id: 1,
+                    name: String::from("Watchtower"),
+                    created_at: 1,
+                    system_id: String::from(DEFAULT_SYSTEM_ID),
+                    ddb_campaign_id: Some(884201),
+                },
+            },
+        ));
+
+        let sample_out = dice::evaluate("1d20+2").unwrap();
+        let sample_req = DdbRollRequest::new(
+            String::from("Perception"),
+            vec![roll_entry_from_outcome(
+                &sample_out,
+                DdbRollType::Check,
+                DdbRollKind::None,
+            )],
+            DdbRollContext::default(),
+        );
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::RollFulfilled {
+                target_peer_id: player_app.local_peer_id(),
+                actor_id: Some(50),
+                request: sample_req.clone(),
+            },
+        ));
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::RollFulfilled {
+                target_peer_id: player_app.local_peer_id(),
+                actor_id: Some(51),
+                request: sample_req.clone(),
+            },
+        ));
+        assert_eq!(player_app.recorded_ddb_gamelog_events.len(), 2);
+        let owned_ev = &player_app.recorded_ddb_gamelog_events[0];
+        assert_eq!(owned_ev.entity_id.as_deref(), Some("12345678"));
+        assert_eq!(owned_ev.entity_type.as_deref(), Some("character"));
+        assert_eq!(
+            owned_ev.data.context.avatar_url.as_deref(),
+            Some("https://www.dndbeyond.com/avatars/kestrel.png")
+        );
+        let other_ev = &player_app.recorded_ddb_gamelog_events[1];
+        assert_eq!(other_ev.entity_id, None);
+        assert_eq!(other_ev.entity_type, None);
+
+        // 5. Signed-out and unlinked emit zero additional events and remain non-fatal.
+        player_app.sign_out_ddb_account(&player_profile);
+        player_app.handle_net_event(NetEvent::ClientBroadcast(
+            ServerBroadcast::RollFulfilled {
+                target_peer_id: player_app.local_peer_id(),
+                actor_id: Some(50),
+                request: sample_req,
+            },
+        ));
+        assert_eq!(player_app.recorded_ddb_gamelog_events.len(), 2);
+
+        app.set_campaign_ddb_campaign_id(None);
+        app.submit_roll();
+        assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
+
+        drop(app);
+        drop(player_app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
