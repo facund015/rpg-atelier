@@ -5256,7 +5256,7 @@ impl AtelierApp {
                     edition: local.edition,
                 },
             ));
-            self.status_message = format!("Pushed '{}' to GM for sync...", local.name);
+            self.status_message = format!("Sent '{}' from Vault to GM for sync...", local.name);
             return true;
         }
 
@@ -5280,7 +5280,7 @@ impl AtelierApp {
             &saved.sheet_json,
             current_unix_seconds(),
         );
-        self.status_message = format!("Pushed '{}' to campaign (rev {}).", saved.name, saved.rev);
+        self.status_message = format!("Loaded '{}' from Vault into campaign (rev {}).", saved.name, saved.rev);
         true
     }
 
@@ -5299,11 +5299,11 @@ impl AtelierApp {
         ) {
             Ok(updated) => {
                 self.status_message =
-                    format!("Pulled '{}' (rev {}) into Vault.", updated.name, actor.rev);
+                    format!("Saved '{}' (rev {}) to Vault.", updated.name, actor.rev);
                 true
             }
             Err(err) => {
-                self.status_message = format!("Pull to Vault error: {err}");
+                self.status_message = format!("Save to Vault error: {err}");
                 false
             }
         }
@@ -19226,9 +19226,12 @@ impl AtelierApp {
                                         .add(
                                             theme::secondary_accent_button(
                                                 icons::UPLOAD,
-                                                "Push to Campaign",
+                                                "Load from Vault",
                                             )
                                             .min_size(egui::vec2(half_w, row_h)),
+                                        )
+                                        .on_hover_text(
+                                            "Copy your local Vault sheet into this campaign character",
                                         )
                                         .clicked()
                                     {
@@ -19241,12 +19244,15 @@ impl AtelierApp {
                                         .add(
                                             egui::Button::new(theme::icon_text(
                                                 icons::DOWNLOAD,
-                                                "Pull to Vault",
+                                                "Save to Vault",
                                             ))
                                             .min_size(egui::vec2(
                                                 ui.available_width().max(80.0),
                                                 row_h,
                                             )),
+                                        )
+                                        .on_hover_text(
+                                            "Save this campaign character's current sheet into your local Vault",
                                         )
                                         .clicked()
                                     {
@@ -19328,14 +19334,26 @@ impl AtelierApp {
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            if ui.add(theme::small_button("Link & Push")).clicked() {
+                                            if ui
+                                                .add(theme::small_button("Link & Load Vault"))
+                                                .on_hover_text(
+                                                    "Link this Vault character and copy its sheet into the campaign",
+                                                )
+                                                .clicked()
+                                            {
                                                 ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
                                                     push_after: true,
                                                 });
                                             }
-                                            if ui.add(theme::small_button("Link & Pull")).clicked() {
+                                            if ui
+                                                .add(theme::small_button("Link & Save to Vault"))
+                                                .on_hover_text(
+                                                    "Link this Vault character and overwrite it with the campaign sheet",
+                                                )
+                                                .clicked()
+                                            {
                                                 ops.vault_action = Some(SessionVaultAction::Link {
                                                     local_id: ch.id.clone(),
                                                     actor: updated_actor.clone(),
@@ -31110,12 +31128,12 @@ mod tests {
             "missing Syncing... badge in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("Push to Campaign")),
-            "missing Push to Campaign in {texts:?}"
+            texts.iter().any(|t| t.contains("Load from Vault")),
+            "missing Load from Vault in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("Pull to Vault")),
-            "missing Pull to Vault in {texts:?}"
+            texts.iter().any(|t| t.contains("Save to Vault")),
+            "missing Save to Vault in {texts:?}"
         );
 
         // GM processes auto-submitted diverged draft -> MergeThreeWay -> Player synced with hp=5 and str=16.
