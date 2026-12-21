@@ -4,6 +4,8 @@ pub mod ddb_auth;
 #[cfg(feature = "ddb-auth")]
 pub mod ddb_gamelog;
 #[cfg(feature = "ddb-auth")]
+pub mod ddb_inbound;
+#[cfg(feature = "ddb-auth")]
 pub mod ddb_sync;
 pub mod dndbeyond;
 pub mod lobbies;

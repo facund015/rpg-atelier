@@ -709,6 +709,10 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         Value::from(ds_success),
     );
     sheet.insert(String::from("death_save_failures"), Value::from(ds_fail));
+    sheet.insert(
+        String::from("exhaustion"),
+        Value::from(extract_exhaustion_level(data_obj)),
+    );
 
     // Saving throws
     for ab in ABILITIES {
@@ -1310,6 +1314,260 @@ pub fn merge_dndbeyond_update(
     Ok(MergeUpdateResult {
         character: merged_char,
         diff,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundLiveSyncResult {
+    pub updated_sheet_json: String,
+    pub changed: bool,
+    pub summary_parts: Vec<String>,
+}
+
+fn extract_exhaustion_level(data: &Map<String, Value>) -> i64 {
+    let Some(conditions) = data.get("conditions").and_then(Value::as_array) else {
+        return 0;
+    };
+    for cond in conditions {
+        let Some(obj) = cond.as_object() else {
+            continue;
+        };
+        if obj.get("id").and_then(Value::as_i64) == Some(4) {
+            let level = match obj.get("level") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::Null) | None => 1,
+                _ => 0,
+            };
+            return level.clamp(0, 6);
+        }
+    }
+    0
+}
+
+fn update_live_i64(
+    merged: &mut Map<String, Value>,
+    incoming: &Map<String, Value>,
+    key: &str,
+) -> bool {
+    let Some(new_val) = incoming.get(key).and_then(Value::as_i64) else {
+        return false;
+    };
+    let old_val = merged.get(key).and_then(Value::as_i64);
+    if old_val == Some(new_val) {
+        return false;
+    }
+    merged.insert(key.to_string(), Value::from(new_val));
+    true
+}
+
+fn is_ddb_managed_action(act: &SheetAction) -> bool {
+    act.external_ref.is_some() || act.id.starts_with("ddb:")
+}
+
+/// Applies live D&D Beyond play-state fields onto an existing sheet JSON without overwriting
+/// custom non-DDB actions, custom inventory items, local notes, or structural build fields.
+pub fn apply_ddb_inbound_live_sync(
+    existing_sheet_json: &str,
+    existing_edition: Option<&str>,
+    incoming_bytes: &[u8],
+) -> Result<InboundLiveSyncResult, DndBeyondImportError> {
+    let mut incoming = parse_dndbeyond_json(incoming_bytes)?;
+    if let Some(ed) = existing_edition.map(str::trim) {
+        if (ed == "2014" || ed == "2024") && incoming.character.edition.as_deref() != Some(ed) {
+            set_imported_character_edition(&mut incoming.character, ed)?;
+        }
+    }
+
+    let existing_sheet: Map<String, Value> =
+        serde_json::from_str(existing_sheet_json).unwrap_or_default();
+    let incoming_sheet: Map<String, Value> =
+        serde_json::from_str(&incoming.character.sheet_json).unwrap_or_default();
+    let mut merged = existing_sheet.clone();
+    let mut changed = false;
+    let mut summary_parts = Vec::new();
+
+    // Hit points
+    let mut hp_changed = false;
+    hp_changed |= update_live_i64(&mut merged, &incoming_sheet, "max_hp");
+    hp_changed |= update_live_i64(&mut merged, &incoming_sheet, "hp");
+    hp_changed |= update_live_i64(&mut merged, &incoming_sheet, "temp_hp");
+    if hp_changed {
+        changed = true;
+        let hp = merged.get("hp").and_then(Value::as_i64).unwrap_or(0);
+        let max_hp = merged.get("max_hp").and_then(Value::as_i64).unwrap_or(0);
+        let tmp = merged.get("temp_hp").and_then(Value::as_i64).unwrap_or(0);
+        if tmp > 0 {
+            summary_parts.push(format!("HP {hp}/{max_hp} (+{tmp} temp)"));
+        } else {
+            summary_parts.push(format!("HP {hp}/{max_hp}"));
+        }
+    }
+
+    // Death saves
+    let mut ds_changed = false;
+    ds_changed |= update_live_i64(&mut merged, &incoming_sheet, "death_save_successes");
+    ds_changed |= update_live_i64(&mut merged, &incoming_sheet, "death_save_failures");
+    if ds_changed {
+        changed = true;
+        let s = merged
+            .get("death_save_successes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let f = merged
+            .get("death_save_failures")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        summary_parts.push(format!("Death saves {s}/{f}"));
+    }
+
+    // Regular spell slots (1-9)
+    let mut slots_changed = false;
+    for lvl in 1..=9 {
+        slots_changed |= update_live_i64(&mut merged, &incoming_sheet, &format!("spell_slot_{lvl}_max"));
+        slots_changed |=
+            update_live_i64(&mut merged, &incoming_sheet, &format!("spell_slot_{lvl}_used"));
+    }
+    if slots_changed {
+        changed = true;
+        summary_parts.push(String::from("spell slots"));
+    }
+
+    // Pact magic slots
+    let mut pact_changed = false;
+    pact_changed |= update_live_i64(&mut merged, &incoming_sheet, "pact_slot_level");
+    pact_changed |= update_live_i64(&mut merged, &incoming_sheet, "pact_slot_max");
+    pact_changed |= update_live_i64(&mut merged, &incoming_sheet, "pact_slot_used");
+    if pact_changed {
+        changed = true;
+        summary_parts.push(String::from("pact slots"));
+    }
+
+    // Currency (compare parsed wallets so JSON key order never causes false diffs)
+    if incoming_sheet.contains_key("currency") {
+        let old_wallet = crate::inventory::extract_currency(existing_sheet_json);
+        let new_wallet = crate::inventory::extract_currency(&incoming.character.sheet_json);
+        if old_wallet != new_wallet {
+            if let Ok(val) = serde_json::to_value(new_wallet) {
+                merged.insert(String::from("currency"), val);
+                changed = true;
+                summary_parts.push(String::from("currency"));
+            }
+        }
+    }
+
+    // Inspiration / Heroic Inspiration
+    let use_heroic = existing_edition.map(str::trim) == Some("2024")
+        || existing_sheet.contains_key("heroic_inspiration");
+    let insp_key = if use_heroic {
+        "heroic_inspiration"
+    } else {
+        "inspiration"
+    };
+    if let Some(new_insp) = incoming_sheet
+        .get(insp_key)
+        .or_else(|| incoming_sheet.get("inspiration"))
+        .or_else(|| incoming_sheet.get("heroic_inspiration"))
+        .and_then(Value::as_bool)
+    {
+        if existing_sheet.get(insp_key).and_then(Value::as_bool) != Some(new_insp) {
+            merged.insert(insp_key.to_string(), Value::from(new_insp));
+            changed = true;
+            summary_parts.push(String::from(if new_insp {
+                "inspiration on"
+            } else {
+                "inspiration off"
+            }));
+        }
+    }
+
+    // Exhaustion
+    if update_live_i64(&mut merged, &incoming_sheet, "exhaustion") {
+        changed = true;
+        let lvl = merged.get("exhaustion").and_then(Value::as_i64).unwrap_or(0);
+        summary_parts.push(format!("exhaustion {lvl}"));
+    }
+
+    // Limited-use counters on DDB-managed actions only
+    let mut uses_changed = false;
+    for array_key in ["sheet_attacks", "sheet_spells", "sheet_features"] {
+        let Some(existing_val) = existing_sheet.get(array_key) else {
+            continue;
+        };
+        let mut existing_actions = parse_action_array(Some(existing_val));
+        let incoming_actions = parse_action_array(incoming_sheet.get(array_key));
+        if existing_actions.is_empty() || incoming_actions.is_empty() {
+            continue;
+        }
+
+        let mut by_ext_ref: HashMap<(i64, i64), &SheetAction> = HashMap::new();
+        let mut by_id: HashMap<&str, &SheetAction> = HashMap::new();
+        let mut by_name_counts: HashMap<String, usize> = HashMap::new();
+        let mut by_name: HashMap<String, &SheetAction> = HashMap::new();
+        for inc in &incoming_actions {
+            if let Some(ext) = inc.external_ref {
+                by_ext_ref.insert((ext.id, ext.entity_type_id), inc);
+            }
+            if inc.id.starts_with("ddb:") {
+                by_id.insert(inc.id.as_str(), inc);
+            }
+            let norm = normalize_slug(&inc.name);
+            if !norm.is_empty() {
+                *by_name_counts.entry(norm.clone()).or_insert(0) += 1;
+                by_name.insert(norm, inc);
+            }
+        }
+
+        let mut array_modified = false;
+        for act in &mut existing_actions {
+            if !is_ddb_managed_action(act) {
+                continue;
+            }
+            let matched = act
+                .external_ref
+                .and_then(|ext| by_ext_ref.get(&(ext.id, ext.entity_type_id)).copied())
+                .or_else(|| by_id.get(act.id.as_str()).copied())
+                .or_else(|| {
+                    let norm = normalize_slug(&act.name);
+                    if by_name_counts.get(&norm) == Some(&1) {
+                        by_name.get(&norm).copied()
+                    } else {
+                        None
+                    }
+                });
+            let Some(inc) = matched else {
+                continue;
+            };
+            if inc.uses_max.is_some() || inc.uses_remaining.is_some() {
+                if act.uses_max != inc.uses_max || act.uses_remaining != inc.uses_remaining {
+                    act.uses_max = inc.uses_max;
+                    act.uses_remaining = inc.uses_remaining;
+                    array_modified = true;
+                    uses_changed = true;
+                }
+            }
+        }
+        if array_modified {
+            if let Ok(val) = serde_json::to_value(existing_actions) {
+                merged.insert(array_key.to_string(), val);
+            }
+        }
+    }
+    if uses_changed {
+        changed = true;
+        summary_parts.push(String::from("limited uses"));
+    }
+
+    let updated_sheet_json = if changed {
+        serde_json::to_string(&Value::Object(merged))
+            .map_err(|e| DndBeyondImportError::InvalidJson(e.to_string()))?
+    } else {
+        existing_sheet_json.to_string()
+    };
+
+    Ok(InboundLiveSyncResult {
+        updated_sheet_json,
+        changed,
+        summary_parts,
     })
 }
 
@@ -6130,5 +6388,152 @@ mod tests {
                 "expected rejection for '{invalid}'"
             );
         }
+    }
+
+    #[test]
+    fn parses_exhaustion_from_conditions_for_2014_and_2024() {
+        let make_payload = |source_id: i64, conditions: Value| {
+            serde_json::json!({
+                "success": true,
+                "data": {
+                    "id": 9101,
+                    "name": "Kestrel",
+                    "baseHitPoints": 20,
+                    "removedHitPoints": 0,
+                    "stats": [
+                        { "id": 1, "value": 10 }, { "id": 2, "value": 12 }, { "id": 3, "value": 12 },
+                        { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                    ],
+                    "classes": [{ "level": 3, "definition": { "name": "Scout", "hitDice": 8, "sourceId": source_id, "isLegacy": source_id == 1 } }],
+                    "conditions": conditions
+                }
+            })
+            .to_string()
+        };
+
+        let none_2014 = parse_dndbeyond_json(make_payload(1, serde_json::json!([])).as_bytes()).unwrap();
+        let none_sheet: Map<String, Value> =
+            serde_json::from_str(&none_2014.character.sheet_json).unwrap();
+        assert_eq!(none_sheet.get("exhaustion").and_then(Value::as_i64), Some(0));
+
+        let ex_2014 = parse_dndbeyond_json(
+            make_payload(1, serde_json::json!([{ "id": 1 }, { "id": 4, "level": 3 }])).as_bytes(),
+        )
+        .unwrap();
+        let ex_2014_sheet: Map<String, Value> =
+            serde_json::from_str(&ex_2014.character.sheet_json).unwrap();
+        assert_eq!(ex_2014_sheet.get("exhaustion").and_then(Value::as_i64), Some(3));
+
+        let clamped_2024 = parse_dndbeyond_json(
+            make_payload(145, serde_json::json!([{ "id": 4, "level": 9 }])).as_bytes(),
+        )
+        .unwrap();
+        let clamped_sheet: Map<String, Value> =
+            serde_json::from_str(&clamped_2024.character.sheet_json).unwrap();
+        assert_eq!(clamped_2024.character.edition.as_deref(), Some("2024"));
+        assert_eq!(clamped_sheet.get("exhaustion").and_then(Value::as_i64), Some(6));
+    }
+
+    #[test]
+    fn apply_ddb_inbound_live_sync_updates_live_state_and_preserves_custom_entries() {
+        let existing_sheet = serde_json::json!({
+            "level": 5,
+            "class_name": "Scout",
+            "max_hp": 30,
+            "hp": 30,
+            "temp_hp": 0,
+            "death_save_successes": 0,
+            "death_save_failures": 0,
+            "spell_slot_1_max": 4,
+            "spell_slot_1_used": 0,
+            "pact_slot_level": 2,
+            "pact_slot_max": 2,
+            "pact_slot_used": 0,
+            "currency": { "cp": 0, "sp": 0, "ep": 0, "gp": 10, "pp": 0 },
+            "inspiration": false,
+            "exhaustion": 0,
+            "feats_notes": "Keep local note",
+            "sheet_inventory": [{ "id": "custom_item_1", "name": "Compass", "quantity": 1 }],
+            "sheet_features": [
+                {
+                    "id": "ddb:class:551",
+                    "name": "Arcane Surge",
+                    "category": "feature",
+                    "uses_max": 2,
+                    "uses_remaining": 2,
+                    "external_ref": { "id": 551, "entity_type_id": 12168134 }
+                },
+                {
+                    "id": "custom_iron_blade",
+                    "name": "Iron Blade",
+                    "category": "feature",
+                    "uses_max": 3,
+                    "uses_remaining": 3
+                }
+            ]
+        })
+        .to_string();
+
+        let incoming = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 9102,
+                "name": "Kestrel",
+                "baseHitPoints": 34,
+                "removedHitPoints": 12,
+                "temporaryHitPoints": 5,
+                "inspiration": true,
+                "deathSaves": { "successCount": 2, "failCount": 1 },
+                "currencies": { "cp": 5, "sp": 4, "ep": 0, "gp": 25, "pp": 1 },
+                "conditions": [{ "id": 4, "level": 2 }],
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 14 }, { "id": 3, "value": 12 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 12 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 6, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }],
+                "spellSlots": [{ "level": 1, "used": 2, "available": 4 }],
+                "pactMagic": [{ "level": 2, "used": 1, "available": 2 }],
+                "actions": {
+                    "class": [
+                        { "id": 999, "entityTypeId": 12168134, "name": "Filler", "limitedUse": { "maxUses": 1, "numberUsed": 0 } },
+                        { "id": 551, "entityTypeId": 12168134, "name": "Arcane Surge", "limitedUse": { "maxUses": 2, "numberUsed": 1 } }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let res = apply_ddb_inbound_live_sync(&existing_sheet, Some("2014"), incoming.as_bytes())
+            .unwrap();
+        assert!(res.changed);
+        let sheet: Map<String, Value> = serde_json::from_str(&res.updated_sheet_json).unwrap();
+        // baseHitPoints (34) + CON mod (+1) * level (6) = 40 max HP, removedHitPoints (12) -> 28 HP.
+        assert_eq!(sheet.get("max_hp").and_then(Value::as_i64), Some(40));
+        assert_eq!(sheet.get("hp").and_then(Value::as_i64), Some(28));
+        assert_eq!(sheet.get("temp_hp").and_then(Value::as_i64), Some(5));
+        assert_eq!(sheet.get("death_save_successes").and_then(Value::as_i64), Some(2));
+        assert_eq!(sheet.get("death_save_failures").and_then(Value::as_i64), Some(1));
+        assert_eq!(sheet.get("spell_slot_1_used").and_then(Value::as_i64), Some(2));
+        assert_eq!(sheet.get("pact_slot_used").and_then(Value::as_i64), Some(1));
+        assert_eq!(sheet.get("inspiration").and_then(Value::as_bool), Some(true));
+        assert_eq!(sheet.get("exhaustion").and_then(Value::as_i64), Some(2));
+        assert_eq!(sheet["currency"]["gp"].as_i64(), Some(25));
+        assert_eq!(sheet["currency"]["pp"].as_i64(), Some(1));
+
+        // Structural build fields, local notes, custom inventory, and custom actions stay intact.
+        assert_eq!(sheet.get("level").and_then(Value::as_i64), Some(5));
+        assert_eq!(sheet.get("feats_notes").and_then(Value::as_str), Some("Keep local note"));
+        assert_eq!(sheet["sheet_inventory"][0]["name"].as_str(), Some("Compass"));
+        let features = parse_action_array(sheet.get("sheet_features"));
+        let surge = features.iter().find(|a| a.name == "Arcane Surge").unwrap();
+        let iron = features.iter().find(|a| a.name == "Iron Blade").unwrap();
+        assert_eq!(surge.uses_remaining, Some(1));
+        assert_eq!(iron.uses_remaining, Some(3));
+
+        // Repeating the identical payload produces changed == false.
+        let second =
+            apply_ddb_inbound_live_sync(&res.updated_sheet_json, Some("2014"), incoming.as_bytes())
+                .unwrap();
+        assert!(!second.changed);
     }
 }

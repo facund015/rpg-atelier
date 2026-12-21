@@ -61,6 +61,15 @@ pub enum NetEvent {
         nickname: String,
         expression: String,
     },
+    RemoteSubmitExternalRoll {
+        peer_id: String,
+        nickname: String,
+        event_id: String,
+        actor_id: Option<i64>,
+        actor_name: String,
+        summary: String,
+        source: String,
+    },
     RemoteCreateActor {
         peer_id: String,
         name: String,
@@ -877,6 +886,54 @@ impl ProtocolHandler for AtelierProtocol {
                             nickname: clean_nick.clone(),
                             expression,
                         });
+                    }
+                    ClientRequest::SubmitExternalRoll {
+                        event_id,
+                        actor_id,
+                        actor_name,
+                        summary,
+                        source,
+                    } => {
+                        let event_id = event_id.trim();
+                        let actor_name = actor_name.trim();
+                        let summary = summary.trim();
+                        let source = source.trim();
+                        let valid_fields = (1..=128).contains(&event_id.len())
+                            && (1..=128).contains(&actor_name.len())
+                            && (1..=1024).contains(&summary.len())
+                            && (1..=64).contains(&source.len());
+                        if !valid_fields {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("invalid external roll payload"),
+                            }));
+                        } else if let Some(aid) = actor_id {
+                            if self.shared.is_actor_owner(aid, &peer_id).await {
+                                self.shared.emit(NetEvent::RemoteSubmitExternalRoll {
+                                    peer_id: peer_id.clone(),
+                                    nickname: clean_nick.clone(),
+                                    event_id: event_id.to_string(),
+                                    actor_id: Some(aid),
+                                    actor_name: actor_name.to_string(),
+                                    summary: summary.to_string(),
+                                    source: source.to_string(),
+                                });
+                            } else {
+                                let _ =
+                                    peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                        reason: String::from("you do not own this character"),
+                                    }));
+                            }
+                        } else {
+                            self.shared.emit(NetEvent::RemoteSubmitExternalRoll {
+                                peer_id: peer_id.clone(),
+                                nickname: clean_nick.clone(),
+                                event_id: event_id.to_string(),
+                                actor_id: None,
+                                actor_name: actor_name.to_string(),
+                                summary: summary.to_string(),
+                                source: source.to_string(),
+                            });
+                        }
                     }
                     ClientRequest::CreateActor {
                         name,
@@ -4388,5 +4445,186 @@ mod tests {
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_a);
         let _ = fs::remove_dir_all(&cache_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_external_roll_validates_fields_and_actor_ownership() {
+        let alice_secret = [17u8; 32];
+        let alice_peer = crate::protocol::peer_id_for_secret_key(&alice_secret);
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Northwind Keep"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: Some(884201),
+            },
+            active_scene_id: None,
+            scenes: vec![],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![
+                ActorRecord {
+                    id: 42,
+                    name: String::from("Kestrel"),
+                    owner_peer_id: Some(alice_peer.clone()),
+                    owner_name: Some(String::from("Alice")),
+                    sheet_json: String::from("{}"),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                ActorRecord {
+                    id: 99,
+                    name: String::from("Rowan"),
+                    owner_peer_id: Some(String::from("other-peer")),
+                    owner_name: Some(String::from("Bob")),
+                    sheet_json: String::from("{}"),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            ],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [18u8; 32],
+            snap,
+            None,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        let cache = std::env::temp_dir().join(format!(
+            "rpg_atelier_ext_roll_alice_{}",
+            std::process::id()
+        ));
+
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let client_task = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                let res = run_client_with_preset(
+                    String::from("Alice"),
+                    String::from("#22c55e"),
+                    alice_secret,
+                    InviteTarget::Addr(host_addr),
+                    cache,
+                    1024 * 1024,
+                    &mut cmd_rx,
+                    ev_tx,
+                    repaint,
+                    false,
+                )
+                .await;
+                if let Err(err) = &res {
+                    eprintln!("client error: {err}");
+                }
+                res
+            }
+        });
+
+        let mut connected = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !connected {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, NetEvent::ClientConnected { .. }) {
+                    connected = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if !connected {
+            let _ = cmd_tx.send(ClientCommand::Disconnect);
+            let _ = client_task.await;
+            let _ = host.router.shutdown().await;
+            panic!("client failed to connect");
+        }
+
+        // 1. Owned actor roll succeeds.
+        let _ = cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+            event_id: String::from("evt-owned-1"),
+            actor_id: Some(42),
+            actor_name: String::from("Kestrel"),
+            summary: String::from("[Stealth Check (DDB)] 19 | Dice: 1d20[15] + 4"),
+            source: String::from("web"),
+        }));
+        // 2. Freeform roll succeeds.
+        let _ = cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+            event_id: String::from("evt-free-2"),
+            actor_id: None,
+            actor_name: String::from("Alice"),
+            summary: String::from("[Roll (DDB)] 12 | Dice: 1d20[12]"),
+            source: String::from("web"),
+        }));
+        // 3. Blank event_id rejected.
+        let _ = cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+            event_id: String::from("   "),
+            actor_id: None,
+            actor_name: String::from("Alice"),
+            summary: String::from("12"),
+            source: String::from("web"),
+        }));
+        // 4. Oversized summary rejected.
+        let _ = cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+            event_id: String::from("evt-big"),
+            actor_id: None,
+            actor_name: String::from("Alice"),
+            summary: "x".repeat(1025),
+            source: String::from("web"),
+        }));
+        // 5. Unowned actor rejected.
+        let _ = cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+            event_id: String::from("evt-unowned"),
+            actor_id: Some(99),
+            actor_name: String::from("Rowan"),
+            summary: String::from("[Stealth (DDB)] 11"),
+            source: String::from("web"),
+        }));
+
+        let mut accepted = Vec::new();
+        let mut rejections = Vec::new();
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl2 && (accepted.len() < 2 || rejections.len() < 3) {
+            while let Ok(ev) = host_ev_rx.try_recv() {
+                if let NetEvent::RemoteSubmitExternalRoll { event_id, actor_id, .. } = ev {
+                    accepted.push((event_id, actor_id));
+                }
+            }
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let NetEvent::ClientBroadcast(ServerBroadcast::Rejected { reason }) = ev {
+                    rejections.push(reason);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            accepted,
+            vec![
+                (String::from("evt-owned-1"), Some(42)),
+                (String::from("evt-free-2"), None),
+            ]
+        );
+        assert_eq!(rejections.len(), 3);
+        assert!(rejections.iter().filter(|r| r.contains("invalid")).count() == 2);
+        assert!(rejections.iter().any(|r| r.contains("do not own")));
+
+        let _ = cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache);
     }
 }
