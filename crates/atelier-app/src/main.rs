@@ -34,16 +34,20 @@ use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::importers::ddb_gamelog::{
     infer_roll_kind, roll_entry_from_outcome, DdbRollContext, DdbRollEntry, DdbRollKind,
-    DdbRollRequest, DdbRollType,
+    DdbRollRequest, DdbRollType, EventIdDeduplicator,
 };
 #[cfg(feature = "ddb-auth")]
-use atelier_core::importers::ddb_gamelog::{GameLogEvent, GameLogMessageScope};
+use atelier_core::importers::ddb_gamelog::{
+    format_inbound_ddb_roll_summary, GameLogEvent, GameLogMessageScope, DDB_EVENT_SOURCE,
+};
 use atelier_core::importers::dndbeyond::{
     dndbeyond_v5_json_url, enrich_character_from_compendium, merge_dndbeyond_update,
     normalize_dndbeyond_campaign_id, normalize_dndbeyond_target, parse_dndbeyond_json,
     set_imported_character_edition, validate_dndbeyond_avatar_url, DndBeyondUpdateDiff,
     ImportResult, DNDBEYOND_ENDPOINT_PREFIX,
 };
+#[cfg(feature = "ddb-auth")]
+use atelier_core::importers::dndbeyond::apply_ddb_inbound_live_sync;
 use atelier_core::inventory::{
     attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
     remove_inventory_item, set_currency, set_inventory, total_carried_weight,
@@ -65,6 +69,10 @@ use atelier_net::ddb_auth::{
 };
 #[cfg(feature = "ddb-auth")]
 use atelier_net::ddb_gamelog::{DdbGameLogDispatcher, DdbGameLogStatus};
+#[cfg(feature = "ddb-auth")]
+use atelier_net::ddb_inbound::{
+    DdbInboundConfig, DdbInboundEvent, DdbInboundStatus, DdbInboundWorker, InboundExternalRoll,
+};
 #[cfg(feature = "ddb-auth")]
 use atelier_net::ddb_sync::{DdbOutboundSyncWorker, DdbSyncSnapshot, DdbSyncStatus};
 #[cfg(feature = "ddb-auth")]
@@ -726,10 +734,17 @@ struct AtelierApp {
     ddb_campaign_id_input: String,
     ddb_campaign_link_error: Option<String>,
     dismissed_ddb_campaign_prompts: HashSet<u64>,
+    ddb_inbound_seen_events: EventIdDeduplicator,
     #[cfg(feature = "ddb-auth")]
     ddb_gamelog: Option<DdbGameLogDispatcher>,
     #[cfg(feature = "ddb-auth")]
     ddb_gamelog_status: Option<DdbGameLogStatus>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_inbound: Option<DdbInboundWorker>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_inbound_status: DdbInboundStatus,
+    #[cfg(feature = "ddb-auth")]
+    ddb_inbound_last_config: Option<DdbInboundConfig>,
     #[cfg(feature = "ddb-auth")]
     ddb_active_campaigns: Vec<DdbCampaignSummary>,
     #[cfg(feature = "ddb-auth")]
@@ -1033,10 +1048,17 @@ impl AtelierApp {
             ddb_campaign_id_input: String::new(),
             ddb_campaign_link_error: None,
             dismissed_ddb_campaign_prompts: HashSet::new(),
+            ddb_inbound_seen_events: EventIdDeduplicator::default(),
             #[cfg(feature = "ddb-auth")]
             ddb_gamelog: None,
             #[cfg(feature = "ddb-auth")]
             ddb_gamelog_status: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_inbound: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_inbound_status: DdbInboundStatus::Offline,
+            #[cfg(feature = "ddb-auth")]
+            ddb_inbound_last_config: None,
             #[cfg(feature = "ddb-auth")]
             ddb_active_campaigns: Vec::new(),
             #[cfg(feature = "ddb-auth")]
@@ -1763,6 +1785,7 @@ impl AtelierApp {
         self.ddb_campaign_id_input.clear();
         self.ddb_campaign_link_error = None;
         self.dismissed_ddb_campaign_prompts.clear();
+        self.ddb_inbound_seen_events.clear();
         #[cfg(feature = "ddb-auth")]
         {
             self.ddb_gamelog_status = None;
@@ -1770,6 +1793,285 @@ impl AtelierApp {
             self.ddb_campaigns_loaded = false;
             self.ddb_campaigns_error = None;
             self.pending_ddb_campaigns_fetch = None;
+            self.ddb_inbound_last_config = None;
+            if let Some(worker) = self.ddb_inbound.as_ref() {
+                worker.configure(None);
+            }
+            self.ddb_inbound_status = DdbInboundStatus::Offline;
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn ensure_ddb_inbound_worker(&mut self) -> &DdbInboundWorker {
+        if self.ddb_inbound.is_none() {
+            self.ddb_inbound = Some(DdbInboundWorker::spawn(
+                Arc::clone(&self.ddb_auth),
+                Arc::clone(&self.repaint),
+            ));
+        }
+        self.ddb_inbound.as_ref().expect("ddb_inbound initialized")
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn desired_ddb_inbound_config(&self) -> Option<DdbInboundConfig> {
+        let profile_id = self.active_vault_profile_id();
+        if !self.ddb_auth.has_saved_session(&profile_id) {
+            return None;
+        }
+        let open_system = self.snapshot.as_ref().map(|s| s.metadata.system_id.as_str());
+        if let Some(sys) = open_system {
+            if sys != DEFAULT_SYSTEM_ID {
+                return None;
+            }
+        }
+        let game_id = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID)
+            .and_then(|s| s.metadata.ddb_campaign_id);
+        let mut tracked_characters: Vec<u64> = self
+            .character_vault
+            .list_for_profile(&profile_id)
+            .into_iter()
+            .filter(|c| c.system_id == DEFAULT_SYSTEM_ID)
+            .filter_map(|c| {
+                c.dndbeyond_source
+                    .as_ref()
+                    .filter(|s| s.sync_inbound)
+                    .map(|s| s.character_id)
+            })
+            .collect();
+        tracked_characters.sort_unstable();
+        tracked_characters.dedup();
+        if game_id.is_none() && tracked_characters.is_empty() {
+            return None;
+        }
+        Some(DdbInboundConfig {
+            profile_id,
+            game_id,
+            tracked_characters,
+        })
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn sync_ddb_inbound_worker_config(&mut self) {
+        let desired = self.desired_ddb_inbound_config();
+        if desired == self.ddb_inbound_last_config {
+            return;
+        }
+        self.ddb_inbound_last_config = desired.clone();
+        match desired {
+            Some(cfg) => {
+                self.ensure_ddb_inbound_worker().configure(Some(cfg));
+            }
+            None => {
+                if let Some(worker) = self.ddb_inbound.as_ref() {
+                    worker.configure(None);
+                }
+                self.ddb_inbound_status = DdbInboundStatus::Offline;
+            }
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn ddb_inbound_pill(&self) -> (&'static str, egui::Color32, bool) {
+        match &self.ddb_inbound_status {
+            DdbInboundStatus::WsLive => ("WS live", theme::STATUS_OK, false),
+            DdbInboundStatus::Polling { .. } => ("Polling", theme::ACCENT_BRASS, false),
+            DdbInboundStatus::Connecting => ("WS connecting", theme::ACCENT_BRASS, false),
+            DdbInboundStatus::AuthRequired { .. } => ("Re-auth needed", theme::STATUS_DANGER, true),
+            DdbInboundStatus::Offline => ("Offline", theme::TEXT_MUTED, false),
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn resolve_inbound_ddb_actor(
+        &self,
+        entity_id: Option<u64>,
+        fallback_name: &str,
+    ) -> Option<(i64, String, bool)> {
+        let snap = self.snapshot.as_ref()?;
+        let profile_id = self.active_vault_profile_id();
+        let lobby_id = self.current_campaign_lobby_id()?;
+        let local_peer = self.local_peer_id();
+        if let Some(ddb_id) = entity_id {
+            if let Some(local) = self
+                .character_vault
+                .find_by_dndbeyond_id(&profile_id, ddb_id)
+            {
+                if let Some(link) = local.link_for_lobby(&lobby_id) {
+                    if let Some(actor) = snap.actors.iter().find(|a| a.id == link.actor_id) {
+                        let strict_owner = !self.is_remote_player
+                            || actor.owner_peer_id.as_deref() == Some(local_peer.as_str());
+                        return Some((actor.id, actor.name.clone(), strict_owner));
+                    }
+                }
+            }
+        }
+        if !self.is_remote_player && !fallback_name.trim().is_empty() {
+            if let Some(actor) = snap
+                .actors
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(fallback_name.trim()))
+            {
+                return Some((actor.id, actor.name.clone(), true));
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn handle_ddb_inbound_roll(&mut self, roll: InboundExternalRoll) {
+        if roll.source.eq_ignore_ascii_case(DDB_EVENT_SOURCE) || roll.event_id.trim().is_empty() {
+            return;
+        }
+        let (fallback_name, summary) = format_inbound_ddb_roll_summary(&roll.request);
+        let matched = self.resolve_inbound_ddb_actor(roll.entity_id, &fallback_name);
+        let actor_name = matched
+            .as_ref()
+            .map(|(_, n, _)| n.clone())
+            .unwrap_or(fallback_name);
+
+        if !self.is_remote_player {
+            if !self.ddb_inbound_seen_events.insert_if_new(&roll.event_id) {
+                return;
+            }
+            self.append_combat_log("roll", &actor_name, &summary);
+            return;
+        }
+
+        let submit_actor_id = match matched {
+            Some((aid, _, true)) => Some(aid),
+            Some((_, _, false)) => return,
+            None if roll.entity_id.is_none() && roll.is_own_ddb_user => None,
+            None => return,
+        };
+        if !self.ddb_inbound_seen_events.insert_if_new(&roll.event_id) {
+            return;
+        }
+        self.net
+            .send_client(ClientCommand::SendRequest(ClientRequest::SubmitExternalRoll {
+                event_id: roll.event_id,
+                actor_id: submit_actor_id,
+                actor_name,
+                summary,
+                source: roll.source,
+            }));
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn handle_ddb_inbound_character_update(&mut self, character_id: u64, raw_bytes: &[u8]) {
+        let profile_id = self.active_vault_profile_id();
+        let Some((local_id, local_name, existing_sheet, existing_edition, sync_outbound)) = self
+            .character_vault
+            .find_by_dndbeyond_id(&profile_id, character_id)
+            .and_then(|c| {
+                let src = c.dndbeyond_source.as_ref()?;
+                if !src.sync_inbound {
+                    return None;
+                }
+                Some((
+                    c.id.clone(),
+                    c.name.clone(),
+                    c.sheet_json.clone(),
+                    c.edition.clone(),
+                    src.sync_outbound,
+                ))
+            })
+        else {
+            return;
+        };
+
+        let Ok(res) = apply_ddb_inbound_live_sync(
+            &existing_sheet,
+            existing_edition.as_deref(),
+            raw_bytes,
+        ) else {
+            return;
+        };
+        if !res.changed {
+            return;
+        }
+
+        // Record inbound baseline BEFORE mutating local or campaign state to prevent echo PUTs.
+        self.record_ddb_inbound_snapshot(character_id, &res.updated_sheet_json, sync_outbound);
+        let now = current_unix_seconds();
+
+        let linked_actor = self.current_campaign_lobby_id().and_then(|lobby_id| {
+            let link = self
+                .character_vault
+                .get(&local_id)?
+                .link_for_lobby(&lobby_id)?;
+            let actor = self
+                .snapshot
+                .as_ref()?
+                .actors
+                .iter()
+                .find(|a| a.id == link.actor_id)?;
+            Some((lobby_id, actor.clone()))
+        });
+
+        if let Some((lobby_id, mut actor)) = linked_actor {
+            if !self.is_remote_player {
+                actor.sheet_json = res.updated_sheet_json.clone();
+                let _ = self.character_vault.update_sheet(
+                    &local_id,
+                    &local_name,
+                    &res.updated_sheet_json,
+                    now,
+                );
+                let _ = self.character_vault.mark_dndbeyond_synced(&local_id, now);
+                if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
+                    let _ = self.character_vault.pull_from_campaign(
+                        &local_id,
+                        &lobby_id,
+                        saved.id,
+                        saved.rev,
+                        &saved.name,
+                        &saved.sheet_json,
+                        now,
+                    );
+                }
+            } else {
+                let local_peer = self.local_peer_id();
+                if actor.owner_peer_id.as_deref() != Some(local_peer.as_str()) {
+                    return;
+                }
+                let _ = self.character_vault.update_sheet(
+                    &local_id,
+                    &local_name,
+                    &res.updated_sheet_json,
+                    now,
+                );
+                let _ = self.character_vault.mark_dndbeyond_synced(&local_id, now);
+                self.pending_vault_pushes
+                    .insert((lobby_id, actor.id), local_id.clone());
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::UpdateActorSheet {
+                        actor_id: actor.id,
+                        name: actor.name,
+                        sheet_json: res.updated_sheet_json.clone(),
+                    },
+                ));
+            }
+        } else {
+            let _ = self.character_vault.update_sheet(
+                &local_id,
+                &local_name,
+                &res.updated_sheet_json,
+                now,
+            );
+            let _ = self.character_vault.mark_dndbeyond_synced(&local_id, now);
+        }
+
+        self.standalone_sheet_cache = None;
+        if res.summary_parts.is_empty() {
+            self.status_message = format!("Synced {local_name} from D&D Beyond.");
+        } else {
+            self.status_message = format!(
+                "Synced {local_name} from D&D Beyond: {}",
+                res.summary_parts.join(", ")
+            );
         }
     }
 
@@ -1938,35 +2240,44 @@ impl AtelierApp {
                                 open_account = true;
                             }
                         });
-                    } else if let Some(status) = self.ddb_gamelog_status.as_ref() {
-                        match status {
-                            DdbGameLogStatus::Sent { action, .. } => {
-                                ui.label(theme::muted(format!("Last roll sent: {action}")));
-                            }
-                            DdbGameLogStatus::AuthRequired { .. } => {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Re-auth needed to post rolls.")
-                                            .color(theme::STATUS_DANGER),
-                                    );
-                                    if ui.add(theme::small_button("Sign in")).clicked() {
-                                        open_account = true;
-                                    }
-                                });
-                            }
-                            DdbGameLogStatus::Forbidden { detail }
-                            | DdbGameLogStatus::Failed { detail } => {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!("Game Log error: {detail}"))
-                                            .color(theme::STATUS_DANGER),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
                     } else {
-                        ui.label(theme::muted("Ready to mirror rolls."));
+                        let (in_text, in_color, in_reauth) = self.ddb_inbound_pill();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(format!("● {in_text}")).color(in_color));
+                            if in_reauth && ui.add(theme::small_button("Sign in")).clicked() {
+                                open_account = true;
+                            }
+                        });
+                        if let Some(status) = self.ddb_gamelog_status.as_ref() {
+                            match status {
+                                DdbGameLogStatus::Sent { action, .. } => {
+                                    ui.label(theme::muted(format!("Last roll sent: {action}")));
+                                }
+                                DdbGameLogStatus::AuthRequired { .. } => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Re-auth needed to post rolls.")
+                                                .color(theme::STATUS_DANGER),
+                                        );
+                                        if ui.add(theme::small_button("Sign in")).clicked() {
+                                            open_account = true;
+                                        }
+                                    });
+                                }
+                                DdbGameLogStatus::Forbidden { detail }
+                                | DdbGameLogStatus::Failed { detail } => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("Game Log error: {detail}"))
+                                                .color(theme::STATUS_DANGER),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.label(theme::muted("Ready to mirror rolls."));
+                        }
                     }
                 }
             } else {
@@ -2366,6 +2677,32 @@ impl AtelierApp {
                 self.ddb_gamelog_status = Some(status);
             }
         }
+        self.sync_ddb_inbound_worker_config();
+        let mut inbound_events = Vec::new();
+        if let Some(worker) = self.ddb_inbound.as_ref() {
+            while let Some(ev) = worker.try_recv_event() {
+                inbound_events.push(ev);
+            }
+        }
+        for ev in inbound_events {
+            match ev {
+                DdbInboundEvent::StatusChanged(status) => {
+                    self.ddb_inbound_status = status;
+                }
+                DdbInboundEvent::ExternalRollReceived(roll) => {
+                    self.handle_ddb_inbound_roll(roll);
+                }
+                DdbInboundEvent::CharacterUpdated {
+                    character_id,
+                    raw_bytes,
+                } => {
+                    self.handle_ddb_inbound_character_update(character_id, &raw_bytes);
+                }
+                DdbInboundEvent::SyncError { detail, .. } => {
+                    self.status_message = format!("D&D Beyond inbound sync: {detail}");
+                }
+            }
+        }
         if let Some(worker) = self.ddb_sync.as_ref() {
             let mut synced_updates = Vec::new();
             while let Some(ev) = worker.try_recv_event() {
@@ -2520,6 +2857,11 @@ impl AtelierApp {
         self.ddb_campaigns_loaded = false;
         self.ddb_campaigns_error = None;
         self.pending_ddb_campaigns_fetch = None;
+        self.ddb_inbound_last_config = None;
+        if let Some(worker) = self.ddb_inbound.as_ref() {
+            worker.configure(None);
+        }
+        self.ddb_inbound_status = DdbInboundStatus::Offline;
         self.status_message = String::from("Signed out of D&D Beyond for this profile.");
     }
 
@@ -2553,11 +2895,19 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn record_ddb_inbound_snapshot(&mut self, character_id: u64, sheet_json: &str) {
+    fn record_ddb_inbound_snapshot(
+        &mut self,
+        character_id: u64,
+        sheet_json: &str,
+        ensure_worker: bool,
+    ) {
         let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(character_id, sheet_json) else {
             return;
         };
-        if let Some(worker) = self.ddb_sync.as_ref() {
+        if ensure_worker {
+            self.ensure_ddb_sync_worker()
+                .record_inbound_snapshot(snapshot);
+        } else if let Some(worker) = self.ddb_sync.as_ref() {
             worker.record_inbound_snapshot(snapshot);
         }
     }
@@ -2635,6 +2985,15 @@ impl AtelierApp {
                                     None => String::from("Campaign Game Log: Not linked"),
                                 };
                                 ui.label(theme::muted(status));
+                                if snap.metadata.ddb_campaign_id.is_some()
+                                    && self.ddb_auth.has_saved_session(&profile_id)
+                                {
+                                    let (in_text, in_color, _) = self.ddb_inbound_pill();
+                                    ui.label(
+                                        egui::RichText::new(format!("Inbound status: {in_text}"))
+                                            .color(in_color),
+                                    );
+                                }
                             }
                         }
                     });
@@ -2760,7 +3119,7 @@ impl AtelierApp {
     #[cfg(feature = "ddb-auth")]
     fn render_ddb_sync_bar(&mut self, ui: &mut egui::Ui, local_id: &str, id_scope: &str) {
         let profile_id = self.active_vault_profile_id();
-        let Some((char_id, mut sync_outbound, sync_inbound, sheet_json)) = self
+        let Some((char_id, mut sync_outbound, mut sync_inbound, sheet_json)) = self
             .character_vault
             .get(local_id)
             .and_then(|c| {
@@ -2782,7 +3141,7 @@ impl AtelierApp {
             .get(&char_id)
             .cloned()
             .unwrap_or(DdbSyncStatus::Idle);
-        let (pill_text, pill_color, needs_reauth) = match &status {
+        let (pill_text, pill_color, out_needs_reauth) = match &status {
             DdbSyncStatus::Idle => {
                 if !signed_in {
                     ("DDB signed out", theme::TEXT_MUTED, false)
@@ -2806,6 +3165,14 @@ impl AtelierApp {
                 ("DDB read-only (403)", theme::STATUS_DANGER, false)
             }
         };
+        let (in_pill_text, in_pill_color, in_needs_reauth) = self.ddb_inbound_pill();
+        let show_inbound_pill = signed_in
+            && (sync_inbound
+                || self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.metadata.ddb_campaign_id.is_some()));
+        let needs_reauth = out_needs_reauth || in_needs_reauth;
 
         let mut toggled = false;
         let mut sync_now_clicked = false;
@@ -2819,8 +3186,24 @@ impl AtelierApp {
                     {
                         toggled = true;
                     }
+                    if ui
+                        .checkbox(&mut sync_inbound, "Sync from D&D Beyond")
+                        .changed()
+                    {
+                        toggled = true;
+                    }
                     ui.label(egui::RichText::new(pill_text).color(pill_color).strong());
-                    if signed_in && sync_outbound && ui.add(theme::small_button("Sync now")).clicked() {
+                    if show_inbound_pill {
+                        ui.label(
+                            egui::RichText::new(in_pill_text)
+                                .color(in_pill_color)
+                                .strong(),
+                        );
+                    }
+                    if signed_in
+                        && (sync_outbound || sync_inbound)
+                        && ui.add(theme::small_button("Sync now")).clicked()
+                    {
                         sync_now_clicked = true;
                     }
                     if needs_reauth && ui.add(theme::small_button("Sign in")).clicked() {
@@ -2843,12 +3226,19 @@ impl AtelierApp {
                     worker.seed_baseline(profile_id.clone(), snapshot);
                 }
             }
+            self.sync_ddb_inbound_worker_config();
         }
         if sync_now_clicked {
-            if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
-                let worker = self.ensure_ddb_sync_worker();
-                worker.enqueue_update(profile_id.clone(), snapshot);
-                worker.sync_now(profile_id.clone(), char_id);
+            if sync_outbound {
+                if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
+                    let worker = self.ensure_ddb_sync_worker();
+                    worker.enqueue_update(profile_id.clone(), snapshot);
+                    worker.sync_now(profile_id.clone(), char_id);
+                }
+            }
+            if sync_inbound {
+                self.sync_ddb_inbound_worker_config();
+                self.ensure_ddb_inbound_worker().pull_now(char_id);
             }
         }
         if reauth_clicked {
@@ -3079,7 +3469,7 @@ impl AtelierApp {
                     let new_portrait_hash = saved.portrait_asset_hash.clone();
                     #[cfg(feature = "ddb-auth")]
                     if let Some((cid, json)) = inbound_ddb_snapshot.as_ref() {
-                        self.record_ddb_inbound_snapshot(*cid, json);
+                        self.record_ddb_inbound_snapshot(*cid, json, false);
                     }
                     self.standalone_sheet_cache = None;
                     self.local_vault_selected_id = Some(target_id.clone());
@@ -3113,7 +3503,7 @@ impl AtelierApp {
                     let saved_name = saved.name.clone();
                     #[cfg(feature = "ddb-auth")]
                     if let Some((cid, json)) = inbound_ddb_snapshot.as_ref() {
-                        self.record_ddb_inbound_snapshot(*cid, json);
+                        self.record_ddb_inbound_snapshot(*cid, json, false);
                     }
                     self.local_vault_selected_id = Some(saved_id);
                     if !self.local_vault_system_filter.is_empty()
@@ -8376,6 +8766,41 @@ impl AtelierApp {
                         }
                     }
                 }
+            }
+            NetEvent::RemoteSubmitExternalRoll {
+                peer_id,
+                nickname,
+                event_id,
+                actor_id,
+                actor_name,
+                summary,
+                source: _,
+            } => {
+                if self.is_remote_player {
+                    return;
+                }
+                let authorized_name = if let Some(aid) = actor_id {
+                    self.snapshot.as_ref().and_then(|snap| {
+                        snap.actors
+                            .iter()
+                            .find(|a| a.id == aid && actor_accessible_to(a, &peer_id))
+                            .map(|a| a.name.clone())
+                    })
+                } else {
+                    let clean = actor_name.trim();
+                    Some(if clean.is_empty() {
+                        nickname
+                    } else {
+                        clean.to_string()
+                    })
+                };
+                let Some(display_name) = authorized_name else {
+                    return;
+                };
+                if !self.ddb_inbound_seen_events.insert_if_new(&event_id) {
+                    return;
+                }
+                self.append_combat_log("roll", &display_name, &summary);
             }
             NetEvent::RemoteRollDice {
                 peer_id,
@@ -36286,6 +36711,376 @@ mod tests {
 
         drop(app);
         drop(player_app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_inbound_multipeer_dedup_and_nonowner_isolation() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_inbound_dedup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("northwind.sqlite");
+        let store = CampaignStore::create(&db_path, "Northwind Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let actor_a = store
+            .create_actor("Kestrel", Some("peer-alice"), "{}")
+            .unwrap();
+        let mut snap = store.load_snapshot().unwrap();
+        snap.actors = vec![actor_a.clone()];
+
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+
+        let make_roll = |event_id: &str| InboundExternalRoll {
+            event_id: event_id.to_string(),
+            source: String::from("web"),
+            entity_id: None,
+            is_own_ddb_user: false,
+            request: DdbRollRequest::new(
+                String::from("Perception"),
+                vec![roll_entry_from_outcome(
+                    &dice::evaluate("1d20+3").unwrap(),
+                    DdbRollType::Check,
+                    DdbRollKind::None,
+                )],
+                DdbRollContext {
+                    name: Some(String::from("Kestrel")),
+                    ..Default::default()
+                },
+            ),
+        };
+
+        // GM hears evt-dup-1 locally over WS.
+        app.handle_ddb_inbound_roll(make_roll("evt-dup-1"));
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 1);
+
+        // Owning peer also submits evt-dup-1 -> deduplicated.
+        app.handle_net_event(NetEvent::RemoteSubmitExternalRoll {
+            peer_id: String::from("peer-alice"),
+            nickname: String::from("Alice"),
+            event_id: String::from("evt-dup-1"),
+            actor_id: Some(actor_a.id),
+            actor_name: String::from("Kestrel"),
+            summary: String::from("[Perception Check (DDB)] 15 | Dice: 1d20[12] + 3"),
+            source: String::from("web"),
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 1);
+
+        // Non-owner peer attempting to log for Kestrel is ignored.
+        app.handle_net_event(NetEvent::RemoteSubmitExternalRoll {
+            peer_id: String::from("peer-bob"),
+            nickname: String::from("Bob"),
+            event_id: String::from("evt-spoof"),
+            actor_id: Some(actor_a.id),
+            actor_name: String::from("Kestrel"),
+            summary: String::from("[Perception Check (DDB)] 20 | Dice: 1d20[17] + 3"),
+            source: String::from("web"),
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 1);
+
+        // Owning peer submits distinct evt-2 -> appended.
+        app.handle_net_event(NetEvent::RemoteSubmitExternalRoll {
+            peer_id: String::from("peer-alice"),
+            nickname: String::from("Alice"),
+            event_id: String::from("evt-2"),
+            actor_id: Some(actor_a.id),
+            actor_name: String::from("Kestrel"),
+            summary: String::from("[Stealth Check (DDB)] 18 | Dice: 1d20[14] + 4"),
+            source: String::from("web"),
+        });
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), 2);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_inbound_character_update_suppresses_outbound_echo_puts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let put_count_bg = Arc::clone(&put_count);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock put server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("PUT ") {
+                        put_count_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let body = r#"{"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_inbound_echo_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("northwind.sqlite");
+        let store = CampaignStore::create(&db_path, "Northwind Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let snap = store.load_snapshot().unwrap();
+
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+
+        let profile_id = app.active_vault_profile_id();
+        app.ddb_auth
+            .save_session(&profile_id, "cobalt-secret")
+            .unwrap();
+        app.ddb_sync = Some(DdbOutboundSyncWorker::spawn_with_config(
+            Arc::clone(&app.ddb_auth),
+            format!("http://127.0.0.1:{port}"),
+            std::time::Duration::from_millis(30),
+            Arc::new(|| {}),
+        ));
+
+        let initial_v5 = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 774411,
+                "name": "Kestrel",
+                "baseHitPoints": 30,
+                "removedHitPoints": 0,
+                "temporaryHitPoints": 0,
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 10 }, { "id": 3, "value": 10 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 3, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }],
+                "spellSlots": [{ "level": 1, "used": 0, "available": 4 }]
+            }
+        })
+        .to_string();
+        let mut parsed = parse_dndbeyond_json(initial_v5.as_bytes()).unwrap();
+        let mut init_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&parsed.character.sheet_json).unwrap();
+        init_sheet.insert(String::from("feats_notes"), serde_json::json!("Local note"));
+        init_sheet.insert(
+            String::from("sheet_features"),
+            serde_json::json!([{ "id": "custom_iron_blade", "name": "Iron Blade", "category": "feature", "uses_max": 2, "uses_remaining": 2 }]),
+        );
+        let initial_sheet = serde_json::to_string(&init_sheet).unwrap();
+        parsed.character.sheet_json = initial_sheet.clone();
+        if let Some(src) = parsed.character.dndbeyond_source.as_mut() {
+            src.sync_outbound = true;
+            src.sync_inbound = true;
+        }
+        let saved = app
+            .character_vault
+            .insert_character(parsed.character, &profile_id, 1)
+            .unwrap()
+            .clone();
+        let saved_id = saved.id.clone();
+
+        let lobby_id = app.current_campaign_lobby_id().unwrap();
+        let actor = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor("Kestrel", None, &initial_sheet)
+            .unwrap();
+        app.snapshot.as_mut().unwrap().actors.push(actor.clone());
+        app.character_vault
+            .bind_link(
+                &saved_id,
+                &lobby_id,
+                "Northwind Keep",
+                DEFAULT_SYSTEM_ID,
+                Some("2014"),
+                actor.id,
+                actor.rev,
+                &actor.name,
+                &initial_sheet,
+                1,
+            )
+            .unwrap();
+
+        let incoming_v5 = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 774411,
+                "name": "Kestrel",
+                "baseHitPoints": 30,
+                "removedHitPoints": 8,
+                "temporaryHitPoints": 4,
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 10 }, { "id": 3, "value": 10 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 3, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }],
+                "spellSlots": [{ "level": 1, "used": 2, "available": 4 }]
+            }
+        })
+        .to_string();
+
+        app.handle_ddb_inbound_character_update(774411, incoming_v5.as_bytes());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        assert_eq!(
+            put_count.load(Ordering::Relaxed),
+            0,
+            "inbound character sync must emit zero echo PUT requests"
+        );
+        let updated_vault = app.character_vault.get(&saved_id).unwrap();
+        let v_sheet: serde_json::Value = serde_json::from_str(&updated_vault.sheet_json).unwrap();
+        assert_eq!(v_sheet["hp"].as_i64(), Some(22));
+        assert_eq!(v_sheet["temp_hp"].as_i64(), Some(4));
+        assert_eq!(v_sheet["spell_slot_1_used"].as_i64(), Some(2));
+        assert_eq!(v_sheet["feats_notes"].as_str(), Some("Local note"));
+        assert_eq!(v_sheet["sheet_features"][0]["name"].as_str(), Some("Iron Blade"));
+        let updated_actor = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == actor.id)
+            .unwrap();
+        let a_sheet: serde_json::Value = serde_json::from_str(&updated_actor.sheet_json).unwrap();
+        assert_eq!(a_sheet["hp"].as_i64(), Some(22));
+
+        // Character with sync_inbound = false ignores inbound updates.
+        app.character_vault
+            .set_dndbeyond_sync_flags(&saved_id, true, false, 2)
+            .unwrap();
+        let incoming_v5_b = incoming_v5.replace("\"removedHitPoints\":8", "\"removedHitPoints\":15");
+        app.handle_ddb_inbound_character_update(774411, incoming_v5_b.as_bytes());
+        let untouched: serde_json::Value =
+            serde_json::from_str(&app.character_vault.get(&saved_id).unwrap().sheet_json).unwrap();
+        assert_eq!(untouched["hp"].as_i64(), Some(22));
+
+        stop.store(true, Ordering::Relaxed);
+        drop(app);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_inbound_status_pills_render_in_sync_bar_and_campaign_card() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_inbound_pills_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("northwind.sqlite");
+        let store = CampaignStore::create(&db_path, "Northwind Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let snap = store.load_snapshot().unwrap();
+
+        let mut app = AtelierApp::default();
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_campaign_ddb_campaign_id(Some(884201));
+
+        let profile_id = app.active_vault_profile_id();
+        app.ddb_auth
+            .save_session(&profile_id, "cobalt-secret")
+            .unwrap();
+        let rowan_v5 = serde_json::json!({
+            "success": true,
+            "data": {
+                "id": 998877,
+                "name": "Rowan",
+                "baseHitPoints": 20,
+                "removedHitPoints": 0,
+                "stats": [
+                    { "id": 1, "value": 10 }, { "id": 2, "value": 10 }, { "id": 3, "value": 10 },
+                    { "id": 4, "value": 10 }, { "id": 5, "value": 10 }, { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "level": 2, "definition": { "name": "Scout", "hitDice": 8, "sourceId": 1, "isLegacy": true } }]
+            }
+        })
+        .to_string();
+        let mut parsed = parse_dndbeyond_json(rowan_v5.as_bytes()).unwrap();
+        if let Some(src) = parsed.character.dndbeyond_source.as_mut() {
+            src.sync_outbound = false;
+            src.sync_inbound = true;
+        }
+        let saved_id = app
+            .character_vault
+            .insert_character(parsed.character, &profile_id, 1)
+            .unwrap()
+            .id
+            .clone();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        for (status, expected_label) in [
+            (DdbInboundStatus::WsLive, "WS live"),
+            (
+                DdbInboundStatus::Polling {
+                    reason: String::from("retry"),
+                },
+                "Polling",
+            ),
+            (DdbInboundStatus::Offline, "Offline"),
+            (
+                DdbInboundStatus::AuthRequired {
+                    detail: String::from("401"),
+                },
+                "Re-auth needed",
+            ),
+        ] {
+            app.ddb_inbound_status = status;
+            let _ = ctx.run_ui(input.clone(), |ui| {
+                app.render_ddb_sync_bar(ui, &saved_id, "pill_test");
+                app.render_ddb_campaign_link_card(ui);
+            });
+            let out = ctx.run_ui(input.clone(), |ui| {
+                app.render_ddb_sync_bar(ui, &saved_id, "pill_test");
+                app.render_ddb_campaign_link_card(ui);
+            });
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Sync from D&D Beyond")),
+                "missing Sync from D&D Beyond checkbox"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains(expected_label)),
+                "expected status pill '{expected_label}' in {texts:?}"
+            );
+        }
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

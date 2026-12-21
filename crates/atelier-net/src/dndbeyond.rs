@@ -94,11 +94,11 @@ pub(crate) async fn fetch_dndbeyond_from_url(
     fetch_dndbeyond_from_url_with_bearer(url, None, timeout).await
 }
 
-pub(crate) async fn fetch_dndbeyond_from_url_with_bearer(
+pub(crate) async fn fetch_dndbeyond_bytes_from_url_with_bearer(
     url: &str,
     bearer: Option<&str>,
     timeout: Duration,
-) -> Result<ImportResult, DndBeyondFetchError> {
+) -> Result<Vec<u8>, DndBeyondFetchError> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(USER_AGENT)
@@ -167,6 +167,15 @@ pub(crate) async fn fetch_dndbeyond_from_url_with_bearer(
         )));
     }
 
+    Ok(bytes.to_vec())
+}
+
+pub(crate) async fn fetch_dndbeyond_from_url_with_bearer(
+    url: &str,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> Result<ImportResult, DndBeyondFetchError> {
+    let bytes = fetch_dndbeyond_bytes_from_url_with_bearer(url, bearer, timeout).await?;
     parse_dndbeyond_json(&bytes).map_err(DndBeyondFetchError::from)
 }
 
@@ -296,24 +305,28 @@ pub async fn fetch_dndbeyond_character_with_auth(
 }
 
 #[cfg(feature = "ddb-auth")]
-pub(crate) async fn fetch_dndbeyond_character_from_url_with_auth(
+pub(crate) async fn fetch_dndbeyond_bytes_from_url_with_auth(
     url: &str,
     auth: &crate::ddb_auth::DdbAuthManager,
     profile_id: &str,
-) -> Result<ImportResult, DndBeyondFetchError> {
+) -> Result<Vec<u8>, DndBeyondFetchError> {
     let token = auth
         .bearer_token(profile_id)
         .await
         .map_err(map_auth_err_to_fetch)?;
-    match fetch_dndbeyond_from_url_with_bearer(url, Some(token.as_str()), DNDBEYOND_FETCH_TIMEOUT)
-        .await
+    match fetch_dndbeyond_bytes_from_url_with_bearer(
+        url,
+        Some(token.as_str()),
+        DNDBEYOND_FETCH_TIMEOUT,
+    )
+    .await
     {
         Err(DndBeyondFetchError::AuthRequired(_)) => {
             let refreshed = auth
                 .force_refresh(profile_id)
                 .await
                 .map_err(map_auth_err_to_fetch)?;
-            fetch_dndbeyond_from_url_with_bearer(
+            fetch_dndbeyond_bytes_from_url_with_bearer(
                 url,
                 Some(refreshed.as_str()),
                 DNDBEYOND_FETCH_TIMEOUT,
@@ -322,6 +335,16 @@ pub(crate) async fn fetch_dndbeyond_character_from_url_with_auth(
         }
         other => other,
     }
+}
+
+#[cfg(feature = "ddb-auth")]
+pub(crate) async fn fetch_dndbeyond_character_from_url_with_auth(
+    url: &str,
+    auth: &crate::ddb_auth::DdbAuthManager,
+    profile_id: &str,
+) -> Result<ImportResult, DndBeyondFetchError> {
+    let bytes = fetch_dndbeyond_bytes_from_url_with_auth(url, auth, profile_id).await?;
+    parse_dndbeyond_json(&bytes).map_err(DndBeyondFetchError::from)
 }
 
 /// Spawns a background fetch using the profile's authenticated bearer token.

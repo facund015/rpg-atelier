@@ -128,6 +128,14 @@ pub fn parse_lobby_target(raw: &str) -> Result<InviteTarget, ProtocolError> {
 pub enum ClientRequest {
     MoveToken { token_id: i64, x: f32, y: f32 },
     RollDice { expression: String },
+    SubmitExternalRoll {
+        event_id: String,
+        #[serde(default)]
+        actor_id: Option<i64>,
+        actor_name: String,
+        summary: String,
+        source: String,
+    },
     CreateActor {
         name: String,
         sheet_json: String,
