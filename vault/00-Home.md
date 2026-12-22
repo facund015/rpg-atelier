@@ -23,5 +23,5 @@ Map-first v0.1 core (`DEC-006`), UI polish (`DEC-012`), all three starter system
 [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] Phases 0–5 (including `2026-12-21-ddb-inbound-gamelog-and-sheet-sync`, locking `tokio-tungstenite` behind `atelier-net/ddb-auth` for live inbound Game Log events and echo-suppressed sheet sync) are implemented, synced, and archived. There are currently no active OpenSpec changes open.
 
 Documented next steps:
-- **Bug Fixes**: Spell upcasting and D&D Beyond scaling import (GitHub #92); macOS Keychain prompt storm from uncached session reads and ad-hoc dev signatures (GitHub #93).
+- **Bug Fixes**: Spell upcasting and D&D Beyond scaling import (GitHub #92); macOS Keychain prompt storm from uncached session reads and ad-hoc dev signatures (GitHub #93); hide empty `Class` and `Background` identity fields on monster cards (GitHub #96).
 - **Major Features**: Multi-map scenes ([[DEC-015 Multi-Map Scenes]], [[OPEN-007 Multi-Map Scene Data Model and Canvas Semantics]], GitHub #94); character-derived campaign compendium snapshots ([[DEC-016 Character-Derived Campaign Compendium Snapshots]], [[OPEN-008 Character-Derived Compendium Snapshot Lifecycle]], GitHub #95).
