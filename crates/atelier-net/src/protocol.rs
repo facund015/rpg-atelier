@@ -185,6 +185,8 @@ pub enum ClientRequest {
         target_actor_ids: Vec<i64>,
         #[serde(default)]
         roll_mode_id: String,
+        #[serde(default)]
+        preferred_slot_level: Option<u8>,
     },
     RollActorInitiative {
         actor_id: i64,
