@@ -73,3 +73,10 @@ When casting a leveled spell (`spell_level > 0`) without `uses_max` on a sheet w
 #### Scenario: Leaving cantrips, per-spell limited-use spells, and untracked sheets unaffected while supporting explicit upcast
 - **WHEN** a caster casts a cantrip (`spell_level == 0`), a leveled spell with `uses_max > 0`, a leveled spell on a sheet with zero max slots across all levels, or activates an explicit `Cast L{n}` upcast button for a higher available slot
 - **THEN** cantrips and untracked sheets spend no slot, limited-use spells decrement only their own `uses_remaining`, and `Cast L{n}` increments `spell_slot_{n}_used` (or `pact_slot_used` if chosen) and propagates the update through the outbound sync pipeline
+
+### Requirement: Embed editable D&D 5e Character Identity and multiline Notes in the top actor header
+On `"dnd5e"` sheets in `"live"` and `"vault"` views, the shared top actor header card SHALL embed editable `"2014"` (`class_name`, `race`, `background`, `alignment`, `inspiration`) or `"2024"` (`class_name`, `species`, `background`, `origin_feat`, `heroic_inspiration`, weapon masteries) fields plus a full-width collapsible multiline `Notes` editor (`feats_notes` or `general_feats`). Both views SHALL omit the redundant bottom `"identity"` pack section while keeping `"offline"` drafts compatible.
+
+#### Scenario: Editing 2014 and 2024 identity fields and multiline notes inside the top header card
+- **WHEN** a `"dnd5e"` `"2014"` or `"2024"` character opens in the Campaign Characters tab or Character Vault and the user edits `Class`, `Race`/`Species`, `Background`, `Alignment`/`Origin`, `Inspiration`/`Heroic Insp`, or multiline `Notes`
+- **THEN** the updated values persist to the matching underlying sheet keys (`class_name`, `race`/`species`, `background`, `alignment`/`origin_feat`, `inspiration`/`heroic_inspiration`, `weapon_mastery_primary`, `weapon_masteries`, `feats_notes`/`general_feats`), `Notes` expands automatically when non-empty, and no duplicate bottom `Character Identity` card renders

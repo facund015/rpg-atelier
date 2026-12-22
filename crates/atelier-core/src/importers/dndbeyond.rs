@@ -792,9 +792,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
         .and_then(Value::as_bool)
         .or_else(|| data_obj.get("heroicInspiration").and_then(Value::as_bool))
         .unwrap_or(false);
-    let (origin_feats, general_feats) = extract_feat_names(data_obj);
-    let equipment_names = extract_notable_equipment_names(data_obj);
-    let all_notes = join_non_empty_lists(&[&origin_feats, &general_feats, &equipment_names]);
+    let (origin_feats, _general_feats) = extract_feat_names(data_obj);
 
     sheet.insert(String::from("background"), Value::from(background_name));
     if detected_edition == "2024" {
@@ -804,7 +802,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
             Value::from(origin_feats.join(", ")),
         );
         sheet.insert(String::from("heroic_inspiration"), Value::from(inspiration));
-        sheet.insert(String::from("general_feats"), Value::from(all_notes));
+        sheet.insert(String::from("general_feats"), Value::from(""));
 
         let masteries = extract_weapon_masteries(data_obj, &active_mods, &mut handled_mods);
         if let Some(primary) = masteries
@@ -829,7 +827,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
             Value::from(extract_alignment(data_obj)),
         );
         sheet.insert(String::from("inspiration"), Value::from(inspiration));
-        sheet.insert(String::from("feats_notes"), Value::from(all_notes));
+        sheet.insert(String::from("feats_notes"), Value::from(""));
     }
 
     // Structured v0.4 sheet data: currency, defenses, inventory, attacks, spells, and features.
@@ -1019,24 +1017,7 @@ pub fn set_imported_character_edition(
     } else {
         copy_if_missing_nonempty(&existing, &mut merged, "species", "race");
         copy_if_missing_bool(&existing, &mut merged, "heroic_inspiration", "inspiration");
-        let combined = join_non_empty_slices(&[
-            existing
-                .get("origin_feat")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            existing
-                .get("general_feats")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        ]);
-        if !combined.is_empty()
-            && merged
-                .get("feats_notes")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            merged.insert(String::from("feats_notes"), Value::from(combined));
-        }
+        copy_if_missing_nonempty(&existing, &mut merged, "general_feats", "feats_notes");
     }
 
     character.setup_selection = selection;
@@ -2928,30 +2909,6 @@ fn extract_feat_names(data: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
     (origin, general)
 }
 
-fn extract_notable_equipment_names(data: &Map<String, Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(items) = data.get("inventory").and_then(Value::as_array) else {
-        return out;
-    };
-    for item in items {
-        if item.get("equipped").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if let Some(name) = item
-            .pointer("/definition/name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(name.to_string());
-            if out.len() >= 12 {
-                break;
-            }
-        }
-    }
-    out
-}
-
 fn extract_weapon_masteries(
     data: &Map<String, Value>,
     mods: &[RawModifier],
@@ -2992,28 +2949,6 @@ fn extract_weapon_masteries(
         }
     }
     out
-}
-
-fn join_non_empty_lists(groups: &[&[String]]) -> String {
-    let mut items = Vec::new();
-    for group in groups {
-        for item in *group {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                items.push(trimmed);
-            }
-        }
-    }
-    items.join(", ")
-}
-
-fn join_non_empty_slices(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn is_modifier_noise(mod_type: &str, sub_type: &str) -> bool {
@@ -6962,5 +6897,99 @@ mod tests {
         let snt: Map<String, Value> = serde_json::from_str(&parsed_no_table.character.sheet_json).unwrap();
         assert_eq!(snt.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
         assert_eq!(snt.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+    }
+
+    #[test]
+    fn imports_keep_notes_empty_of_feats_and_items_while_preserving_manual_notes() {
+        let payload_2014 = json!({
+            "success": true,
+            "data": {
+                "id": 992001,
+                "name": "Kestrel",
+                "classes": [{ "level": 3, "definition": { "name": "Warden", "isLegacy": true } }],
+                "feats": [
+                    { "definition": { "name": "Keen Sight" } }
+                ],
+                "inventory": [
+                    { "id": 1, "equipped": true, "quantity": 1, "definition": { "name": "Iron Blade" } }
+                ],
+                "stats": []
+            }
+        });
+        let res_2014 = parse_dndbeyond_json(payload_2014.to_string().as_bytes()).unwrap();
+        let s14: Map<String, Value> = serde_json::from_str(&res_2014.character.sheet_json).unwrap();
+        assert_eq!(s14.get("feats_notes").and_then(Value::as_str), Some(""));
+        assert!(parse_action_array(s14.get("sheet_features"))
+            .iter()
+            .any(|f| f.name == "Keen Sight"));
+        assert!(s14
+            .get("sheet_inventory")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|i| i.get("name").and_then(Value::as_str) == Some("Iron Blade"))));
+
+        let payload_2024 = json!({
+            "success": true,
+            "data": {
+                "id": 992002,
+                "name": "Rowan",
+                "classes": [{ "level": 3, "definition": { "name": "Sage", "sourceId": 148 } }],
+                "feats": [
+                    { "isOriginFeat": true, "definition": { "name": "Lantern Sigil" } },
+                    { "isOriginFeat": false, "definition": { "name": "Keen Sight" } }
+                ],
+                "inventory": [
+                    { "id": 2, "equipped": true, "quantity": 1, "definition": { "name": "Iron Blade" } }
+                ],
+                "stats": []
+            }
+        });
+        let mut res_2024 = parse_dndbeyond_json(payload_2024.to_string().as_bytes()).unwrap();
+        let s24: Map<String, Value> = serde_json::from_str(&res_2024.character.sheet_json).unwrap();
+        assert_eq!(s24.get("general_feats").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            s24.get("origin_feat").and_then(Value::as_str),
+            Some("Lantern Sigil")
+        );
+        assert!(parse_action_array(s24.get("sheet_features"))
+            .iter()
+            .any(|f| f.name == "Lantern Sigil"));
+        assert!(parse_action_array(s24.get("sheet_features"))
+            .iter()
+            .any(|f| f.name == "Keen Sight"));
+
+        // Switching 2024 -> 2014 with blank notes must not inject origin_feat into feats_notes.
+        let mut blank_switch = res_2024.character.clone();
+        set_imported_character_edition(&mut blank_switch, "2014").unwrap();
+        let s_blank: Map<String, Value> = serde_json::from_str(&blank_switch.sheet_json).unwrap();
+        assert_eq!(s_blank.get("feats_notes").and_then(Value::as_str), Some(""));
+
+        // Manual notes survive edition toggles (2024 -> 2014 -> 2024) and re-import merges.
+        let mut manual_s24 = s24.clone();
+        manual_s24.insert(String::from("general_feats"), Value::from("Meet Bram at dusk"));
+        res_2024.character.sheet_json = serde_json::to_string(&manual_s24).unwrap();
+        let merged = merge_dndbeyond_update(
+            &res_2024.character,
+            &parse_dndbeyond_json(payload_2024.to_string().as_bytes()).unwrap().character,
+            42,
+        )
+        .unwrap();
+        let smerged: Map<String, Value> = serde_json::from_str(&merged.character.sheet_json).unwrap();
+        assert_eq!(
+            smerged.get("general_feats").and_then(Value::as_str),
+            Some("Meet Bram at dusk")
+        );
+        let mut toggled_14 = merged.character;
+        set_imported_character_edition(&mut toggled_14, "2014").unwrap();
+        let s14_manual: Map<String, Value> = serde_json::from_str(&toggled_14.sheet_json).unwrap();
+        assert_eq!(
+            s14_manual.get("feats_notes").and_then(Value::as_str),
+            Some("Meet Bram at dusk")
+        );
+        set_imported_character_edition(&mut toggled_14, "2024").unwrap();
+        let s24_manual: Map<String, Value> = serde_json::from_str(&toggled_14.sheet_json).unwrap();
+        assert_eq!(
+            s24_manual.get("general_feats").and_then(Value::as_str),
+            Some("Meet Bram at dusk")
+        );
     }
 }

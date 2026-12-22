@@ -1812,18 +1812,6 @@ pub fn apply_entry_to_sheet(
             "spells" => {
                 append_sheet_note(sheet, "spell_notes", &entry.name);
             }
-            "feats" | "traits" => {
-                let target_key = if sheet.contains_key("general_feats") {
-                    "general_feats"
-                } else if sheet.contains_key("feats_notes") {
-                    "feats_notes"
-                } else if sheet.contains_key("feat_notes") {
-                    "feat_notes"
-                } else {
-                    "features_notes"
-                };
-                append_sheet_note(sheet, target_key, &entry.name);
-            }
             _ => {}
         }
     }
@@ -2113,7 +2101,7 @@ fn populate_structured_sheet_actions_from_entry(
                         push_unique_sheet_action_value(sheet, "sheet_features", val);
                     }
                 }
-            } else if data.is_some() || !entry.summary.trim().is_empty() {
+            } else {
                 let val = action_value_from_obj(
                     snapshot_id.to_string(),
                     &entry.name,
@@ -3548,5 +3536,45 @@ mod tests {
             "lore",
             Some(custom_patch)
         )));
+    }
+
+    #[test]
+    fn apply_entry_to_sheet_routes_feats_and_traits_without_writing_notes() {
+        let mut sheet = Map::new();
+        sheet.insert(String::from("feats_notes"), Value::String(String::new()));
+        sheet.insert(String::from("general_feats"), Value::String(String::new()));
+
+        let feat = CompendiumEntry {
+            id: String::from("keen_sight"),
+            name: String::from("Keen Sight"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::new(),
+            data: Value::Null,
+            sheet_patch: None,
+        };
+        let trait_entry = CompendiumEntry {
+            id: String::from("lantern_sigil"),
+            name: String::from("Lantern Sigil"),
+            category: String::from("traits"),
+            tags: vec![],
+            summary: String::from("Soft glow."),
+            data: Value::Null,
+            sheet_patch: None,
+        };
+
+        apply_entry_to_sheet(&mut sheet, "syn-pack", &feat);
+        apply_entry_to_sheet(&mut sheet, "syn-pack", &trait_entry);
+
+        assert_eq!(sheet.get("feats_notes").and_then(Value::as_str), Some(""));
+        assert_eq!(sheet.get("general_feats").and_then(Value::as_str), Some(""));
+        let features = sheet["sheet_features"].as_array().unwrap();
+        assert_eq!(features.len(), 2);
+        assert!(features
+            .iter()
+            .any(|f| f.get("name").and_then(Value::as_str) == Some("Keen Sight")));
+        assert!(features
+            .iter()
+            .any(|f| f.get("name").and_then(Value::as_str) == Some("Lantern Sigil")));
     }
 }
