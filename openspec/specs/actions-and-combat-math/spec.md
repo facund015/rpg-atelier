@@ -53,7 +53,7 @@ The system SHALL serialize action, save, and contest outcomes into structured mu
 - **THEN** short rest resets Pact Magic slots and `"Short Rest"` counters, long rest resets HP, temp HP, death saves, spell slots, Pact Magic slots, eligible recharge counters, edition-appropriate hit dice, and exhaustion decrement, and `"None"` recharge counters remain untouched
 
 ### Requirement: Separate Actions & Features from a unified Spellcasting section on D&D 5e sheets
-On `"dnd5e"` sheets in both campaign and Character Vault views, the system SHALL split spells out of `Actions & Features` into a unified `Spellcasting` card, omitting the raw `"spellcasting"` pack section and separate slot rows (leaving `Rests`). The card SHALL hold casting stats, `+ Spell`, `+ Pact` when absent, and level-grouped spells with inline editable slot controls in each level header, collapsed by default when empty.
+On `"dnd5e"` sheets in both campaign and Character Vault views, the system SHALL split spells out of `Actions & Features` into a unified `Spellcasting` card, omitting the raw `"spellcasting"` pack section and separate slot rows (leaving `Rests`). The card SHALL hold casting stats, `+ Spell`, `+ Pact`/`- Pact`, and level-grouped spells with inline editable slot controls in each level header, collapsed by default when empty.
 
 #### Scenario: Rendering unified Spellcasting and Actions & Features without duplicate controls
 - **WHEN** a `"dnd5e"` character sheet with attacks, features, spells, and non-zero standard or Pact Magic slots renders in the Characters tab

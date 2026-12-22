@@ -20941,16 +20941,38 @@ impl AtelierApp {
                                             self.custom_action_category = String::from("spell");
                                         }
                                     }
-                                    if pact_max == 0
-                                        && ui.add(theme::small_button("+ Pact")).clicked()
+                                    if pact_max == 0 {
+                                        if ui
+                                            .add(theme::small_button("+ Pact"))
+                                            .on_hover_text("Add Pact Magic slots")
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                String::from("pact_slot_level"),
+                                                serde_json::Value::from(pact_lvl),
+                                            );
+                                            sheet.insert(
+                                                String::from("pact_slot_max"),
+                                                serde_json::Value::from(1),
+                                            );
+                                            sheet.insert(
+                                                String::from("pact_slot_used"),
+                                                serde_json::Value::from(0),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                    } else if ui
+                                        .add(theme::small_button("- Pact"))
+                                        .on_hover_text("Remove Pact Magic slots")
+                                        .clicked()
                                     {
                                         sheet.insert(
-                                            String::from("pact_slot_level"),
-                                            serde_json::Value::from(pact_lvl),
+                                            String::from("pact_slot_max"),
+                                            serde_json::Value::from(0),
                                         );
                                         sheet.insert(
-                                            String::from("pact_slot_max"),
-                                            serde_json::Value::from(1),
+                                            String::from("pact_slot_used"),
+                                            serde_json::Value::from(0),
                                         );
                                         *actor_changed = true;
                                     }
@@ -20973,6 +20995,7 @@ impl AtelierApp {
 
                     // Level-grouped spells with inline slot trackers & editable max in each level header
                     ui.add_space(4.0);
+                    let has_any_slots = sheet_has_any_spell_slots(sheet);
                     let pact_max = read_i64(sheet, "pact_slot_max").max(0);
                     let pact_lvl = read_i64(sheet, "pact_slot_level").clamp(1, 5) as i32;
                     if !has_any_slots && spell_actions.is_empty() {
@@ -21190,7 +21213,7 @@ impl AtelierApp {
                                             *actor_changed = true;
                                         }
                                         let pact_lbl_resp = ui.label(
-                                            egui::RichText::new("Pact L")
+                                            egui::RichText::new("Pact lvl")
                                                 .size(12.5)
                                                 .color(theme::TEXT_MUTED),
                                         );
@@ -37604,7 +37627,7 @@ mod tests {
         for expected in [
             "Level 1",
             "Level 2",
-            "Pact L",
+            "Pact lvl",
             "Short Rest",
             "Long Rest",
             "Lv 1",
@@ -37636,7 +37659,11 @@ mod tests {
         let _ = find_exact_rect_on_row(&frame1, "4", lvl1_hdr_rect);
 
         let lvl2_hdr_rect = find_exact_rect(&frame1, "Level 2");
-        let _ = find_exact_rect_on_row(&frame1, "Pact L", lvl2_hdr_rect);
+        let pact_lbl_rect = find_exact_rect_on_row(&frame1, "Pact lvl", lvl2_hdr_rect);
+        assert!(
+            pact_lbl_rect.left() > lvl2_hdr_rect.right(),
+            "Pact lvl should not overlap Level 2 header: lvl2={lvl2_hdr_rect:?}, pact={pact_lbl_rect:?}"
+        );
         let _ = find_exact_rect_on_row(&frame1, "1", lvl2_hdr_rect);
         let _ = find_exact_rect_on_row(&frame1, "/", lvl2_hdr_rect);
         let _ = find_exact_rect_on_row(&frame1, "2", lvl2_hdr_rect);
@@ -39542,7 +39569,8 @@ mod tests {
         assert!(c_texts.iter().any(|t| t.contains("Level 1")));
         assert!(c_texts.iter().any(|t| t.contains("Level 2")));
         assert!(c_texts.iter().any(|t| t.contains("Level 3")));
-        assert!(c_texts.iter().any(|t| t.contains("Pact L")));
+        assert!(c_texts.iter().any(|t| t.contains("Pact lvl")));
+        assert!(c_texts.iter().any(|t| t.contains("- Pact")));
         assert!(!c_texts.iter().any(|t| t.contains("L1:") || t.contains("Pact L2:")));
         assert!(!c_texts.iter().any(|t| t.contains("Edit Slot Max")));
         assert!(!c_texts.iter().any(|t| t.contains("L3 Used")));
@@ -39834,7 +39862,8 @@ mod tests {
             "Spellcasting (1)",
             "Level 1",
             "Level 2",
-            "Pact L",
+            "Pact lvl",
+            "- Pact",
             "Ember Ray",
             "Inventory & Currency",
         ] {
@@ -39953,6 +39982,50 @@ mod tests {
         });
         assert_eq!(read_vault_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
         assert_eq!(read_vault_sheet(&app)["hp"].as_i64(), Some(20));
+
+        // Remove Pact Magic slots via - Pact, then re-add via + Pact.
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame4 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let remove_pact_pos = find_text_rect(&frame4, "- Pact").center();
+        let _ = ctx.run_ui(click(remove_pact_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let after_remove = read_vault_sheet(&app);
+        assert_eq!(after_remove["pact_slot_max"].as_i64(), Some(0));
+        assert_eq!(after_remove["pact_slot_used"].as_i64(), Some(0));
+
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame5 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let texts5 = collect_rendered_texts(&frame5);
+        assert!(texts5.iter().any(|t| t.contains("+ Pact")));
+        assert!(!texts5.iter().any(|t| t.contains("Pact lvl")));
+        assert!(!texts5.iter().any(|t| t.contains("Level 2")));
+
+        let add_pact_pos = find_text_rect(&frame5, "+ Pact").center();
+        let _ = ctx.run_ui(click(add_pact_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let after_readd = read_vault_sheet(&app);
+        assert_eq!(after_readd["pact_slot_max"].as_i64(), Some(1));
+        assert_eq!(after_readd["pact_slot_used"].as_i64(), Some(0));
+
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame6 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let texts6 = collect_rendered_texts(&frame6);
+        assert!(texts6.iter().any(|t| t.contains("- Pact")));
+        assert!(texts6.iter().any(|t| t.contains("Pact lvl")));
 
         let _ = fs::remove_dir_all(&dir);
     }
