@@ -112,6 +112,7 @@ pub enum NetEvent {
         action: Box<SheetAction>,
         target_actor_ids: Vec<i64>,
         roll_mode_id: String,
+        preferred_slot_level: Option<u8>,
     },
     RemoteRollActorInitiative {
         peer_id: String,
@@ -1064,6 +1065,7 @@ impl ProtocolHandler for AtelierProtocol {
                         action,
                         target_actor_ids,
                         roll_mode_id,
+                        preferred_slot_level,
                     } => {
                         if self.shared.is_actor_owner(actor_id, &peer_id).await {
                             self.shared.emit(NetEvent::RemoteExecuteActorAction {
@@ -1072,6 +1074,7 @@ impl ProtocolHandler for AtelierProtocol {
                                 action,
                                 target_actor_ids,
                                 roll_mode_id,
+                                preferred_slot_level,
                             });
                         } else {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -3699,12 +3702,14 @@ mod tests {
             action: Box::new(sample_action.clone()),
             target_actor_ids: vec![3],
             roll_mode_id: String::from("normal"),
+            preferred_slot_level: None,
         }));
         let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
             actor_id: 1,
             action: Box::new(sample_action),
             target_actor_ids: vec![3],
             roll_mode_id: String::from("normal"),
+            preferred_slot_level: Some(2),
         }));
 
         let mut got_reject = false;
@@ -3717,9 +3722,16 @@ mod tests {
                 }
             }
             while let Ok(ev) = host_ev_rx.try_recv() {
-                if let NetEvent::RemoteExecuteActorAction { actor_id, target_actor_ids, .. } = ev {
+                if let NetEvent::RemoteExecuteActorAction {
+                    actor_id,
+                    target_actor_ids,
+                    preferred_slot_level,
+                    ..
+                } = ev
+                {
                     assert_eq!(actor_id, 1);
                     assert_eq!(target_actor_ids, vec![3]);
+                    assert_eq!(preferred_slot_level, Some(2));
                     got_exec = true;
                 }
             }

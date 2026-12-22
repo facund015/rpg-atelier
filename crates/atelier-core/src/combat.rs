@@ -615,6 +615,128 @@ fn matches_action_key(item: &Value, action_id_or_name: &str) -> bool {
         || obj.get("name").and_then(Value::as_str) == Some(action_id_or_name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpellSlotSpend {
+    Standard { level: u8 },
+    Pact { level: u8 },
+}
+
+impl SpellSlotSpend {
+    pub fn label(self) -> String {
+        match self {
+            Self::Standard { level } => format!("L{level} slot"),
+            Self::Pact { level } => format!("Pact L{level} slot"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpellSlotPlan {
+    NotRequired,
+    Exhausted { min_level: u8 },
+    Spend(SpellSlotSpend),
+}
+
+fn read_slot_i64(sheet: &Map<String, Value>, key: &str) -> i64 {
+    sheet
+        .get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .unwrap_or(0)
+}
+
+pub fn sheet_has_any_spell_slots(sheet: &Map<String, Value>) -> bool {
+    (1..=9).any(|lvl| read_slot_i64(sheet, &format!("spell_slot_{lvl}_max")) > 0)
+        || read_slot_i64(sheet, "pact_slot_max") > 0
+}
+
+pub fn action_requires_spell_slot(action: &SheetAction) -> Option<u8> {
+    let is_spell = action.category.trim().eq_ignore_ascii_case("spell")
+        || action.source_array_key.as_deref() == Some("sheet_spells");
+    if !is_spell || action.uses_max.is_some() {
+        return None;
+    }
+    action
+        .spell_level
+        .filter(|&lvl| (1..=9).contains(&lvl))
+        .map(|lvl| lvl as u8)
+}
+
+pub fn plan_spell_slot_spend(
+    sheet: &Map<String, Value>,
+    min_level: u8,
+    preferred_level: Option<u8>,
+) -> SpellSlotPlan {
+    if !(1..=9).contains(&min_level) || !sheet_has_any_spell_slots(sheet) {
+        return SpellSlotPlan::NotRequired;
+    }
+    let pact_max = read_slot_i64(sheet, "pact_slot_max").max(0);
+    let pact_used = read_slot_i64(sheet, "pact_slot_used").clamp(0, pact_max);
+    let pact_lvl = read_slot_i64(sheet, "pact_slot_level").clamp(1, 5) as u8;
+    let pact_avail = pact_max > pact_used;
+
+    if let Some(pref) = preferred_level {
+        if pref < min_level || pref > 9 {
+            return SpellSlotPlan::Exhausted { min_level: pref.max(min_level) };
+        }
+        let max_v = read_slot_i64(sheet, &format!("spell_slot_{pref}_max")).max(0);
+        let used_v = read_slot_i64(sheet, &format!("spell_slot_{pref}_used")).clamp(0, max_v);
+        if max_v > used_v {
+            return SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: pref });
+        }
+        if pact_avail && pact_lvl == pref {
+            return SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: pact_lvl });
+        }
+        return SpellSlotPlan::Exhausted { min_level: pref };
+    }
+
+    let std_max = read_slot_i64(sheet, &format!("spell_slot_{min_level}_max")).max(0);
+    let std_used = read_slot_i64(sheet, &format!("spell_slot_{min_level}_used")).clamp(0, std_max);
+    if std_max > std_used {
+        return SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: min_level });
+    }
+    if pact_avail && pact_lvl >= min_level {
+        return SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: pact_lvl });
+    }
+    SpellSlotPlan::Exhausted { min_level }
+}
+
+pub fn available_upcast_slots(sheet: &Map<String, Value>, min_level: u8) -> Vec<SpellSlotSpend> {
+    if !(1..=9).contains(&min_level) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for lvl in min_level.saturating_add(1)..=9 {
+        let max_v = read_slot_i64(sheet, &format!("spell_slot_{lvl}_max")).max(0);
+        let used_v = read_slot_i64(sheet, &format!("spell_slot_{lvl}_used")).clamp(0, max_v);
+        if max_v > used_v {
+            out.push(SpellSlotSpend::Standard { level: lvl });
+        }
+    }
+    out
+}
+
+pub fn spend_spell_slot(sheet_json: &str, spend: SpellSlotSpend) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let (used_key, max_key) = match spend {
+        SpellSlotSpend::Standard { level } if (1..=9).contains(&level) => (
+            format!("spell_slot_{level}_used"),
+            format!("spell_slot_{level}_max"),
+        ),
+        SpellSlotSpend::Pact { .. } => (
+            String::from("pact_slot_used"),
+            String::from("pact_slot_max"),
+        ),
+        _ => return None,
+    };
+    let max_v = read_slot_i64(&sheet, &max_key).max(0);
+    let used_v = read_slot_i64(&sheet, &used_key).clamp(0, max_v);
+    if used_v >= max_v {
+        return None;
+    }
+    sheet.insert(used_key, Value::from((used_v + 1).clamp(0, max_v)));
+    serde_json::to_string(&sheet).ok()
+}
+
 pub fn decrement_action_use(
     sheet_json: &str,
     source_array_key: &str,
@@ -1417,5 +1539,96 @@ mod tests {
         let mut with_atk = base_feature("ddb_act_atk", "feature", "Feat");
         with_atk.attack_bonus = Some(5);
         assert!(with_atk.is_active_ability());
+    }
+
+    #[test]
+    fn spell_slot_planning_and_spending_follow_precedence_and_handle_upcast() {
+        let make_spell = |level: Option<i32>, uses_max: Option<i32>| SheetAction {
+            id: String::from("spell_test"),
+            name: String::from("Ember Ray"),
+            category: String::from("spell"),
+            activation: String::from("Action"),
+            range: String::from("60 ft"),
+            attack_bonus: Some(5),
+            attack_type: Some(String::from("ranged_spell")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: Vec::new(),
+            healing_formula: None,
+            uses_max,
+            uses_remaining: uses_max,
+            recharge: None,
+            description: String::new(),
+            source_array_key: Some(String::from("sheet_spells")),
+            external_ref: None,
+            spell_level: level,
+            prepared: Some(true),
+            ritual: false,
+            concentration: false,
+        };
+
+        assert_eq!(action_requires_spell_slot(&make_spell(Some(0), None)), None);
+        assert_eq!(action_requires_spell_slot(&make_spell(None, None)), None);
+        assert_eq!(action_requires_spell_slot(&make_spell(Some(1), Some(2))), None);
+        assert_eq!(action_requires_spell_slot(&make_spell(Some(1), None)), Some(1));
+
+        // Untracked sheet (no max slots) requires no slot spend.
+        let empty_sheet: Map<String, Value> = serde_json::from_value(json!({})).unwrap();
+        assert!(!sheet_has_any_spell_slots(&empty_sheet));
+        assert_eq!(
+            plan_spell_slot_spend(&empty_sheet, 1, None),
+            SpellSlotPlan::NotRequired
+        );
+
+        // Precedence: exact standard -> qualifying Pact -> Exhausted (+ upcast options).
+        let raw = json!({
+            "spell_slot_1_max": 1,
+            "spell_slot_1_used": 0,
+            "spell_slot_2_max": 1,
+            "spell_slot_2_used": 0,
+            "spell_slot_3_max": 1,
+            "spell_slot_3_used": 1,
+            "pact_slot_level": 2,
+            "pact_slot_max": 1,
+            "pact_slot_used": 0
+        })
+        .to_string();
+        let m0: Map<String, Value> = serde_json::from_str(&raw).unwrap();
+        assert!(sheet_has_any_spell_slots(&m0));
+        assert_eq!(
+            plan_spell_slot_spend(&m0, 1, None),
+            SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: 1 })
+        );
+        let after_l1 = spend_spell_slot(&raw, SpellSlotSpend::Standard { level: 1 }).unwrap();
+        let m1: Map<String, Value> = serde_json::from_str(&after_l1).unwrap();
+        assert_eq!(m1["spell_slot_1_used"].as_i64(), Some(1));
+        assert_eq!(
+            plan_spell_slot_spend(&m1, 1, None),
+            SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: 2 })
+        );
+        let after_pact = spend_spell_slot(&after_l1, SpellSlotSpend::Pact { level: 2 }).unwrap();
+        let m2: Map<String, Value> = serde_json::from_str(&after_pact).unwrap();
+        assert_eq!(m2["pact_slot_used"].as_i64(), Some(1));
+        assert_eq!(
+            plan_spell_slot_spend(&m2, 1, None),
+            SpellSlotPlan::Exhausted { min_level: 1 }
+        );
+        assert_eq!(
+            available_upcast_slots(&m2, 1),
+            vec![SpellSlotSpend::Standard { level: 2 }]
+        );
+        assert_eq!(
+            plan_spell_slot_spend(&m2, 1, Some(2)),
+            SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: 2 })
+        );
+        let after_l2 = spend_spell_slot(&after_pact, SpellSlotSpend::Standard { level: 2 }).unwrap();
+        assert!(spend_spell_slot(&after_l2, SpellSlotSpend::Standard { level: 2 }).is_none());
+        let m3: Map<String, Value> = serde_json::from_str(&after_l2).unwrap();
+        assert_eq!(
+            plan_spell_slot_spend(&m3, 1, Some(2)),
+            SpellSlotPlan::Exhausted { min_level: 2 }
+        );
+        assert!(available_upcast_slots(&m3, 1).is_empty());
     }
 }

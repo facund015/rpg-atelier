@@ -17,12 +17,14 @@ use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::combat::{
-    apply_dnd5e_rest, damage_type_label, decrement_action_use, double_damage_dice_formula,
-    extract_actor_ac, extract_actor_actions, extract_defense_profile, format_combat_log_entry,
-    is_active_activation, parse_combat_log_content, remove_sheet_action, reset_action_uses,
+    action_requires_spell_slot, apply_dnd5e_rest, available_upcast_slots, damage_type_label,
+    decrement_action_use, double_damage_dice_formula, extract_actor_ac, extract_actor_actions,
+    extract_defense_profile, format_combat_log_entry, is_active_activation,
+    parse_combat_log_content, plan_spell_slot_spend, remove_sheet_action, reset_action_uses,
     resolve_damage_against_sheet, resolve_healing_against_sheet, set_defense_profile,
-    upsert_custom_sheet_action, CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog,
-    PendingSaveEffect, RestKind, RestSummary, SheetAction, DAMAGE_TYPES, SAVE_ABILITIES,
+    sheet_has_any_spell_slots, spend_spell_slot, upsert_custom_sheet_action, CombatLogRow,
+    DamagePacket, DamagePartSpec, ParsedCombatLog, PendingSaveEffect, RestKind, RestSummary,
+    SheetAction, SpellSlotPlan, SpellSlotSpend, DAMAGE_TYPES, SAVE_ABILITIES,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
@@ -425,6 +427,10 @@ struct CachedStandaloneSheet {
     pack_key: (String, u64, u64),
     parsed_sheet: serde_json::Map<String, serde_json::Value>,
     derived: HashMap<String, DerivedValue>,
+    actions: Vec<SheetAction>,
+    inventory: Vec<InventoryItem>,
+    currency: CurrencyWallet,
+    defenses: atelier_core::combat::DefenseProfile,
 }
 
 struct VaultCharSummary {
@@ -672,8 +678,10 @@ struct AtelierApp {
     inventory_grant_coins_open: bool,
     inventory_grant_coins: CurrencyWallet,
     custom_action_open: bool,
+    custom_spell_open: bool,
     custom_action_name: String,
     custom_action_category: String,
+    custom_action_spell_level: String,
     custom_action_resolution: CustomActionResolution,
     custom_action_attack_bonus: String,
     custom_action_save_ability: String,
@@ -996,8 +1004,10 @@ impl AtelierApp {
             inventory_grant_coins_open: false,
             inventory_grant_coins: CurrencyWallet::default(),
             custom_action_open: false,
+            custom_spell_open: false,
             custom_action_name: String::new(),
             custom_action_category: String::from("attack"),
+            custom_action_spell_level: String::from("1"),
             custom_action_resolution: CustomActionResolution::Attack,
             custom_action_attack_bonus: String::new(),
             custom_action_save_ability: String::new(),
@@ -1159,6 +1169,7 @@ impl AtelierApp {
         self.action_target_actor_ids.clear();
         self.gm_contest_responder_id.clear();
         self.custom_action_open = false;
+        self.custom_spell_open = false;
         self.custom_action_resolution = CustomActionResolution::Attack;
         self.expanded_action_id = None;
         self.maps_popup_open = false;
@@ -4114,12 +4125,21 @@ impl AtelierApp {
         }
         let parsed_sheet = pack.parse_sheet(sheet_json);
         let derived = pack.evaluate_derived_values(&parsed_sheet).unwrap_or_default();
+        let derived_json = derived_values_to_json_map(&derived);
+        let actions = extract_actor_actions(&parsed_sheet, &derived_json);
+        let inventory = extract_inventory(sheet_json);
+        let currency = extract_currency(sheet_json);
+        let defenses = extract_defense_profile(sheet_json);
         CachedStandaloneSheet {
             target_key,
             sheet_hash,
             pack_key: pack_key.clone(),
             parsed_sheet,
             derived,
+            actions,
+            inventory,
+            currency,
+            defenses,
         }
     }
 
@@ -6795,6 +6815,7 @@ impl AtelierApp {
         actor: &ActorRecord,
         action: &SheetAction,
         target_actor_ids: &[i64],
+        preferred_slot_level: Option<u8>,
     ) {
         if !self.can_edit_actor(actor) {
             return;
@@ -6814,11 +6835,191 @@ impl AtelierApp {
                     action: Box::new(action.clone()),
                     target_actor_ids: target_actor_ids.to_vec(),
                     roll_mode_id: mode_id,
+                    preferred_slot_level,
                 },
             ));
             return;
         }
-        self.execute_actor_action_authoritative(actor.id, action, target_actor_ids, &mode_id, None);
+        self.execute_actor_action_authoritative(
+            actor.id,
+            action,
+            target_actor_ids,
+            &mode_id,
+            None,
+            preferred_slot_level,
+        );
+    }
+
+    fn execute_vault_action(
+        &mut self,
+        id: &str,
+        name: &str,
+        mut sheet_json: String,
+        action: &SheetAction,
+        preferred_slot_level: Option<u8>,
+    ) {
+        let mut normalized_action = action.clone();
+        normalized_action.normalize_resolution();
+        let action = &normalized_action;
+
+        #[cfg(feature = "ddb-auth")]
+        let prev_sheet_json = self
+            .character_vault
+            .get(id)
+            .map(|c| c.sheet_json.clone());
+        let mut mutated = false;
+        let mut status_parts: Vec<String> = Vec::new();
+
+        if action.uses_max.is_some() {
+            if let Some(arr_key) = action.source_array_key.as_deref() {
+                match decrement_action_use(&sheet_json, arr_key, &action.id)
+                    .or_else(|| decrement_action_use(&sheet_json, arr_key, &action.name))
+                {
+                    Some(updated) => {
+                        sheet_json = updated;
+                        mutated = true;
+                    }
+                    None => {
+                        self.status_message = format!("No uses remaining for '{}'.", action.name);
+                        return;
+                    }
+                }
+            } else if action.uses_remaining == Some(0) {
+                self.status_message = format!("No uses remaining for '{}'.", action.name);
+                return;
+            }
+        }
+
+        if let Some(min_level) = action_requires_spell_slot(action) {
+            let sheet_map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &sheet_json,
+            )
+            .unwrap_or_default();
+            match plan_spell_slot_spend(&sheet_map, min_level, preferred_slot_level) {
+                SpellSlotPlan::NotRequired => {}
+                SpellSlotPlan::Exhausted { min_level: req } => {
+                    self.status_message = format!(
+                        "No level {req}+ spell slots remaining for '{}'.",
+                        action.name
+                    );
+                    return;
+                }
+                SpellSlotPlan::Spend(spend) => {
+                    let Some(updated) = spend_spell_slot(&sheet_json, spend) else {
+                        self.status_message = format!(
+                            "No level {}+ spell slots remaining for '{}'.",
+                            min_level, action.name
+                        );
+                        return;
+                    };
+                    sheet_json = updated;
+                    mutated = true;
+                    status_parts.push(spend.label());
+                }
+            }
+        }
+
+        if let Some(save_ability) = action
+            .save_ability
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let dc = action.save_dc.unwrap_or(10).max(1);
+            let dmg_summary: Vec<String> = action
+                .damage_parts
+                .iter()
+                .map(|p| {
+                    let (amt, _) = Self::evaluate_formula_outcome(&p.formula);
+                    if p.damage_type.trim().is_empty() {
+                        format!("{amt}")
+                    } else {
+                        format!("{amt} {}", damage_type_label(&p.damage_type))
+                    }
+                })
+                .collect();
+            let ab = save_ability.to_ascii_uppercase();
+            if dmg_summary.is_empty() {
+                status_parts.push(format!("DC {dc} {ab} save"));
+            } else {
+                status_parts.push(format!("DC {dc} {ab} save ({})", dmg_summary.join(" + ")));
+            }
+        } else if action.attack_bonus.is_some() || action.attack_type.is_some() {
+            let atk_bonus = action.attack_bonus.unwrap_or(0);
+            let atk_expr = if atk_bonus >= 0 {
+                format!("1d20+{atk_bonus}")
+            } else {
+                format!("1d20{atk_bonus}")
+            };
+            if let Ok(atk_out) = dice::evaluate(&atk_expr) {
+                let is_crit = atk_out
+                    .rolls
+                    .iter()
+                    .any(|r| r.kept && r.sides == 20 && r.value == 20);
+                let mut total_dmg = 0i64;
+                let mut dmg_parts = Vec::new();
+                for part in &action.damage_parts {
+                    let formula = if is_crit {
+                        double_damage_dice_formula(&part.formula)
+                    } else {
+                        part.formula.clone()
+                    };
+                    let (amt, _) = Self::evaluate_formula_outcome(&formula);
+                    total_dmg = total_dmg.saturating_add(amt);
+                    dmg_parts.push(format!(
+                        "{amt}{}",
+                        if part.damage_type.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", damage_type_label(&part.damage_type))
+                        }
+                    ));
+                }
+                let tag = if is_crit { "CRIT" } else { "Roll" };
+                if dmg_parts.is_empty() {
+                    status_parts.push(format!("{tag} {}", atk_out.total));
+                } else {
+                    status_parts.push(format!(
+                        "{tag} {} ({total_dmg} dmg: {})",
+                        atk_out.total,
+                        dmg_parts.join(", ")
+                    ));
+                }
+            }
+        } else {
+            if !action.damage_parts.is_empty() {
+                let sum: i64 = action
+                    .damage_parts
+                    .iter()
+                    .map(|p| Self::evaluate_formula_outcome(&p.formula).0)
+                    .sum();
+                status_parts.push(format!("{sum} dmg"));
+            }
+            if let Some(hf) = action.healing_formula.as_deref() {
+                let (heal_amt, _) = Self::evaluate_formula_outcome(hf);
+                if heal_amt > 0 {
+                    status_parts.push(format!("+{heal_amt} HP"));
+                }
+            }
+            if status_parts.is_empty() {
+                status_parts.push(String::from("Activated"));
+            }
+        }
+
+        if mutated {
+            if let Err(err) =
+                self.character_vault
+                    .update_sheet(id, name, &sheet_json, current_unix_seconds())
+            {
+                self.status_message = format!("Vault save error: {err}");
+                return;
+            }
+            self.standalone_sheet_cache = None;
+            #[cfg(feature = "ddb-auth")]
+            self.notify_ddb_outbound_if_owned(id, prev_sheet_json.as_deref(), &sheet_json);
+        }
+
+        self.status_message = format!("{name} — {}: {}", action.name, status_parts.join(" · "));
     }
 
     fn execute_actor_action_authoritative(
@@ -6828,6 +7029,7 @@ impl AtelierApp {
         target_actor_ids: &[i64],
         roll_mode_id: &str,
         initiator_peer_id: Option<&str>,
+        preferred_slot_level: Option<u8>,
     ) {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
@@ -6865,6 +7067,38 @@ impl AtelierApp {
         let mut log_rows: Vec<CombatLogRow> = Vec::new();
         let mut status_parts: Vec<String> = Vec::new();
         let mut queue_changed = false;
+
+        if let Some(min_level) = action_requires_spell_slot(action) {
+            let sheet_map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &actor.sheet_json,
+            )
+            .unwrap_or_default();
+            match plan_spell_slot_spend(&sheet_map, min_level, preferred_slot_level) {
+                SpellSlotPlan::NotRequired => {}
+                SpellSlotPlan::Exhausted { min_level: req } => {
+                    self.status_message = format!(
+                        "No level {req}+ spell slots remaining for '{}'.",
+                        action.name
+                    );
+                    return;
+                }
+                SpellSlotPlan::Spend(spend) => {
+                    let Some(updated) = spend_spell_slot(&actor.sheet_json, spend) else {
+                        self.status_message = format!(
+                            "No level {}+ spell slots remaining for '{}'.",
+                            min_level, action.name
+                        );
+                        return;
+                    };
+                    actor.sheet_json = updated;
+                    self.char_sheet_cache = None;
+                    if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
+                        actor = saved;
+                    }
+                    status_parts.push(spend.label());
+                }
+            }
+        }
 
         // 1. Save-based action: roll damage once, then queue PendingSaveEffect per target.
         if let Some(save_ability) = action.save_ability.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -9238,6 +9472,7 @@ impl AtelierApp {
                 action,
                 target_actor_ids,
                 roll_mode_id,
+                preferred_slot_level,
             } => {
                 if self.is_remote_player {
                     return;
@@ -9267,6 +9502,7 @@ impl AtelierApp {
                         &targets,
                         &roll_mode_id,
                         Some(&peer_id),
+                        preferred_slot_level,
                     );
                 }
             }
@@ -11551,6 +11787,13 @@ impl AtelierApp {
                 index: usize,
                 item_label: String,
             },
+            ExecuteAction {
+                id: String,
+                name: String,
+                sheet_json: String,
+                action: SheetAction,
+                preferred_slot_level: Option<u8>,
+            },
             Unlink {
                 id: String,
                 lobby_id: String,
@@ -12328,78 +12571,294 @@ impl AtelierApp {
                                 &cached_pack.cache_key,
                                 &cached_pack.pack,
                             );
-                            let mut pending_trait_remove = None;
-                            let mut vault_rest_op = None;
+                            let mut ops = CharSheetDeferredOps::default();
                             #[cfg(feature = "ddb-auth")]
                             if selected.dndbeyond_source.is_some() {
                                 self.render_ddb_sync_bar(ui, &selected.id, "vault");
                                 ui.add_space(6.0);
                             }
-                            if selected.system_id == DEFAULT_SYSTEM_ID {
-                                render_dnd5e_slots_and_rests_bar(
+
+                            let mut working_actor = ActorRecord {
+                                id: stable_vault_widget_id(&selected.id),
+                                name: selected.name.clone(),
+                                owner_peer_id: None,
+                                owner_name: None,
+                                sheet_json: selected.sheet_json.clone(),
+                                rev: selected.local_rev,
+                                vault_linked: false,
+                                created_at: 0,
+                                updated_at: 0,
+                            };
+                            let vault_sheet_ctx = CharSheetContext {
+                                id_scope: "vault",
+                                is_standalone_vault: true,
+                                actors: &[],
+                                actor_kinds: &[],
+                                vault_chars: &[],
+                                compatible_vault_chars: &[],
+                                lobby_id_opt: None,
+                                local_peer_id: "",
+                                actor_challenges: &[],
+                                transfer_targets: &[],
+                                existing_scene_token_id: None,
+                                has_active_scene: false,
+                                can_edit: true,
+                            };
+
+                            let refresh_cached_sheet =
+                                |cached: &mut CachedStandaloneSheet,
+                                 actor: &mut ActorRecord,
+                                 pack: &SystemPack| {
+                                    if let Ok(json) = serde_json::to_string(&cached.parsed_sheet) {
+                                        actor.sheet_json = json;
+                                    }
+                                    cached.derived = pack
+                                        .evaluate_derived_values(&cached.parsed_sheet)
+                                        .unwrap_or_default();
+                                    let derived_json = derived_values_to_json_map(&cached.derived);
+                                    cached.actions =
+                                        extract_actor_actions(&cached.parsed_sheet, &derived_json);
+                                };
+
+                            let two_col = ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH;
+                            if two_col {
+                                ui.columns(2, |cols| {
+                                    let prev_changed = changed;
+                                    self.render_checks_and_rolls_card(
+                                        &mut cols[0],
+                                        &cached_pack.pack,
+                                        &mut cached_sheet.parsed_sheet,
+                                        &vault_sheet_ctx,
+                                        &mut working_actor,
+                                        &mut changed,
+                                        &mut ops,
+                                        false,
+                                    );
+                                    if changed && !prev_changed {
+                                        refresh_cached_sheet(
+                                            &mut cached_sheet,
+                                            &mut working_actor,
+                                            &cached_pack.pack,
+                                        );
+                                    }
+                                    render_pack_sections_subset(
+                                        &mut cols[0],
+                                        "vault",
+                                        working_actor.id,
+                                        &cached_pack.pack,
+                                        &cached_sheet.derived,
+                                        &mut cached_sheet.parsed_sheet,
+                                        true,
+                                        &mut changed,
+                                        &mut ops.pending_trait_remove,
+                                        true,
+                                        |i| i % 2 == 0,
+                                    );
+                                    if changed {
+                                        refresh_cached_sheet(
+                                            &mut cached_sheet,
+                                            &mut working_actor,
+                                            &cached_pack.pack,
+                                        );
+                                    }
+                                    self.render_char_combat_and_inventory(
+                                        &mut cols[1],
+                                        &cached_pack.pack,
+                                        &cached_sheet.derived,
+                                        &mut cached_sheet.parsed_sheet,
+                                        &cached_sheet.actions,
+                                        &mut cached_sheet.inventory,
+                                        &mut cached_sheet.currency,
+                                        &mut cached_sheet.defenses,
+                                        &vault_sheet_ctx,
+                                        &mut working_actor,
+                                        &mut changed,
+                                        &mut ops,
+                                        false,
+                                    );
+                                    render_pack_sections_subset(
+                                        &mut cols[1],
+                                        "vault",
+                                        working_actor.id,
+                                        &cached_pack.pack,
+                                        &cached_sheet.derived,
+                                        &mut cached_sheet.parsed_sheet,
+                                        true,
+                                        &mut changed,
+                                        &mut ops.pending_trait_remove,
+                                        true,
+                                        |i| i % 2 == 1,
+                                    );
+                                });
+                            } else {
+                                let prev_changed = changed;
+                                self.render_checks_and_rolls_card(
                                     ui,
+                                    &cached_pack.pack,
                                     &mut cached_sheet.parsed_sheet,
+                                    &vault_sheet_ctx,
+                                    &mut working_actor,
+                                    &mut changed,
+                                    &mut ops,
+                                    false,
+                                );
+                                if changed && !prev_changed {
+                                    refresh_cached_sheet(
+                                        &mut cached_sheet,
+                                        &mut working_actor,
+                                        &cached_pack.pack,
+                                    );
+                                }
+                                self.render_char_combat_and_inventory(
+                                    ui,
+                                    &cached_pack.pack,
+                                    &cached_sheet.derived,
+                                    &mut cached_sheet.parsed_sheet,
+                                    &cached_sheet.actions,
+                                    &mut cached_sheet.inventory,
+                                    &mut cached_sheet.currency,
+                                    &mut cached_sheet.defenses,
+                                    &vault_sheet_ctx,
+                                    &mut working_actor,
+                                    &mut changed,
+                                    &mut ops,
+                                    true,
+                                );
+                                if changed {
+                                    refresh_cached_sheet(
+                                        &mut cached_sheet,
+                                        &mut working_actor,
+                                        &cached_pack.pack,
+                                    );
+                                }
+                                render_pack_sections_subset(
+                                    ui,
                                     "vault",
-                                    stable_vault_widget_id(&selected.id),
+                                    working_actor.id,
+                                    &cached_pack.pack,
+                                    &cached_sheet.derived,
+                                    &mut cached_sheet.parsed_sheet,
                                     true,
                                     &mut changed,
-                                    &mut vault_rest_op,
+                                    &mut ops.pending_trait_remove,
+                                    true,
+                                    |_| true,
                                 );
-                                ui.add_space(6.0);
                             }
-                            if let Some(rest_kind) = vault_rest_op {
-                                if let Ok(cur_json) =
-                                    serde_json::to_string(&cached_sheet.parsed_sheet)
+
+                            if changed {
+                                if let Ok(json) = serde_json::to_string(&cached_sheet.parsed_sheet)
                                 {
-                                    let edition = selected.edition.as_deref().unwrap_or("2014");
-                                    if let Some((patched, summary)) =
-                                        apply_dnd5e_rest(&cur_json, rest_kind, edition)
-                                    {
-                                        if let Ok(parsed) = serde_json::from_str::<
-                                            serde_json::Map<String, serde_json::Value>,
-                                        >(
-                                            &patched
-                                        ) {
-                                            cached_sheet.parsed_sheet = parsed;
-                                            changed = true;
-                                            self.status_message = format_rest_status_message(
-                                                &selected.name,
-                                                rest_kind,
-                                                &summary,
-                                            );
-                                        }
-                                    }
+                                    working_actor.sheet_json = json;
                                 }
                             }
-                            render_pack_sections_with_derived(
-                                ui,
-                                "vault",
-                                stable_vault_widget_id(&selected.id),
-                                &cached_pack.pack,
-                                &cached_sheet.derived,
-                                &mut cached_sheet.parsed_sheet,
-                                true,
-                                &mut changed,
-                                &mut pending_trait_remove,
-                            );
-                            if let Some((field_id, index, item_label)) = pending_trait_remove {
+
+                            let mut invalidate_cache = changed;
+                            if let Some((field_id, index, item_label)) = ops.pending_trait_remove {
                                 action = Some(VaultAction::RemoveTraitItem {
                                     id: selected.id.clone(),
                                     field_id,
                                     index,
                                     item_label,
                                 });
-                            } else if changed && !selected.name.trim().is_empty() {
-                                if let Ok(json) = serde_json::to_string(&cached_sheet.parsed_sheet)
+                            } else if let Some((act, preferred_slot_level)) = ops.exec_action {
+                                invalidate_cache = true;
+                                action = Some(VaultAction::ExecuteAction {
+                                    id: selected.id.clone(),
+                                    name: selected.name.clone(),
+                                    sheet_json: working_actor.sheet_json.clone(),
+                                    action: act,
+                                    preferred_slot_level,
+                                });
+                            } else if let Some((arr_key, act_id)) = ops.uses_reset_op {
+                                if let Some(patched) =
+                                    reset_action_uses(&working_actor.sheet_json, &arr_key, &act_id)
                                 {
+                                    invalidate_cache = true;
                                     action = Some(VaultAction::UpdateSheet {
                                         id: selected.id.clone(),
                                         name: selected.name.clone(),
-                                        sheet_json: json,
+                                        sheet_json: patched,
                                     });
                                 }
+                            } else if let Some((arr_key, act_id)) = ops.remove_action_op {
+                                if let Some(patched) = remove_sheet_action(
+                                    &working_actor.sheet_json,
+                                    &arr_key,
+                                    &act_id,
+                                ) {
+                                    invalidate_cache = true;
+                                    action = Some(VaultAction::UpdateSheet {
+                                        id: selected.id.clone(),
+                                        name: selected.name.clone(),
+                                        sheet_json: patched,
+                                    });
+                                }
+                            } else if let Some(rest_kind) = ops.rest_op {
+                                let edition = selected.edition.as_deref().unwrap_or("2014");
+                                if let Some((patched, summary)) = apply_dnd5e_rest(
+                                    &working_actor.sheet_json,
+                                    rest_kind,
+                                    edition,
+                                ) {
+                                    invalidate_cache = true;
+                                    self.status_message = format_rest_status_message(
+                                        &selected.name,
+                                        rest_kind,
+                                        &summary,
+                                    );
+                                    action = Some(VaultAction::UpdateSheet {
+                                        id: selected.id.clone(),
+                                        name: selected.name.clone(),
+                                        sheet_json: patched,
+                                    });
+                                }
+                            } else if changed && !selected.name.trim().is_empty() {
+                                action = Some(VaultAction::UpdateSheet {
+                                    id: selected.id.clone(),
+                                    name: selected.name.clone(),
+                                    sheet_json: working_actor.sheet_json.clone(),
+                                });
                             }
-                            if changed {
+
+                            if let Some((action_id, action_label)) = ops.trigger_check {
+                                let mode_id = if self.actor_roll_mode_id.is_empty() {
+                                    cached_pack.pack.default_roll_mode_id()
+                                } else {
+                                    self.actor_roll_mode_id.clone()
+                                };
+                                match cached_pack.pack.build_roll_expression(
+                                    &cached_sheet.parsed_sheet,
+                                    &action_id,
+                                    &mode_id,
+                                ) {
+                                    Ok(expr) => match dice::evaluate(&expr) {
+                                        Ok(outcome) => {
+                                            let mode_label =
+                                                cached_pack.pack.roll_mode_label(&mode_id);
+                                            let label = if mode_label.is_empty() {
+                                                action_label
+                                            } else {
+                                                format!("{action_label} ({mode_label})")
+                                            };
+                                            self.status_message = format!(
+                                                "{} rolled [{label}] {}",
+                                                selected.name,
+                                                outcome.summary_with_target(None)
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.status_message =
+                                                format!("Check roll error: {err}");
+                                        }
+                                    },
+                                    Err(err) => {
+                                        self.status_message = format!("Check script error: {err}");
+                                    }
+                                }
+                            }
+
+                            if invalidate_cache {
                                 self.standalone_sheet_cache = None;
                             } else {
                                 self.standalone_sheet_cache = Some(cached_sheet);
@@ -12509,6 +12968,15 @@ impl AtelierApp {
                     index,
                     item_label,
                 });
+            }
+            Some(VaultAction::ExecuteAction {
+                id,
+                name,
+                sheet_json,
+                action,
+                preferred_slot_level,
+            }) => {
+                self.execute_vault_action(&id, &name, sheet_json, &action, preferred_slot_level);
             }
             Some(VaultAction::Unlink {
                 id,
@@ -18763,6 +19231,8 @@ impl AtelierApp {
             .is_some();
 
         let sheet_ctx = CharSheetContext {
+            id_scope: "live",
+            is_standalone_vault: false,
             actors: &actors,
             actor_kinds: &actor_kinds,
             vault_chars: &vault_chars,
@@ -18849,6 +19319,7 @@ impl AtelierApp {
                             self.render_char_combat_and_inventory(
                                 &mut cols[1],
                                 pack,
+                                &cached.derived,
                                 sheet,
                                 &cached.actions,
                                 &mut cached.inventory,
@@ -18901,6 +19372,7 @@ impl AtelierApp {
                         self.render_char_combat_and_inventory(
                             ui,
                             pack,
+                            &cached.derived,
                             sheet,
                             &cached.actions,
                             &mut cached.inventory,
@@ -18944,9 +19416,9 @@ impl AtelierApp {
             self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
             return;
         }
-        if let Some(action) = ops.exec_action {
+        if let Some((action, preferred_slot_level)) = ops.exec_action {
             let targets = self.action_target_actor_ids.clone();
-            self.execute_actor_action(&updated_actor, &action, &targets);
+            self.execute_actor_action(&updated_actor, &action, &targets, preferred_slot_level);
             return;
         }
         if let Some((arr_key, act_id)) = ops.uses_reset_op {
@@ -19153,13 +19625,10 @@ impl AtelierApp {
         ops: &mut CharSheetDeferredOps,
     ) {
         let can_edit = ctx.can_edit;
-        let actors = ctx.actors;
-        let actor_kinds = ctx.actor_kinds;
         let vault_chars = ctx.vault_chars;
         let compatible_vault_chars = ctx.compatible_vault_chars;
         let lobby_id_opt = ctx.lobby_id_opt.map(str::to_string);
         let local_peer_id = ctx.local_peer_id;
-        let actor_challenges = ctx.actor_challenges;
         let existing_scene_token_id = ctx.existing_scene_token_id;
         let has_active_scene = ctx.has_active_scene;
 
@@ -19650,264 +20119,16 @@ impl AtelierApp {
                 }
 
                 if let (Some(pack), Some(sheet)) = (pack_opt, sheet_opt) {
-                    ui.add_space(6.0);
-                    theme::show_full_width_subcard(ui, |ui| {
-                        ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
-                        if pack.manifest.roll_modes.len() > 1 {
-                            if !pack
-                                .manifest
-                                .roll_modes
-                                .iter()
-                                .any(|m| m.id == self.actor_roll_mode_id)
-                            {
-                                self.actor_roll_mode_id = pack.default_roll_mode_id();
-                            }
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Mode"));
-                                ui.add_enabled_ui(can_edit, |ui| {
-                                    egui::ComboBox::from_id_salt((
-                                        "actor_roll_mode",
-                                        updated_actor.id,
-                                    ))
-                                    .selected_text(pack.roll_mode_label(&self.actor_roll_mode_id))
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        for mode in &pack.manifest.roll_modes {
-                                            ui.selectable_value(
-                                                &mut self.actor_roll_mode_id,
-                                                mode.id.clone(),
-                                                &mode.label,
-                                            );
-                                        }
-                                    });
-                                });
-                            });
-                        }
-                        if pack_supports_pool_preview(pack) {
-                            let entries = collect_selected_pool_entries(pack, sheet);
-                            let mut pool_changed = false;
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.strong(format!("Selected Pool ({})", entries.len()));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                can_edit && !entries.is_empty(),
-                                                theme::small_button("Clear Pool"),
-                                            )
-                                            .clicked()
-                                        {
-                                            pool_changed |=
-                                                clear_selected_pool_entries(sheet, &entries, pack);
-                                        }
-                                    },
-                                );
-                            });
-                            let active_mode_id = if self.actor_roll_mode_id.is_empty() {
-                                pack.default_roll_mode_id()
-                            } else {
-                                self.actor_roll_mode_id.clone()
-                            };
-                            let mode_text = pack.roll_mode_label(&active_mode_id);
-                            let target_note = if self.apply_queued_challenge {
-                                actor_challenges
-                                    .first()
-                                    .map(|ch| format!(" · vs {} (Beat {})", ch.label, ch.target))
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            if !mode_text.is_empty() || !target_note.is_empty() {
-                                ui.label(theme::muted(format!("{mode_text}{target_note}")));
-                            }
-                            if entries.is_empty() {
-                                ui.label(theme::muted(
-                                    "Toggle traits in the sheet below to build a dice pool.",
-                                ));
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
-                                    for entry in &entries {
-                                        let chip_text = if can_edit {
-                                            format!("{} ({}) ×", entry.label, entry.die_summary)
-                                        } else {
-                                            format!("{} ({})", entry.label, entry.die_summary)
-                                        };
-                                        let resp = ui
-                                            .add_enabled(can_edit, theme::chip_button(chip_text))
-                                            .on_hover_text("Click to remove from selected pool");
-                                        if resp.clicked() {
-                                            pool_changed |=
-                                                deselect_pool_entry(sheet, &entry.key, pack);
-                                        }
-                                    }
-                                });
-                            }
-                            if pool_changed {
-                                *actor_changed = true;
-                                if let Ok(json) = serde_json::to_string(&*sheet) {
-                                    updated_actor.sheet_json = json;
-                                }
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.add_enabled(
-                            can_edit,
-                            egui::Checkbox::new(
-                                &mut self.push_roll_as_contest,
-                                "Push roll as Contest",
-                            ),
-                        );
-                        if self.push_roll_as_contest {
-                            let replying_to_contest = self.apply_queued_challenge
-                                && actor_challenges
-                                    .first()
-                                    .and_then(|c| c.source_actor_id)
-                                    .is_some();
-                            if replying_to_contest {
-                                ui.label(theme::muted(
-                                    "Reply escalates back to challenger if you beat target",
-                                ));
-                            } else {
-                                let contest_candidates: Vec<(i64, String)> = if self.is_remote_player {
-                                    self.snapshot
-                                        .as_ref()
-                                        .map(|s| {
-                                            s.public_targets
-                                                .iter()
-                                                .filter(|t| t.actor_id != updated_actor.id)
-                                                .map(|t| {
-                                                    let kind_tag = match t.actor_kind.as_str() {
-                                                        "monster" => "Monster",
-                                                        "npc" => "NPC",
-                                                        _ => "PC",
-                                                    };
-                                                    (t.actor_id, format!("{} ({kind_tag})", t.name))
-                                                })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default()
-                                } else {
-                                    actors
-                                        .iter()
-                                        .zip(actor_kinds.iter())
-                                        .filter(|(a, _)| a.id != updated_actor.id)
-                                        .map(|(a, kind)| {
-                                            let kind_tag = match kind.as_str() {
-                                                "monster" => "Monster",
-                                                "npc" => "NPC",
-                                                _ => "PC",
-                                            };
-                                            (a.id, format!("{} ({kind_tag})", a.name))
-                                        })
-                                        .collect()
-                                };
-                                let target_label = match self.contest_target_actor_id {
-                                    Some(tid) if tid != updated_actor.id => contest_candidates
-                                        .iter()
-                                        .find(|(id, _)| *id == tid)
-                                        .map(|(_, lbl)| lbl.clone())
-                                        .unwrap_or_else(|| String::from("GM (General)")),
-                                    _ => String::from("GM (General)"),
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::muted("Contest Target"));
-                                    egui::ComboBox::from_id_salt((
-                                        "actor_contest_target",
-                                        updated_actor.id,
-                                    ))
-                                    .selected_text(target_label)
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.contest_target_actor_id,
-                                            None,
-                                            "GM (General)",
-                                        );
-                                        for (tid, tlabel) in &contest_candidates {
-                                            ui.selectable_value(
-                                                &mut self.contest_target_actor_id,
-                                                Some(*tid),
-                                                tlabel,
-                                            );
-                                        }
-                                    });
-                                });
-                            }
-                        }
-                        if let Some(selected_action) =
-                            resolve_actor_roll_action(pack, &self.actor_roll_action_id)
-                        {
-                            self.actor_roll_action_id = selected_action.id.clone();
-                            let mut groups: Vec<&str> = Vec::new();
-                            for action in pack.manifest.roll_actions.iter().filter(|a| !a.gm_only) {
-                                if !groups.contains(&action.group.as_str()) {
-                                    groups.push(action.group.as_str());
-                                }
-                            }
-                            let multi_group = groups.len() > 1;
-                            let selected_label = if multi_group {
-                                format!("{} — {}", selected_action.group, selected_action.label)
-                            } else {
-                                selected_action.label.clone()
-                            };
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Check"));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                can_edit,
-                                                theme::primary_button(icons::DICE_FIVE, "Roll"),
-                                            )
-                                            .clicked()
-                                        {
-                                            ops.trigger_check = Some((
-                                                selected_action.id.clone(),
-                                                selected_action.label.clone(),
-                                            ));
-                                        }
-                                        ui.add_enabled_ui(can_edit, |ui| {
-                                            egui::ComboBox::from_id_salt((
-                                                "actor_roll_action",
-                                                updated_actor.id,
-                                            ))
-                                            .selected_text(selected_label)
-                                            .width(ui.available_width())
-                                            .show_ui(ui, |ui| {
-                                                for (group_idx, group) in
-                                                    groups.into_iter().enumerate()
-                                                {
-                                                    if multi_group {
-                                                        if group_idx > 0 {
-                                                            ui.separator();
-                                                        }
-                                                        ui.label(theme::section_title(group));
-                                                    }
-                                                    for action in pack
-                                                        .manifest
-                                                        .roll_actions
-                                                        .iter()
-                                                        .filter(|a| !a.gm_only && a.group == group)
-                                                    {
-                                                        ui.selectable_value(
-                                                            &mut self.actor_roll_action_id,
-                                                            action.id.clone(),
-                                                            &action.label,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        });
-                                    },
-                                );
-                            });
-                        }
-                    });
+                    self.render_checks_and_rolls_card(
+                        ui,
+                        pack,
+                        sheet,
+                        ctx,
+                        updated_actor,
+                        actor_changed,
+                        ops,
+                        true,
+                    );
 
                     if cached_actor_kind == "monster"
                         || (cached_actor_kind == "npc" && has_creature_statblock)
@@ -19952,10 +20173,1226 @@ impl AtelierApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_checks_and_rolls_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack: &SystemPack,
+        sheet: &mut serde_json::Map<String, serde_json::Value>,
+        ctx: &CharSheetContext<'_>,
+        updated_actor: &mut ActorRecord,
+        actor_changed: &mut bool,
+        ops: &mut CharSheetDeferredOps,
+        leading_space: bool,
+    ) {
+        let can_edit = ctx.can_edit;
+        let actors = ctx.actors;
+        let actor_kinds = ctx.actor_kinds;
+        let actor_challenges = ctx.actor_challenges;
+        if leading_space {
+            ui.add_space(6.0);
+        }
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.label(theme::section_icon_title(icons::DICE_FIVE, "Checks & Rolls"));
+            if pack.manifest.roll_modes.len() > 1 {
+                if !pack
+                    .manifest
+                    .roll_modes
+                    .iter()
+                    .any(|m| m.id == self.actor_roll_mode_id)
+                {
+                    self.actor_roll_mode_id = pack.default_roll_mode_id();
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Mode"));
+                    ui.add_enabled_ui(can_edit, |ui| {
+                        egui::ComboBox::from_id_salt((
+                            ctx.id_scope,
+                            "actor_roll_mode",
+                            updated_actor.id,
+                        ))
+                        .selected_text(pack.roll_mode_label(&self.actor_roll_mode_id))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for mode in &pack.manifest.roll_modes {
+                                ui.selectable_value(
+                                    &mut self.actor_roll_mode_id,
+                                    mode.id.clone(),
+                                    &mode.label,
+                                );
+                            }
+                        });
+                    });
+                });
+            }
+            if pack_supports_pool_preview(pack) {
+                let entries = collect_selected_pool_entries(pack, sheet);
+                let mut pool_changed = false;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Selected Pool ({})", entries.len()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                can_edit && !entries.is_empty(),
+                                theme::small_button("Clear Pool"),
+                            )
+                            .clicked()
+                        {
+                            pool_changed |= clear_selected_pool_entries(sheet, &entries, pack);
+                        }
+                    });
+                });
+                let active_mode_id = if self.actor_roll_mode_id.is_empty() {
+                    pack.default_roll_mode_id()
+                } else {
+                    self.actor_roll_mode_id.clone()
+                };
+                let mode_text = pack.roll_mode_label(&active_mode_id);
+                let target_note = if !ctx.is_standalone_vault && self.apply_queued_challenge {
+                    actor_challenges
+                        .first()
+                        .map(|ch| format!(" · vs {} (Beat {})", ch.label, ch.target))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if !mode_text.is_empty() || !target_note.is_empty() {
+                    ui.label(theme::muted(format!("{mode_text}{target_note}")));
+                }
+                if entries.is_empty() {
+                    ui.label(theme::muted(
+                        "Toggle traits in the sheet below to build a dice pool.",
+                    ));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for entry in &entries {
+                            let chip_text = if can_edit {
+                                format!("{} ({}) ×", entry.label, entry.die_summary)
+                            } else {
+                                format!("{} ({})", entry.label, entry.die_summary)
+                            };
+                            let resp = ui
+                                .add_enabled(can_edit, theme::chip_button(chip_text))
+                                .on_hover_text("Click to remove from selected pool");
+                            if resp.clicked() {
+                                pool_changed |= deselect_pool_entry(sheet, &entry.key, pack);
+                            }
+                        }
+                    });
+                }
+                if pool_changed {
+                    *actor_changed = true;
+                    if let Ok(json) = serde_json::to_string(&*sheet) {
+                        updated_actor.sheet_json = json;
+                    }
+                }
+            }
+            if !ctx.is_standalone_vault {
+                ui.add_space(4.0);
+                ui.add_enabled(
+                    can_edit,
+                    egui::Checkbox::new(&mut self.push_roll_as_contest, "Push roll as Contest"),
+                );
+                if self.push_roll_as_contest {
+                    let replying_to_contest = self.apply_queued_challenge
+                        && actor_challenges
+                            .first()
+                            .and_then(|c| c.source_actor_id)
+                            .is_some();
+                    if replying_to_contest {
+                        ui.label(theme::muted(
+                            "Reply escalates back to challenger if you beat target",
+                        ));
+                    } else {
+                        let contest_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                            self.snapshot
+                                .as_ref()
+                                .map(|s| {
+                                    s.public_targets
+                                        .iter()
+                                        .filter(|t| t.actor_id != updated_actor.id)
+                                        .map(|t| {
+                                            let kind_tag = match t.actor_kind.as_str() {
+                                                "monster" => "Monster",
+                                                "npc" => "NPC",
+                                                _ => "PC",
+                                            };
+                                            (t.actor_id, format!("{} ({kind_tag})", t.name))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            actors
+                                .iter()
+                                .zip(actor_kinds.iter())
+                                .filter(|(a, _)| a.id != updated_actor.id)
+                                .map(|(a, kind)| {
+                                    let kind_tag = match kind.as_str() {
+                                        "monster" => "Monster",
+                                        "npc" => "NPC",
+                                        _ => "PC",
+                                    };
+                                    (a.id, format!("{} ({kind_tag})", a.name))
+                                })
+                                .collect()
+                        };
+                        let target_label = match self.contest_target_actor_id {
+                            Some(tid) if tid != updated_actor.id => contest_candidates
+                                .iter()
+                                .find(|(id, _)| *id == tid)
+                                .map(|(_, lbl)| lbl.clone())
+                                .unwrap_or_else(|| String::from("GM (General)")),
+                            _ => String::from("GM (General)"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Contest Target"));
+                            egui::ComboBox::from_id_salt((
+                                ctx.id_scope,
+                                "actor_contest_target",
+                                updated_actor.id,
+                            ))
+                            .selected_text(target_label)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.contest_target_actor_id,
+                                    None,
+                                    "GM (General)",
+                                );
+                                for (tid, tlabel) in &contest_candidates {
+                                    ui.selectable_value(
+                                        &mut self.contest_target_actor_id,
+                                        Some(*tid),
+                                        tlabel,
+                                    );
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+            if let Some(selected_action) =
+                resolve_actor_roll_action(pack, &self.actor_roll_action_id)
+            {
+                self.actor_roll_action_id = selected_action.id.clone();
+                let mut groups: Vec<&str> = Vec::new();
+                for action in pack.manifest.roll_actions.iter().filter(|a| !a.gm_only) {
+                    if !groups.contains(&action.group.as_str()) {
+                        groups.push(action.group.as_str());
+                    }
+                }
+                let multi_group = groups.len() > 1;
+                let selected_label = if multi_group {
+                    format!("{} — {}", selected_action.group, selected_action.label)
+                } else {
+                    selected_action.label.clone()
+                };
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Check"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(can_edit, theme::primary_button(icons::DICE_FIVE, "Roll"))
+                            .clicked()
+                        {
+                            ops.trigger_check = Some((
+                                selected_action.id.clone(),
+                                selected_action.label.clone(),
+                            ));
+                        }
+                        ui.add_enabled_ui(can_edit, |ui| {
+                            egui::ComboBox::from_id_salt((
+                                ctx.id_scope,
+                                "actor_roll_action",
+                                updated_actor.id,
+                            ))
+                            .selected_text(selected_label)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for (group_idx, group) in groups.into_iter().enumerate() {
+                                    if multi_group {
+                                        if group_idx > 0 {
+                                            ui.separator();
+                                        }
+                                        ui.label(theme::section_title(group));
+                                    }
+                                    for action in pack
+                                        .manifest
+                                        .roll_actions
+                                        .iter()
+                                        .filter(|a| !a.gm_only && a.group == group)
+                                    {
+                                        ui.selectable_value(
+                                            &mut self.actor_roll_action_id,
+                                            action.id.clone(),
+                                            &action.label,
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_custom_action_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack: &SystemPack,
+        derived: &HashMap<String, DerivedValue>,
+        sheet: &mut serde_json::Map<String, serde_json::Value>,
+        updated_actor: &mut ActorRecord,
+        actor_changed: &mut bool,
+        is_spell_mode: bool,
+    ) {
+        let _ = derived;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Name"));
+            let hint = if is_spell_mode {
+                "Ember Ray, Frost Ward..."
+            } else {
+                "Longsword, Second Wind..."
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_action_name)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width()),
+            );
+        });
+        if is_spell_mode {
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Level"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_action_spell_level)
+                        .hint_text("0-9")
+                        .desired_width(48.0),
+                );
+                ui.label(theme::muted("(0 = Cantrip)"));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("Kind"));
+                for (k, lbl) in if pack.manifest.id == DEFAULT_SYSTEM_ID {
+                    vec![("attack", "Attack"), ("feature", "Feature")]
+                } else {
+                    vec![
+                        ("attack", "Attack"),
+                        ("spell", "Spell"),
+                        ("feature", "Feature"),
+                    ]
+                } {
+                    ui.selectable_value(&mut self.custom_action_category, k.to_string(), lbl);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Roll"));
+            let mut chosen_res = self.custom_action_resolution;
+            ui.selectable_value(&mut chosen_res, CustomActionResolution::Attack, "Attack");
+            ui.selectable_value(&mut chosen_res, CustomActionResolution::Save, "Save");
+            ui.selectable_value(&mut chosen_res, CustomActionResolution::None, "None");
+            if chosen_res != self.custom_action_resolution {
+                self.custom_action_resolution = chosen_res;
+                match chosen_res {
+                    CustomActionResolution::Attack => {
+                        self.custom_action_save_ability.clear();
+                        self.custom_action_save_dc.clear();
+                    }
+                    CustomActionResolution::Save => {
+                        self.custom_action_attack_bonus.clear();
+                        if self.custom_action_save_ability.trim().is_empty() {
+                            self.custom_action_save_ability = String::from("dex");
+                        }
+                    }
+                    CustomActionResolution::None => {
+                        self.custom_action_attack_bonus.clear();
+                        self.custom_action_save_ability.clear();
+                        self.custom_action_save_dc.clear();
+                    }
+                }
+            }
+        });
+        match self.custom_action_resolution {
+            CustomActionResolution::Attack => {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Atk +"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_action_attack_bonus)
+                            .hint_text("5")
+                            .desired_width(48.0),
+                    );
+                });
+            }
+            CustomActionResolution::Save => {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Save"));
+                    let ab_norm = self.custom_action_save_ability.trim().to_ascii_lowercase();
+                    let ab_display = SAVE_ABILITIES
+                        .iter()
+                        .find(|(id, _)| *id == ab_norm)
+                        .map(|(_, lbl)| *lbl)
+                        .unwrap_or("DEX");
+                    if ab_norm.is_empty() {
+                        self.custom_action_save_ability = String::from("dex");
+                    }
+                    egui::ComboBox::from_id_salt((
+                        "custom_action_save_ab",
+                        is_spell_mode,
+                        updated_actor.id,
+                    ))
+                    .selected_text(ab_display)
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for (ab_id, ab_lbl) in SAVE_ABILITIES {
+                            ui.selectable_value(
+                                &mut self.custom_action_save_ability,
+                                (*ab_id).to_string(),
+                                *ab_lbl,
+                            );
+                        }
+                    });
+                    ui.label(theme::muted("DC"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_action_save_dc)
+                            .hint_text("14")
+                            .desired_width(40.0),
+                    );
+                    ui.checkbox(&mut self.custom_action_save_half, "Half");
+                });
+            }
+            CustomActionResolution::None => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Dmg"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_action_damage_formula)
+                    .hint_text("1d8+3")
+                    .desired_width(72.0),
+            );
+            let dmg_type_lbl = if self.custom_action_damage_type.trim().is_empty() {
+                String::from("None")
+            } else {
+                damage_type_label(&self.custom_action_damage_type)
+            };
+            egui::ComboBox::from_id_salt((
+                "custom_action_dmg_type",
+                is_spell_mode,
+                updated_actor.id,
+            ))
+            .selected_text(dmg_type_lbl)
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.custom_action_damage_type, String::new(), "None");
+                for (dt_id, dt_lbl) in DAMAGE_TYPES {
+                    ui.selectable_value(
+                        &mut self.custom_action_damage_type,
+                        (*dt_id).to_string(),
+                        *dt_lbl,
+                    );
+                }
+            });
+            ui.label(theme::muted("Heal"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_action_healing_formula)
+                    .hint_text("1d8+3")
+                    .desired_width(56.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Uses"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_action_uses)
+                    .hint_text("optional")
+                    .desired_width(64.0),
+            );
+            let can_add = !self.custom_action_name.trim().is_empty();
+            let save_lbl = if is_spell_mode {
+                "Save Spell"
+            } else {
+                "Save Action"
+            };
+            if ui.add_enabled(can_add, theme::small_button(save_lbl)).clicked() {
+                let name = self.custom_action_name.trim().to_string();
+                let (atk_bonus, save_ab, save_dc, save_half) =
+                    match self.custom_action_resolution {
+                        CustomActionResolution::Attack => (
+                            Some(
+                                self.custom_action_attack_bonus
+                                    .trim()
+                                    .parse::<i32>()
+                                    .unwrap_or(0),
+                            ),
+                            None,
+                            None,
+                            false,
+                        ),
+                        CustomActionResolution::Save => (
+                            None,
+                            Some({
+                                let s = self.custom_action_save_ability.trim();
+                                if s.is_empty() {
+                                    String::from("dex")
+                                } else {
+                                    s.to_ascii_lowercase()
+                                }
+                            }),
+                            Some(
+                                self.custom_action_save_dc
+                                    .trim()
+                                    .parse::<i32>()
+                                    .unwrap_or(10),
+                            ),
+                            self.custom_action_save_half,
+                        ),
+                        CustomActionResolution::None => (None, None, None, false),
+                    };
+                let mut damage_parts = Vec::new();
+                let dmg_f = self.custom_action_damage_formula.trim();
+                if !dmg_f.is_empty() {
+                    damage_parts.push(DamagePartSpec {
+                        formula: dmg_f.to_string(),
+                        damage_type: self.custom_action_damage_type.trim().to_ascii_lowercase(),
+                    });
+                }
+                let heal_f = {
+                    let s = self.custom_action_healing_formula.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                };
+                let uses_max = self
+                    .custom_action_uses
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&u| u > 0);
+                let category = if is_spell_mode {
+                    String::from("spell")
+                } else {
+                    self.custom_action_category.clone()
+                };
+                let array_key = match category.as_str() {
+                    "spell" => "sheet_spells",
+                    "feature" => "sheet_features",
+                    _ => "sheet_attacks",
+                };
+                let spell_level = if category == "spell" {
+                    Some(
+                        self.custom_action_spell_level
+                            .trim()
+                            .parse::<i32>()
+                            .unwrap_or(1)
+                            .clamp(0, 9),
+                    )
+                } else {
+                    None
+                };
+                let action = SheetAction {
+                    id: format!(
+                        "custom:{}:{}",
+                        name.to_ascii_lowercase().replace(' ', "_"),
+                        current_unix_seconds()
+                    ),
+                    name,
+                    category: category.clone(),
+                    activation: String::new(),
+                    range: String::new(),
+                    attack_bonus: atk_bonus,
+                    attack_type: atk_bonus.map(|_| {
+                        if category == "spell" {
+                            String::from("ranged_spell")
+                        } else {
+                            String::from("melee_weapon")
+                        }
+                    }),
+                    save_ability: save_ab,
+                    save_dc,
+                    save_half_on_success: save_half,
+                    damage_parts,
+                    healing_formula: heal_f,
+                    uses_max,
+                    uses_remaining: uses_max,
+                    recharge: None,
+                    description: String::new(),
+                    source_array_key: Some(array_key.to_string()),
+                    external_ref: None,
+                    spell_level,
+                    prepared: (category == "spell").then_some(true),
+                    ritual: false,
+                    concentration: false,
+                };
+                if let Some(patched) =
+                    upsert_custom_sheet_action(&updated_actor.sheet_json, array_key, &action)
+                {
+                    updated_actor.sheet_json = patched;
+                    *sheet = pack.parse_sheet(&updated_actor.sheet_json);
+                    *actor_changed = true;
+                    self.custom_action_name.clear();
+                    self.custom_action_attack_bonus.clear();
+                    self.custom_action_save_ability.clear();
+                    self.custom_action_save_dc.clear();
+                    self.custom_action_damage_formula.clear();
+                    self.custom_action_damage_type.clear();
+                    self.custom_action_healing_formula.clear();
+                    self.custom_action_uses.clear();
+                    self.custom_action_spell_level = String::from("1");
+                    self.custom_action_resolution = CustomActionResolution::Attack;
+                    self.custom_action_open = false;
+                    self.custom_spell_open = false;
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_unified_spellcasting_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack: &SystemPack,
+        derived: &HashMap<String, DerivedValue>,
+        sheet: &mut serde_json::Map<String, serde_json::Value>,
+        spell_actions: &[&SheetAction],
+        updated_actor: &mut ActorRecord,
+        can_edit: bool,
+        actor_changed: &mut bool,
+        ops: &mut CharSheetDeferredOps,
+    ) {
+        let read_i64 = |map: &serde_json::Map<String, serde_json::Value>, key: &str| {
+            map.get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(0)
+        };
+        let has_any_slots = sheet_has_any_spell_slots(sheet);
+        let pact_max = read_i64(sheet, "pact_slot_max").max(0);
+        let pact_lvl = read_i64(sheet, "pact_slot_level").clamp(1, 5) as i32;
+        let default_open = !spell_actions.is_empty() || has_any_slots;
+        let header_title = if spell_actions.is_empty() {
+            String::from("Spellcasting")
+        } else {
+            format!("Spellcasting ({})", spell_actions.len())
+        };
+
+        theme::show_full_width_subcard(ui, |ui| {
+            egui::CollapsingHeader::new(theme::section_icon_title(icons::SPARKLE, &header_title))
+                .id_salt(("actor_spellcasting", updated_actor.id))
+                .default_open(default_open)
+                .show(ui, |ui| {
+                    // Casting stats row
+                    ui.horizontal_wrapped(|ui| {
+                        let mut cast_ab = sheet
+                            .get("spellcasting_ability")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("int")
+                            .to_ascii_lowercase();
+                        if !matches!(cast_ab.as_str(), "int" | "wis" | "cha") {
+                            cast_ab = String::from("int");
+                        }
+                        if can_edit {
+                            egui::ComboBox::from_id_salt(("spell_cast_ab", updated_actor.id))
+                                .selected_text(cast_ab.to_ascii_uppercase())
+                                .width(60.0)
+                                .show_ui(ui, |ui| {
+                                    for (ab_id, ab_lbl) in
+                                        [("int", "INT"), ("wis", "WIS"), ("cha", "CHA")]
+                                    {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cast_ab,
+                                                ab_id.to_string(),
+                                                ab_lbl,
+                                            )
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                String::from("spellcasting_ability"),
+                                                serde_json::Value::String(ab_id.to_string()),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                    }
+                                });
+                        } else {
+                            ui.strong(cast_ab.to_ascii_uppercase());
+                        }
+                        ui.label(theme::muted("+"));
+                        let mut misc = read_i64(sheet, "spell_misc_bonus").clamp(-5, 10);
+                        if can_edit {
+                            if ui
+                                .add(egui::DragValue::new(&mut misc).range(-5..=10))
+                                .changed()
+                            {
+                                sheet.insert(
+                                    String::from("spell_misc_bonus"),
+                                    serde_json::Value::from(misc),
+                                );
+                                *actor_changed = true;
+                            }
+                        } else {
+                            ui.label(theme::mono(misc.to_string()));
+                        }
+                        let spell_atk = match derived.get("spell_attack_bonus") {
+                            Some(DerivedValue::Int(v)) => *v,
+                            _ => 0,
+                        };
+                        let spell_dc = match derived.get("spell_save_dc") {
+                            Some(DerivedValue::Int(v)) => *v,
+                            _ => 10,
+                        };
+                        ui.label(theme::mono(format!("Atk {spell_atk:+}")));
+                        ui.label(theme::mono(format!("DC {spell_dc}")));
+                        let mut conc = sheet
+                            .get("concentrating")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if ui
+                            .add_enabled(can_edit, egui::Checkbox::new(&mut conc, "Conc"))
+                            .changed()
+                        {
+                            sheet.insert(
+                                String::from("concentrating"),
+                                serde_json::Value::from(conc),
+                            );
+                            *actor_changed = true;
+                        }
+                        if can_edit {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn_lbl = if self.custom_spell_open {
+                                        "Close"
+                                    } else {
+                                        "+ Spell"
+                                    };
+                                    if ui.add(theme::small_button(btn_lbl)).clicked() {
+                                        self.custom_spell_open = !self.custom_spell_open;
+                                        if self.custom_spell_open {
+                                            self.custom_action_open = false;
+                                            self.custom_action_category = String::from("spell");
+                                        }
+                                    }
+                                    if pact_max == 0
+                                        && ui.add(theme::small_button("+ Pact")).clicked()
+                                    {
+                                        sheet.insert(
+                                            String::from("pact_slot_level"),
+                                            serde_json::Value::from(pact_lvl),
+                                        );
+                                        sheet.insert(
+                                            String::from("pact_slot_max"),
+                                            serde_json::Value::from(1),
+                                        );
+                                        *actor_changed = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+
+                    if self.custom_spell_open && can_edit {
+                        self.render_custom_action_form(
+                            ui,
+                            pack,
+                            derived,
+                            sheet,
+                            updated_actor,
+                            actor_changed,
+                            true,
+                        );
+                    }
+
+                    // Level-grouped spells with inline slot trackers & editable max in each level header
+                    ui.add_space(4.0);
+                    let pact_max = read_i64(sheet, "pact_slot_max").max(0);
+                    let pact_lvl = read_i64(sheet, "pact_slot_level").clamp(1, 5) as i32;
+                    if !has_any_slots && spell_actions.is_empty() {
+                        ui.label(theme::muted("No spell slots configured."));
+                        ui.label(theme::muted(
+                            "Pull spells from Compendium, add + Spell, or click + Pact.",
+                        ));
+                    } else {
+                        let mut grouped: std::collections::BTreeMap<i32, Vec<&SheetAction>> =
+                            std::collections::BTreeMap::new();
+                        for act in spell_actions {
+                            let lvl = act.spell_level.unwrap_or(0).clamp(0, 9);
+                            grouped.entry(lvl).or_default().push(*act);
+                        }
+                        for lvl in 1..=9 {
+                            if read_i64(sheet, &format!("spell_slot_{lvl}_max")) > 0 {
+                                grouped.entry(lvl).or_default();
+                            }
+                        }
+                        if pact_max > 0 {
+                            grouped.entry(pact_lvl).or_default();
+                        }
+
+                        let render_std_slot_header_controls =
+                            |ui: &mut egui::Ui,
+                             sheet: &mut serde_json::Map<String, serde_json::Value>,
+                             actor_changed: &mut bool,
+                             lvl: i32|
+                             -> f32 {
+                                let max_key = format!("spell_slot_{lvl}_max");
+                                let used_key = format!("spell_slot_{lvl}_used");
+                                let mut max_v = read_i64(sheet, &max_key).clamp(0, 9);
+                                let used = read_i64(sheet, &used_key).clamp(0, max_v);
+                                let rem = max_v - used;
+                                let rem_color = if max_v == 0 {
+                                    theme::TEXT_MUTED
+                                } else if rem > 0 {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::STATUS_DANGER
+                                };
+                                let mut left_x = ui.max_rect().right();
+                                ui.push_id(("sc_slot_lvl", lvl), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                                    ui.style_mut().text_styles.insert(
+                                        egui::TextStyle::Button,
+                                        egui::FontId::new(12.5, theme::semibold_family()),
+                                    );
+                                    if can_edit {
+                                        if ui
+                                            .add_enabled(
+                                                used > 0,
+                                                theme::small_button("+")
+                                                    .min_size(egui::vec2(22.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                used_key.clone(),
+                                                serde_json::Value::from(used - 1),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                rem > 0,
+                                                theme::small_button("-")
+                                                    .min_size(egui::vec2(22.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                used_key.clone(),
+                                                serde_json::Value::from(used + 1),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                egui::vec2(24.0, 22.0),
+                                                egui::DragValue::new(&mut max_v).range(0..=9),
+                                            )
+                                            .changed()
+                                        {
+                                            sheet.insert(max_key, serde_json::Value::from(max_v));
+                                            if used > max_v {
+                                                sheet.insert(
+                                                    used_key,
+                                                    serde_json::Value::from(max_v),
+                                                );
+                                            }
+                                            *actor_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("/")
+                                                .size(12.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        let rem_resp = ui.label(
+                                            egui::RichText::new(format!("{rem}"))
+                                                .family(theme::semibold_family())
+                                                .size(12.5)
+                                                .color(rem_color),
+                                        );
+                                        left_x = rem_resp.rect.left() - 8.0;
+                                    } else if max_v > 0 {
+                                        let resp = ui.label(
+                                            egui::RichText::new(format!("{rem}/{max_v}"))
+                                                .family(theme::semibold_family())
+                                                .size(12.5)
+                                                .color(rem_color),
+                                        );
+                                        left_x = resp.rect.left() - 8.0;
+                                    }
+                                });
+                                left_x
+                            };
+
+                        let render_pact_slot_header_controls =
+                            |ui: &mut egui::Ui,
+                             sheet: &mut serde_json::Map<String, serde_json::Value>,
+                             actor_changed: &mut bool,
+                             lvl: i32|
+                             -> f32 {
+                                let mut plvl = read_i64(sheet, "pact_slot_level").clamp(1, 5);
+                                let mut pmax = read_i64(sheet, "pact_slot_max").clamp(0, 4);
+                                let pused = read_i64(sheet, "pact_slot_used").clamp(0, pmax);
+                                let prem = pmax - pused;
+                                let rem_color = if prem > 0 {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::STATUS_DANGER
+                                };
+                                let mut left_x = ui.max_rect().right();
+                                ui.push_id(("sc_pact_slots", lvl), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().interact_size.y = 22.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                                    ui.style_mut().text_styles.insert(
+                                        egui::TextStyle::Button,
+                                        egui::FontId::new(12.5, theme::semibold_family()),
+                                    );
+                                    if can_edit {
+                                        if ui
+                                            .add_enabled(
+                                                pused > 0,
+                                                theme::small_button("+")
+                                                    .min_size(egui::vec2(22.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                String::from("pact_slot_used"),
+                                                serde_json::Value::from(pused - 1),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                prem > 0,
+                                                theme::small_button("-")
+                                                    .min_size(egui::vec2(22.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            sheet.insert(
+                                                String::from("pact_slot_used"),
+                                                serde_json::Value::from(pused + 1),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                egui::vec2(24.0, 22.0),
+                                                egui::DragValue::new(&mut pmax).range(0..=4),
+                                            )
+                                            .changed()
+                                        {
+                                            sheet.insert(
+                                                String::from("pact_slot_max"),
+                                                serde_json::Value::from(pmax),
+                                            );
+                                            if pused > pmax {
+                                                sheet.insert(
+                                                    String::from("pact_slot_used"),
+                                                    serde_json::Value::from(pmax),
+                                                );
+                                            }
+                                            *actor_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("/")
+                                                .size(12.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!("{prem}"))
+                                                .family(theme::semibold_family())
+                                                .size(12.5)
+                                                .color(rem_color),
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                egui::vec2(24.0, 22.0),
+                                                egui::DragValue::new(&mut plvl).range(1..=5),
+                                            )
+                                            .changed()
+                                        {
+                                            sheet.insert(
+                                                String::from("pact_slot_level"),
+                                                serde_json::Value::from(plvl),
+                                            );
+                                            *actor_changed = true;
+                                        }
+                                        let pact_lbl_resp = ui.label(
+                                            egui::RichText::new("Pact L")
+                                                .size(12.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        left_x = pact_lbl_resp.rect.left() - 8.0;
+                                    } else {
+                                        let resp = ui.label(
+                                            egui::RichText::new(format!("Pact {prem}/{pmax}"))
+                                                .family(theme::semibold_family())
+                                                .size(12.5)
+                                                .color(rem_color),
+                                        );
+                                        left_x = resp.rect.left() - 8.0;
+                                    }
+                                });
+                                left_x
+                            };
+
+                        for (group_idx, (lvl, spells)) in grouped.into_iter().enumerate() {
+                            let group_hdr = if lvl == 0 {
+                                String::from("Cantrips")
+                            } else {
+                                format!("Level {lvl}")
+                            };
+                            let std_max = if lvl > 0 {
+                                read_i64(sheet, &format!("spell_slot_{lvl}_max")).max(0)
+                            } else {
+                                0
+                            };
+                            let is_pact_lvl = lvl > 0 && pact_max > 0 && lvl == pact_lvl;
+
+                            ui.add_space(if group_idx == 0 { 4.0 } else { 10.0 });
+                            ui.horizontal(|ui| {
+                                let hdr_resp = ui.label(
+                                    egui::RichText::new(&group_hdr)
+                                        .family(theme::semibold_family())
+                                        .size(13.0)
+                                        .color(theme::ACCENT_BRASS),
+                                );
+                                let line_left = ui.cursor().left();
+                                let mut line_right = ui.max_rect().right();
+                                if lvl >= 1 {
+                                    if is_pact_lvl && std_max == 0 {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                line_right = render_pact_slot_header_controls(
+                                                    ui,
+                                                    sheet,
+                                                    actor_changed,
+                                                    lvl,
+                                                );
+                                            },
+                                        );
+                                    } else if std_max > 0 || can_edit {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                line_right = render_std_slot_header_controls(
+                                                    ui,
+                                                    sheet,
+                                                    actor_changed,
+                                                    lvl,
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                                if line_right.is_finite() && line_right > line_left + 8.0 {
+                                    ui.painter().hline(
+                                        line_left..=line_right,
+                                        hdr_resp.rect.center().y,
+                                        egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                                    );
+                                }
+                            });
+                            if std_max > 0 && is_pact_lvl {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let _ = render_pact_slot_header_controls(
+                                                ui,
+                                                sheet,
+                                                actor_changed,
+                                                lvl,
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(3.0);
+                            for act in spells {
+                                let mut tags = Vec::new();
+                                if lvl <= 0 {
+                                    tags.push(String::from("Cantrip"));
+                                } else {
+                                    tags.push(format!("Lv {lvl}"));
+                                }
+                                if lvl > 0 && act.prepared == Some(true) {
+                                    tags.push(String::from("Prep"));
+                                }
+                                if act.ritual {
+                                    tags.push(String::from("Ritual"));
+                                }
+                                if act.concentration {
+                                    tags.push(String::from("Conc"));
+                                }
+                                if let Some(ab) = act.attack_bonus {
+                                    let sign = if ab >= 0 { "+" } else { "" };
+                                    tags.push(format!("{sign}{ab} Atk"));
+                                }
+                                if let Some(sa) = &act.save_ability {
+                                    let dc = act.save_dc.unwrap_or(10);
+                                    tags.push(format!("DC {dc} {}", sa.to_ascii_uppercase()));
+                                }
+                                if !act.damage_parts.is_empty() {
+                                    let dmg_str: Vec<String> = act
+                                        .damage_parts
+                                        .iter()
+                                        .map(|p| {
+                                            if p.damage_type.is_empty() {
+                                                p.formula.clone()
+                                            } else {
+                                                format!("{} {}", p.formula, p.damage_type)
+                                            }
+                                        })
+                                        .collect();
+                                    tags.push(dmg_str.join(" + "));
+                                }
+                                if let Some(hf) = &act.healing_formula {
+                                    tags.push(format!("Heal {hf}"));
+                                }
+                                if let Some(max_u) = act.uses_max {
+                                    let rem = act.uses_remaining.unwrap_or(max_u);
+                                    tags.push(format!("{rem}/{max_u} uses"));
+                                }
+
+                                let has_uses = act.uses_remaining != Some(0);
+                                let slot_plan = action_requires_spell_slot(act)
+                                    .map(|req| (req, plan_spell_slot_spend(sheet, req, None)));
+                                let upcast_opts = match slot_plan {
+                                    Some((req, SpellSlotPlan::Exhausted { .. })) => {
+                                        available_upcast_slots(sheet, req)
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                let is_slot_exhausted =
+                                    matches!(slot_plan, Some((_, SpellSlotPlan::Exhausted { .. })));
+
+                                ui.horizontal(|ui| {
+                                    ui.strong(&act.name);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if can_edit
+                                                && matches!(
+                                                    act.source_array_key.as_deref(),
+                                                    Some("sheet_spells")
+                                                )
+                                                && ui.add(theme::small_button("×")).clicked()
+                                            {
+                                                ops.remove_action_op = Some((
+                                                    String::from("sheet_spells"),
+                                                    act.id.clone(),
+                                                ));
+                                            }
+                                            if !act.description.is_empty()
+                                                && ui.add(theme::small_button("?")).clicked()
+                                            {
+                                                if self.expanded_action_id.as_deref()
+                                                    == Some(act.id.as_str())
+                                                {
+                                                    self.expanded_action_id = None;
+                                                } else {
+                                                    self.expanded_action_id = Some(act.id.clone());
+                                                }
+                                            }
+                                            if can_edit
+                                                && act.uses_max.is_some()
+                                                && act.uses_remaining < act.uses_max
+                                                && ui.add(theme::small_button("Reset")).clicked()
+                                            {
+                                                if let Some(key) = &act.source_array_key {
+                                                    ops.uses_reset_op =
+                                                        Some((key.clone(), act.id.clone()));
+                                                }
+                                            }
+                                            if can_edit {
+                                                if has_uses && is_slot_exhausted && !upcast_opts.is_empty()
+                                                {
+                                                    for up in upcast_opts.iter().rev() {
+                                                        if let SpellSlotSpend::Standard { level: up_lvl } = *up
+                                                        {
+                                                            if ui
+                                                                .add(theme::secondary_accent_button(
+                                                                    icons::DICE_FIVE,
+                                                                    &format!("Cast L{up_lvl}"),
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                ops.exec_action = Some((
+                                                                    (*act).clone(),
+                                                                    Some(up_lvl),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    let enabled = has_uses && !is_slot_exhausted;
+                                                    let resp = ui.add_enabled(
+                                                        enabled,
+                                                        theme::secondary_accent_button(
+                                                            icons::DICE_FIVE,
+                                                            "Cast",
+                                                        ),
+                                                    );
+                                                    if is_slot_exhausted {
+                                                        let req = lvl.max(1);
+                                                        resp.on_disabled_hover_text(format!(
+                                                            "No level {req}+ spell slots remaining"
+                                                        ));
+                                                    } else if resp.clicked() {
+                                                        ops.exec_action =
+                                                            Some(((*act).clone(), None));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                if !tags.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tags.join(" · "))
+                                                .size(11.5)
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if self.expanded_action_id.as_deref() == Some(act.id.as_str())
+                                    && !act.description.is_empty()
+                                {
+                                    ui.add(
+                                        egui::Label::new(theme::muted(&act.description)).wrap(),
+                                    );
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                        if spell_actions.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(theme::muted(
+                                "Pull spells from Compendium or add + Spell.",
+                            ));
+                        }
+                    }
+                });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_char_combat_and_inventory(
         &mut self,
         ui: &mut egui::Ui,
         pack: &SystemPack,
+        derived: &HashMap<String, DerivedValue>,
         sheet: &mut serde_json::Map<String, serde_json::Value>,
         sheet_actions: &[SheetAction],
         inv_items: &mut Vec<InventoryItem>,
@@ -19970,17 +21407,25 @@ impl AtelierApp {
         let can_edit = ctx.can_edit;
         let actors = ctx.actors;
         let transfer_targets = ctx.transfer_targets;
+        let is_dnd5e = pack.manifest.id == DEFAULT_SYSTEM_ID;
+        let (spell_actions, non_spell_actions): (Vec<&SheetAction>, Vec<&SheetAction>) = if is_dnd5e
+        {
+            sheet_actions.iter().partition(|act| {
+                act.category.eq_ignore_ascii_case("spell")
+                    || act.source_array_key.as_deref() == Some("sheet_spells")
+            })
+        } else {
+            (Vec::new(), sheet_actions.iter().collect())
+        };
                     if leading_space {
                         ui.add_space(6.0);
                     }
-                    if pack.manifest.id == DEFAULT_SYSTEM_ID {
-                        render_dnd5e_slots_and_rests_bar(
+                    if is_dnd5e {
+                        render_dnd5e_rests_bar(
                             ui,
-                            sheet,
-                            "live",
+                            ctx.id_scope,
                             updated_actor.id,
                             can_edit,
-                            actor_changed,
                             &mut ops.rest_op,
                         );
                         ui.add_space(6.0);
@@ -19989,8 +21434,20 @@ impl AtelierApp {
                         let (active_actions, passive_abilities): (
                             Vec<&SheetAction>,
                             Vec<&SheetAction>,
-                        ) = sheet_actions.iter().partition(|act| act.is_active_ability());
-                        let card_title = if passive_abilities.is_empty() {
+                        ) = non_spell_actions
+                            .into_iter()
+                            .partition(|act| act.is_active_ability());
+                        let card_title = if is_dnd5e {
+                            if passive_abilities.is_empty() {
+                                format!("Actions & Features ({})", active_actions.len())
+                            } else {
+                                format!(
+                                    "Actions & Features ({} active · {} passive)",
+                                    active_actions.len(),
+                                    passive_abilities.len()
+                                )
+                            }
+                        } else if passive_abilities.is_empty() {
                             format!("Actions, Spells & Features ({})", active_actions.len())
                         } else {
                             format!(
@@ -20015,6 +21472,15 @@ impl AtelierApp {
                                         };
                                         if ui.add(theme::small_button(custom_lbl)).clicked() {
                                             self.custom_action_open = !self.custom_action_open;
+                                            if self.custom_action_open {
+                                                self.custom_spell_open = false;
+                                                if is_dnd5e
+                                                    && self.custom_action_category == "spell"
+                                                {
+                                                    self.custom_action_category =
+                                                        String::from("attack");
+                                                }
+                                            }
                                         }
                                     },
                                 );
@@ -20022,396 +21488,121 @@ impl AtelierApp {
                         });
                         ui.add_space(4.0);
 
-                        // Target selector row
-                        let target_candidates: Vec<(i64, String)> = if self.is_remote_player {
-                            self.snapshot
-                                .as_ref()
-                                .map(|s| {
-                                    s.public_targets
-                                        .iter()
-                                        .map(|t| (t.actor_id, t.name.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            actors
-                                .iter()
-                                .map(|a| (a.id, a.name.clone()))
-                                .collect()
-                        };
-                        self.action_target_actor_ids
-                            .retain(|tid| target_candidates.iter().any(|(id, _)| id == tid));
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::muted("Targets:"));
-                            if self.action_target_actor_ids.is_empty() {
-                                ui.label(theme::muted("None"));
+                        // Target selector row (campaign view only)
+                        if !ctx.is_standalone_vault {
+                            let target_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                                self.snapshot
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.public_targets
+                                            .iter()
+                                            .map(|t| (t.actor_id, t.name.clone()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
                             } else {
-                                let mut remove_tid: Option<i64> = None;
-                                for &tid in &self.action_target_actor_ids {
-                                    let tname = target_candidates
-                                        .iter()
-                                        .find(|(id, _)| *id == tid)
-                                        .map(|(_, n)| n.as_str())
-                                        .unwrap_or("Target");
-                                    if ui
-                                        .add(theme::chip_button(format!("{tname} ×")))
-                                        .clicked()
-                                    {
-                                        remove_tid = Some(tid);
+                                actors
+                                    .iter()
+                                    .map(|a| (a.id, a.name.clone()))
+                                    .collect()
+                            };
+                            self.action_target_actor_ids
+                                .retain(|tid| target_candidates.iter().any(|(id, _)| id == tid));
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(theme::muted("Targets:"));
+                                if self.action_target_actor_ids.is_empty() {
+                                    ui.label(theme::muted("None"));
+                                } else {
+                                    let mut remove_tid: Option<i64> = None;
+                                    for &tid in &self.action_target_actor_ids {
+                                        let tname = target_candidates
+                                            .iter()
+                                            .find(|(id, _)| *id == tid)
+                                            .map(|(_, n)| n.as_str())
+                                            .unwrap_or("Target");
+                                        if ui
+                                            .add(theme::chip_button(format!("{tname} ×")))
+                                            .clicked()
+                                        {
+                                            remove_tid = Some(tid);
+                                        }
+                                    }
+                                    if let Some(rtid) = remove_tid {
+                                        self.action_target_actor_ids.retain(|id| *id != rtid);
                                     }
                                 }
-                                if let Some(rtid) = remove_tid {
-                                    self.action_target_actor_ids.retain(|id| *id != rtid);
-                                }
-                            }
-                        });
-                        if can_edit {
-                            ui.horizontal_wrapped(|ui| {
-                                egui::ComboBox::from_id_salt(("action_add_target", updated_actor.id))
-                                    .selected_text("+ Add Target")
-                                    .width(140.0)
-                                    .show_ui(ui, |ui| {
-                                        for (tid, tname) in &target_candidates {
-                                            if !self.action_target_actor_ids.contains(tid)
-                                                && ui.selectable_label(false, tname).clicked()
-                                            {
-                                                self.action_target_actor_ids.push(*tid);
-                                            }
-                                        }
-                                    });
-                                if ui.add(theme::small_button("Use Map Sel")).clicked() {
-                                    let sel_tokens = self.canvas.effective_selected_token_ids();
-                                    if let Some(snap) = &self.snapshot {
-                                        for tid in sel_tokens {
-                                            if let Some(aid) = snap
-                                                .tokens
-                                                .iter()
-                                                .find(|t| t.id == tid)
-                                                .and_then(|t| t.actor_id)
-                                            {
-                                                if target_candidates.iter().any(|(id, _)| *id == aid)
-                                                    && !self.action_target_actor_ids.contains(&aid)
+                            });
+                            if can_edit {
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::ComboBox::from_id_salt(("action_add_target", updated_actor.id))
+                                        .selected_text("+ Add Target")
+                                        .width(140.0)
+                                        .show_ui(ui, |ui| {
+                                            for (tid, tname) in &target_candidates {
+                                                if !self.action_target_actor_ids.contains(tid)
+                                                    && ui.selectable_label(false, tname).clicked()
                                                 {
-                                                    self.action_target_actor_ids.push(aid);
+                                                    self.action_target_actor_ids.push(*tid);
+                                                }
+                                            }
+                                        });
+                                    if ui.add(theme::small_button("Use Map Sel")).clicked() {
+                                        let sel_tokens = self.canvas.effective_selected_token_ids();
+                                        if let Some(snap) = &self.snapshot {
+                                            for tid in sel_tokens {
+                                                if let Some(aid) = snap
+                                                    .tokens
+                                                    .iter()
+                                                    .find(|t| t.id == tid)
+                                                    .and_then(|t| t.actor_id)
+                                                {
+                                                    if target_candidates.iter().any(|(id, _)| *id == aid)
+                                                        && !self.action_target_actor_ids.contains(&aid)
+                                                    {
+                                                        self.action_target_actor_ids.push(aid);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                if !self.action_target_actor_ids.is_empty()
-                                    && ui.add(theme::small_button("Clear")).clicked()
-                                {
-                                    self.action_target_actor_ids.clear();
-                                }
-                            });
+                                    if !self.action_target_actor_ids.is_empty()
+                                        && ui.add(theme::small_button("Clear")).clicked()
+                                    {
+                                        self.action_target_actor_ids.clear();
+                                    }
+                                });
+                            }
                         }
 
                         if self.custom_action_open && can_edit {
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Name"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.custom_action_name)
-                                        .hint_text("Longsword, Frost Bolt...")
-                                        .desired_width(ui.available_width()),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Kind"));
-                                for (k, lbl) in [
-                                    ("attack", "Attack"),
-                                    ("spell", "Spell"),
-                                    ("feature", "Feature"),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.custom_action_category,
-                                        k.to_string(),
-                                        lbl,
-                                    );
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Roll"));
-                                let mut chosen_res = self.custom_action_resolution;
-                                ui.selectable_value(
-                                    &mut chosen_res,
-                                    CustomActionResolution::Attack,
-                                    "Attack",
-                                );
-                                ui.selectable_value(
-                                    &mut chosen_res,
-                                    CustomActionResolution::Save,
-                                    "Save",
-                                );
-                                ui.selectable_value(
-                                    &mut chosen_res,
-                                    CustomActionResolution::None,
-                                    "None",
-                                );
-                                if chosen_res != self.custom_action_resolution {
-                                    self.custom_action_resolution = chosen_res;
-                                    match chosen_res {
-                                        CustomActionResolution::Attack => {
-                                            self.custom_action_save_ability.clear();
-                                            self.custom_action_save_dc.clear();
-                                        }
-                                        CustomActionResolution::Save => {
-                                            self.custom_action_attack_bonus.clear();
-                                            if self.custom_action_save_ability.trim().is_empty() {
-                                                self.custom_action_save_ability =
-                                                    String::from("dex");
-                                            }
-                                        }
-                                        CustomActionResolution::None => {
-                                            self.custom_action_attack_bonus.clear();
-                                            self.custom_action_save_ability.clear();
-                                            self.custom_action_save_dc.clear();
-                                        }
-                                    }
-                                }
-                            });
-                            match self.custom_action_resolution {
-                                CustomActionResolution::Attack => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::muted("Atk +"));
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.custom_action_attack_bonus,
-                                            )
-                                            .hint_text("5")
-                                            .desired_width(48.0),
-                                        );
-                                    });
-                                }
-                                CustomActionResolution::Save => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::muted("Save"));
-                                        let ab_norm = self
-                                            .custom_action_save_ability
-                                            .trim()
-                                            .to_ascii_lowercase();
-                                        let ab_display = SAVE_ABILITIES
-                                            .iter()
-                                            .find(|(id, _)| *id == ab_norm)
-                                            .map(|(_, lbl)| *lbl)
-                                            .unwrap_or("DEX");
-                                        if ab_norm.is_empty() {
-                                            self.custom_action_save_ability = String::from("dex");
-                                        }
-                                        egui::ComboBox::from_id_salt((
-                                            "custom_action_save_ab",
-                                            updated_actor.id,
-                                        ))
-                                        .selected_text(ab_display)
-                                        .width(64.0)
-                                        .show_ui(ui, |ui| {
-                                            for (ab_id, ab_lbl) in SAVE_ABILITIES {
-                                                ui.selectable_value(
-                                                    &mut self.custom_action_save_ability,
-                                                    (*ab_id).to_string(),
-                                                    *ab_lbl,
-                                                );
-                                            }
-                                        });
-                                        ui.label(theme::muted("DC"));
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.custom_action_save_dc,
-                                            )
-                                            .hint_text("14")
-                                            .desired_width(40.0),
-                                        );
-                                        ui.checkbox(&mut self.custom_action_save_half, "Half");
-                                    });
-                                }
-                                CustomActionResolution::None => {}
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Dmg"));
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.custom_action_damage_formula,
-                                    )
-                                    .hint_text("1d8+3")
-                                    .desired_width(72.0),
-                                );
-                                let dmg_type_lbl =
-                                    if self.custom_action_damage_type.trim().is_empty() {
-                                        String::from("None")
-                                    } else {
-                                        damage_type_label(&self.custom_action_damage_type)
-                                    };
-                                egui::ComboBox::from_id_salt((
-                                    "custom_action_dmg_type",
-                                    updated_actor.id,
-                                ))
-                                .selected_text(dmg_type_lbl)
-                                .width(92.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.custom_action_damage_type,
-                                        String::new(),
-                                        "None",
-                                    );
-                                    for (dt_id, dt_lbl) in DAMAGE_TYPES {
-                                        ui.selectable_value(
-                                            &mut self.custom_action_damage_type,
-                                            (*dt_id).to_string(),
-                                            *dt_lbl,
-                                        );
-                                    }
-                                });
-                                ui.label(theme::muted("Heal"));
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.custom_action_healing_formula,
-                                    )
-                                    .hint_text("1d8+3")
-                                    .desired_width(56.0),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Uses"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.custom_action_uses)
-                                        .hint_text("optional")
-                                        .desired_width(64.0),
-                                );
-                                let can_add = !self.custom_action_name.trim().is_empty();
-                                if ui
-                                    .add_enabled(can_add, theme::small_button("Save Action"))
-                                    .clicked()
-                                {
-                                    let name = self.custom_action_name.trim().to_string();
-                                    let (atk_bonus, save_ab, save_dc, save_half) =
-                                        match self.custom_action_resolution {
-                                            CustomActionResolution::Attack => (
-                                                Some(
-                                                    self.custom_action_attack_bonus
-                                                        .trim()
-                                                        .parse::<i32>()
-                                                        .unwrap_or(0),
-                                                ),
-                                                None,
-                                                None,
-                                                false,
-                                            ),
-                                            CustomActionResolution::Save => (
-                                                None,
-                                                Some({
-                                                    let s =
-                                                        self.custom_action_save_ability.trim();
-                                                    if s.is_empty() {
-                                                        String::from("dex")
-                                                    } else {
-                                                        s.to_ascii_lowercase()
-                                                    }
-                                                }),
-                                                Some(
-                                                    self.custom_action_save_dc
-                                                        .trim()
-                                                        .parse::<i32>()
-                                                        .unwrap_or(10),
-                                                ),
-                                                self.custom_action_save_half,
-                                            ),
-                                            CustomActionResolution::None => (None, None, None, false),
-                                        };
-                                    let mut damage_parts = Vec::new();
-                                    let dmg_f = self.custom_action_damage_formula.trim();
-                                    if !dmg_f.is_empty() {
-                                        damage_parts.push(DamagePartSpec {
-                                            formula: dmg_f.to_string(),
-                                            damage_type: self
-                                                .custom_action_damage_type
-                                                .trim()
-                                                .to_ascii_lowercase(),
-                                        });
-                                    }
-                                    let heal_f = {
-                                        let s = self.custom_action_healing_formula.trim();
-                                        (!s.is_empty()).then(|| s.to_string())
-                                    };
-                                    let uses_max = self
-                                        .custom_action_uses
-                                        .trim()
-                                        .parse::<i32>()
-                                        .ok()
-                                        .filter(|&u| u > 0);
-                                    let array_key = match self.custom_action_category.as_str() {
-                                        "spell" => "sheet_spells",
-                                        "feature" => "sheet_features",
-                                        _ => "sheet_attacks",
-                                    };
-                                    let action = SheetAction {
-                                        id: format!(
-                                            "custom:{}:{}",
-                                            name.to_ascii_lowercase().replace(' ', "_"),
-                                            current_unix_seconds()
-                                        ),
-                                        name,
-                                        category: self.custom_action_category.clone(),
-                                        activation: String::new(),
-                                        range: String::new(),
-                                        attack_bonus: atk_bonus,
-                                        attack_type: atk_bonus.map(|_| {
-                                            if self.custom_action_category == "spell" {
-                                                String::from("ranged_spell")
-                                            } else {
-                                                String::from("melee_weapon")
-                                            }
-                                        }),
-                                        save_ability: save_ab,
-                                        save_dc,
-                                        save_half_on_success: save_half,
-                                        damage_parts,
-                                        healing_formula: heal_f,
-                                        uses_max,
-                                        uses_remaining: uses_max,
-                                        recharge: None,
-                                        description: String::new(),
-                                        source_array_key: Some(array_key.to_string()),
-                                        external_ref: None,
-                                        spell_level: None,
-                                        prepared: None,
-                                        ritual: false,
-                                        concentration: false,
-                                    };
-                                    if let Some(patched) = upsert_custom_sheet_action(
-                                        &updated_actor.sheet_json,
-                                        array_key,
-                                        &action,
-                                    ) {
-                                        updated_actor.sheet_json = patched;
-                                        *sheet = pack.parse_sheet(&updated_actor.sheet_json);
-                                        *actor_changed = true;
-                                        self.custom_action_name.clear();
-                                        self.custom_action_attack_bonus.clear();
-                                        self.custom_action_save_ability.clear();
-                                        self.custom_action_save_dc.clear();
-                                        self.custom_action_damage_formula.clear();
-                                        self.custom_action_damage_type.clear();
-                                        self.custom_action_healing_formula.clear();
-                                        self.custom_action_uses.clear();
-                                        self.custom_action_resolution =
-                                            CustomActionResolution::Attack;
-                                        self.custom_action_open = false;
-                                    }
-                                }
-                            });
+                            self.render_custom_action_form(
+                                ui,
+                                pack,
+                                derived,
+                                sheet,
+                                updated_actor,
+                                actor_changed,
+                                false,
+                            );
                         }
 
                         ui.add_space(4.0);
-                        if sheet_actions.is_empty() {
+                        if active_actions.is_empty() && passive_abilities.is_empty() {
                             ui.label(theme::muted(
-                                "Pull spells, weapons, or features from Compendium, or add + Custom.",
+                                if is_dnd5e {
+                                    "Pull weapons or features from Compendium, or add + Custom."
+                                } else {
+                                    "Pull spells, weapons, or features from Compendium, or add + Custom."
+                                },
                             ));
                         } else if active_actions.is_empty() {
                             ui.label(theme::muted(
-                                "No active actions, attacks, or spells yet.",
+                                if is_dnd5e {
+                                    "No active attacks or features yet."
+                                } else {
+                                    "No active actions, attacks, or spells yet."
+                                },
                             ));
                         } else {
                             for act in &active_actions {
@@ -20539,7 +21730,7 @@ impl AtelierApp {
                                                     )
                                                     .clicked()
                                             {
-                                                ops.exec_action = Some((*act).clone());
+                                                ops.exec_action = Some(((*act).clone(), None));
                                             }
                                         },
                                     );
@@ -20708,6 +21899,21 @@ impl AtelierApp {
                             });
                     });
 
+                    if is_dnd5e {
+                        ui.add_space(6.0);
+                        self.render_unified_spellcasting_card(
+                            ui,
+                            pack,
+                            derived,
+                            sheet,
+                            &spell_actions,
+                            updated_actor,
+                            can_edit,
+                            actor_changed,
+                            ops,
+                        );
+                    }
+
                     let mut inv_changed = false;
                     let mut wallet_changed = false;
                     let carried_wt = total_carried_weight(inv_items);
@@ -20765,7 +21971,8 @@ impl AtelierApp {
                                                 self.inventory_transfer_open =
                                                     !self.inventory_transfer_open;
                                             }
-                                            if !self.is_remote_player
+                                            if !ctx.is_standalone_vault
+                                                && !self.is_remote_player
                                                 && ui
                                                     .add(theme::small_button(
                                                         if self.inventory_grant_coins_open {
@@ -21235,7 +22442,7 @@ struct CharSheetDeferredOps {
     char_hp_delta: Option<(i64, i64)>,
     char_temp_hp: Option<(i64, i64)>,
     trigger_save: Option<(String, OppositionChallenge)>,
-    exec_action: Option<SheetAction>,
+    exec_action: Option<(SheetAction, Option<u8>)>,
     uses_reset_op: Option<(String, String)>,
     rest_op: Option<RestKind>,
     remove_action_op: Option<(String, String)>,
@@ -21244,6 +22451,8 @@ struct CharSheetDeferredOps {
 }
 
 struct CharSheetContext<'a> {
+    id_scope: &'a str,
+    is_standalone_vault: bool,
     actors: &'a [ActorRecord],
     actor_kinds: &'a [String],
     vault_chars: &'a [VaultCharSummary],
@@ -21782,33 +22991,17 @@ fn format_rest_status_message(name: &str, kind: RestKind, summary: &RestSummary)
     }
 }
 
-fn render_dnd5e_slots_and_rests_bar(
+fn render_dnd5e_rests_bar(
     ui: &mut egui::Ui,
-    sheet: &mut serde_json::Map<String, serde_json::Value>,
     id_scope: &str,
     entity_id: i64,
     can_edit: bool,
-    sheet_changed: &mut bool,
     rest_op: &mut Option<RestKind>,
 ) {
-    let read_i64 = |map: &serde_json::Map<String, serde_json::Value>, key: &str| {
-        map.get(key)
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-            .unwrap_or(0)
-    };
-    let pact_max = read_i64(sheet, "pact_slot_max").max(0);
-    let has_any_slots = (1..=9).any(|lvl| read_i64(sheet, &format!("spell_slot_{lvl}_max")) > 0)
-        || pact_max > 0;
-
     theme::show_full_width_subcard(ui, |ui| {
         ui.push_id((id_scope, "dnd5e_slots_rests", entity_id), |ui| {
             ui.horizontal(|ui| {
-                let title = if has_any_slots {
-                    "Rests & Spell Slots"
-                } else {
-                    "Rests"
-                };
-                ui.label(theme::section_icon_title(icons::SPARKLE, title));
+                ui.label(theme::section_icon_title(icons::SPARKLE, "Rests"));
                 if can_edit {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::small_button("Long Rest")).clicked() {
@@ -21820,80 +23013,6 @@ fn render_dnd5e_slots_and_rests_bar(
                     });
                 }
             });
-            if has_any_slots {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for lvl in 1..=9 {
-                        let max_key = format!("spell_slot_{lvl}_max");
-                        let max_val = read_i64(sheet, &max_key).max(0);
-                        if max_val <= 0 {
-                            continue;
-                        }
-                        let used_key = format!("spell_slot_{lvl}_used");
-                        let used = read_i64(sheet, &used_key).clamp(0, max_val);
-                        let rem = max_val - used;
-                        ui.push_id(("slot_lvl", lvl), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(format!("L{lvl}: {rem}/{max_val}"));
-                                if can_edit {
-                                    if ui
-                                        .add_enabled(rem > 0, theme::small_button("-"))
-                                        .clicked()
-                                    {
-                                        sheet.insert(
-                                            used_key.clone(),
-                                            serde_json::Value::from(used + 1),
-                                        );
-                                        *sheet_changed = true;
-                                    }
-                                    if ui
-                                        .add_enabled(used > 0, theme::small_button("+"))
-                                        .clicked()
-                                    {
-                                        sheet.insert(
-                                            used_key.clone(),
-                                            serde_json::Value::from(used - 1),
-                                        );
-                                        *sheet_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
-                    if pact_max > 0 {
-                        let pact_lvl = read_i64(sheet, "pact_slot_level").clamp(1, 5);
-                        let pact_used = read_i64(sheet, "pact_slot_used").clamp(0, pact_max);
-                        let rem = pact_max - pact_used;
-                        ui.push_id("pact_slots", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(format!("Pact L{pact_lvl}: {rem}/{pact_max}"));
-                                if can_edit {
-                                    if ui
-                                        .add_enabled(rem > 0, theme::small_button("-"))
-                                        .clicked()
-                                    {
-                                        sheet.insert(
-                                            String::from("pact_slot_used"),
-                                            serde_json::Value::from(pact_used + 1),
-                                        );
-                                        *sheet_changed = true;
-                                    }
-                                    if ui
-                                        .add_enabled(pact_used > 0, theme::small_button("+"))
-                                        .clicked()
-                                    {
-                                        sheet.insert(
-                                            String::from("pact_slot_used"),
-                                            serde_json::Value::from(pact_used - 1),
-                                        );
-                                        *sheet_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
-                });
-            }
         });
     });
 }
@@ -21910,7 +23029,14 @@ fn render_pack_sections_with_derived(
     actor_changed: &mut bool,
     pending_trait_remove: &mut Option<(String, usize, String)>,
 ) {
-    let visible_count = pack.manifest.sections.iter().filter(|s| !s.gm_only).count();
+    let skip_raw_spellcasting =
+        (id_scope == "live" || id_scope == "vault") && pack.manifest.id == DEFAULT_SYSTEM_ID;
+    let visible_count = pack
+        .manifest
+        .sections
+        .iter()
+        .filter(|s| !s.gm_only && !(skip_raw_spellcasting && s.id == "spellcasting"))
+        .count();
 
     if ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH && visible_count >= 2 {
         ui.add_space(6.0);
@@ -21974,11 +23100,13 @@ fn render_pack_sections_subset(
     mut include_section: impl FnMut(usize) -> bool,
 ) {
     let mut rendered_any = false;
+    let skip_raw_spellcasting =
+        (id_scope == "live" || id_scope == "vault") && pack.manifest.id == DEFAULT_SYSTEM_ID;
     for (sec_idx, section) in pack
         .manifest
         .sections
         .iter()
-        .filter(|s| !s.gm_only)
+        .filter(|s| !s.gm_only && !(skip_raw_spellcasting && s.id == "spellcasting"))
         .enumerate()
     {
         if !include_section(sec_idx) {
@@ -34325,7 +35453,7 @@ mod tests {
         };
 
         // 1. Execute weapon attack (4 fire -> 2 + 4 cold -> 8 + 5 poison -> 0 = 10; absorbs 5 temp HP + 5 HP -> 35/40).
-        app.execute_actor_action(&aria, &blade_act, &[warden.id]);
+        app.execute_actor_action(&aria, &blade_act, &[warden.id], None);
         let snap = app.snapshot.as_ref().unwrap();
         let w1 = snap.actors.iter().find(|a| a.id == warden.id).unwrap();
         assert_eq!(extract_actor_hp(&w1.sheet_json), Some((35, 40, 0)));
@@ -34341,7 +35469,7 @@ mod tests {
         assert!(!atk_log.contains("35/40"), "must not leak remaining HP in log");
 
         // 2. Execute save spell: decrements uses to 1, queues PendingSaveEffect, GM resolves DEX save fail (6 cold * 2 vuln = 12 -> 23/40).
-        app.execute_actor_action(&aria, &frost_act, &[warden.id]);
+        app.execute_actor_action(&aria, &frost_act, &[warden.id], None);
         let aria_after_cast = app
             .snapshot
             .as_ref()
@@ -34382,7 +35510,7 @@ mod tests {
         assert_eq!(extract_actor_hp(&w2.sheet_json), Some((23, 40, 0)));
 
         // 3. Execute self-heal feature (20 -> 25 HP).
-        app.execute_actor_action(&aria_after_cast, &surge_act, &[]);
+        app.execute_actor_action(&aria_after_cast, &surge_act, &[], None);
         let aria_healed = app
             .snapshot
             .as_ref()
@@ -34393,7 +35521,7 @@ mod tests {
             .unwrap();
         assert_eq!(extract_actor_hp(&aria_healed.sheet_json), Some((25, 30, 0)));
 
-        // Render Characters tab with Actions, Spells & Features card.
+        // Render Characters tab with Actions & Features card.
         app.drawer_open = true;
         app.drawer_tab = DrawerTab::Characters;
         let ctx = egui::Context::default();
@@ -34408,7 +35536,7 @@ mod tests {
         let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let out = ctx.run_ui(input, |ui| app.render_ui(ui));
         let texts = collect_rendered_texts(&out);
-        assert!(texts.iter().any(|t| t.contains("Actions, Spells & Features")));
+        assert!(texts.iter().any(|t| t.contains("Actions & Features")));
         assert!(texts.iter().any(|t| t.contains("Defenses")));
 
         // Verify mutually exclusive Attack vs Save fields and deterministic damage type dropdown.
@@ -35347,7 +36475,7 @@ mod tests {
         // 3. Narrow Characters tab (340px) stacks Checks & Rolls above Actions in one column.
         let narrow_chars = run_drawer(&mut app, 340.0, DrawerTab::Characters);
         let narrow_checks = find_rect(&narrow_chars, "Checks & Rolls");
-        let narrow_actions = find_rect(&narrow_chars, "Actions, Spells & Features");
+        let narrow_actions = find_rect(&narrow_chars, "Actions & Features");
         assert!(
             (narrow_checks.left() - narrow_actions.left()).abs() < 24.0,
             "narrow Characters cards should share 1 column: checks={narrow_checks:?}, actions={narrow_actions:?}"
@@ -35359,7 +36487,7 @@ mod tests {
         let wide_checks = find_rect(&wide_chars, "Checks & Rolls");
         let wide_vitals = find_rect(&wide_chars, "Vitals");
         let wide_saves = find_rect(&wide_chars, "Saving Throws");
-        let wide_actions = find_rect(&wide_chars, "Actions, Spells & Features");
+        let wide_actions = find_rect(&wide_chars, "Actions & Features");
         let wide_inv = find_rect(&wide_chars, "Inventory & Currency");
         let wide_abilities = find_rect(&wide_chars, "Abilities");
         let wide_skills = find_rect(&wide_chars, "Skills");
@@ -36038,11 +37166,10 @@ mod tests {
         );
         actor.sheet_json = serde_json::to_string(&sheet).unwrap();
         app.apply_actor_update(actor);
-        app.char_sheet_cache = None;
 
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1400.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1800.0));
         let idle = || egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
@@ -36114,9 +37241,40 @@ mod tests {
         let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
         let frame1 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
         let texts = collect_rendered_texts(&frame1);
+        let find_exact_rect = |out: &egui::FullOutput, label: &str| -> egui::Rect {
+            out.shapes
+                .iter()
+                .find_map(|cs| {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        if t.galley.text().trim() == label {
+                            return Some(t.visual_bounding_rect());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing exact text '{label}'"))
+        };
+        let find_exact_rect_on_row =
+            |out: &egui::FullOutput, label: &str, row_anchor: egui::Rect| -> egui::Rect {
+                out.shapes
+                    .iter()
+                    .find_map(|cs| {
+                        if let egui::epaint::Shape::Text(t) = &cs.shape {
+                            if t.galley.text().trim() == label {
+                                let r = t.visual_bounding_rect();
+                                if (r.center().y - row_anchor.center().y).abs() <= 10.0 {
+                                    return Some(r);
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| panic!("missing exact text '{label}' on row {row_anchor:?}"))
+            };
         for expected in [
-            "L1: 3/4",
-            "Pact L2: 1/2",
+            "Level 1",
+            "Level 2",
+            "Pact L",
             "Short Rest",
             "Long Rest",
             "Lv 1",
@@ -36126,24 +37284,41 @@ mod tests {
         ] {
             assert!(
                 texts.iter().any(|t| t.contains(expected)),
-                "expected '{expected}' in rendered sheet UI"
+                "expected '{expected}' in rendered sheet UI: {texts:?}"
             );
         }
         assert!(
-            !texts
-                .iter()
-                .any(|t| t.contains("L2:") && !t.contains("Pact L2:")),
-            "zero-max level 2 slots should not render"
+            !texts.iter().any(|t| t.contains("Edit Slot Max")),
+            "separate Edit Slot Max section should not render: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Level 3")),
+            "zero-max level 3 header should not render"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("L1:") || t.contains("L2:")),
+            "separate slot bar labels should not render: {texts:?}"
         );
 
-        let l1_rect = find_text_rect(&frame1, "L1: 3/4");
-        let minus_pos = find_button_right_of(&frame1, l1_rect, "-");
+        let lvl1_hdr_rect = find_exact_rect(&frame1, "Level 1");
+        let _ = find_exact_rect_on_row(&frame1, "3", lvl1_hdr_rect);
+        let _ = find_exact_rect_on_row(&frame1, "/", lvl1_hdr_rect);
+        let _ = find_exact_rect_on_row(&frame1, "4", lvl1_hdr_rect);
+
+        let lvl2_hdr_rect = find_exact_rect(&frame1, "Level 2");
+        let _ = find_exact_rect_on_row(&frame1, "Pact L", lvl2_hdr_rect);
+        let _ = find_exact_rect_on_row(&frame1, "1", lvl2_hdr_rect);
+        let _ = find_exact_rect_on_row(&frame1, "/", lvl2_hdr_rect);
+        let _ = find_exact_rect_on_row(&frame1, "2", lvl2_hdr_rect);
+
+        let minus_pos = find_button_right_of(&frame1, lvl1_hdr_rect, "-");
         let _ = ctx.run_ui(click(minus_pos), |ui| app.render_ui(ui));
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(2));
 
         let frame2 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
-        let l1_rect2 = find_text_rect(&frame2, "L1: 2/4");
-        let plus_pos = find_button_right_of(&frame2, l1_rect2, "+");
+        let lvl1_hdr_rect2 = find_exact_rect(&frame2, "Level 1");
+        let _ = find_exact_rect_on_row(&frame2, "2", lvl1_hdr_rect2);
+        let plus_pos = find_button_right_of(&frame2, lvl1_hdr_rect2, "+");
         let _ = ctx.run_ui(click(plus_pos), |ui| app.render_ui(ui));
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
 
@@ -36923,7 +38098,7 @@ mod tests {
             ritual: false,
             concentration: false,
         };
-        app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None);
+        app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None, None);
         assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
         let e3 = &app.recorded_ddb_gamelog_events[3];
         assert_eq!(e3.message_scope, GameLogMessageScope::GameId);
@@ -37584,7 +38759,7 @@ mod tests {
         assert!(
             initial_texts
                 .iter()
-                .any(|t| t.contains("Actions, Spells & Features (2 active · 2 passive)")),
+                .any(|t| t.contains("Actions & Features (2 active · 2 passive)")),
             "expected split active/passive title in {initial_texts:?}"
         );
         let passive_hdr = find_text_rect(&initial, "Passive Features & Traits (2)");
@@ -37895,5 +39070,532 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn unified_spellcasting_card_separates_spells_spends_slots_upcasts_and_queues_ddb_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_unified_spellcasting_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            campaign_name_input: String::from("Spellcasting Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            new_actor_name: String::from("Rowan"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        app.drawer_tab = DrawerTab::Characters;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Non-caster (0 spells, 0 slots): Spellcasting renders collapsed by default.
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let nc_frame = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let nc_texts = collect_rendered_texts(&nc_frame);
+        assert!(
+            nc_texts.iter().any(|t| t.contains("Spellcasting")),
+            "expected Spellcasting header in {nc_texts:?}"
+        );
+        assert!(
+            !nc_texts.iter().any(|t| t.contains("No spell slots configured.")),
+            "non-caster Spellcasting should default collapsed"
+        );
+        assert!(!nc_texts.iter().any(|t| t.contains("L3 Used")));
+
+        // 2. Populate caster with 1x L1, 1x L2, 1x Pact L2, cantrip, limited-use spell, leveled spell, and attack.
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&actor.sheet_json).unwrap();
+        sheet.insert(String::from("spellcasting_ability"), serde_json::json!("int"));
+        sheet.insert(String::from("int"), serde_json::json!(16));
+        sheet.insert(String::from("spell_slot_1_max"), serde_json::json!(1));
+        sheet.insert(String::from("spell_slot_1_used"), serde_json::json!(0));
+        sheet.insert(String::from("spell_slot_2_max"), serde_json::json!(1));
+        sheet.insert(String::from("spell_slot_2_used"), serde_json::json!(0));
+        sheet.insert(String::from("pact_slot_level"), serde_json::json!(2));
+        sheet.insert(String::from("pact_slot_max"), serde_json::json!(1));
+        sheet.insert(String::from("pact_slot_used"), serde_json::json!(0));
+        sheet.insert(
+            String::from("sheet_attacks"),
+            serde_json::json!([{
+                "id": "atk_blade",
+                "name": "Iron Blade",
+                "category": "attack",
+                "attack_bonus": 4,
+                "attack_type": "melee_weapon"
+            }]),
+        );
+        let ember_ray = serde_json::json!({
+            "id": "sp_ember",
+            "name": "Ember Ray",
+            "category": "spell",
+            "spell_level": 1,
+            "prepared": true,
+            "source_array_key": "sheet_spells"
+        });
+        let spark_cantrip = serde_json::json!({
+            "id": "sp_spark",
+            "name": "Spark Flick",
+            "category": "spell",
+            "spell_level": 0,
+            "prepared": true,
+            "source_array_key": "sheet_spells"
+        });
+        let relic_spell = serde_json::json!({
+            "id": "sp_relic",
+            "name": "Beacon Ward",
+            "category": "spell",
+            "spell_level": 1,
+            "uses_max": 2,
+            "uses_remaining": 2,
+            "source_array_key": "sheet_spells"
+        });
+        let zero_max_spell = serde_json::json!({
+            "id": "sp_ward3",
+            "name": "Lantern Sigil",
+            "category": "spell",
+            "spell_level": 3,
+            "prepared": true,
+            "source_array_key": "sheet_spells"
+        });
+        sheet.insert(
+            String::from("sheet_spells"),
+            serde_json::json!([spark_cantrip, ember_ray, relic_spell, zero_max_spell]),
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        let actor = app.save_and_broadcast_actor_update(&actor).unwrap();
+        app.char_sheet_cache = None;
+
+        // Fresh UI context so default_open re-evaluates for populated caster.
+        let caster_ctx = egui::Context::default();
+        theme::install(&caster_ctx);
+        let _ = caster_ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let c_frame = caster_ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let c_texts = collect_rendered_texts(&c_frame);
+        assert!(c_texts.iter().any(|t| t.contains("Actions & Features (1)")));
+        assert!(c_texts.iter().any(|t| t.contains("Spellcasting (4)")));
+        assert!(c_texts.iter().any(|t| t.contains("Cantrips")));
+        assert!(c_texts.iter().any(|t| t.contains("Level 1")));
+        assert!(c_texts.iter().any(|t| t.contains("Level 2")));
+        assert!(c_texts.iter().any(|t| t.contains("Level 3")));
+        assert!(c_texts.iter().any(|t| t.contains("Pact L")));
+        assert!(!c_texts.iter().any(|t| t.contains("L1:") || t.contains("Pact L2:")));
+        assert!(!c_texts.iter().any(|t| t.contains("Edit Slot Max")));
+        assert!(!c_texts.iter().any(|t| t.contains("L3 Used")));
+        assert!(!c_texts.iter().any(|t| t.contains("L9 Used")));
+        assert!(
+            c_texts.iter().any(|t| t.trim().ends_with("Rests")),
+            "expected compact Rests header in {c_texts:?}"
+        );
+        assert!(!c_texts.iter().any(|t| t.contains("Rests & Spell Slots")));
+
+        // Verify Actions & Features sits above Spellcasting and contains Iron Blade (not Ember Ray).
+        let find_text_rect = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let find_exact_text_rect = |out: &egui::FullOutput, label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == label => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing exact text '{label}'"))
+        };
+        let find_exact_on_row =
+            |out: &egui::FullOutput, label: &str, row_anchor: egui::Rect| {
+                out.shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        egui::Shape::Text(t) if t.galley.text().trim() == label => {
+                            let r = t.visual_bounding_rect();
+                            if (r.center().y - row_anchor.center().y).abs() <= 10.0 {
+                                Some(r)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing '{label}' on row {row_anchor:?}"))
+            };
+        let actions_rect = find_text_rect(&c_frame, "Actions & Features (1)");
+        let spellcasting_rect = find_text_rect(&c_frame, "Spellcasting (4)");
+        let blade_rect = find_text_rect(&c_frame, "Iron Blade");
+        let ember_rect = find_text_rect(&c_frame, "Ember Ray");
+        assert!(blade_rect.top() > actions_rect.bottom() && blade_rect.bottom() < spellcasting_rect.top());
+        assert!(ember_rect.top() > spellcasting_rect.bottom());
+
+        // Verify inline remaining/max slot controls sit on each spell level header within screen bounds.
+        let lvl1_rect = find_exact_text_rect(&c_frame, "Level 1");
+        let lvl2_rect = find_exact_text_rect(&c_frame, "Level 2");
+        let lvl3_rect = find_exact_text_rect(&c_frame, "Level 3");
+        for (hdr, labels) in [
+            (lvl1_rect, vec!["1", "/", "1", "-", "+"]),
+            (lvl2_rect, vec!["1", "/", "1", "-", "+"]),
+            (lvl3_rect, vec!["0", "/", "0", "-", "+"]),
+        ] {
+            for label in labels {
+                let r = find_exact_on_row(&c_frame, label, hdr);
+                assert!(
+                    r.right() <= screen.right() - 4.0,
+                    "inline slot control '{label}' overflows screen: {r:?} vs {screen:?}"
+                );
+            }
+        }
+        // Verify remaining count and DragValue max on Level 1 share identical 12.5px semibold font.
+        let lvl1_slot_fonts: Vec<_> = c_frame
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text().trim() == "1"
+                        && (t.visual_bounding_rect().center().y - lvl1_rect.center().y).abs()
+                            <= 10.0 =>
+                {
+                    t.galley.job.sections.first().map(|s| s.format.font_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lvl1_slot_fonts.len(), 2, "expected remaining + max on Level 1 row");
+        for fid in &lvl1_slot_fonts {
+            assert_eq!(fid.size, 12.5);
+            assert_eq!(fid.family, theme::semibold_family());
+        }
+
+        // Verify spell level divider uses accent brass while spell tag line stays muted.
+        let find_text_color = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        t.galley.job.sections.first().map(|s| s.format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        assert_eq!(find_text_color(&c_frame, "Level 1"), theme::ACCENT_BRASS);
+        assert_eq!(find_text_color(&c_frame, "Lv 1"), theme::TEXT_MUTED);
+
+        // 3. Cantrip and limited-use spell do not consume spell slots.
+        let read_actor = |app: &AtelierApp| {
+            app.snapshot.as_ref().unwrap().actors[0].clone()
+        };
+        let read_sheet = |app: &AtelierApp| -> serde_json::Map<String, serde_json::Value> {
+            serde_json::from_str(&read_actor(app).sheet_json).unwrap()
+        };
+        let cantrip_act: SheetAction = serde_json::from_value(spark_cantrip).unwrap();
+        let relic_act: SheetAction = serde_json::from_value(relic_spell).unwrap();
+        let ember_act: SheetAction = serde_json::from_value(ember_ray).unwrap();
+        app.execute_actor_action(&actor, &cantrip_act, &[], None);
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
+        let cur = read_actor(&app);
+        app.execute_actor_action(&cur, &relic_act, &[], None);
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
+        assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(0));
+
+        // 4. First leveled cast spends exact L1 slot and flags DdbSyncSnapshot::spell_slots.
+        let snap_before = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
+        let cur = read_actor(&app);
+        app.execute_actor_action(&cur, &ember_act, &[], None);
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
+        let snap_after_l1 = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
+        assert!(DdbSyncSnapshot::diff(&snap_before, &snap_after_l1).spell_slots);
+
+        // 5. Second leveled cast falls back to qualifying Pact L2 slot and flags pact_magic.
+        let cur = read_actor(&app);
+        app.execute_actor_action(&cur, &ember_act, &[], None);
+        assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(1));
+        let snap_after_pact = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
+        assert!(DdbSyncSnapshot::diff(&snap_after_l1, &snap_after_pact).pact_magic);
+
+        // 6. With L1 and Pact L2 spent, UI exposes explicit Cast L2 upcast button.
+        app.char_sheet_cache = None;
+        let _ = caster_ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let upcast_frame = caster_ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let upcast_pos = find_text_rect(&upcast_frame, "Cast L2").center();
+        let _ = caster_ctx.run_ui(click(upcast_pos), |ui| app.render_ui(ui));
+        assert_eq!(read_sheet(&app)["spell_slot_2_used"].as_i64(), Some(1));
+
+        // 7. Exhausted cast refuses cleanly without mutating slots.
+        let cur = read_actor(&app);
+        app.execute_actor_action(&cur, &ember_act, &[], None);
+        assert!(app.status_message.contains("No level 1+ spell slots remaining"));
+        assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
+        assert_eq!(read_sheet(&app)["spell_slot_2_used"].as_i64(), Some(1));
+        assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(1));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_character_view_supports_actions_unified_spellcasting_inventory_and_checks() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_vault_full_sheet_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.local_vault_creating = true;
+        app.vault_new_name = String::from("Tala");
+        app.vault_new_system_id = Some(String::from("dnd5e"));
+        app.vault_new_pack_selection = default_pack_selection("dnd5e").unwrap();
+        assert!(app.create_vault_character());
+        let char_id = app.local_vault_selected_id.clone().unwrap();
+
+        let initial_sheet = app.character_vault.get(&char_id).unwrap().sheet_json.clone();
+        let mut sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&initial_sheet).unwrap();
+        sheet.insert(String::from("hp"), serde_json::json!(12));
+        sheet.insert(String::from("max_hp"), serde_json::json!(20));
+        sheet.insert(String::from("int"), serde_json::json!(16));
+        sheet.insert(String::from("spellcasting_ability"), serde_json::json!("int"));
+        sheet.insert(String::from("spell_slot_1_max"), serde_json::json!(2));
+        sheet.insert(String::from("spell_slot_1_used"), serde_json::json!(0));
+        sheet.insert(String::from("pact_slot_level"), serde_json::json!(2));
+        sheet.insert(String::from("pact_slot_max"), serde_json::json!(1));
+        sheet.insert(String::from("pact_slot_used"), serde_json::json!(1));
+        sheet.insert(
+            String::from("sheet_attacks"),
+            serde_json::json!([{
+                "id": "atk_blade",
+                "name": "Iron Blade",
+                "category": "attack",
+                "attack_bonus": 4,
+                "attack_type": "melee_weapon"
+            }]),
+        );
+        sheet.insert(
+            String::from("sheet_features"),
+            serde_json::json!([{
+                "id": "feat_passive",
+                "name": "Keen Sight",
+                "category": "feature",
+                "activation": "trait"
+            }]),
+        );
+        sheet.insert(
+            String::from("sheet_spells"),
+            serde_json::json!([{
+                "id": "sp_ember",
+                "name": "Ember Ray",
+                "category": "spell",
+                "spell_level": 1,
+                "prepared": true,
+                "source_array_key": "sheet_spells"
+            }]),
+        );
+        let updated_json = serde_json::to_string(&sheet).unwrap();
+        app.character_vault
+            .update_sheet(&char_id, "Tala", &updated_json, 10)
+            .unwrap();
+        app.standalone_sheet_cache = None;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 2000.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let find_text_rect = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let read_vault_sheet = |app: &AtelierApp| -> serde_json::Map<String, serde_json::Value> {
+            serde_json::from_str(&app.character_vault.get(&char_id).unwrap().sheet_json).unwrap()
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame1 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let texts = collect_rendered_texts(&frame1);
+        for expected in [
+            "Checks & Rolls",
+            "Rests",
+            "Actions & Features",
+            "Iron Blade",
+            "Passive Features & Traits (1)",
+            "Defenses",
+            "Spellcasting (1)",
+            "Level 1",
+            "Level 2",
+            "Pact L",
+            "Ember Ray",
+            "Inventory & Currency",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "expected '{expected}' in vault view: {texts:?}"
+            );
+        }
+        for forbidden in [
+            "Rests & Spell Slots",
+            "Edit Slot Max",
+            "L3 Used",
+            "L9 Used",
+            "Push roll as Contest",
+            "Targets:",
+            "Use Map Sel",
+            "+ Coins",
+            "Transfer",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t.contains(forbidden)),
+                "did not expect '{forbidden}' in vault view: {texts:?}"
+            );
+        }
+
+        // Cast Ember Ray -> spends L1 slot, persists to vault, and marks DdbSyncSnapshot dirty.
+        let snap_before = DdbSyncSnapshot::from_sheet_json(
+            88,
+            &app.character_vault.get(&char_id).unwrap().sheet_json,
+        )
+        .unwrap();
+        let cast_pos = find_text_rect(&frame1, "Cast").center();
+        let _ = ctx.run_ui(click(cast_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        assert_eq!(read_vault_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
+        assert!(app.status_message.contains("Ember Ray"));
+        let snap_after = DdbSyncSnapshot::from_sheet_json(
+            88,
+            &app.character_vault.get(&char_id).unwrap().sheet_json,
+        )
+        .unwrap();
+        assert!(DdbSyncSnapshot::diff(&snap_before, &snap_after).spell_slots);
+
+        // Roll check updates status_message.
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame2 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let roll_pos = frame2
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim().ends_with("Roll") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("missing Roll button");
+        let _ = ctx.run_ui(click(roll_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        assert!(
+            app.status_message.contains("Tala rolled ["),
+            "unexpected status after roll: {}",
+            app.status_message
+        );
+
+        // Short Rest restores Pact slot; Long Rest restores standard L1 slot.
+        let short_pos = find_text_rect(&frame2, "Short Rest").center();
+        let _ = ctx.run_ui(click(short_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        assert_eq!(read_vault_sheet(&app)["pact_slot_used"].as_i64(), Some(0));
+        assert_eq!(read_vault_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
+
+        let _ = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let frame3 = ctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let long_pos = find_text_rect(&frame3, "Long Rest").center();
+        let _ = ctx.run_ui(click(long_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        assert_eq!(read_vault_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
+        assert_eq!(read_vault_sheet(&app)["hp"].as_i64(), Some(20));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
