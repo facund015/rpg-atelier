@@ -3280,6 +3280,44 @@ const MULTICLASS_SPELL_SLOTS: [[i64; 9]; 20] = [
     [4, 3, 3, 3, 3, 2, 2, 1, 1],
 ];
 
+fn resolve_class_spell_rules(cls: &Value) -> Option<&Map<String, Value>> {
+    if let Some(sub) = cls
+        .pointer("/subclassDefinition/spellRules")
+        .and_then(Value::as_object)
+    {
+        let has_slots = sub
+            .get("levelSpellSlots")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.as_array().is_some_and(|cells| {
+                        cells.iter().any(|c| c.as_i64().is_some_and(|n| n > 0))
+                    })
+                })
+            });
+        let is_pact = sub.get("isPactMagic").and_then(Value::as_bool) == Some(true);
+        let has_div = sub
+            .get("multiClassSpellSlotDivisor")
+            .and_then(Value::as_i64)
+            .is_some_and(|d| d > 0);
+        if has_slots || is_pact || has_div {
+            return Some(sub);
+        }
+    }
+    cls.pointer("/definition/spellRules")
+        .and_then(Value::as_object)
+}
+
+fn level_spell_slots_row(spell_rules: &Map<String, Value>, cls_lvl: i64) -> Option<&[Value]> {
+    let rows = spell_rules.get("levelSpellSlots")?.as_array()?;
+    let idx = if rows.len() == 20 {
+        (cls_lvl - 1).max(0) as usize
+    } else {
+        cls_lvl.max(0) as usize
+    };
+    rows.get(idx)?.as_array().map(Vec::as_slice)
+}
+
 fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<String, Value>) {
     let mut slot_max = [0_i64; 9];
     let mut slot_used = [0_i64; 9];
@@ -3349,9 +3387,7 @@ fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<Strin
             if cls_lvl == 0 {
                 continue;
             }
-            let spell_rules = cls
-                .pointer("/subclassDefinition/spellRules")
-                .or_else(|| cls.pointer("/definition/spellRules"));
+            let spell_rules = resolve_class_spell_rules(cls);
             let is_pact = spell_rules
                 .and_then(|r| r.get("isPactMagic"))
                 .and_then(Value::as_bool)
@@ -3364,11 +3400,8 @@ fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<Strin
 
             if is_pact {
                 if pact_max == 0 {
-                    if let Some(row) = spell_rules
-                        .and_then(|r| r.get("levelSpellSlots"))
-                        .and_then(Value::as_array)
-                        .and_then(|rows| rows.get(cls_lvl as usize))
-                        .and_then(Value::as_array)
+                    if let Some(row) =
+                        spell_rules.and_then(|r| level_spell_slots_row(r, cls_lvl))
                     {
                         for (idx, val) in row.iter().take(5).enumerate() {
                             if let Some(cnt) = val.as_i64().filter(|&n| n > 0) {
@@ -3400,27 +3433,43 @@ fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<Strin
 
         if standard_casters.len() == 1 {
             let (cls, cls_lvl) = standard_casters[0];
-            let spell_rules = cls
-                .pointer("/subclassDefinition/spellRules")
-                .or_else(|| cls.pointer("/definition/spellRules"));
-            if let Some(row) = spell_rules
-                .and_then(|r| r.get("levelSpellSlots"))
-                .and_then(Value::as_array)
-                .and_then(|rows| rows.get(cls_lvl as usize))
-                .and_then(Value::as_array)
-            {
+            let spell_rules = resolve_class_spell_rules(cls);
+            if let Some(row) = spell_rules.and_then(|r| level_spell_slots_row(r, cls_lvl)) {
                 for (idx, val) in row.iter().take(9).enumerate() {
                     if let Some(cnt) = val.as_i64().filter(|&n| n > 0) {
                         slot_max[idx] = slot_max[idx].max(cnt);
                     }
                 }
             }
+            if slot_max.iter().all(|&n| n == 0) {
+                let divisor = spell_rules
+                    .and_then(|r| r.get("multiClassSpellSlotDivisor"))
+                    .and_then(Value::as_i64)
+                    .filter(|&d| d > 0)
+                    .unwrap_or(1);
+                let round_up = spell_rules
+                    .and_then(|r| r.get("multiClassSpellSlotRounding"))
+                    .and_then(Value::as_i64)
+                    == Some(2);
+                let effective_lvl = if round_up {
+                    (cls_lvl + divisor - 1) / divisor
+                } else {
+                    cls_lvl / divisor
+                };
+                if effective_lvl > 0 {
+                    let row = MULTICLASS_SPELL_SLOTS
+                        [(effective_lvl.clamp(1, 20) - 1) as usize];
+                    for (idx, &cnt) in row.iter().enumerate() {
+                        if cnt > 0 {
+                            slot_max[idx] = slot_max[idx].max(cnt);
+                        }
+                    }
+                }
+            }
         } else if standard_casters.len() > 1 {
             let mut effective_caster_lvl = 0_i64;
             for (cls, cls_lvl) in standard_casters {
-                let spell_rules = cls
-                    .pointer("/subclassDefinition/spellRules")
-                    .or_else(|| cls.pointer("/definition/spellRules"));
+                let spell_rules = resolve_class_spell_rules(cls);
                 let divisor = spell_rules
                     .and_then(|r| r.get("multiClassSpellSlotDivisor"))
                     .and_then(Value::as_i64)
@@ -3481,7 +3530,7 @@ fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<Strin
                 .get("value")
                 .or_else(|| entry.get("available"))
                 .and_then(Value::as_i64)
-                .filter(|&n| n >= 0)
+                .filter(|&n| n > 0)
             {
                 slot_max[(lvl - 1) as usize] = ov;
             }
@@ -6668,5 +6717,250 @@ mod tests {
         assert!(!by_name("Iron Resolve").is_active_ability());
         assert!(!by_name("Ember Blood").is_active_ability());
         assert!(!by_name("Keen Minded").is_active_ability());
+    }
+
+    #[test]
+    fn ddb_spell_slots_handle_null_subclass_rules_20_and_21_rows_and_zeroed_overrides() {
+        let rows_21: Vec<Value> = (0..=20)
+            .map(|lvl| match lvl {
+                1 => json!([2, 0, 0, 0, 0, 0, 0, 0, 0]),
+                2 => json!([3, 0, 0, 0, 0, 0, 0, 0, 0]),
+                3 => json!([4, 2, 0, 0, 0, 0, 0, 0, 0]),
+                _ => json!([0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            })
+            .collect();
+        let rows_20: Vec<Value> = (1..=20)
+            .map(|lvl| match lvl {
+                1 => json!([2, 0, 0, 0, 0, 0, 0, 0, 0]),
+                2 => json!([3, 0, 0, 0, 0, 0, 0, 0, 0]),
+                3 => json!([4, 2, 0, 0, 0, 0, 0, 0, 0]),
+                _ => json!([0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            })
+            .collect();
+
+        // 1. Subclass spellRules: null + 21-row table + zeroed overrideSpellSlots.
+        let payload_21 = json!({
+            "success": true,
+            "data": {
+                "id": 991001,
+                "name": "Kestrel",
+                "classes": [{
+                    "id": 1,
+                    "level": 3,
+                    "isStartingClass": true,
+                    "subclassDefinition": { "name": "Amber School", "spellRules": null },
+                    "definition": {
+                        "name": "Scholar",
+                        "hitDice": 6,
+                        "canCastSpells": true,
+                        "spellCastingAbilityId": 4,
+                        "spellRules": {
+                            "multiClassSpellSlotDivisor": 1,
+                            "multiClassSpellSlotRounding": 1,
+                            "levelSpellSlots": rows_21
+                        }
+                    }
+                }],
+                "spellSlots": [
+                    { "level": 1, "used": 1, "available": 0 },
+                    { "level": 2, "used": 0, "available": 0 }
+                ],
+                "overrideSpellSlots": [
+                    { "level": 1, "used": 0, "available": 0 },
+                    { "level": 2, "value": 0 }
+                ],
+                "stats": []
+            }
+        });
+        let parsed_21 = parse_dndbeyond_json(payload_21.to_string().as_bytes()).unwrap();
+        let s21: Map<String, Value> = serde_json::from_str(&parsed_21.character.sheet_json).unwrap();
+        assert_eq!(s21.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(s21.get("spell_slot_1_used").and_then(Value::as_i64), Some(1));
+        assert_eq!(s21.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(s21.get("spell_slot_2_used").and_then(Value::as_i64), Some(0));
+
+        // 2. 20-row (1-indexed) levelSpellSlots + empty subclass spellRules + positive override.
+        let payload_20 = json!({
+            "success": true,
+            "data": {
+                "id": 991002,
+                "name": "Rowan",
+                "classes": [{
+                    "id": 2,
+                    "level": 3,
+                    "isStartingClass": true,
+                    "subclassDefinition": { "name": "Hearth Order", "spellRules": {} },
+                    "definition": {
+                        "name": "Sage",
+                        "hitDice": 8,
+                        "canCastSpells": true,
+                        "spellCastingAbilityId": 5,
+                        "spellRules": { "levelSpellSlots": rows_20 }
+                    }
+                }],
+                "overrideSpellSlots": [
+                    { "level": 2, "available": 3 },
+                    { "level": 1, "available": 0 }
+                ],
+                "stats": []
+            }
+        });
+        let parsed_20 = parse_dndbeyond_json(payload_20.to_string().as_bytes()).unwrap();
+        let s20: Map<String, Value> = serde_json::from_str(&parsed_20.character.sheet_json).unwrap();
+        assert_eq!(s20.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(s20.get("spell_slot_2_max").and_then(Value::as_i64), Some(3));
+
+        // 3. Pact Magic caster with subclass spellRules: null and available: 0.
+        let payload_pact = json!({
+            "success": true,
+            "data": {
+                "id": 991003,
+                "name": "Bram",
+                "classes": [{
+                    "id": 3,
+                    "level": 3,
+                    "isStartingClass": true,
+                    "subclassDefinition": { "name": "Veiled Patron", "spellRules": null },
+                    "definition": {
+                        "name": "Pactkeeper",
+                        "hitDice": 8,
+                        "spellCastingAbilityId": 6,
+                        "spellRules": {
+                            "isPactMagic": true,
+                            "levelSpellSlots": [
+                                [0, 0, 0, 0, 0],
+                                [1, 0, 0, 0, 0],
+                                [2, 0, 0, 0, 0],
+                                [0, 2, 0, 0, 0]
+                            ]
+                        }
+                    }
+                }],
+                "pactMagic": [
+                    { "level": 2, "used": 1, "available": 0 }
+                ],
+                "stats": []
+            }
+        });
+        let parsed_pact = parse_dndbeyond_json(payload_pact.to_string().as_bytes()).unwrap();
+        let sp: Map<String, Value> = serde_json::from_str(&parsed_pact.character.sheet_json).unwrap();
+        assert_eq!(sp.get("pact_slot_level").and_then(Value::as_i64), Some(2));
+        assert_eq!(sp.get("pact_slot_max").and_then(Value::as_i64), Some(2));
+        assert_eq!(sp.get("pact_slot_used").and_then(Value::as_i64), Some(1));
+
+        // 4. Multiclass caster where one class has subclass spellRules: null.
+        let payload_mc = json!({
+            "success": true,
+            "data": {
+                "id": 991004,
+                "name": "Tala",
+                "classes": [
+                    {
+                        "id": 1,
+                        "level": 2,
+                        "subclassDefinition": { "spellRules": null },
+                        "definition": {
+                            "name": "Scholar",
+                            "canCastSpells": true,
+                            "spellRules": { "multiClassSpellSlotDivisor": 1, "multiClassSpellSlotRounding": 1 }
+                        }
+                    },
+                    {
+                        "id": 2,
+                        "level": 2,
+                        "subclassDefinition": { "spellRules": null },
+                        "definition": {
+                            "name": "Warden",
+                            "canCastSpells": true,
+                            "spellRules": { "multiClassSpellSlotDivisor": 2, "multiClassSpellSlotRounding": 1 }
+                        }
+                    }
+                ],
+                "overrideSpellSlots": [{ "level": 1, "available": 0 }],
+                "stats": []
+            }
+        });
+        let parsed_mc = parse_dndbeyond_json(payload_mc.to_string().as_bytes()).unwrap();
+        let smc: Map<String, Value> = serde_json::from_str(&parsed_mc.character.sheet_json).unwrap();
+        // Effective caster level 2 + 1 = 3 => [4, 2, 0...]
+        assert_eq!(smc.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(smc.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+
+        // 5. Existing zero-slot sheet backfills via merge_dndbeyond_update and apply_ddb_inbound_live_sync.
+        let mut zero_char = parsed_21.character.clone();
+        let mut zero_sheet: Map<String, Value> = serde_json::from_str(&zero_char.sheet_json).unwrap();
+        zero_sheet.insert(String::from("spell_slot_1_max"), Value::from(0));
+        zero_sheet.insert(String::from("spell_slot_1_used"), Value::from(0));
+        zero_sheet.insert(String::from("spell_slot_2_max"), Value::from(0));
+        zero_sheet.insert(String::from("spell_slot_2_used"), Value::from(0));
+        zero_char.sheet_json = serde_json::to_string(&Value::Object(zero_sheet.clone())).unwrap();
+
+        let merged = merge_dndbeyond_update(&zero_char, &parsed_21.character, 123).unwrap();
+        let ms: Map<String, Value> = serde_json::from_str(&merged.character.sheet_json).unwrap();
+        assert_eq!(ms.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(ms.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+
+        let inbound = apply_ddb_inbound_live_sync(
+            &zero_char.sheet_json,
+            Some("2014"),
+            payload_21.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(inbound.changed);
+        let ins: Map<String, Value> = serde_json::from_str(&inbound.updated_sheet_json).unwrap();
+        assert_eq!(ins.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(ins.get("spell_slot_1_used").and_then(Value::as_i64), Some(1));
+        assert_eq!(ins.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+
+        // 6. All-zero 21-row subclass spellRules falls back to definition.spellRules.
+        let all_zero_21: Vec<Value> = (0..=20).map(|_| json!([0, 0, 0, 0, 0, 0, 0, 0, 0])).collect();
+        let payload_zero_sub = json!({
+            "success": true,
+            "data": {
+                "id": 991005,
+                "name": "Bram",
+                "classes": [{
+                    "id": 1,
+                    "level": 3,
+                    "subclassDefinition": {
+                        "name": "Silent School",
+                        "spellRules": { "levelSpellSlots": all_zero_21 }
+                    },
+                    "definition": {
+                        "name": "Scholar",
+                        "canCastSpells": true,
+                        "spellRules": { "levelSpellSlots": rows_21 }
+                    }
+                }],
+                "stats": []
+            }
+        });
+        let parsed_zero_sub = parse_dndbeyond_json(payload_zero_sub.to_string().as_bytes()).unwrap();
+        let szs: Map<String, Value> = serde_json::from_str(&parsed_zero_sub.character.sheet_json).unwrap();
+        assert_eq!(szs.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(szs.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
+
+        // 7. Single-class caster missing levelSpellSlots falls back to MULTICLASS_SPELL_SLOTS.
+        let payload_no_table = json!({
+            "success": true,
+            "data": {
+                "id": 991006,
+                "name": "Tala",
+                "classes": [{
+                    "id": 1,
+                    "level": 3,
+                    "definition": {
+                        "name": "Scholar",
+                        "canCastSpells": true,
+                        "spellRules": { "multiClassSpellSlotDivisor": 1, "multiClassSpellSlotRounding": 1 }
+                    }
+                }],
+                "stats": []
+            }
+        });
+        let parsed_no_table = parse_dndbeyond_json(payload_no_table.to_string().as_bytes()).unwrap();
+        let snt: Map<String, Value> = serde_json::from_str(&parsed_no_table.character.sheet_json).unwrap();
+        assert_eq!(snt.get("spell_slot_1_max").and_then(Value::as_i64), Some(4));
+        assert_eq!(snt.get("spell_slot_2_max").and_then(Value::as_i64), Some(2));
     }
 }
