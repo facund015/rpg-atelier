@@ -1,5 +1,8 @@
 use crate::character_vault::{DndBeyondSource, LocalCharacter};
-use crate::combat::{DamagePartSpec, ExternalActionRef, SheetAction, DAMAGE_TYPES};
+use crate::combat::{
+    DamagePartSpec, ExternalActionRef, SheetAction, SpellUpcastScaling, UpcastLevelStep,
+    UpcastMode, UpcastTarget, DAMAGE_TYPES,
+};
 use crate::compendium::{CompendiumEntry, CompendiumRegistry};
 use crate::inventory::{CurrencyWallet, InventoryItem};
 use crate::system_pack::{assemble_pack, PackError, PackSelection, DEFAULT_SYSTEM_ID};
@@ -1597,6 +1600,8 @@ fn action_fields_changed(prev: &SheetAction, next: &SheetAction) -> bool {
         || prev.prepared != next.prepared
         || prev.ritual != next.ritual
         || prev.concentration != next.concentration
+        || prev.upcast_scaling != next.upcast_scaling
+        || prev.upcast_note != next.upcast_note
 }
 
 fn merge_action_array(
@@ -3973,6 +3978,8 @@ fn extract_inventory_and_weapons(
                 prepared: None,
                 ritual: false,
                 concentration: false,
+                upcast_scaling: Vec::new(),
+                upcast_note: None,
             };
             action.normalize_resolution();
             weapon_attacks.push(action);
@@ -4005,6 +4012,8 @@ fn extract_inventory_and_weapons(
                 prepared: None,
                 ritual: false,
                 concentration: false,
+                upcast_scaling: Vec::new(),
+                upcast_note: None,
             });
         }
     }
@@ -4130,6 +4139,8 @@ fn extract_custom_actions(
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
         action.normalize_resolution();
         if is_attack {
@@ -4179,6 +4190,190 @@ fn format_spell_range(def: &Map<String, Value>) -> String {
         }
     }
     base
+}
+
+fn push_unique_note(notes: &mut Vec<String>, raw: &str) {
+    let clean = strip_html_tags(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !notes.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        notes.push(trimmed.to_string());
+    }
+}
+
+fn collect_at_higher_level_notes(ahl: &Map<String, Value>, out_notes: &mut Vec<String>) {
+    for key in [
+        "additionalTargets",
+        "additionalAttacks",
+        "duration",
+        "areaOfEffect",
+        "creatures",
+        "special",
+    ] {
+        if let Some(arr) = ahl.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_unique_note(out_notes, s);
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(d) = obj
+                        .get("description")
+                        .or_else(|| obj.get("details"))
+                        .and_then(Value::as_str)
+                    {
+                        push_unique_note(out_notes, d);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_at_higher_levels(
+    ahl: &Map<String, Value>,
+    target: Option<UpcastTarget>,
+    out_scaling: &mut Vec<SpellUpcastScaling>,
+    out_notes: &mut Vec<String>,
+    include_rules: bool,
+) {
+    let scale_type = ahl
+        .get("scaleType")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if scale_type == "characterlevel" {
+        return;
+    }
+
+    collect_at_higher_level_notes(ahl, out_notes);
+
+    let mode = if scale_type == "spelllevel" {
+        UpcastMode::AtSlotLevel
+    } else {
+        UpcastMode::PerSlotLevel
+    };
+
+    let defs_arr = ahl
+        .get("higherLevelDefinitions")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| {
+            ahl.get("points")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+        });
+
+    let Some(defs) = defs_arr else {
+        return;
+    };
+
+    let mut per_level_formula: Option<(u8, String)> = None;
+    let mut level_steps: Vec<UpcastLevelStep> = Vec::new();
+
+    for entry in defs {
+        let Some(eobj) = entry.as_object() else {
+            continue;
+        };
+        let details = eobj
+            .get("details")
+            .or_else(|| eobj.get("description"))
+            .and_then(Value::as_str)
+            .map(strip_html_tags)
+            .unwrap_or_default();
+        if !details.is_empty() {
+            push_unique_note(out_notes, &details);
+        }
+
+        if !include_rules || target.is_none() {
+            continue;
+        }
+
+        let dice_formula = eobj
+            .get("dice")
+            .or_else(|| eobj.get("die"))
+            .and_then(Value::as_object)
+            .and_then(format_dndbeyond_dice);
+        let flat_val = eobj
+            .get("value")
+            .and_then(Value::as_i64)
+            .filter(|&v| v != 0);
+
+        let formula = if let Some(df) = dice_formula {
+            Some(df)
+        } else if let Some(v) = flat_val {
+            if details.is_empty() {
+                Some(v.to_string())
+            } else {
+                push_unique_note(out_notes, &format!("{v:+} {details}"));
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(formula) = formula else {
+            continue;
+        };
+        let raw_level = eobj
+            .get("level")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+
+        match mode {
+            UpcastMode::PerSlotLevel => {
+                if per_level_formula.is_none() {
+                    let step = if raw_level > 0 {
+                        raw_level.clamp(1, 9) as u8
+                    } else {
+                        1
+                    };
+                    per_level_formula = Some((step, formula));
+                }
+            }
+            UpcastMode::AtSlotLevel => {
+                if (1..=9).contains(&raw_level) {
+                    level_steps.push(UpcastLevelStep {
+                        slot_level: raw_level as u8,
+                        formula,
+                    });
+                }
+            }
+        }
+    }
+
+    if !include_rules {
+        return;
+    }
+    let Some(target) = target else {
+        return;
+    };
+
+    match mode {
+        UpcastMode::PerSlotLevel => {
+            if let Some((per_level_step, formula)) = per_level_formula {
+                out_scaling.push(SpellUpcastScaling {
+                    mode: UpcastMode::PerSlotLevel,
+                    target,
+                    per_level_step,
+                    formula: Some(formula),
+                    steps: Vec::new(),
+                });
+            }
+        }
+        UpcastMode::AtSlotLevel => {
+            if !level_steps.is_empty() {
+                level_steps.sort_by_key(|s| s.slot_level);
+                out_scaling.push(SpellUpcastScaling {
+                    mode: UpcastMode::AtSlotLevel,
+                    target,
+                    per_level_step: 1,
+                    formula: None,
+                    steps: level_steps,
+                });
+            }
+        }
+    }
 }
 
 fn parse_spell_entry(
@@ -4242,6 +4437,8 @@ fn parse_spell_entry(
 
     let mut damage_parts = Vec::new();
     let mut healing_formula: Option<String> = None;
+    let mut upcast_scaling: Vec<SpellUpcastScaling> = Vec::new();
+    let mut upcast_notes: Vec<String> = Vec::new();
     if let Some(mods) = def.get("modifiers").and_then(Value::as_array) {
         for m in mods {
             let Some(mobj) = m.as_object() else {
@@ -4269,15 +4466,59 @@ fn parse_spell_entry(
                 let dtype = match_canonical_damage_type(&sub)
                     .map(str::to_string)
                     .unwrap_or_else(|| sub.clone());
+                let part_index = damage_parts.len();
                 damage_parts.push(DamagePartSpec {
                     formula,
                     damage_type: dtype,
                 });
+                if level > 0 {
+                    if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
+                        extract_at_higher_levels(
+                            ahl,
+                            Some(UpcastTarget::Damage { part_index }),
+                            &mut upcast_scaling,
+                            &mut upcast_notes,
+                            true,
+                        );
+                    }
+                }
             } else if mtype == "bonus" && sub == "hit-points" && healing_formula.is_none() {
                 healing_formula = Some(formula);
+                if level > 0 {
+                    if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
+                        extract_at_higher_levels(
+                            ahl,
+                            Some(UpcastTarget::Healing),
+                            &mut upcast_scaling,
+                            &mut upcast_notes,
+                            true,
+                        );
+                    }
+                }
             }
         }
     }
+
+    if level > 0 {
+        if let Some(ahl) = def.get("atHigherLevels").and_then(Value::as_object) {
+            let fallback_target = if healing_formula.is_some() && damage_parts.is_empty() {
+                Some(UpcastTarget::Healing)
+            } else if !damage_parts.is_empty() {
+                Some(UpcastTarget::Damage { part_index: 0 })
+            } else {
+                None
+            };
+            let include_rules = upcast_scaling.is_empty();
+            extract_at_higher_levels(
+                ahl,
+                fallback_target,
+                &mut upcast_scaling,
+                &mut upcast_notes,
+                include_rules,
+            );
+        }
+    }
+    let upcast_note = (!upcast_notes.is_empty()).then(|| upcast_notes.join(" · "));
 
     let base_spell_id = extract_json_id(obj, "id")
         .or_else(|| extract_json_id(def, "id"))
@@ -4314,6 +4555,8 @@ fn parse_spell_entry(
         prepared,
         ritual,
         concentration,
+        upcast_scaling,
+        upcast_note,
     };
     action.normalize_resolution();
     Some((level, action))
@@ -4553,6 +4796,8 @@ fn extract_actions_and_traits(
                     prepared: None,
                     ritual: false,
                     concentration: false,
+                    upcast_scaling: Vec::new(),
+                    upcast_note: None,
                 };
                 push_or_enrich_feature(features, &mut seen_index, candidate);
             }
@@ -4612,6 +4857,8 @@ fn extract_actions_and_traits(
                         prepared: None,
                         ritual: false,
                         concentration: false,
+                        upcast_scaling: Vec::new(),
+                        upcast_note: None,
                     };
                     push_or_enrich_feature(features, &mut seen_index, candidate);
                 }
@@ -4662,6 +4909,8 @@ fn extract_actions_and_traits(
                 prepared: None,
                 ritual: false,
                 concentration: false,
+                upcast_scaling: Vec::new(),
+                upcast_note: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -4714,6 +4963,8 @@ fn extract_actions_and_traits(
                 prepared: None,
                 ritual: false,
                 concentration: false,
+                upcast_scaling: Vec::new(),
+                upcast_note: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -5635,6 +5886,8 @@ mod tests {
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         });
         sheet.insert(
             String::from("sheet_attacks"),
@@ -6990,6 +7243,225 @@ mod tests {
         assert_eq!(
             s24_manual.get("general_feats").and_then(Value::as_str),
             Some("Meet Bram at dusk")
+        );
+    }
+
+    #[test]
+    fn imports_at_higher_levels_scaling_and_preserves_across_merge_and_edition_switch() {
+        let make_payload = |ember_step_dice: &str| {
+            json!({
+                "data": {
+                    "id": 9001,
+                    "name": "Kestrel",
+                    "classes": [{
+                        "id": 1,
+                        "level": 5,
+                        "definition": { "name": "Scholar", "spellCastingAbilityId": 4, "sourceId": 148 }
+                    }],
+                    "stats": [
+                        { "id": 1, "value": 10 },
+                        { "id": 2, "value": 10 },
+                        { "id": 3, "value": 10 },
+                        { "id": 4, "value": 16 },
+                        { "id": 5, "value": 10 },
+                        { "id": 6, "value": 10 }
+                    ],
+                    "spells": {
+                        "class": [
+                            {
+                                "id": 101,
+                                "prepared": true,
+                                "definition": {
+                                    "id": 101,
+                                    "name": "Ember Ray",
+                                    "level": 1,
+                                    "range": { "rangeValue": 60 },
+                                    "description": "<p>Launches a bright ray.</p>",
+                                    "modifiers": [{
+                                        "type": "damage",
+                                        "subType": "fire",
+                                        "die": { "diceCount": 3, "diceValue": 6, "diceString": "3d6" },
+                                        "atHigherLevels": {
+                                            "scaleType": "spellscale",
+                                            "higherLevelDefinitions": [{
+                                                "level": 1,
+                                                "dice": { "diceCount": 1, "diceValue": 6, "diceString": ember_step_dice },
+                                                "details": ""
+                                            }]
+                                        }
+                                    }],
+                                    "atHigherLevels": {
+                                        "scaleType": "spellscale",
+                                        "higherLevelDefinitions": [{
+                                            "level": 1,
+                                            "dice": { "diceCount": 9, "diceValue": 6, "diceString": "9d6" },
+                                            "details": "<b>Bonus</b> scorch"
+                                        }]
+                                    }
+                                }
+                            },
+                            {
+                                "id": 102,
+                                "prepared": true,
+                                "definition": {
+                                    "id": 102,
+                                    "name": "Tide Mend",
+                                    "level": 1,
+                                    "description": "Restores vigor.",
+                                    "modifiers": [{
+                                        "type": "bonus",
+                                        "subType": "hit-points",
+                                        "die": { "diceCount": 1, "diceValue": 8, "diceString": "1d8" }
+                                    }],
+                                    "atHigherLevels": {
+                                        "scaleType": "spelllevel",
+                                        "higherLevelDefinitions": [
+                                            { "level": 3, "dice": { "diceString": "2d8" }, "details": "" },
+                                            { "level": 5, "dice": { "diceString": "4d8" }, "details": "" }
+                                        ]
+                                    }
+                                }
+                            },
+                            {
+                                "id": 103,
+                                "prepared": true,
+                                "definition": {
+                                    "id": 103,
+                                    "name": "Lantern Sigil",
+                                    "level": 2,
+                                    "description": "Marks a foe.",
+                                    "atHigherLevels": {
+                                        "scaleType": "spellscale",
+                                        "additionalTargets": ["+1 target per slot level"]
+                                    }
+                                }
+                            },
+                            {
+                                "id": 104,
+                                "prepared": true,
+                                "definition": {
+                                    "id": 104,
+                                    "name": "Spark Flick",
+                                    "level": 0,
+                                    "description": "Cantrip bolt.",
+                                    "modifiers": [{
+                                        "type": "damage",
+                                        "subType": "lightning",
+                                        "die": { "diceString": "1d8" },
+                                        "atHigherLevels": {
+                                            "scaleType": "characterlevel",
+                                            "higherLevelDefinitions": [
+                                                { "level": 5, "dice": { "diceString": "1d8" } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        ]
+                    }
+                }
+            })
+        };
+
+        let mut first = parse_dndbeyond_json(make_payload("1d6").to_string().as_bytes())
+            .unwrap()
+            .character;
+        let mut sheet: Map<String, Value> = serde_json::from_str(&first.sheet_json).unwrap();
+        let spells = parse_action_array(sheet.get("sheet_spells"));
+        let ember = spells.iter().find(|s| s.name == "Ember Ray").unwrap();
+        assert_eq!(ember.upcast_scaling.len(), 1);
+        assert_eq!(ember.upcast_scaling[0].mode, UpcastMode::PerSlotLevel);
+        assert_eq!(
+            ember.upcast_scaling[0].target,
+            UpcastTarget::Damage { part_index: 0 }
+        );
+        assert_eq!(ember.upcast_scaling[0].formula.as_deref(), Some("1d6"));
+        assert_eq!(ember.upcast_note.as_deref(), Some("Bonus scorch"));
+
+        let tide = spells.iter().find(|s| s.name == "Tide Mend").unwrap();
+        assert_eq!(tide.upcast_scaling.len(), 1);
+        assert_eq!(tide.upcast_scaling[0].mode, UpcastMode::AtSlotLevel);
+        assert_eq!(tide.upcast_scaling[0].target, UpcastTarget::Healing);
+        assert_eq!(tide.upcast_scaling[0].steps.len(), 2);
+        assert_eq!(tide.upcast_scaling[0].steps[0].slot_level, 3);
+        assert_eq!(tide.upcast_scaling[0].steps[0].formula, "2d8");
+
+        let sigil = spells.iter().find(|s| s.name == "Lantern Sigil").unwrap();
+        assert!(sigil.upcast_scaling.is_empty());
+        assert_eq!(
+            sigil.upcast_note.as_deref(),
+            Some("+1 target per slot level")
+        );
+
+        let spark = spells.iter().find(|s| s.name == "Spark Flick").unwrap();
+        assert!(spark.upcast_scaling.is_empty());
+        assert!(spark.upcast_note.is_none());
+
+        // Add custom spell with scaling and verify merge updates DDB spell while keeping custom spell.
+        let mut with_custom = spells.clone();
+        with_custom.push(SheetAction {
+            id: String::from("custom:frost_nova:1"),
+            name: String::from("Frost Nova"),
+            category: String::from("spell"),
+            activation: String::new(),
+            range: String::new(),
+            attack_bonus: None,
+            attack_type: None,
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![DamagePartSpec {
+                formula: String::from("2d6"),
+                damage_type: String::from("cold"),
+            }],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: Some(String::from("sheet_spells")),
+            external_ref: None,
+            spell_level: Some(1),
+            prepared: Some(true),
+            ritual: false,
+            concentration: false,
+            upcast_scaling: vec![SpellUpcastScaling {
+                mode: UpcastMode::PerSlotLevel,
+                target: UpcastTarget::Damage { part_index: 0 },
+                per_level_step: 1,
+                formula: Some(String::from("1d6")),
+                steps: Vec::new(),
+            }],
+            upcast_note: None,
+        });
+        sheet.insert(
+            String::from("sheet_spells"),
+            serde_json::to_value(with_custom).unwrap(),
+        );
+        first.sheet_json = serde_json::to_string(&sheet).unwrap();
+
+        let incoming = parse_dndbeyond_json(make_payload("2d6").to_string().as_bytes())
+            .unwrap()
+            .character;
+        let merged = merge_dndbeyond_update(&first, &incoming, 99).unwrap();
+        assert!(merged.diff.updated_actions.iter().any(|n| n.contains("Ember Ray")));
+        let mut merged_char = merged.character;
+        set_imported_character_edition(&mut merged_char, "2014").unwrap();
+        let merged_sheet: Map<String, Value> =
+            serde_json::from_str(&merged_char.sheet_json).unwrap();
+        let merged_spells = parse_action_array(merged_sheet.get("sheet_spells"));
+        let ember_after = merged_spells.iter().find(|s| s.name == "Ember Ray").unwrap();
+        assert_eq!(
+            ember_after.upcast_scaling[0].formula.as_deref(),
+            Some("2d6")
+        );
+        let custom_after = merged_spells
+            .iter()
+            .find(|s| s.name == "Frost Nova")
+            .unwrap();
+        assert_eq!(
+            custom_after.upcast_scaling[0].formula.as_deref(),
+            Some("1d6")
         );
     }
 }
