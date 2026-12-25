@@ -187,6 +187,8 @@ pub enum ClientRequest {
         roll_mode_id: String,
         #[serde(default)]
         preferred_slot_level: Option<u8>,
+        #[serde(default)]
+        preferred_slot_is_pact: bool,
     },
     RollActorInitiative {
         actor_id: i64,
