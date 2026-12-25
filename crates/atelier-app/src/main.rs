@@ -17,14 +17,15 @@ use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::combat::{
-    action_requires_spell_slot, apply_dnd5e_rest, available_upcast_slots, damage_type_label,
-    decrement_action_use, double_damage_dice_formula, extract_actor_ac, extract_actor_actions,
-    extract_defense_profile, format_combat_log_entry, is_active_activation,
+    action_requires_spell_slot, apply_dnd5e_rest, available_cast_slots, available_upcast_slots,
+    damage_type_label, decrement_action_use, double_damage_dice_formula, extract_actor_ac,
+    extract_actor_actions, extract_defense_profile, format_combat_log_entry, is_active_activation,
     parse_combat_log_content, plan_spell_slot_spend, remove_sheet_action, reset_action_uses,
-    resolve_damage_against_sheet, resolve_healing_against_sheet, set_defense_profile,
-    sheet_has_any_spell_slots, spend_spell_slot, upsert_custom_sheet_action, CombatLogRow,
-    DamagePacket, DamagePartSpec, ParsedCombatLog, PendingSaveEffect, RestKind, RestSummary,
-    SheetAction, SpellSlotPlan, SpellSlotSpend, DAMAGE_TYPES, SAVE_ABILITIES,
+    resolve_action_for_cast_level, resolve_damage_against_sheet, resolve_healing_against_sheet,
+    set_defense_profile, sheet_has_any_spell_slots, spend_spell_slot, upsert_custom_sheet_action,
+    CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog, PendingSaveEffect, RestKind,
+    RestSummary, SheetAction, SpellSlotPlan, SpellSlotSpend, SpellUpcastScaling, UpcastMode,
+    UpcastTarget, DAMAGE_TYPES, SAVE_ABILITIES,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
@@ -745,7 +746,9 @@ struct AtelierApp {
     custom_action_damage_type: String,
     custom_action_healing_formula: String,
     custom_action_uses: String,
+    custom_action_upcast_formula: String,
     expanded_action_id: Option<String>,
+    upcast_action_id: Option<String>,
     remote_assets: HashMap<String, AssetRecord>,
     saved_lobbies: SavedLobbiesStore,
     saved_campaigns: SavedCampaignsStore,
@@ -1071,7 +1074,9 @@ impl AtelierApp {
             custom_action_damage_type: String::new(),
             custom_action_healing_formula: String::new(),
             custom_action_uses: String::new(),
+            custom_action_upcast_formula: String::new(),
             expanded_action_id: None,
+            upcast_action_id: None,
             remote_assets: HashMap::new(),
             saved_lobbies,
             saved_campaigns,
@@ -6866,6 +6871,7 @@ impl AtelierApp {
         action: &SheetAction,
         target_actor_ids: &[i64],
         preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
     ) {
         if !self.can_edit_actor(actor) {
             return;
@@ -6886,6 +6892,7 @@ impl AtelierApp {
                     target_actor_ids: target_actor_ids.to_vec(),
                     roll_mode_id: mode_id,
                     preferred_slot_level,
+                    preferred_slot_is_pact,
                 },
             ));
             return;
@@ -6897,6 +6904,7 @@ impl AtelierApp {
             &mode_id,
             None,
             preferred_slot_level,
+            preferred_slot_is_pact,
         );
     }
 
@@ -6907,10 +6915,14 @@ impl AtelierApp {
         mut sheet_json: String,
         action: &SheetAction,
         preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
     ) {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
-        let action = &normalized_action;
+        let base_spell_level = normalized_action
+            .spell_level
+            .filter(|&l| l > 0)
+            .map(|l| l.clamp(1, 9) as u8);
 
         #[cfg(feature = "ddb-auth")]
         let prev_sheet_json = self
@@ -6919,38 +6931,47 @@ impl AtelierApp {
             .map(|c| c.sheet_json.clone());
         let mut mutated = false;
         let mut status_parts: Vec<String> = Vec::new();
+        let mut cast_level_override: Option<u8> = preferred_slot_level;
+        let mut spent_upcast_label: Option<String> = None;
 
-        if action.uses_max.is_some() {
-            if let Some(arr_key) = action.source_array_key.as_deref() {
-                match decrement_action_use(&sheet_json, arr_key, &action.id)
-                    .or_else(|| decrement_action_use(&sheet_json, arr_key, &action.name))
+        if normalized_action.uses_max.is_some() {
+            if let Some(arr_key) = normalized_action.source_array_key.as_deref() {
+                match decrement_action_use(&sheet_json, arr_key, &normalized_action.id)
+                    .or_else(|| decrement_action_use(&sheet_json, arr_key, &normalized_action.name))
                 {
                     Some(updated) => {
                         sheet_json = updated;
                         mutated = true;
                     }
                     None => {
-                        self.status_message = format!("No uses remaining for '{}'.", action.name);
+                        self.status_message =
+                            format!("No uses remaining for '{}'.", normalized_action.name);
                         return;
                     }
                 }
-            } else if action.uses_remaining == Some(0) {
-                self.status_message = format!("No uses remaining for '{}'.", action.name);
+            } else if normalized_action.uses_remaining == Some(0) {
+                self.status_message =
+                    format!("No uses remaining for '{}'.", normalized_action.name);
                 return;
             }
         }
 
-        if let Some(min_level) = action_requires_spell_slot(action) {
+        if let Some(min_level) = action_requires_spell_slot(&normalized_action) {
             let sheet_map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
                 &sheet_json,
             )
             .unwrap_or_default();
-            match plan_spell_slot_spend(&sheet_map, min_level, preferred_slot_level) {
+            match plan_spell_slot_spend(
+                &sheet_map,
+                min_level,
+                preferred_slot_level,
+                preferred_slot_is_pact,
+            ) {
                 SpellSlotPlan::NotRequired => {}
                 SpellSlotPlan::Exhausted { min_level: req } => {
                     self.status_message = format!(
                         "No level {req}+ spell slots remaining for '{}'.",
-                        action.name
+                        normalized_action.name
                     );
                     return;
                 }
@@ -6958,14 +6979,36 @@ impl AtelierApp {
                     let Some(updated) = spend_spell_slot(&sheet_json, spend) else {
                         self.status_message = format!(
                             "No level {}+ spell slots remaining for '{}'.",
-                            min_level, action.name
+                            min_level, normalized_action.name
                         );
                         return;
                     };
                     sheet_json = updated;
                     mutated = true;
+                    cast_level_override = Some(spend.level());
                     status_parts.push(spend.label());
+                    if base_spell_level.is_some_and(|b| spend.level() > b) {
+                        spent_upcast_label = Some(spend.label());
+                    }
                 }
+            }
+        }
+
+        let resolved_action = match (base_spell_level, cast_level_override) {
+            (Some(base), Some(cast_lvl)) if cast_lvl > base => {
+                resolve_action_for_cast_level(&normalized_action, cast_lvl)
+            }
+            _ => normalized_action,
+        };
+        let action = &resolved_action;
+        if spent_upcast_label.is_some() {
+            if let Some(note) = action
+                .upcast_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                status_parts.push(note.to_string());
             }
         }
 
@@ -7080,10 +7123,14 @@ impl AtelierApp {
         roll_mode_id: &str,
         initiator_peer_id: Option<&str>,
         preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
     ) {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
-        let action = &normalized_action;
+        let base_spell_level = normalized_action
+            .spell_level
+            .filter(|&l| l > 0)
+            .map(|l| l.clamp(1, 9) as u8);
         let Some(mut actor) = self
             .snapshot
             .as_ref()
@@ -7092,11 +7139,12 @@ impl AtelierApp {
             return;
         };
 
-        if action.uses_max.is_some() {
-            if let Some(arr_key) = action.source_array_key.as_deref() {
-                match decrement_action_use(&actor.sheet_json, arr_key, &action.id)
-                    .or_else(|| decrement_action_use(&actor.sheet_json, arr_key, &action.name))
-                {
+        if normalized_action.uses_max.is_some() {
+            if let Some(arr_key) = normalized_action.source_array_key.as_deref() {
+                match decrement_action_use(&actor.sheet_json, arr_key, &normalized_action.id)
+                    .or_else(|| {
+                        decrement_action_use(&actor.sheet_json, arr_key, &normalized_action.name)
+                    }) {
                     Some(updated) => {
                         actor.sheet_json = updated;
                         if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
@@ -7104,12 +7152,14 @@ impl AtelierApp {
                         }
                     }
                     None => {
-                        self.status_message = format!("No uses remaining for '{}'.", action.name);
+                        self.status_message =
+                            format!("No uses remaining for '{}'.", normalized_action.name);
                         return;
                     }
                 }
-            } else if action.uses_remaining == Some(0) {
-                self.status_message = format!("No uses remaining for '{}'.", action.name);
+            } else if normalized_action.uses_remaining == Some(0) {
+                self.status_message =
+                    format!("No uses remaining for '{}'.", normalized_action.name);
                 return;
             }
         }
@@ -7117,18 +7167,25 @@ impl AtelierApp {
         let mut log_rows: Vec<CombatLogRow> = Vec::new();
         let mut status_parts: Vec<String> = Vec::new();
         let mut queue_changed = false;
+        let mut cast_level_override: Option<u8> = preferred_slot_level;
+        let mut spent_upcast_label: Option<String> = None;
 
-        if let Some(min_level) = action_requires_spell_slot(action) {
+        if let Some(min_level) = action_requires_spell_slot(&normalized_action) {
             let sheet_map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
                 &actor.sheet_json,
             )
             .unwrap_or_default();
-            match plan_spell_slot_spend(&sheet_map, min_level, preferred_slot_level) {
+            match plan_spell_slot_spend(
+                &sheet_map,
+                min_level,
+                preferred_slot_level,
+                preferred_slot_is_pact,
+            ) {
                 SpellSlotPlan::NotRequired => {}
                 SpellSlotPlan::Exhausted { min_level: req } => {
                     self.status_message = format!(
                         "No level {req}+ spell slots remaining for '{}'.",
-                        action.name
+                        normalized_action.name
                     );
                     return;
                 }
@@ -7136,7 +7193,7 @@ impl AtelierApp {
                     let Some(updated) = spend_spell_slot(&actor.sheet_json, spend) else {
                         self.status_message = format!(
                             "No level {}+ spell slots remaining for '{}'.",
-                            min_level, action.name
+                            min_level, normalized_action.name
                         );
                         return;
                     };
@@ -7145,9 +7202,38 @@ impl AtelierApp {
                     if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
                         actor = saved;
                     }
+                    cast_level_override = Some(spend.level());
                     status_parts.push(spend.label());
+                    if base_spell_level.is_some_and(|b| spend.level() > b) {
+                        spent_upcast_label = Some(spend.label());
+                    }
                 }
             }
+        }
+
+        let resolved_action = match (base_spell_level, cast_level_override) {
+            (Some(base), Some(cast_lvl)) if cast_lvl > base => {
+                resolve_action_for_cast_level(&normalized_action, cast_lvl)
+            }
+            _ => normalized_action,
+        };
+        let action = &resolved_action;
+        let log_action_title = match &spent_upcast_label {
+            Some(lbl) => format!("{} ({lbl})", action.name),
+            None => action.name.clone(),
+        };
+        let upcast_note_opt = if spent_upcast_label.is_some() {
+            action
+                .upcast_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(note) = &upcast_note_opt {
+            status_parts.push(note.clone());
         }
 
         // 1. Save-based action: roll damage once, then queue PendingSaveEffect per target.
@@ -7590,14 +7676,24 @@ impl AtelierApp {
                 notes: vec![],
             });
         }
+        if let Some(note) = upcast_note_opt {
+            if let Some(first_row) = log_rows.first_mut() {
+                first_row.notes.push(note);
+            }
+        }
         if queue_changed {
             self.broadcast_challenge_queue();
         }
-        let log_body = format_combat_log_entry(&action.name, &log_rows);
+        let log_body = format_combat_log_entry(&log_action_title, &log_rows);
         self.status_message = if status_parts.is_empty() {
-            format!("{}: {}", actor.name, action.name)
+            format!("{}: {}", actor.name, log_action_title)
         } else {
-            format!("{}: {} — {}", actor.name, action.name, status_parts.join(" · "))
+            format!(
+                "{}: {} — {}",
+                actor.name,
+                log_action_title,
+                status_parts.join(" · ")
+            )
         };
         self.append_combat_log("combat", &actor.name, &log_body);
     }
@@ -9523,6 +9619,7 @@ impl AtelierApp {
                 target_actor_ids,
                 roll_mode_id,
                 preferred_slot_level,
+                preferred_slot_is_pact,
             } => {
                 if self.is_remote_player {
                     return;
@@ -9553,6 +9650,7 @@ impl AtelierApp {
                         &roll_mode_id,
                         Some(&peer_id),
                         preferred_slot_level,
+                        preferred_slot_is_pact,
                     );
                 }
             }
@@ -11843,6 +11941,7 @@ impl AtelierApp {
                 sheet_json: String,
                 action: SheetAction,
                 preferred_slot_level: Option<u8>,
+                preferred_slot_is_pact: bool,
             },
             Unlink {
                 id: String,
@@ -12675,7 +12774,9 @@ impl AtelierApp {
                                     index,
                                     item_label,
                                 });
-                            } else if let Some((act, preferred_slot_level)) = ops.exec_action {
+                            } else if let Some((act, preferred_slot_level, preferred_slot_is_pact)) =
+                                ops.exec_action
+                            {
                                 invalidate_cache = true;
                                 action = Some(VaultAction::ExecuteAction {
                                     id: selected.id.clone(),
@@ -12683,6 +12784,7 @@ impl AtelierApp {
                                     sheet_json: working_actor.sheet_json.clone(),
                                     action: act,
                                     preferred_slot_level,
+                                    preferred_slot_is_pact,
                                 });
                             } else if let Some((arr_key, act_id)) = ops.uses_reset_op {
                                 if let Some(patched) =
@@ -12932,8 +13034,16 @@ impl AtelierApp {
                 sheet_json,
                 action,
                 preferred_slot_level,
+                preferred_slot_is_pact,
             }) => {
-                self.execute_vault_action(&id, &name, sheet_json, &action, preferred_slot_level);
+                self.execute_vault_action(
+                    &id,
+                    &name,
+                    sheet_json,
+                    &action,
+                    preferred_slot_level,
+                    preferred_slot_is_pact,
+                );
             }
             Some(VaultAction::Unlink {
                 id,
@@ -19309,9 +19419,15 @@ impl AtelierApp {
             self.trigger_actor_save_roll(&updated_actor, &ability, &ch);
             return;
         }
-        if let Some((action, preferred_slot_level)) = ops.exec_action {
+        if let Some((action, preferred_slot_level, preferred_slot_is_pact)) = ops.exec_action {
             let targets = self.action_target_actor_ids.clone();
-            self.execute_actor_action(&updated_actor, &action, &targets, preferred_slot_level);
+            self.execute_actor_action(
+                &updated_actor,
+                &action,
+                &targets,
+                preferred_slot_level,
+                preferred_slot_is_pact,
+            );
             return;
         }
         if let Some((arr_key, act_id)) = ops.uses_reset_op {
@@ -20671,13 +20787,27 @@ impl AtelierApp {
                     .desired_width(56.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(theme::muted("Uses"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.custom_action_uses)
                     .hint_text("optional")
                     .desired_width(64.0),
             );
+            let parsed_lvl = self
+                .custom_action_spell_level
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(1)
+                .clamp(0, 9);
+            if is_spell_mode && parsed_lvl > 0 {
+                ui.label(theme::muted("Upcast +"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_action_upcast_formula)
+                        .hint_text("1d6 / lvl")
+                        .desired_width(68.0),
+                );
+            }
             let can_add = !self.custom_action_name.trim().is_empty();
             let save_lbl = if is_spell_mode {
                 "Save Spell"
@@ -20758,6 +20888,26 @@ impl AtelierApp {
                 } else {
                     None
                 };
+                let upcast_formula_trimmed = self.custom_action_upcast_formula.trim();
+                let upcast_scaling = if category == "spell"
+                    && spell_level.is_some_and(|l| l > 0)
+                    && !upcast_formula_trimmed.is_empty()
+                {
+                    let target = if heal_f.is_some() && damage_parts.is_empty() {
+                        UpcastTarget::Healing
+                    } else {
+                        UpcastTarget::Damage { part_index: 0 }
+                    };
+                    vec![SpellUpcastScaling {
+                        mode: UpcastMode::PerSlotLevel,
+                        target,
+                        per_level_step: 1,
+                        formula: Some(upcast_formula_trimmed.to_string()),
+                        steps: Vec::new(),
+                    }]
+                } else {
+                    Vec::new()
+                };
                 let action = SheetAction {
                     id: format!(
                         "custom:{}:{}",
@@ -20791,6 +20941,8 @@ impl AtelierApp {
                     prepared: (category == "spell").then_some(true),
                     ritual: false,
                     concentration: false,
+                    upcast_scaling,
+                    upcast_note: None,
                 };
                 if let Some(patched) =
                     upsert_custom_sheet_action(&updated_actor.sheet_json, array_key, &action)
@@ -20806,6 +20958,7 @@ impl AtelierApp {
                     self.custom_action_damage_type.clear();
                     self.custom_action_healing_formula.clear();
                     self.custom_action_uses.clear();
+                    self.custom_action_upcast_formula.clear();
                     self.custom_action_spell_level = String::from("1");
                     self.custom_action_resolution = CustomActionResolution::Attack;
                     self.custom_action_open = false;
@@ -21350,14 +21503,48 @@ impl AtelierApp {
                                     let rem = act.uses_remaining.unwrap_or(max_u);
                                     tags.push(format!("{rem}/{max_u} uses"));
                                 }
+                                if let Some(first_rule) = act.upcast_scaling.first() {
+                                    match first_rule.mode {
+                                        UpcastMode::PerSlotLevel => {
+                                            if let Some(f) = first_rule
+                                                .formula
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                if first_rule.per_level_step > 1 {
+                                                    tags.push(format!(
+                                                        "Upcast +{f}/{}lvl",
+                                                        first_rule.per_level_step
+                                                    ));
+                                                } else {
+                                                    tags.push(format!("Upcast +{f}/lvl"));
+                                                }
+                                            }
+                                        }
+                                        UpcastMode::AtSlotLevel => {
+                                            tags.push(String::from("Upcast scales"));
+                                        }
+                                    }
+                                }
 
                                 let has_uses = act.uses_remaining != Some(0);
                                 let slot_plan = action_requires_spell_slot(act)
-                                    .map(|req| (req, plan_spell_slot_spend(sheet, req, None)));
+                                    .map(|req| (req, plan_spell_slot_spend(sheet, req, None, false)));
+                                let all_cast_slots = match slot_plan {
+                                    Some((req, _)) => available_cast_slots(sheet, req),
+                                    None => Vec::new(),
+                                };
                                 let upcast_opts = match slot_plan {
                                     Some((req, SpellSlotPlan::Exhausted { .. })) => {
                                         available_upcast_slots(sheet, req)
                                     }
+                                    _ => Vec::new(),
+                                };
+                                let alt_slots: Vec<SpellSlotSpend> = match slot_plan {
+                                    Some((_, SpellSlotPlan::Spend(default_spend))) => all_cast_slots
+                                        .into_iter()
+                                        .filter(|s| *s != default_spend)
+                                        .collect(),
                                     _ => Vec::new(),
                                 };
                                 let is_slot_exhausted =
@@ -21380,7 +21567,8 @@ impl AtelierApp {
                                                     act.id.clone(),
                                                 ));
                                             }
-                                            if !act.description.is_empty()
+                                            if (!act.description.is_empty()
+                                                || act.upcast_note.is_some())
                                                 && ui.add(theme::small_button("?")).clicked()
                                             {
                                                 if self.expanded_action_id.as_deref()
@@ -21402,23 +21590,31 @@ impl AtelierApp {
                                                 }
                                             }
                                             if can_edit {
-                                                if has_uses && is_slot_exhausted && !upcast_opts.is_empty()
+                                                if has_uses
+                                                    && is_slot_exhausted
+                                                    && !upcast_opts.is_empty()
                                                 {
                                                     for up in upcast_opts.iter().rev() {
-                                                        if let SpellSlotSpend::Standard { level: up_lvl } = *up
+                                                        let btn_lbl = match *up {
+                                                            SpellSlotSpend::Standard {
+                                                                level: up_lvl,
+                                                            } => format!("Cast L{up_lvl}"),
+                                                            SpellSlotSpend::Pact {
+                                                                level: up_lvl,
+                                                            } => format!("Cast Pact L{up_lvl}"),
+                                                        };
+                                                        if ui
+                                                            .add(theme::secondary_accent_button(
+                                                                icons::DICE_FIVE,
+                                                                &btn_lbl,
+                                                            ))
+                                                            .clicked()
                                                         {
-                                                            if ui
-                                                                .add(theme::secondary_accent_button(
-                                                                    icons::DICE_FIVE,
-                                                                    &format!("Cast L{up_lvl}"),
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                ops.exec_action = Some((
-                                                                    (*act).clone(),
-                                                                    Some(up_lvl),
-                                                                ));
-                                                            }
+                                                            ops.exec_action = Some((
+                                                                (*act).clone(),
+                                                                Some(up.level()),
+                                                                up.is_pact(),
+                                                            ));
                                                         }
                                                     }
                                                 } else {
@@ -21436,8 +21632,34 @@ impl AtelierApp {
                                                             "No level {req}+ spell slots remaining"
                                                         ));
                                                     } else if resp.clicked() {
+                                                        self.upcast_action_id = None;
                                                         ops.exec_action =
-                                                            Some(((*act).clone(), None));
+                                                            Some(((*act).clone(), None, false));
+                                                    }
+                                                    if has_uses
+                                                        && !is_slot_exhausted
+                                                        && !alt_slots.is_empty()
+                                                    {
+                                                        let is_open = self
+                                                            .upcast_action_id
+                                                            .as_deref()
+                                                            == Some(act.id.as_str());
+                                                        let up_lbl = if is_open {
+                                                            "Close"
+                                                        } else {
+                                                            "Upcast"
+                                                        };
+                                                        if ui
+                                                            .add(theme::small_button(up_lbl))
+                                                            .clicked()
+                                                        {
+                                                            if is_open {
+                                                                self.upcast_action_id = None;
+                                                            } else {
+                                                                self.upcast_action_id =
+                                                                    Some(act.id.clone());
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -21454,12 +21676,103 @@ impl AtelierApp {
                                         .wrap(),
                                     );
                                 }
-                                if self.expanded_action_id.as_deref() == Some(act.id.as_str())
-                                    && !act.description.is_empty()
+                                if can_edit
+                                    && has_uses
+                                    && !is_slot_exhausted
+                                    && !alt_slots.is_empty()
+                                    && self.upcast_action_id.as_deref() == Some(act.id.as_str())
                                 {
-                                    ui.add(
-                                        egui::Label::new(theme::muted(&act.description)).wrap(),
-                                    );
+                                    ui.add_space(2.0);
+                                    ui.push_id(("upcast_strip", &act.id), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                            for slot in &alt_slots {
+                                                let scaled = resolve_action_for_cast_level(
+                                                    act,
+                                                    slot.level(),
+                                                );
+                                                let prefix = if slot.is_pact() {
+                                                    format!("Pact L{}", slot.level())
+                                                } else {
+                                                    format!("L{}", slot.level())
+                                                };
+                                                let preview = if !act.upcast_scaling.is_empty() {
+                                                    if !scaled.damage_parts.is_empty() {
+                                                        let d: Vec<String> = scaled
+                                                            .damage_parts
+                                                            .iter()
+                                                            .map(|p| {
+                                                                if p.damage_type.trim().is_empty() {
+                                                                    p.formula.clone()
+                                                                } else {
+                                                                    format!(
+                                                                        "{} {}",
+                                                                        p.formula, p.damage_type
+                                                                    )
+                                                                }
+                                                            })
+                                                            .collect();
+                                                        Some(d.join(" + "))
+                                                    } else {
+                                                        scaled
+                                                            .healing_formula
+                                                            .as_deref()
+                                                            .map(|hf| format!("Heal {hf}"))
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                let btn_lbl = match preview {
+                                                    Some(p) => format!("{prefix} · {p}"),
+                                                    None => prefix,
+                                                };
+                                                if ui
+                                                    .add(theme::small_button(btn_lbl))
+                                                    .clicked()
+                                                {
+                                                    self.upcast_action_id = None;
+                                                    ops.exec_action = Some((
+                                                        (*act).clone(),
+                                                        Some(slot.level()),
+                                                        slot.is_pact(),
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                        if let Some(note) = act
+                                            .upcast_note
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!("Upcast: {note}"))
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                }
+                                if self.expanded_action_id.as_deref() == Some(act.id.as_str()) {
+                                    if !act.description.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(theme::muted(&act.description)).wrap(),
+                                        );
+                                    }
+                                    if let Some(note) = act
+                                        .upcast_note
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        ui.add(
+                                            egui::Label::new(theme::muted(format!(
+                                                "At higher levels: {note}"
+                                            )))
+                                            .wrap(),
+                                        );
+                                    }
                                 }
                                 ui.add_space(2.0);
                             }
@@ -21818,7 +22131,8 @@ impl AtelierApp {
                                                     )
                                                     .clicked()
                                             {
-                                                ops.exec_action = Some(((*act).clone(), None));
+                                                ops.exec_action =
+                                                    Some(((*act).clone(), None, false));
                                             }
                                         },
                                     );
@@ -22530,7 +22844,7 @@ struct CharSheetDeferredOps {
     char_hp_delta: Option<(i64, i64)>,
     char_temp_hp: Option<(i64, i64)>,
     trigger_save: Option<(String, OppositionChallenge)>,
-    exec_action: Option<(SheetAction, Option<u8>)>,
+    exec_action: Option<(SheetAction, Option<u8>, bool)>,
     uses_reset_op: Option<(String, String)>,
     rest_op: Option<RestKind>,
     remove_action_op: Option<(String, String)>,
@@ -35786,7 +36100,7 @@ mod tests {
         };
 
         // 1. Execute weapon attack (4 fire -> 2 + 4 cold -> 8 + 5 poison -> 0 = 10; absorbs 5 temp HP + 5 HP -> 35/40).
-        app.execute_actor_action(&aria, &blade_act, &[warden.id], None);
+        app.execute_actor_action(&aria, &blade_act, &[warden.id], None, false);
         let snap = app.snapshot.as_ref().unwrap();
         let w1 = snap.actors.iter().find(|a| a.id == warden.id).unwrap();
         assert_eq!(extract_actor_hp(&w1.sheet_json), Some((35, 40, 0)));
@@ -35802,7 +36116,7 @@ mod tests {
         assert!(!atk_log.contains("35/40"), "must not leak remaining HP in log");
 
         // 2. Execute save spell: decrements uses to 1, queues PendingSaveEffect, GM resolves DEX save fail (6 cold * 2 vuln = 12 -> 23/40).
-        app.execute_actor_action(&aria, &frost_act, &[warden.id], None);
+        app.execute_actor_action(&aria, &frost_act, &[warden.id], None, false);
         let aria_after_cast = app
             .snapshot
             .as_ref()
@@ -35843,7 +36157,7 @@ mod tests {
         assert_eq!(extract_actor_hp(&w2.sheet_json), Some((23, 40, 0)));
 
         // 3. Execute self-heal feature (20 -> 25 HP).
-        app.execute_actor_action(&aria_after_cast, &surge_act, &[], None);
+        app.execute_actor_action(&aria_after_cast, &surge_act, &[], None, false);
         let aria_healed = app
             .snapshot
             .as_ref()
@@ -38454,8 +38768,10 @@ mod tests {
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
-        app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None, None);
+        app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None, None, false);
         assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
         let e3 = &app.recorded_ddb_gamelog_events[3];
         assert_eq!(e3.message_scope, GameLogMessageScope::GameId);
@@ -39691,24 +40007,24 @@ mod tests {
         let cantrip_act: SheetAction = serde_json::from_value(spark_cantrip).unwrap();
         let relic_act: SheetAction = serde_json::from_value(relic_spell).unwrap();
         let ember_act: SheetAction = serde_json::from_value(ember_ray).unwrap();
-        app.execute_actor_action(&actor, &cantrip_act, &[], None);
+        app.execute_actor_action(&actor, &cantrip_act, &[], None, false);
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
         let cur = read_actor(&app);
-        app.execute_actor_action(&cur, &relic_act, &[], None);
+        app.execute_actor_action(&cur, &relic_act, &[], None, false);
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(0));
         assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(0));
 
         // 4. First leveled cast spends exact L1 slot and flags DdbSyncSnapshot::spell_slots.
         let snap_before = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
         let cur = read_actor(&app);
-        app.execute_actor_action(&cur, &ember_act, &[], None);
+        app.execute_actor_action(&cur, &ember_act, &[], None, false);
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
         let snap_after_l1 = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
         assert!(DdbSyncSnapshot::diff(&snap_before, &snap_after_l1).spell_slots);
 
         // 5. Second leveled cast falls back to qualifying Pact L2 slot and flags pact_magic.
         let cur = read_actor(&app);
-        app.execute_actor_action(&cur, &ember_act, &[], None);
+        app.execute_actor_action(&cur, &ember_act, &[], None, false);
         assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(1));
         let snap_after_pact = DdbSyncSnapshot::from_sheet_json(77, &read_actor(&app).sheet_json).unwrap();
         assert!(DdbSyncSnapshot::diff(&snap_after_l1, &snap_after_pact).pact_magic);
@@ -39723,7 +40039,7 @@ mod tests {
 
         // 7. Exhausted cast refuses cleanly without mutating slots.
         let cur = read_actor(&app);
-        app.execute_actor_action(&cur, &ember_act, &[], None);
+        app.execute_actor_action(&cur, &ember_act, &[], None, false);
         assert!(app.status_message.contains("No level 1+ spell slots remaining"));
         assert_eq!(read_sheet(&app)["spell_slot_1_used"].as_i64(), Some(1));
         assert_eq!(read_sheet(&app)["spell_slot_2_used"].as_i64(), Some(1));
@@ -40399,6 +40715,267 @@ mod tests {
         assert!(
             pf_skills.left() > pf_vitals.right() + 20.0,
             "PF second half should sit right: vitals={pf_vitals:?}, skills={pf_skills:?}"
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voluntary_spell_upcasting_pact_choice_scaling_and_custom_editor() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_voluntary_upcast_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            campaign_name_input: String::from("Upcast Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            new_actor_name: String::from("Kestrel"),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.create_actor();
+        app.drawer_tab = DrawerTab::Characters;
+
+        let mut actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&actor.sheet_json).unwrap();
+        sheet.insert(String::from("int"), serde_json::json!(16));
+        sheet.insert(String::from("spellcasting_ability"), serde_json::json!("int"));
+        sheet.insert(String::from("spell_slot_1_max"), serde_json::json!(1));
+        sheet.insert(String::from("spell_slot_1_used"), serde_json::json!(0));
+        sheet.insert(String::from("spell_slot_2_max"), serde_json::json!(1));
+        sheet.insert(String::from("spell_slot_2_used"), serde_json::json!(0));
+        sheet.insert(String::from("pact_slot_level"), serde_json::json!(2));
+        sheet.insert(String::from("pact_slot_max"), serde_json::json!(1));
+        sheet.insert(String::from("pact_slot_used"), serde_json::json!(0));
+        sheet.insert(
+            String::from("sheet_spells"),
+            serde_json::json!([{
+                "id": "sp_ember",
+                "name": "Ember Ray",
+                "category": "spell",
+                "spell_level": 1,
+                "prepared": true,
+                "damage_parts": [{ "formula": "3d6", "damage_type": "fire" }],
+                "source_array_key": "sheet_spells",
+                "upcast_scaling": [{
+                    "mode": "per_slot_level",
+                    "target": { "damage": { "part_index": 0 } },
+                    "per_level_step": 1,
+                    "formula": "1d6"
+                }],
+                "upcast_note": "+1 extra target"
+            }]),
+        );
+        actor.sheet_json = serde_json::to_string(&sheet).unwrap();
+        let _ = app.save_and_broadcast_actor_update(&actor).unwrap();
+        app.char_sheet_cache = None;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 2200.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let find_rect = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let read_sheet = |app: &AtelierApp| -> serde_json::Map<String, serde_json::Value> {
+            serde_json::from_str(&app.snapshot.as_ref().unwrap().actors[0].sheet_json).unwrap()
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let frame1 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let texts1 = collect_rendered_texts(&frame1);
+        assert!(texts1.iter().any(|t| t.contains("Upcast +1d6/lvl")));
+
+        // 1. Open inline Upcast strip while base L1 slot is still available; verify previews stay in bounds.
+        let upcast_btn = find_rect(&frame1, "Upcast").center();
+        let _ = ctx.run_ui(click(upcast_btn), |ui| app.render_ui(ui));
+        let frame2 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let l2_rect = find_rect(&frame2, "L2 · 4d6 fire");
+        let pact_rect = find_rect(&frame2, "Pact L2 · 4d6 fire");
+        assert!(
+            l2_rect.right() <= screen.right() - 4.0 && pact_rect.right() <= screen.right() - 4.0,
+            "upcast strip overflowed screen: l2={l2_rect:?}, pact={pact_rect:?}"
+        );
+
+        // 2. Voluntarily upcast with standard L2 slot -> base L1 remains unused, L2 spent, DDB spell_slots dirty.
+        let snap_before = DdbSyncSnapshot::from_sheet_json(
+            77,
+            &app.snapshot.as_ref().unwrap().actors[0].sheet_json,
+        )
+        .unwrap();
+        let _ = ctx.run_ui(click(l2_rect.center()), |ui| app.render_ui(ui));
+        let after_l2 = read_sheet(&app);
+        assert_eq!(after_l2["spell_slot_1_used"].as_i64(), Some(0));
+        assert_eq!(after_l2["spell_slot_2_used"].as_i64(), Some(1));
+        assert_eq!(after_l2["pact_slot_used"].as_i64(), Some(0));
+        let log_l2 = &app.snapshot.as_ref().unwrap().log_entries.last().unwrap().content;
+        assert!(
+            log_l2.contains("Ember Ray (L2 slot)") && log_l2.contains("+1 extra target"),
+            "unexpected upcast log: {log_l2}"
+        );
+        let snap_after_l2 = DdbSyncSnapshot::from_sheet_json(
+            77,
+            &app.snapshot.as_ref().unwrap().actors[0].sheet_json,
+        )
+        .unwrap();
+        assert!(DdbSyncSnapshot::diff(&snap_before, &snap_after_l2).spell_slots);
+
+        // 3. Re-open Upcast strip and explicitly choose Pact L2 slot -> pact_magic dirty.
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let frame3 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let upcast_btn2 = find_rect(&frame3, "Upcast").center();
+        let _ = ctx.run_ui(click(upcast_btn2), |ui| app.render_ui(ui));
+        let frame4 = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let pact_rect2 = find_rect(&frame4, "Pact L2 · 4d6 fire");
+        let _ = ctx.run_ui(click(pact_rect2.center()), |ui| app.render_ui(ui));
+        let after_pact = read_sheet(&app);
+        assert_eq!(after_pact["pact_slot_used"].as_i64(), Some(1));
+        assert_eq!(after_pact["spell_slot_1_used"].as_i64(), Some(0));
+        let snap_after_pact = DdbSyncSnapshot::from_sheet_json(
+            77,
+            &app.snapshot.as_ref().unwrap().actors[0].sheet_json,
+        )
+        .unwrap();
+        assert!(DdbSyncSnapshot::diff(&snap_after_l2, &snap_after_pact).pact_magic);
+
+        // 3b. Automatic Pact fallback scaling: deplete L1, restore Pact L2, click normal Cast.
+        let mut fallback_actor = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut fallback_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&fallback_actor.sheet_json).unwrap();
+        fallback_sheet.insert(String::from("spell_slot_1_used"), serde_json::json!(1));
+        fallback_sheet.insert(String::from("pact_slot_used"), serde_json::json!(0));
+        fallback_actor.sheet_json = serde_json::to_string(&fallback_sheet).unwrap();
+        let _ = app.save_and_broadcast_actor_update(&fallback_actor).unwrap();
+        app.char_sheet_cache = None;
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let fb_frame = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let cast_btn = find_rect(&fb_frame, "Cast").center();
+        let _ = ctx.run_ui(click(cast_btn), |ui| app.render_ui(ui));
+        assert_eq!(read_sheet(&app)["pact_slot_used"].as_i64(), Some(1));
+        let fb_log = &app.snapshot.as_ref().unwrap().log_entries.last().unwrap().content;
+        assert!(
+            fb_log.contains("Ember Ray (Pact L2 slot)") && fb_log.contains("+1 extra target"),
+            "unexpected Pact fallback log: {fb_log}"
+        );
+
+        // 4. Vault view: clear active campaign session so create_vault_character targets Player profile.
+        app.snapshot = None;
+        app.store = None;
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.local_vault_creating = true;
+        app.vault_new_name = String::from("Tala");
+        app.vault_new_system_id = Some(String::from("dnd5e"));
+        app.vault_new_pack_selection = default_pack_selection("dnd5e").unwrap();
+        assert!(app.create_vault_character());
+        let char_id = app.local_vault_selected_id.clone().unwrap();
+        let mut vsheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&app.character_vault.get(&char_id).unwrap().sheet_json).unwrap();
+        vsheet.insert(String::from("spell_slot_1_max"), serde_json::json!(1));
+        vsheet.insert(String::from("spell_slot_2_max"), serde_json::json!(1));
+        app.character_vault
+            .update_sheet(&char_id, "Tala", &serde_json::to_string(&vsheet).unwrap(), 5)
+            .unwrap();
+        app.standalone_sheet_cache = None;
+
+        app.custom_spell_open = true;
+        app.custom_action_category = String::from("spell");
+        app.custom_action_name = String::from("Frost Nova");
+        app.custom_action_spell_level = String::from("1");
+        app.custom_action_damage_formula = String::from("2d6");
+        app.custom_action_damage_type = String::from("cold");
+        app.custom_action_upcast_formula = String::from("1d6");
+        app.custom_action_resolution = CustomActionResolution::None;
+
+        let vctx = egui::Context::default();
+        theme::install(&vctx);
+        let _ = vctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let vf1 = vctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let save_pos = find_rect(&vf1, "Save Spell").center();
+        let _ = vctx.run_ui(click(save_pos), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+
+        let saved_vault_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&app.character_vault.get(&char_id).unwrap().sheet_json).unwrap();
+        let saved_spells: Vec<SheetAction> =
+            serde_json::from_value(saved_vault_sheet["sheet_spells"].clone()).unwrap();
+        assert_eq!(saved_spells.len(), 1);
+        assert_eq!(saved_spells[0].name, "Frost Nova");
+        assert_eq!(
+            saved_spells[0].upcast_scaling[0].formula.as_deref(),
+            Some("1d6")
+        );
+
+        let _ = vctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let vf2 = vctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let v_upcast = find_rect(&vf2, "Upcast").center();
+        let _ = vctx.run_ui(click(v_upcast), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let vf3 = vctx.run_ui(idle(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let v_l2 = find_rect(&vf3, "L2 · 3d6 cold").center();
+        let _ = vctx.run_ui(click(v_l2), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| app.render_local_character_vault(ui));
+        });
+        let after_v: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&app.character_vault.get(&char_id).unwrap().sheet_json).unwrap();
+        assert_eq!(after_v["spell_slot_1_used"].as_i64(), Some(0));
+        assert_eq!(after_v["spell_slot_2_used"].as_i64(), Some(1));
+        assert!(
+            app.status_message.contains("Frost Nova") && app.status_message.contains("L2 slot"),
+            "unexpected vault status: {}",
+            app.status_message
         );
 
         drop(app);
