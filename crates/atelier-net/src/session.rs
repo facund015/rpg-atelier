@@ -113,6 +113,7 @@ pub enum NetEvent {
         target_actor_ids: Vec<i64>,
         roll_mode_id: String,
         preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
     },
     RemoteRollActorInitiative {
         peer_id: String,
@@ -1066,6 +1067,7 @@ impl ProtocolHandler for AtelierProtocol {
                         target_actor_ids,
                         roll_mode_id,
                         preferred_slot_level,
+                        preferred_slot_is_pact,
                     } => {
                         if self.shared.is_actor_owner(actor_id, &peer_id).await {
                             self.shared.emit(NetEvent::RemoteExecuteActorAction {
@@ -1075,6 +1077,7 @@ impl ProtocolHandler for AtelierProtocol {
                                 target_actor_ids,
                                 roll_mode_id,
                                 preferred_slot_level,
+                                preferred_slot_is_pact,
                             });
                         } else {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -3696,13 +3699,35 @@ mod tests {
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
+        // Verify legacy ExecuteActorAction JSON without preferred_slot_is_pact deserializes cleanly.
+        let legacy_req_json = serde_json::json!({
+            "ExecuteActorAction": {
+                "actor_id": 1,
+                "action": sample_action,
+                "target_actor_ids": [3],
+                "roll_mode_id": "normal",
+                "preferred_slot_level": 2
+            }
+        });
+        let legacy_req: ClientRequest = serde_json::from_value(legacy_req_json).unwrap();
+        assert!(matches!(
+            legacy_req,
+            ClientRequest::ExecuteActorAction {
+                preferred_slot_is_pact: false,
+                ..
+            }
+        ));
+
         let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
             actor_id: 2,
             action: Box::new(sample_action.clone()),
             target_actor_ids: vec![3],
             roll_mode_id: String::from("normal"),
             preferred_slot_level: None,
+            preferred_slot_is_pact: false,
         }));
         let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::ExecuteActorAction {
             actor_id: 1,
@@ -3710,6 +3735,7 @@ mod tests {
             target_actor_ids: vec![3],
             roll_mode_id: String::from("normal"),
             preferred_slot_level: Some(2),
+            preferred_slot_is_pact: true,
         }));
 
         let mut got_reject = false;
@@ -3726,12 +3752,14 @@ mod tests {
                     actor_id,
                     target_actor_ids,
                     preferred_slot_level,
+                    preferred_slot_is_pact,
                     ..
                 } = ev
                 {
                     assert_eq!(actor_id, 1);
                     assert_eq!(target_actor_ids, vec![3]);
                     assert_eq!(preferred_slot_level, Some(2));
+                    assert!(preferred_slot_is_pact);
                     got_exec = true;
                 }
             }

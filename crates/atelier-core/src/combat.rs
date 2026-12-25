@@ -75,6 +75,45 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_per_level_step() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpcastMode {
+    PerSlotLevel,
+    AtSlotLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpcastTarget {
+    Damage {
+        #[serde(default)]
+        part_index: usize,
+    },
+    Healing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcastLevelStep {
+    pub slot_level: u8,
+    pub formula: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpellUpcastScaling {
+    pub mode: UpcastMode,
+    pub target: UpcastTarget,
+    #[serde(default = "default_per_level_step")]
+    pub per_level_step: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<UpcastLevelStep>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SheetAction {
     pub id: String,
@@ -119,6 +158,10 @@ pub struct SheetAction {
     pub ritual: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub concentration: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcast_scaling: Vec<SpellUpcastScaling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upcast_note: Option<String>,
 }
 
 pub fn is_active_activation(activation: &str) -> bool {
@@ -549,6 +592,11 @@ fn parse_action_entry(
         .get("concentration")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let upcast_scaling = obj
+        .get("upcast_scaling")
+        .and_then(|v| serde_json::from_value::<Vec<SpellUpcastScaling>>(v.clone()).ok())
+        .unwrap_or_default();
+    let upcast_note = str_field(obj, "upcast_note");
 
     let mut action = SheetAction {
         id,
@@ -573,6 +621,8 @@ fn parse_action_entry(
         prepared,
         ritual,
         concentration,
+        upcast_scaling,
+        upcast_note,
     };
     action.normalize_resolution();
     Some(action)
@@ -622,12 +672,219 @@ pub enum SpellSlotSpend {
 }
 
 impl SpellSlotSpend {
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Standard { level } | Self::Pact { level } => level,
+        }
+    }
+
+    pub fn is_pact(self) -> bool {
+        matches!(self, Self::Pact { .. })
+    }
+
     pub fn label(self) -> String {
         match self {
             Self::Standard { level } => format!("L{level} slot"),
             Self::Pact { level } => format!("Pact L{level} slot"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SimpleDiceTerm {
+    dice_count: u32,
+    die_sides: Option<u32>,
+    flat: i64,
+}
+
+fn parse_simple_dice_term(raw: &str) -> Option<SimpleDiceTerm> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let lower = compact.to_ascii_lowercase();
+    if let Some((left, right)) = lower.split_once('d') {
+        if right.contains('d') {
+            return None;
+        }
+        let dice_count = if left.is_empty() {
+            1u32
+        } else {
+            left.parse::<u32>().ok().filter(|&n| n > 0)?
+        };
+        let split_pos = right
+            .char_indices()
+            .find(|(_, ch)| *ch == '+' || *ch == '-')
+            .map(|(idx, _)| idx);
+        let (sides_str, flat_str) = match split_pos {
+            Some(pos) => (&right[..pos], &right[pos..]),
+            None => (right, ""),
+        };
+        let die_sides = sides_str.parse::<u32>().ok().filter(|&n| n > 0)?;
+        let flat = if flat_str.is_empty() {
+            0
+        } else {
+            flat_str.parse::<i64>().ok()?
+        };
+        Some(SimpleDiceTerm {
+            dice_count,
+            die_sides: Some(die_sides),
+            flat,
+        })
+    } else {
+        let flat = lower.parse::<i64>().ok()?;
+        Some(SimpleDiceTerm {
+            dice_count: 0,
+            die_sides: None,
+            flat,
+        })
+    }
+}
+
+fn format_simple_dice_term(term: SimpleDiceTerm) -> String {
+    match term.die_sides {
+        Some(sides) if term.dice_count > 0 => match term.flat {
+            0 => format!("{}d{sides}", term.dice_count),
+            f if f > 0 => format!("{}d{sides}+{f}", term.dice_count),
+            f => format!("{}d{sides}{f}", term.dice_count),
+        },
+        _ => term.flat.to_string(),
+    }
+}
+
+/// Scales a dice/flat formula by an integer count (for `PerSlotLevel` upcast rules).
+pub fn scale_formula_by_count(formula: &str, count: u32) -> String {
+    let trimmed = formula.trim();
+    if trimmed.is_empty() || count == 0 {
+        return String::new();
+    }
+    if count == 1 {
+        return trimmed.to_string();
+    }
+    if let Some(term) = parse_simple_dice_term(trimmed) {
+        let scaled = SimpleDiceTerm {
+            dice_count: term.dice_count.saturating_mul(count),
+            die_sides: term.die_sides,
+            flat: term.flat.saturating_mul(i64::from(count)),
+        };
+        return format_simple_dice_term(scaled);
+    }
+    std::iter::repeat_n(trimmed, count as usize)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Combines a base dice/flat formula with an upcast bonus formula, merging matching die sizes.
+pub fn combine_dice_formulas(base: &str, extra: &str) -> String {
+    let base_trim = base.trim();
+    let extra_trim = extra.trim();
+    if base_trim.is_empty() {
+        return extra_trim.to_string();
+    }
+    if extra_trim.is_empty() {
+        return base_trim.to_string();
+    }
+    if let (Some(b), Some(e)) = (
+        parse_simple_dice_term(base_trim),
+        parse_simple_dice_term(extra_trim),
+    ) {
+        match (b.die_sides, e.die_sides) {
+            (Some(bs), Some(es)) if bs == es => {
+                return format_simple_dice_term(SimpleDiceTerm {
+                    dice_count: b.dice_count.saturating_add(e.dice_count),
+                    die_sides: Some(bs),
+                    flat: b.flat.saturating_add(e.flat),
+                });
+            }
+            (Some(bs), None) => {
+                return format_simple_dice_term(SimpleDiceTerm {
+                    dice_count: b.dice_count,
+                    die_sides: Some(bs),
+                    flat: b.flat.saturating_add(e.flat),
+                });
+            }
+            (None, Some(es)) => {
+                return format_simple_dice_term(SimpleDiceTerm {
+                    dice_count: e.dice_count,
+                    die_sides: Some(es),
+                    flat: b.flat.saturating_add(e.flat),
+                });
+            }
+            (None, None) => {
+                return b.flat.saturating_add(e.flat).to_string();
+            }
+            _ => {}
+        }
+    }
+    if let Some(rest) = extra_trim.strip_prefix('-') {
+        format!("{base_trim} - {}", rest.trim())
+    } else {
+        format!("{base_trim} + {extra_trim}")
+    }
+}
+
+/// Returns a cloned action with `damage_parts` and `healing_formula` scaled for `cast_level`.
+pub fn resolve_action_for_cast_level(action: &SheetAction, cast_level: u8) -> SheetAction {
+    let mut resolved = action.clone();
+    let Some(base_i32) = action.spell_level else {
+        return resolved;
+    };
+    if base_i32 <= 0 || action.upcast_scaling.is_empty() {
+        return resolved;
+    }
+    let base_level = base_i32.clamp(1, 9) as u8;
+    if cast_level <= base_level {
+        return resolved;
+    }
+    let level_diff = cast_level.saturating_sub(base_level);
+
+    for rule in &action.upcast_scaling {
+        let extra = match rule.mode {
+            UpcastMode::PerSlotLevel => {
+                let step = rule.per_level_step.max(1);
+                let count = u32::from(level_diff / step);
+                if count == 0 {
+                    continue;
+                }
+                let Some(f) = rule.formula.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                scale_formula_by_count(f, count)
+            }
+            UpcastMode::AtSlotLevel => {
+                let Some(best_step) = rule
+                    .steps
+                    .iter()
+                    .filter(|s| s.slot_level > base_level && s.slot_level <= cast_level)
+                    .max_by_key(|s| s.slot_level)
+                else {
+                    continue;
+                };
+                let trimmed = best_step.formula.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                trimmed.to_string()
+            }
+        };
+        if extra.is_empty() {
+            continue;
+        }
+        match rule.target {
+            UpcastTarget::Damage { part_index } => {
+                if let Some(part) = resolved.damage_parts.get_mut(part_index) {
+                    part.formula = combine_dice_formulas(&part.formula, &extra);
+                }
+            }
+            UpcastTarget::Healing => {
+                let base = resolved.healing_formula.as_deref().unwrap_or("");
+                resolved.healing_formula = Some(combine_dice_formulas(base, &extra));
+            }
+        }
+    }
+
+    resolved
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,6 +922,7 @@ pub fn plan_spell_slot_spend(
     sheet: &Map<String, Value>,
     min_level: u8,
     preferred_level: Option<u8>,
+    preferred_is_pact: bool,
 ) -> SpellSlotPlan {
     if !(1..=9).contains(&min_level) || !sheet_has_any_spell_slots(sheet) {
         return SpellSlotPlan::NotRequired;
@@ -674,9 +932,29 @@ pub fn plan_spell_slot_spend(
     let pact_lvl = read_slot_i64(sheet, "pact_slot_level").clamp(1, 5) as u8;
     let pact_avail = pact_max > pact_used;
 
+    if preferred_is_pact {
+        if let Some(pref) = preferred_level {
+            if pref < min_level || pref > 9 {
+                return SpellSlotPlan::Exhausted {
+                    min_level: pref.max(min_level),
+                };
+            }
+            if pact_avail && pact_lvl == pref {
+                return SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: pact_lvl });
+            }
+            return SpellSlotPlan::Exhausted { min_level: pref };
+        }
+        if pact_avail && pact_lvl >= min_level {
+            return SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: pact_lvl });
+        }
+        return SpellSlotPlan::Exhausted { min_level };
+    }
+
     if let Some(pref) = preferred_level {
         if pref < min_level || pref > 9 {
-            return SpellSlotPlan::Exhausted { min_level: pref.max(min_level) };
+            return SpellSlotPlan::Exhausted {
+                min_level: pref.max(min_level),
+            };
         }
         let max_v = read_slot_i64(sheet, &format!("spell_slot_{pref}_max")).max(0);
         let used_v = read_slot_i64(sheet, &format!("spell_slot_{pref}_used")).clamp(0, max_v);
@@ -700,19 +978,37 @@ pub fn plan_spell_slot_spend(
     SpellSlotPlan::Exhausted { min_level }
 }
 
-pub fn available_upcast_slots(sheet: &Map<String, Value>, min_level: u8) -> Vec<SpellSlotSpend> {
+/// Returns all available standard and qualifying Pact Magic slots at or above `min_level`,
+/// ordered by level ascending (standard before Pact when equal).
+pub fn available_cast_slots(sheet: &Map<String, Value>, min_level: u8) -> Vec<SpellSlotSpend> {
     if !(1..=9).contains(&min_level) {
         return Vec::new();
     }
+    let pact_max = read_slot_i64(sheet, "pact_slot_max").max(0);
+    let pact_used = read_slot_i64(sheet, "pact_slot_used").clamp(0, pact_max);
+    let pact_lvl = read_slot_i64(sheet, "pact_slot_level").clamp(1, 5) as u8;
+    let pact_avail = pact_max > pact_used;
+
     let mut out = Vec::new();
-    for lvl in min_level.saturating_add(1)..=9 {
+    for lvl in min_level..=9 {
         let max_v = read_slot_i64(sheet, &format!("spell_slot_{lvl}_max")).max(0);
         let used_v = read_slot_i64(sheet, &format!("spell_slot_{lvl}_used")).clamp(0, max_v);
         if max_v > used_v {
             out.push(SpellSlotSpend::Standard { level: lvl });
         }
+        if pact_avail && pact_lvl == lvl {
+            out.push(SpellSlotSpend::Pact { level: pact_lvl });
+        }
     }
     out
+}
+
+/// Returns all available standard and qualifying Pact Magic slots strictly above `min_level`.
+pub fn available_upcast_slots(sheet: &Map<String, Value>, min_level: u8) -> Vec<SpellSlotSpend> {
+    available_cast_slots(sheet, min_level)
+        .into_iter()
+        .filter(|slot| slot.level() > min_level)
+        .collect()
 }
 
 pub fn spend_spell_slot(sheet_json: &str, spend: SpellSlotSpend) -> Option<String> {
@@ -1233,6 +1529,8 @@ mod tests {
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
         let mut norm = save_only.clone();
         norm.normalize_resolution();
@@ -1351,6 +1649,8 @@ mod tests {
             prepared: Some(true),
             ritual: true,
             concentration: true,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
         let sheet_json = upsert_custom_sheet_action("{}", "sheet_spells", &action).unwrap();
         let parsed: Map<String, Value> = serde_json::from_str(&sheet_json).unwrap();
@@ -1468,6 +1768,8 @@ mod tests {
             prepared: None,
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
 
         // Spells (including utility spells) and attacks are always active.
@@ -1566,6 +1868,8 @@ mod tests {
             prepared: Some(true),
             ritual: false,
             concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
         };
 
         assert_eq!(action_requires_spell_slot(&make_spell(Some(0), None)), None);
@@ -1577,7 +1881,7 @@ mod tests {
         let empty_sheet: Map<String, Value> = serde_json::from_value(json!({})).unwrap();
         assert!(!sheet_has_any_spell_slots(&empty_sheet));
         assert_eq!(
-            plan_spell_slot_spend(&empty_sheet, 1, None),
+            plan_spell_slot_spend(&empty_sheet, 1, None, false),
             SpellSlotPlan::NotRequired
         );
 
@@ -1597,21 +1901,45 @@ mod tests {
         let m0: Map<String, Value> = serde_json::from_str(&raw).unwrap();
         assert!(sheet_has_any_spell_slots(&m0));
         assert_eq!(
-            plan_spell_slot_spend(&m0, 1, None),
+            plan_spell_slot_spend(&m0, 1, None, false),
             SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: 1 })
+        );
+        // Explicit Pact preference picks Pact L2 even when standard L1 and L2 are available.
+        assert_eq!(
+            plan_spell_slot_spend(&m0, 1, Some(2), true),
+            SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: 2 })
+        );
+        assert_eq!(
+            plan_spell_slot_spend(&m0, 1, Some(1), true),
+            SpellSlotPlan::Exhausted { min_level: 1 }
+        );
+        assert_eq!(
+            available_cast_slots(&m0, 1),
+            vec![
+                SpellSlotSpend::Standard { level: 1 },
+                SpellSlotSpend::Standard { level: 2 },
+                SpellSlotSpend::Pact { level: 2 },
+            ]
+        );
+        assert_eq!(
+            available_upcast_slots(&m0, 1),
+            vec![
+                SpellSlotSpend::Standard { level: 2 },
+                SpellSlotSpend::Pact { level: 2 },
+            ]
         );
         let after_l1 = spend_spell_slot(&raw, SpellSlotSpend::Standard { level: 1 }).unwrap();
         let m1: Map<String, Value> = serde_json::from_str(&after_l1).unwrap();
         assert_eq!(m1["spell_slot_1_used"].as_i64(), Some(1));
         assert_eq!(
-            plan_spell_slot_spend(&m1, 1, None),
+            plan_spell_slot_spend(&m1, 1, None, false),
             SpellSlotPlan::Spend(SpellSlotSpend::Pact { level: 2 })
         );
         let after_pact = spend_spell_slot(&after_l1, SpellSlotSpend::Pact { level: 2 }).unwrap();
         let m2: Map<String, Value> = serde_json::from_str(&after_pact).unwrap();
         assert_eq!(m2["pact_slot_used"].as_i64(), Some(1));
         assert_eq!(
-            plan_spell_slot_spend(&m2, 1, None),
+            plan_spell_slot_spend(&m2, 1, None, false),
             SpellSlotPlan::Exhausted { min_level: 1 }
         );
         assert_eq!(
@@ -1619,16 +1947,126 @@ mod tests {
             vec![SpellSlotSpend::Standard { level: 2 }]
         );
         assert_eq!(
-            plan_spell_slot_spend(&m2, 1, Some(2)),
+            plan_spell_slot_spend(&m2, 1, Some(2), false),
             SpellSlotPlan::Spend(SpellSlotSpend::Standard { level: 2 })
         );
         let after_l2 = spend_spell_slot(&after_pact, SpellSlotSpend::Standard { level: 2 }).unwrap();
         assert!(spend_spell_slot(&after_l2, SpellSlotSpend::Standard { level: 2 }).is_none());
         let m3: Map<String, Value> = serde_json::from_str(&after_l2).unwrap();
         assert_eq!(
-            plan_spell_slot_spend(&m3, 1, Some(2)),
+            plan_spell_slot_spend(&m3, 1, Some(2), false),
             SpellSlotPlan::Exhausted { min_level: 2 }
         );
         assert!(available_upcast_slots(&m3, 1).is_empty());
+    }
+
+    #[test]
+    fn formula_scaling_merging_and_cast_level_resolution_work() {
+        assert_eq!(scale_formula_by_count("1d6", 3), "3d6");
+        assert_eq!(scale_formula_by_count("1d8+2", 2), "2d8+4");
+        assert_eq!(scale_formula_by_count("2", 3), "6");
+        assert_eq!(scale_formula_by_count("1d4+1d6", 2), "1d4+1d6 + 1d4+1d6");
+
+        assert_eq!(combine_dice_formulas("3d6", "2d6"), "5d6");
+        assert_eq!(combine_dice_formulas("2d8+3", "1d8+1"), "3d8+4");
+        assert_eq!(combine_dice_formulas("2d8+3", "4"), "2d8+7");
+        assert_eq!(combine_dice_formulas("3d6", "1d4"), "3d6 + 1d4");
+
+        let mut per_lvl_spell = SheetAction {
+            id: String::from("sp_ember"),
+            name: String::from("Ember Ray"),
+            category: String::from("spell"),
+            activation: String::from("Action"),
+            range: String::from("60 ft"),
+            attack_bonus: Some(5),
+            attack_type: Some(String::from("ranged_spell")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![DamagePartSpec {
+                formula: String::from("3d6"),
+                damage_type: String::from("fire"),
+            }],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: Some(String::from("sheet_spells")),
+            external_ref: None,
+            spell_level: Some(1),
+            prepared: Some(true),
+            ritual: false,
+            concentration: false,
+            upcast_scaling: vec![SpellUpcastScaling {
+                mode: UpcastMode::PerSlotLevel,
+                target: UpcastTarget::Damage { part_index: 0 },
+                per_level_step: 2,
+                formula: Some(String::from("1d6")),
+                steps: Vec::new(),
+            }],
+            upcast_note: Some(String::from("+1 target at higher levels")),
+        };
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 1).damage_parts[0].formula,
+            "3d6"
+        );
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 2).damage_parts[0].formula,
+            "3d6"
+        );
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 3).damage_parts[0].formula,
+            "4d6"
+        );
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 5).damage_parts[0].formula,
+            "5d6"
+        );
+
+        // Threshold AtSlotLevel scaling on healing.
+        per_lvl_spell.damage_parts.clear();
+        per_lvl_spell.healing_formula = Some(String::from("1d8+3"));
+        per_lvl_spell.upcast_scaling = vec![SpellUpcastScaling {
+            mode: UpcastMode::AtSlotLevel,
+            target: UpcastTarget::Healing,
+            per_level_step: 1,
+            formula: None,
+            steps: vec![
+                UpcastLevelStep {
+                    slot_level: 3,
+                    formula: String::from("2d8"),
+                },
+                UpcastLevelStep {
+                    slot_level: 5,
+                    formula: String::from("4d8"),
+                },
+            ],
+        }];
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 2)
+                .healing_formula
+                .as_deref(),
+            Some("1d8+3")
+        );
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 3)
+                .healing_formula
+                .as_deref(),
+            Some("3d8+3")
+        );
+        assert_eq!(
+            resolve_action_for_cast_level(&per_lvl_spell, 6)
+                .healing_formula
+                .as_deref(),
+            Some("5d8+3")
+        );
+
+        // Round-trip serialization preserves upcast fields.
+        let json_str = upsert_custom_sheet_action("{}", "sheet_spells", &per_lvl_spell).unwrap();
+        let parsed: Map<String, Value> = serde_json::from_str(&json_str).unwrap();
+        let extracted = extract_actor_actions(&parsed, &Map::new());
+        assert_eq!(extracted[0].upcast_scaling, per_lvl_spell.upcast_scaling);
+        assert_eq!(extracted[0].upcast_note, per_lvl_spell.upcast_note);
     }
 }
