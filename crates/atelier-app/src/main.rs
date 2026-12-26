@@ -2711,6 +2711,7 @@ impl AtelierApp {
                     self.pending_ddb_login = None;
                     match outcome {
                         ddb_webview::DdbLoginOutcome::SignedIn => {
+                            self.ddb_auth.invalidate_cached_session(&profile_id);
                             let state = self
                                 .ddb_account_states
                                 .entry(profile_id.clone())
@@ -3157,6 +3158,7 @@ impl AtelierApp {
     #[cfg(feature = "ddb-auth")]
     fn render_ddb_account_card(&mut self, ui: &mut egui::Ui, profile_id: &str, scope_label: &str) {
         let signed_in = self.ddb_auth.has_saved_session(profile_id);
+        let keychain_err = self.ddb_auth.keychain_error(profile_id);
         let acct = self
             .ddb_account_states
             .get(profile_id)
@@ -3170,6 +3172,7 @@ impl AtelierApp {
         let mut start_login = false;
         let mut sign_out = false;
         let mut save_cookie = false;
+        let mut retry_keychain = false;
 
         theme::show_full_width_subcard(ui, |ui| {
             ui.push_id(("ddb_account_card", profile_id), |ui| {
@@ -3243,6 +3246,22 @@ impl AtelierApp {
                             });
                         });
                 }
+                if !signed_in {
+                    if let Some(kerr) = keychain_err.as_deref() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Keychain access failed or denied: {kerr}"
+                                ))
+                                .color(theme::STATUS_DANGER),
+                            );
+                            if ui.add(theme::small_button("Retry Keychain")).clicked() {
+                                retry_keychain = true;
+                            }
+                        });
+                    }
+                }
                 if let Some(err) = acct.error.as_deref() {
                     ui.add_space(4.0);
                     ui.add(
@@ -3253,6 +3272,12 @@ impl AtelierApp {
             });
         });
 
+        if retry_keychain {
+            self.ddb_auth.invalidate_cached_session(profile_id);
+            if self.ddb_auth.has_saved_session(profile_id) {
+                self.start_ddb_verify_session(profile_id);
+            }
+        }
         if start_login {
             self.start_ddb_webview_login(profile_id);
         }
@@ -40977,6 +41002,190 @@ mod tests {
             "unexpected vault status: {}",
             app.status_message
         );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_keychain_session_cache_stops_per_frame_reads_and_supports_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        struct CountingTestCredentialStore {
+            entries: StdMutex<HashMap<String, String>>,
+            fail_get: StdMutex<Option<String>>,
+            get_count: AtomicUsize,
+        }
+
+        impl CredentialStore for CountingTestCredentialStore {
+            fn get_cobalt_session(
+                &self,
+                profile_id: &str,
+            ) -> Result<Option<String>, atelier_net::ddb_auth::DdbAuthError> {
+                self.get_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(msg) = self.fail_get.lock().unwrap().clone() {
+                    return Err(atelier_net::ddb_auth::DdbAuthError::Keyring(msg));
+                }
+                Ok(self.entries.lock().unwrap().get(profile_id).cloned())
+            }
+
+            fn set_cobalt_session(
+                &self,
+                profile_id: &str,
+                cobalt: &str,
+            ) -> Result<(), atelier_net::ddb_auth::DdbAuthError> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(profile_id.to_string(), cobalt.to_string());
+                Ok(())
+            }
+
+            fn delete_cobalt_session(
+                &self,
+                profile_id: &str,
+            ) -> Result<(), atelier_net::ddb_auth::DdbAuthError> {
+                self.entries.lock().unwrap().remove(profile_id);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_keychain_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Pre-populated session hits credential store once across multiple frames of header + account card.
+        let store = Arc::new(CountingTestCredentialStore {
+            entries: StdMutex::new(HashMap::new()),
+            fail_get: StdMutex::new(None),
+            get_count: AtomicUsize::new(0),
+        });
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            ddb_auth: Arc::new(DdbAuthManager::with_auth_url(
+                store.clone(),
+                String::from("http://127.0.0.1:9/v1/cobalt-token"),
+            )),
+            ..Default::default()
+        };
+        app.select_launcher_role(LauncherRole::Player);
+        let pid = app.active_vault_profile_id();
+        store
+            .set_cobalt_session(&pid, "preloaded-session-cookie")
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for _ in 0..5 {
+            let out = ctx.run_ui(idle(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    app.render_role_header(ui, "Player", None);
+                    app.render_ddb_account_card(ui, &pid, "Player Profile");
+                });
+            });
+            let texts = collect_rendered_texts(&out);
+            assert!(texts.iter().any(|t| t.contains("D&D Beyond")));
+            assert!(texts.iter().any(|t| t.contains("Signed in (OS keychain)")));
+        }
+        assert_eq!(store.get_count.load(Ordering::SeqCst), 1);
+
+        // 2. Keychain error is cached across frames until Retry Keychain clears it and recovers.
+        let err_store = Arc::new(CountingTestCredentialStore {
+            entries: StdMutex::new(HashMap::new()),
+            fail_get: StdMutex::new(Some(String::from("user denied"))),
+            get_count: AtomicUsize::new(0),
+        });
+        app.ddb_auth = Arc::new(DdbAuthManager::with_auth_url(
+            err_store.clone(),
+            String::from("http://127.0.0.1:9/v1/cobalt-token"),
+        ));
+        let err_ctx = egui::Context::default();
+        theme::install(&err_ctx);
+        let mut last_out = None;
+        for _ in 0..5 {
+            last_out = Some(err_ctx.run_ui(idle(), |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    app.render_ddb_account_card(ui, &pid, "Player Profile");
+                });
+            }));
+        }
+        let err_out = last_out.unwrap();
+        assert_eq!(err_store.get_count.load(Ordering::SeqCst), 1);
+        let retry_rect = err_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Retry Keychain") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("expected Retry Keychain button");
+
+        *err_store.fail_get.lock().unwrap() = None;
+        err_store
+            .set_cobalt_session(&pid, "recovered-session-cookie")
+            .unwrap();
+        let _ = err_ctx.run_ui(click(retry_rect.center()), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                app.render_ddb_account_card(ui, &pid, "Player Profile");
+            });
+        });
+        assert_eq!(err_store.get_count.load(Ordering::SeqCst), 2);
+        assert!(app.ddb_auth.has_saved_session(&pid));
+        assert!(app.ddb_auth.keychain_error(&pid).is_none());
+
+        // 3. Subprocess write invalidation (Absent -> external write -> invalidate -> Present).
+        let sub_store = Arc::new(CountingTestCredentialStore {
+            entries: StdMutex::new(HashMap::new()),
+            fail_get: StdMutex::new(None),
+            get_count: AtomicUsize::new(0),
+        });
+        app.ddb_auth = Arc::new(DdbAuthManager::with_auth_url(
+            sub_store.clone(),
+            String::from("http://127.0.0.1:9/v1/cobalt-token"),
+        ));
+        assert!(!app.ddb_auth.has_saved_session(&pid));
+        assert_eq!(sub_store.get_count.load(Ordering::SeqCst), 1);
+        sub_store
+            .set_cobalt_session(&pid, "subprocess-cookie")
+            .unwrap();
+        assert!(!app.ddb_auth.has_saved_session(&pid));
+        assert_eq!(sub_store.get_count.load(Ordering::SeqCst), 1);
+        app.ddb_auth.invalidate_cached_session(&pid);
+        assert!(app.ddb_auth.has_saved_session(&pid));
+        assert_eq!(sub_store.get_count.load(Ordering::SeqCst), 2);
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
