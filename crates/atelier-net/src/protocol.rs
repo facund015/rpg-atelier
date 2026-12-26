@@ -1,6 +1,6 @@
 use atelier_core::campaign::{
     ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, InitiativeState, LogEntry,
-    OppositionChallenge, SceneRecord, TokenRecord,
+    MapRecord, OppositionChallenge, SceneRecord, TokenRecord,
 };
 use atelier_core::importers::ddb_gamelog::DdbRollRequest;
 use iroh::{EndpointAddr, EndpointId, SecretKey};
@@ -223,7 +223,22 @@ pub struct AssetRef {
 pub enum ServerBroadcast {
     SceneUpdated {
         scene: SceneRecord,
-        active_asset: Option<AssetRef>,
+        #[serde(default)]
+        active_assets: Vec<AssetRef>,
+    },
+    SceneDeleted {
+        scene_id: i64,
+        active_scene_id: i64,
+        #[serde(default)]
+        active_assets: Vec<AssetRef>,
+    },
+    MapUpserted {
+        map: MapRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset: Option<AssetRef>,
+    },
+    MapDeleted {
+        map_id: i64,
     },
     AssetAvailable { asset: AssetRef },
     TokenCreated { token: TokenRecord },
@@ -272,7 +287,8 @@ pub enum WireMessage {
     Welcome {
         snapshot: Box<CampaignSnapshot>,
         peers: Vec<PeerInfo>,
-        active_asset: Option<AssetRef>,
+        #[serde(default)]
+        active_assets: Vec<AssetRef>,
         #[serde(default)]
         token_assets: Vec<AssetRef>,
     },

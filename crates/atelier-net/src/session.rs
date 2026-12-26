@@ -5,7 +5,8 @@ use crate::protocol::{
 };
 use crate::ALPN_PROTOCOL;
 use atelier_core::campaign::{
-    ActorRecord, CampaignSnapshot, CompendiumSnapshot, OppositionChallenge, PublicTarget,
+    ActorRecord, CampaignSnapshot, CompendiumSnapshot, MapRecord, OppositionChallenge,
+    PublicTarget, SceneRecord,
 };
 use atelier_core::combat::SheetAction;
 use iroh::endpoint::{presets, Connection};
@@ -25,10 +26,13 @@ pub enum HostCommand {
         asset_hash: String,
         data: Vec<u8>,
     },
-    PublishMapAndSyncScene {
-        scene: atelier_core::campaign::SceneRecord,
-        asset_hash: String,
-        data: Vec<u8>,
+    SyncActiveScene {
+        scene: SceneRecord,
+        new_assets: Vec<(String, Vec<u8>)>,
+    },
+    PublishMap {
+        map: MapRecord,
+        data: Option<Vec<u8>>,
     },
     Broadcast(ServerBroadcast),
     Stop,
@@ -139,7 +143,7 @@ pub enum NetEvent {
     ClientConnected {
         snapshot: Box<CampaignSnapshot>,
         peers: Vec<PeerInfo>,
-        active_asset: Option<AssetRef>,
+        active_assets: Vec<AssetRef>,
     },
     ClientBroadcast(ServerBroadcast),
     AssetReady {
@@ -235,7 +239,7 @@ impl NetBridge {
         &mut self,
         host_secret_key: [u8; 32],
         initial_snapshot: CampaignSnapshot,
-        initial_asset: Option<(String, Vec<u8>)>,
+        initial_assets: Vec<(String, Vec<u8>)>,
     ) {
         self.stop_all();
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
@@ -250,7 +254,7 @@ impl NetBridge {
             if let Err(err) = run_host(
                 host_secret_key,
                 initial_snapshot,
-                initial_asset,
+                initial_assets,
                 cmd_rx,
                 events_tx.clone(),
                 repaint.clone(),
@@ -397,7 +401,7 @@ struct ConnectedPeer {
 
 struct HostShared {
     snapshot: RwLock<CampaignSnapshot>,
-    active_asset: RwLock<Option<AssetRef>>,
+    active_assets: RwLock<Vec<AssetRef>>,
     published_assets: RwLock<HashMap<String, AssetRef>>,
     blobs: MemStore,
     peers: Mutex<HashMap<String, ConnectedPeer>>,
@@ -427,10 +431,16 @@ impl HostShared {
         Ok(asset_ref)
     }
 
-    async fn publish_asset(&self, asset_hash: String, data: Vec<u8>) -> Result<AssetRef, String> {
-        let asset_ref = self.publish_asset_blob(asset_hash, data).await?;
-        *self.active_asset.write().await = Some(asset_ref.clone());
-        Ok(asset_ref)
+    async fn refresh_active_assets(&self) -> Vec<AssetRef> {
+        let needed_hashes = self.snapshot.read().await.active_scene_asset_hashes();
+        let published = self.published_assets.read().await;
+        let assets: Vec<AssetRef> = needed_hashes
+            .into_iter()
+            .filter_map(|h| published.get(&h).cloned())
+            .collect();
+        drop(published);
+        *self.active_assets.write().await = assets.clone();
+        assets
     }
 
     async fn peer_list(&self) -> Vec<PeerInfo> {
@@ -828,7 +838,7 @@ impl ProtocolHandler for AtelierProtocol {
         }
 
         let snapshot = snapshot_for_peer(&*self.shared.snapshot.read().await, &peer_id);
-        let active_asset = self.shared.active_asset.read().await.clone();
+        let active_assets = self.shared.active_assets.read().await.clone();
         let token_assets = {
             let published = self.shared.published_assets.read().await;
             let mut seen = std::collections::HashSet::new();
@@ -849,7 +859,7 @@ impl ProtocolHandler for AtelierProtocol {
         let _ = peer_tx.send(WireMessage::Welcome {
             snapshot: Box::new(snapshot),
             peers: peers_snapshot.clone(),
-            active_asset,
+            active_assets,
             token_assets,
         });
 
@@ -1207,7 +1217,7 @@ pub struct HostSessionHandle {
 async fn bind_host_with_preset(
     host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
-    initial_asset: Option<(String, Vec<u8>)>,
+    initial_assets: Vec<(String, Vec<u8>)>,
     events_tx: impl Into<EventSink>,
     repaint: RepaintFn,
     use_n0: bool,
@@ -1235,7 +1245,7 @@ async fn bind_host_with_preset(
     let blobs = MemStore::new();
     let shared = Arc::new(HostShared {
         snapshot: RwLock::new(initial_snapshot),
-        active_asset: RwLock::new(None),
+        active_assets: RwLock::new(Vec::new()),
         published_assets: RwLock::new(HashMap::new()),
         blobs: blobs.clone(),
         peers: Mutex::new(HashMap::new()),
@@ -1243,9 +1253,10 @@ async fn bind_host_with_preset(
         repaint,
     });
 
-    if let Some((asset_hash, data)) = initial_asset {
-        shared.publish_asset(asset_hash, data).await?;
+    for (asset_hash, data) in initial_assets {
+        shared.publish_asset_blob(asset_hash, data).await?;
     }
+    shared.refresh_active_assets().await;
 
     let blobs_proto = BlobsProtocol::new(&blobs, None);
     let atelier_proto = AtelierProtocol {
@@ -1273,7 +1284,7 @@ async fn bind_host_with_preset(
 async fn run_host(
     host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
-    initial_asset: Option<(String, Vec<u8>)>,
+    initial_assets: Vec<(String, Vec<u8>)>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<HostCommand>,
     events_tx: EventSink,
     repaint: RepaintFn,
@@ -1281,7 +1292,7 @@ async fn run_host(
     let (handle, _) = bind_host_with_preset(
         host_secret_key,
         initial_snapshot,
-        initial_asset,
+        initial_assets,
         events_tx.clone(),
         repaint.clone(),
         true,
@@ -1322,61 +1333,145 @@ async fn run_host(
                     handle.shared.emit(NetEvent::Error(err));
                 }
             }
-            HostCommand::PublishMapAndSyncScene {
-                scene,
-                asset_hash,
-                data,
-            } => {
-                match handle.shared.publish_asset(asset_hash, data).await {
-                    Ok(asset_ref) => {
-                        let targets_update = {
-                            let mut snap = handle.shared.snapshot.write().await;
-                            let old_targets = atelier_core::campaign::compute_public_targets(&snap);
-                            upsert_active_scene(&mut snap, scene.clone());
-                            let new_targets = atelier_core::campaign::compute_public_targets(&snap);
-                            (old_targets != new_targets).then_some(new_targets)
-                        };
+            HostCommand::SyncActiveScene { scene, new_assets } => {
+                let mut publish_err = None;
+                for (asset_hash, data) in new_assets {
+                    if let Err(err) = handle.shared.publish_asset_blob(asset_hash, data).await {
+                        publish_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some(err) = publish_err {
+                    handle.shared.emit(NetEvent::Error(err));
+                } else {
+                    let targets_update = {
+                        let mut snap = handle.shared.snapshot.write().await;
+                        let old_targets = atelier_core::campaign::compute_public_targets(&snap);
+                        upsert_active_scene(&mut snap, scene.clone());
+                        let new_targets = atelier_core::campaign::compute_public_targets(&snap);
+                        (old_targets != new_targets).then_some(new_targets)
+                    };
+                    let active_assets = handle.shared.refresh_active_assets().await;
+                    handle
+                        .shared
+                        .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
+                            scene,
+                            active_assets,
+                        }))
+                        .await;
+                    if let Some(targets) = targets_update {
                         handle
                             .shared
-                            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
-                                scene,
-                                active_asset: Some(asset_ref),
-                            }))
+                            .broadcast_all(WireMessage::Broadcast(
+                                ServerBroadcast::PublicTargetsUpdated { targets },
+                            ))
                             .await;
-                        if let Some(targets) = targets_update {
-                            handle
-                                .shared
-                                .broadcast_all(WireMessage::Broadcast(
-                                    ServerBroadcast::PublicTargetsUpdated { targets },
-                                ))
-                                .await;
-                        }
                     }
-                    Err(err) => handle.shared.emit(NetEvent::Error(err)),
                 }
             }
-            HostCommand::Broadcast(broadcast) => {
-                let mut targets_update: Option<Vec<PublicTarget>> = None;
-                if let ServerBroadcast::SceneUpdated {
-                    scene,
-                    active_asset,
-                } = &broadcast
-                {
+            HostCommand::PublishMap { map, data } => {
+                let asset = if let Some(bytes) = data {
+                    match handle
+                        .shared
+                        .publish_asset_blob(map.asset_hash.clone(), bytes)
+                        .await
                     {
-                        let mut active_guard = handle.shared.active_asset.write().await;
-                        if let Some(asset_ref) = active_asset {
-                            *active_guard = Some(asset_ref.clone());
-                        } else if scene.map_asset_hash.is_none() {
-                            *active_guard = None;
+                        Ok(asset_ref) => Some(asset_ref),
+                        Err(err) => {
+                            handle.shared.emit(NetEvent::Error(err));
+                            None
                         }
                     }
+                } else {
+                    handle
+                        .shared
+                        .published_assets
+                        .read()
+                        .await
+                        .get(&map.asset_hash)
+                        .cloned()
+                };
+                {
                     let mut snap = handle.shared.snapshot.write().await;
-                    let old_targets = atelier_core::campaign::compute_public_targets(&snap);
-                    upsert_active_scene(&mut snap, scene.clone());
-                    let new_targets = atelier_core::campaign::compute_public_targets(&snap);
-                    if old_targets != new_targets {
-                        targets_update = Some(new_targets);
+                    if let Some(existing) = snap.maps.iter_mut().find(|m| m.id == map.id) {
+                        *existing = map.clone();
+                    } else {
+                        snap.maps.push(map.clone());
                     }
+                }
+                let _ = handle.shared.refresh_active_assets().await;
+                handle
+                    .shared
+                    .broadcast_all(WireMessage::Broadcast(ServerBroadcast::MapUpserted {
+                        map,
+                        asset,
+                    }))
+                    .await;
+            }
+            HostCommand::Broadcast(mut broadcast) => {
+                let mut targets_update: Option<Vec<PublicTarget>> = None;
+                match &mut broadcast {
+                    ServerBroadcast::SceneUpdated {
+                        scene,
+                        active_assets,
+                    } => {
+                        {
+                            let mut snap = handle.shared.snapshot.write().await;
+                            let old_targets =
+                                atelier_core::campaign::compute_public_targets(&snap);
+                            upsert_active_scene(&mut snap, scene.clone());
+                            let new_targets =
+                                atelier_core::campaign::compute_public_targets(&snap);
+                            if old_targets != new_targets {
+                                targets_update = Some(new_targets);
+                            }
+                        }
+                        let refreshed = handle.shared.refresh_active_assets().await;
+                        if active_assets.is_empty() {
+                            *active_assets = refreshed;
+                        }
+                    }
+                    ServerBroadcast::SceneDeleted {
+                        scene_id,
+                        active_scene_id,
+                        active_assets,
+                    } => {
+                        {
+                            let mut snap = handle.shared.snapshot.write().await;
+                            let old_targets =
+                                atelier_core::campaign::compute_public_targets(&snap);
+                            snap.tokens.retain(|t| t.scene_id != *scene_id);
+                            snap.scenes.retain(|s| s.id != *scene_id);
+                            snap.active_scene_id = Some(*active_scene_id);
+                            let new_targets =
+                                atelier_core::campaign::compute_public_targets(&snap);
+                            if old_targets != new_targets {
+                                targets_update = Some(new_targets);
+                            }
+                        }
+                        *active_assets = handle.shared.refresh_active_assets().await;
+                    }
+                    ServerBroadcast::MapUpserted { map, .. } => {
+                        let mut snap = handle.shared.snapshot.write().await;
+                        if let Some(existing) = snap.maps.iter_mut().find(|m| m.id == map.id) {
+                            *existing = map.clone();
+                        } else {
+                            snap.maps.push(map.clone());
+                        }
+                        drop(snap);
+                        let _ = handle.shared.refresh_active_assets().await;
+                    }
+                    ServerBroadcast::MapDeleted { map_id } => {
+                        {
+                            let mut snap = handle.shared.snapshot.write().await;
+                            snap.maps.retain(|m| m.id != *map_id);
+                            for sc in &mut snap.scenes {
+                                sc.placements.retain(|p| p.map_id != *map_id);
+                            }
+                        }
+                        let _ = handle.shared.refresh_active_assets().await;
+                    }
+                    _ => {}
                 }
                 handle.shared.broadcast_server_message(broadcast).await;
                 if let Some(targets) = targets_update {
@@ -1463,7 +1558,7 @@ async fn run_client_with_preset(
 ) -> Result<(), String> {
     let events_tx = events_tx.into();
     let client_secret = SecretKey::from_bytes(&secret_key);
-    let (conn, mut send, mut recv, endpoint, host_id, snapshot, peers, active_asset, token_assets) = tokio::select! {
+    let (conn, mut send, mut recv, endpoint, host_id, snapshot, peers, active_assets, token_assets) = tokio::select! {
         res = async {
             let endpoint = if use_n0 {
                 Endpoint::builder(presets::N0)
@@ -1511,7 +1606,7 @@ async fn run_client_with_preset(
             let Some(WireMessage::Welcome {
                 snapshot,
                 peers,
-                active_asset,
+                active_assets,
                 token_assets,
             }) = welcome
             else {
@@ -1526,7 +1621,7 @@ async fn run_client_with_preset(
                 host_id,
                 snapshot,
                 peers,
-                active_asset,
+                active_assets,
                 token_assets,
             ))
         } => res?,
@@ -1535,10 +1630,15 @@ async fn run_client_with_preset(
         }
     };
 
+    let mut active_scene_map_ids: std::collections::HashSet<i64> = snapshot
+        .active_scene()
+        .map(|s| s.placements.iter().map(|p| p.map_id).collect())
+        .unwrap_or_default();
+
     events_tx.send(NetEvent::ClientConnected {
         snapshot,
         peers,
-        active_asset: active_asset.clone(),
+        active_assets: active_assets.clone(),
     });
     repaint();
 
@@ -1548,27 +1648,38 @@ async fn run_client_with_preset(
     ));
     let client_blobs = MemStore::new();
 
-    if let Some(asset_ref) = active_asset {
-        spawn_asset_fetch(
-            endpoint.clone(),
-            host_id,
-            client_blobs.clone(),
-            cache.clone(),
-            asset_ref,
-            events_tx.clone(),
-            repaint.clone(),
-        );
-    }
-    for asset_ref in token_assets {
-        spawn_asset_fetch(
-            endpoint.clone(),
-            host_id,
-            client_blobs.clone(),
-            cache.clone(),
-            asset_ref,
-            events_tx.clone(),
-            repaint.clone(),
-        );
+    // Prioritize downloading all active-scene map assets before token/inactive assets (DEC-010).
+    {
+        let endpoint = endpoint.clone();
+        let client_blobs = client_blobs.clone();
+        let cache = cache.clone();
+        let events_tx = events_tx.clone();
+        let repaint = repaint.clone();
+        tokio::spawn(async move {
+            let mut active_jobs = tokio::task::JoinSet::new();
+            for asset_ref in active_assets {
+                let endpoint = endpoint.clone();
+                let client_blobs = client_blobs.clone();
+                let cache = cache.clone();
+                let events_tx = events_tx.clone();
+                let repaint = repaint.clone();
+                active_jobs.spawn(async move {
+                    fetch_asset_blob(endpoint, host_id, client_blobs, cache, asset_ref, events_tx, repaint).await;
+                });
+            }
+            while active_jobs.join_next().await.is_some() {}
+            for asset_ref in token_assets {
+                spawn_asset_fetch(
+                    endpoint.clone(),
+                    host_id,
+                    client_blobs.clone(),
+                    cache.clone(),
+                    asset_ref,
+                    events_tx.clone(),
+                    repaint.clone(),
+                );
+            }
+        });
     }
 
     let disconnect_reason;
@@ -1608,26 +1719,64 @@ async fn run_client_with_preset(
                             disconnect_reason = String::from("Host closed the lobby");
                             break;
                         }
-                        if let ServerBroadcast::SceneUpdated { active_asset: Some(asset_ref), .. } = &broadcast {
-                            spawn_asset_fetch(
-                                endpoint.clone(),
-                                host_id,
-                                client_blobs.clone(),
-                                cache.clone(),
-                                asset_ref.clone(),
-                                events_tx.clone(),
-                                repaint.clone(),
-                            );
-                        } else if let ServerBroadcast::AssetAvailable { asset } = &broadcast {
-                            spawn_asset_fetch(
-                                endpoint.clone(),
-                                host_id,
-                                client_blobs.clone(),
-                                cache.clone(),
-                                asset.clone(),
-                                events_tx.clone(),
-                                repaint.clone(),
-                            );
+                        match &broadcast {
+                            ServerBroadcast::SceneUpdated {
+                                scene,
+                                active_assets,
+                            } => {
+                                active_scene_map_ids =
+                                    scene.placements.iter().map(|p| p.map_id).collect();
+                                for asset_ref in active_assets {
+                                    spawn_asset_fetch(
+                                        endpoint.clone(),
+                                        host_id,
+                                        client_blobs.clone(),
+                                        cache.clone(),
+                                        asset_ref.clone(),
+                                        events_tx.clone(),
+                                        repaint.clone(),
+                                    );
+                                }
+                            }
+                            ServerBroadcast::SceneDeleted { active_assets, .. } => {
+                                for asset_ref in active_assets {
+                                    spawn_asset_fetch(
+                                        endpoint.clone(),
+                                        host_id,
+                                        client_blobs.clone(),
+                                        cache.clone(),
+                                        asset_ref.clone(),
+                                        events_tx.clone(),
+                                        repaint.clone(),
+                                    );
+                                }
+                            }
+                            ServerBroadcast::MapUpserted {
+                                map,
+                                asset: Some(asset_ref),
+                            } if active_scene_map_ids.contains(&map.id) => {
+                                spawn_asset_fetch(
+                                    endpoint.clone(),
+                                    host_id,
+                                    client_blobs.clone(),
+                                    cache.clone(),
+                                    asset_ref.clone(),
+                                    events_tx.clone(),
+                                    repaint.clone(),
+                                );
+                            }
+                            ServerBroadcast::AssetAvailable { asset } => {
+                                spawn_asset_fetch(
+                                    endpoint.clone(),
+                                    host_id,
+                                    client_blobs.clone(),
+                                    cache.clone(),
+                                    asset.clone(),
+                                    events_tx.clone(),
+                                    repaint.clone(),
+                                );
+                            }
+                            _ => {}
                         }
                         events_tx.send(NetEvent::ClientBroadcast(broadcast));
                         repaint();
@@ -1665,58 +1814,76 @@ fn spawn_asset_fetch(
     events_tx: EventSink,
     repaint: RepaintFn,
 ) {
-    tokio::spawn(async move {
-        // Check bounded local LRU cache first.
-        {
+    tokio::spawn(fetch_asset_blob(
+        endpoint,
+        host_id,
+        client_blobs,
+        cache,
+        asset_ref,
+        events_tx,
+        repaint,
+    ));
+}
+
+async fn fetch_asset_blob(
+    endpoint: Endpoint,
+    host_id: EndpointId,
+    client_blobs: MemStore,
+    cache: Arc<Mutex<LruDiskCache>>,
+    asset_ref: AssetRef,
+    events_tx: EventSink,
+    repaint: RepaintFn,
+) {
+    // Check bounded local LRU cache first.
+    {
+        let mut guard = cache.lock().await;
+        if let Ok(Some(bytes)) = guard.get(&asset_ref.asset_hash) {
+            events_tx.send(NetEvent::AssetReady {
+                hash: asset_ref.asset_hash,
+                bytes,
+            });
+            repaint();
+            return;
+        }
+    }
+
+    let Ok(blob_hash) = asset_ref.blob_hash.parse::<BlobHash>() else {
+        events_tx.send(NetEvent::Error(format!(
+            "invalid blob hash '{}'",
+            asset_ref.blob_hash
+        )));
+        repaint();
+        return;
+    };
+
+    let downloader = client_blobs.downloader(&endpoint);
+    let download_res = downloader.download(blob_hash, Some(host_id)).await;
+    if let Err(err) = download_res {
+        events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
+        repaint();
+        return;
+    }
+
+    match client_blobs.blobs().get_bytes(blob_hash).await {
+        Ok(bytes) => {
+            let raw = bytes.to_vec();
             let mut guard = cache.lock().await;
-            if let Ok(Some(bytes)) = guard.get(&asset_ref.asset_hash) {
-                events_tx.send(NetEvent::AssetReady {
-                    hash: asset_ref.asset_hash,
-                    bytes,
-                });
+            if let Err(err) = guard.put(&asset_ref.asset_hash, &raw) {
+                events_tx.send(NetEvent::Error(format!("cache write error: {err}")));
                 repaint();
                 return;
             }
-        }
-
-        let Ok(blob_hash) = asset_ref.blob_hash.parse::<BlobHash>() else {
-            events_tx.send(NetEvent::Error(format!(
-                "invalid blob hash '{}'",
-                asset_ref.blob_hash
-            )));
+            events_tx.send(NetEvent::AssetReady {
+                hash: asset_ref.asset_hash,
+                bytes: raw,
+            });
             repaint();
-            return;
-        };
-
-        let downloader = client_blobs.downloader(&endpoint);
-        let download_res = downloader.download(blob_hash, Some(host_id)).await;
-        if let Err(err) = download_res {
-            events_tx.send(NetEvent::Error(format!("asset download error: {err}")));
+        }
+        Err(err) => {
+            events_tx.send(NetEvent::Error(format!("blob read error: {err}")));
             repaint();
-            return;
         }
-
-        match client_blobs.blobs().get_bytes(blob_hash).await {
-            Ok(bytes) => {
-                let raw = bytes.to_vec();
-                let mut guard = cache.lock().await;
-                if let Err(err) = guard.put(&asset_ref.asset_hash, &raw) {
-                    events_tx.send(NetEvent::Error(format!("cache write error: {err}")));
-                    repaint();
-                    return;
-                }
-                events_tx.send(NetEvent::AssetReady {
-                    hash: asset_ref.asset_hash,
-                    bytes: raw,
-                });
-                repaint();
-            }
-            Err(err) => {
-                events_tx.send(NetEvent::Error(format!("blob read error: {err}")));
-                repaint();
-            }
-        }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1753,7 +1920,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
-            scenes: vec![SceneRecord {
+            maps: vec![MapRecord {
                 id: 1,
                 name: String::from("Arena"),
                 map_kind: MapKind::Zone,
@@ -1763,10 +1930,41 @@ mod tests {
                 grid_offset_y: 0.0,
                 unit_per_cell: 5.0,
                 unit_label: String::from("ft"),
-                map_asset_hash: Some(asset_hash.clone()),
+                asset_hash: asset_hash.clone(),
+                width: 1024,
+                height: 768,
+            }],
+            scenes: vec![SceneRecord {
+                id: 1,
+                name: String::from("Arena"),
+                default_grid_size: 64.0,
+                default_unit_per_cell: 5.0,
+                default_unit_label: String::from("ft"),
                 camera_center_x: None,
                 camera_center_y: None,
                 camera_zoom: None,
+                placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
+                    1,
+                    1,
+                    &MapRecord {
+                        id: 1,
+                        name: String::from("Arena"),
+                        map_kind: MapKind::Zone,
+                        grid_kind: GridKind::Square,
+                        grid_size: 64.0,
+                        grid_offset_x: 0.0,
+                        grid_offset_y: 0.0,
+                        unit_per_cell: 5.0,
+                        unit_label: String::from("ft"),
+                        asset_hash: asset_hash.clone(),
+                        width: 1024,
+                        height: 768,
+                    },
+                    0.0,
+                    0.0,
+                    1.0,
+                    0,
+                )],
             }],
             tokens: vec![TokenRecord {
                 id: 1,
@@ -1797,7 +1995,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [11u8; 32],
             snapshot,
-            Some((asset_hash.clone(), asset_bytes.clone())),
+            vec![(asset_hash.clone(), asset_bytes.clone())],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -1915,6 +2113,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![TokenRecord {
                 id: 7,
@@ -1943,7 +2142,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [22u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint,
             false,
@@ -2001,6 +2200,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -2016,7 +2216,7 @@ mod tests {
 
         let (tx1, _rx1) = std_mpsc::channel();
         let (host1, addr1) =
-            bind_host_with_preset(key, snapshot.clone(), None, tx1, repaint.clone(), false)
+            bind_host_with_preset(key, snapshot.clone(), vec![], tx1, repaint.clone(), false)
                 .await
                 .unwrap();
         let id1 = host1.ticket.clone();
@@ -2027,7 +2227,7 @@ mod tests {
 
         let (tx2, _rx2) = std_mpsc::channel();
         let (host2, addr2) =
-            bind_host_with_preset(key, snapshot, None, tx2, repaint, false)
+            bind_host_with_preset(key, snapshot, vec![], tx2, repaint, false)
                 .await
                 .unwrap();
         assert_eq!(host2.ticket, id1);
@@ -2046,6 +2246,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -2060,7 +2261,7 @@ mod tests {
         let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
         let repaint: RepaintFn = Arc::new(|| {});
         let (host, host_addr) =
-            bind_host_with_preset([55u8; 32], snapshot, None, host_ev_tx, repaint.clone(), false)
+            bind_host_with_preset([55u8; 32], snapshot, vec![], host_ev_tx, repaint.clone(), false)
                 .await
                 .unwrap();
 
@@ -2150,6 +2351,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -2176,7 +2378,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [70u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -2604,6 +2806,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -2620,7 +2823,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [91u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -2771,6 +2974,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -2793,7 +2997,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [95u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -3061,6 +3265,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -3078,7 +3283,7 @@ mod tests {
             .block_on(bind_host_with_preset(
                 [79u8; 32],
                 snapshot,
-                None,
+                vec![],
                 host_ev_tx,
                 repaint.clone(),
                 false,
@@ -3192,6 +3397,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
+            maps: vec![],
             scenes: vec![],
             tokens: vec![
                 TokenRecord {
@@ -3237,7 +3443,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [82u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -3348,6 +3554,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
+            maps: vec![],
             scenes: vec![],
             tokens: vec![hidden_tok.clone()],
             log_entries: vec![],
@@ -3366,7 +3573,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [88u8; 32],
             snapshot.clone(),
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -3572,20 +3779,17 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
+            maps: vec![],
             scenes: vec![atelier_core::campaign::SceneRecord {
                 id: 1,
                 name: String::from("Crypt"),
-                map_kind: atelier_core::campaign::MapKind::Zone,
-                grid_kind: atelier_core::grid::GridKind::Square,
-                grid_size: 48.0,
-                grid_offset_x: 0.0,
-                grid_offset_y: 0.0,
-                unit_per_cell: 5.0,
-                unit_label: String::from("ft"),
-                map_asset_hash: None,
+                default_grid_size: 48.0,
+                default_unit_per_cell: 5.0,
+                default_unit_label: String::from("ft"),
                 camera_center_x: None,
                 camera_center_y: None,
                 camera_zoom: None,
+                placements: Vec::new(),
             }],
             tokens: vec![
                 atelier_core::campaign::TokenRecord {
@@ -3630,7 +3834,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [83u8; 32],
             snapshot.clone(),
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -3846,20 +4050,17 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
+            maps: vec![],
             scenes: vec![SceneRecord {
                 id: 1,
                 name: String::from("Crypt"),
-                map_kind: MapKind::Zone,
-                grid_kind: GridKind::Square,
-                grid_size: 64.0,
-                grid_offset_x: 0.0,
-                grid_offset_y: 0.0,
-                unit_per_cell: 5.0,
-                unit_label: String::from("ft"),
-                map_asset_hash: None,
+                default_grid_size: 64.0,
+                default_unit_per_cell: 5.0,
+                default_unit_label: String::from("ft"),
                 camera_center_x: None,
                 camera_center_y: None,
                 camera_zoom: None,
+                placements: Vec::new(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -3904,7 +4105,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [85u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -4097,6 +4298,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -4115,7 +4317,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [89u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -4305,6 +4507,7 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -4321,7 +4524,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [97u8; 32],
             snapshot,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -4500,6 +4703,7 @@ mod tests {
                 ddb_campaign_id: Some(884201),
             },
             active_scene_id: None,
+            maps: vec![],
             scenes: vec![],
             tokens: vec![],
             log_entries: vec![],
@@ -4539,7 +4743,7 @@ mod tests {
         let (host, host_addr) = bind_host_with_preset(
             [18u8; 32],
             snap,
-            None,
+            vec![],
             host_ev_tx,
             repaint.clone(),
             false,
@@ -4666,5 +4870,258 @@ mod tests {
         let _ = client_task.await;
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    async fn multi_map_welcome_streams_all_active_assets_and_replicates_map_and_scene_updates() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_multi_map_net_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let b1 = b"map-one-bytes".to_vec();
+        let b2 = b"map-two-bytes".to_vec();
+        let b_unused = b"map-unused-bytes".to_vec();
+        let h1 = blake3::hash(&b1).to_hex().to_string();
+        let h2 = blake3::hash(&b2).to_hex().to_string();
+        let h_unused = blake3::hash(&b_unused).to_hex().to_string();
+
+        let map1 = MapRecord {
+            id: 1,
+            name: String::from("Tavern Hall"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: h1.clone(),
+            width: 800,
+            height: 600,
+        };
+        let map2 = MapRecord {
+            id: 2,
+            name: String::from("Sunspire Overlook"),
+            map_kind: MapKind::World,
+            grid_kind: GridKind::None,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 1.0,
+            unit_label: String::from("zone"),
+            asset_hash: h2.clone(),
+            width: 400,
+            height: 300,
+        };
+        let map_unused = MapRecord {
+            id: 3,
+            name: String::from("Unused Vault"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Hex,
+            grid_size: 48.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: h_unused.clone(),
+            width: 500,
+            height: 500,
+        };
+        let scene1 = SceneRecord {
+            id: 10,
+            name: String::from("Tavern Hall"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![
+                atelier_core::campaign::SceneMapPlacement::from_map(
+                    101, 10, &map1, 0.0, 0.0, 1.0, 0,
+                ),
+                atelier_core::campaign::SceneMapPlacement::from_map(
+                    102, 10, &map2, 848.0, 0.0, 1.0, 1,
+                ),
+            ],
+        };
+        let scene2 = SceneRecord {
+            id: 20,
+            name: String::from("Lower Vault"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![],
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Multi Map Net"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(10),
+            maps: vec![map1.clone(), map2, map_unused],
+            scenes: vec![scene1.clone(), scene2],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+
+        let (host, host_addr) = bind_host_with_preset(
+            [17u8; 32],
+            snapshot,
+            vec![
+                (h1.clone(), b1.clone()),
+                (h2.clone(), b2.clone()),
+                (h_unused.clone(), b_unused),
+            ],
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_cache = cache_dir.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Kestrel"),
+                String::from("#3b82f6"),
+                [29u8; 32],
+                InviteTarget::Addr(host_addr),
+                client_cache,
+                1024 * 1024,
+                &mut client_cmd_rx,
+                client_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        let mut connected_hashes = Vec::new();
+        let mut ready_hashes = std::collections::HashSet::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ready_hashes.len() < 2 && tokio::time::Instant::now() < deadline {
+            if let Ok(ev) = client_ev_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                match ev {
+                    NetEvent::ClientConnected { active_assets, .. } => {
+                        connected_hashes = active_assets
+                            .into_iter()
+                            .map(|a| a.asset_hash)
+                            .collect();
+                    }
+                    NetEvent::AssetReady { hash, bytes } => {
+                        if hash == h1 {
+                            assert_eq!(bytes, b1);
+                        } else if hash == h2 {
+                            assert_eq!(bytes, b2);
+                        }
+                        ready_hashes.insert(hash);
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connected_hashes, vec![h1.clone(), h2.clone()]);
+        assert!(ready_hashes.contains(&h1));
+        assert!(ready_hashes.contains(&h2));
+        assert!(!ready_hashes.contains(&h_unused));
+
+        // Broadcast library map update, per-placement grid edit + move, map delete, and scene delete.
+        let mut updated_map = map1.clone();
+        updated_map.name = String::from("Main Hall Revised");
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::MapUpserted {
+                map: updated_map.clone(),
+                asset: None,
+            }))
+            .await;
+        let mut moved_scene = scene1.clone();
+        moved_scene.placements[0].x = 40.0;
+        moved_scene.placements[0].scale = 1.5;
+        moved_scene.placements[0].grid_kind = GridKind::Hex;
+        moved_scene.placements[0].grid_size = 72.0;
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
+                scene: moved_scene.clone(),
+                active_assets: host.shared.refresh_active_assets().await,
+            }))
+            .await;
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::MapDeleted {
+                map_id: 2,
+            }))
+            .await;
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneDeleted {
+                scene_id: 20,
+                active_scene_id: 10,
+                active_assets: host.shared.refresh_active_assets().await,
+            }))
+            .await;
+
+        let mut saw_map_upsert = false;
+        let mut saw_scene_update = false;
+        let mut saw_map_delete = false;
+        let mut saw_scene_delete = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(saw_map_upsert && saw_scene_update && saw_map_delete && saw_scene_delete)
+            && tokio::time::Instant::now() < deadline
+        {
+            if let Ok(NetEvent::ClientBroadcast(msg)) =
+                client_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                match msg {
+                    ServerBroadcast::MapUpserted { map, .. } if map.id == 1 => {
+                        assert_eq!(map.name, "Main Hall Revised");
+                        saw_map_upsert = true;
+                    }
+                    ServerBroadcast::SceneUpdated { scene, .. } if scene.id == 10 => {
+                        assert!((scene.placements[0].x - 40.0).abs() < 1e-4);
+                        assert!((scene.placements[0].scale - 1.5).abs() < 1e-4);
+                        assert_eq!(scene.placements[0].grid_kind, GridKind::Hex);
+                        assert!((scene.placements[0].grid_size - 72.0).abs() < 1e-4);
+                        saw_scene_update = true;
+                    }
+                    ServerBroadcast::MapDeleted { map_id } if map_id == 2 => {
+                        saw_map_delete = true;
+                    }
+                    ServerBroadcast::SceneDeleted {
+                        scene_id,
+                        active_scene_id,
+                        ..
+                    } if scene_id == 20 && active_scene_id == 10 => {
+                        saw_scene_delete = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_map_upsert && saw_scene_update && saw_map_delete && saw_scene_delete);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

@@ -146,12 +146,23 @@ Users SHALL browse and edit permitted actor sheets (live or cached offline), pre
 - **WHEN** a disconnected player opens `Offline Sheet` on a Saved Lobby in the Player Launcher to enter the dedicated offline character sheet menu (with a `Character` dropdown selector and `Back` button to return to the Player section), modifies permitted sheet fields or discards changes, reconnects to a GM session whose canonical revision changed in the meantime, and the GM clicks `Accept Draft`, `Merge (3-Way)`, or `Reject`
 - **THEN** reconnect automatically submits dirty drafts, non-conflicting drafts fast-forward silently, and conflicted drafts appear in the GM conflict review card until resolved into canonical SQLite state and broadcast back to clear `dirty`
 
-### Requirement: Manage and switch World and Zone maps from a Play tab popup with thumbnail previews
-The desktop shell SHALL provide a `Maps` button in the `Play` tab opening a full-screen dimmed-backdrop modal overlay above all HUD bars listing World Maps (gridless) and Zone Maps (gridded) with compressed thumbnail previews, an OS-native file explorer picker (`Browse...`) that clones chosen files into campaign storage, renaming, display switching, and deletion while isolating displayed tokens and grid overlays per active map.
+### Requirement: Manage the campaign map library from the Maps popup
+The desktop shell SHALL provide a `Maps` button in the `Play` tab opening a modal for the campaign map library, showing `World`/`Zone` maps with compressed thumbnails (`<= 160x160`), an OS file picker (`Browse...`), renaming, an `Edit` button for default grid settings used by new placements, deletion with confirmation, and `Add to Scene`.
 
-#### Scenario: Adding, previewing, switching, and deleting World and Zone maps from the Play tab popup
-- **WHEN** the GM clicks `Maps` in the `Play` tab, selects files via `Browse...` (OS file explorer) or path/drop to add a gridless World Map and a gridded Zone Map, deletes the original files from disk, views compressed previews, switches maps, renames one, and deletes a secondary map
-- **THEN** the full-screen modal renders cached compressed previews (`<= 160x160`), cloned maps remain intact after original deletion, switching displays only the active map's image, grid state (hidden on World Maps), and tokens, and changes persist across reopen
+#### Scenario: Adding, previewing, placing, renaming, and deleting campaign maps from the Maps popup
+- **WHEN** the GM clicks `Maps` in the `Play` tab, imports a gridless `World` map and a gridded `Zone` map via `Browse...` or path/drop, deletes the original files from disk, clicks `Add to Scene` on both maps, renames one, and deletes an unused map
+- **THEN** the modal displays cached compressed thumbnails (`<= 160x160`), cloned map assets stay intact after original deletion, both placed maps render on the active scene, and renames and deletions persist across reopen
+
+### Requirement: Manage named multi-map scenes and selected-map controls in the desktop shell
+The desktop shell SHALL add a `Scenes` button beside `Maps` opening a modal to create, rename, switch, delete with confirmation (keeping at least one scene), and reorder, focus, or remove active placements. Double-clicking a placed map as GM SHALL open a floating menu offering `Move tokens with map`, `Bring Forward`/`Send Back`, `Scale`, per-placement `Grid`, `Remove from Scene`, and `Done`.
+
+#### Scenario: Creating, switching, renaming, and deleting multi-map scenes from the Scenes popup
+- **WHEN** the GM opens `Scenes` beside `Maps`, creates named scenes `Tavern Hall` and `Lower Vault`, places maps into them, switches between scenes, renames one, and deletes another with confirmation
+- **THEN** switching isolates each scene's placed maps, tokens, and saved camera, renaming persists immediately, and deleting removes only the selected scene while preserving at least one remaining scene
+
+#### Scenario: Adjusting layer order, scale, grid calibration, and placement removal from the selected-map menu
+- **WHEN** the GM double-clicks a placed map on the canvas and adjusts `Scale`, clicks `Bring Forward` or `Send Back`, edits `Grid` settings, and finally clicks `Remove from Scene`
+- **THEN** the canvas reflects updated scale, draw order, and grid calibration only for that placed copy without altering other copies or the library map defaults, and `Remove from Scene` removes only that placement while keeping the map in the library
 
 ### Requirement: Manage local compendium packs and browse entries in the desktop shell
 The application SHALL provide a top-layer `Compendium Manager` modal overlay to browse and multi-select local JSON compendium folders or `.zip` archives (or drag-and-drop them) so they copy into the OS-standard compendiums directory, inspect/open that folder, reload, and remove imported packs, plus a top-layer searchable `Compendium Browser` modal overlay filtered to the active campaign or character's `system_id` and `edition` for inspecting entries and copying snapshots into play.
