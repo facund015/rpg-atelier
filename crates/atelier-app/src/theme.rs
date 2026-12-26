@@ -290,6 +290,8 @@ pub fn color_swatch_button(swatch: Color32, selected: bool) -> ThemedButton {
         text_color: TEXT_PRIMARY,
         stroke_width: 2.0_f32,
         min_size: Some(egui::vec2(SWATCH_SIZE, SWATCH_SIZE)),
+        corner_radius: None,
+        wrap_mode: None,
     }
 }
 
@@ -384,11 +386,23 @@ pub struct ThemedButton {
     text_color: Color32,
     stroke_width: f32,
     min_size: Option<egui::Vec2>,
+    corner_radius: Option<CornerRadius>,
+    wrap_mode: Option<egui::TextWrapMode>,
 }
 
 impl ThemedButton {
     pub fn min_size(mut self, min_size: egui::Vec2) -> Self {
         self.min_size = Some(min_size);
+        self
+    }
+
+    pub fn corner_radius(mut self, corner_radius: CornerRadius) -> Self {
+        self.corner_radius = Some(corner_radius);
+        self
+    }
+
+    pub fn wrap_mode(mut self, wrap_mode: egui::TextWrapMode) -> Self {
+        self.wrap_mode = Some(wrap_mode);
         self
     }
 }
@@ -421,6 +435,12 @@ impl egui::Widget for ThemedButton {
         if let Some(min) = self.min_size {
             btn = btn.min_size(min);
         }
+        if let Some(radius) = self.corner_radius {
+            btn = btn.corner_radius(radius);
+        }
+        if let Some(mode) = self.wrap_mode {
+            btn = btn.wrap_mode(mode);
+        }
         let resp = ui.add(btn);
         ui.style_mut().visuals.widgets = prev_widgets;
         resp
@@ -440,6 +460,8 @@ pub fn chip_button(label: impl Into<String>) -> ThemedButton {
         text_color: TEXT_PRIMARY,
         stroke_width: 1.0_f32,
         min_size: None,
+        corner_radius: None,
+        wrap_mode: None,
     }
 }
 
@@ -456,6 +478,8 @@ pub fn primary_button(icon: &str, label: &str) -> ThemedButton {
         text_color: TEXT_ON_ACCENT,
         stroke_width: 1.0_f32,
         min_size: None,
+        corner_radius: None,
+        wrap_mode: None,
     }
 }
 
@@ -472,6 +496,8 @@ pub fn secondary_accent_button(icon: &str, label: &str) -> ThemedButton {
         text_color: TEXT_PRIMARY,
         stroke_width: 1.0_f32,
         min_size: None,
+        corner_radius: None,
+        wrap_mode: None,
     }
 }
 
@@ -488,6 +514,8 @@ pub fn danger_button(icon: &str, label: &str) -> ThemedButton {
         text_color: STATUS_DANGER,
         stroke_width: 1.0_f32,
         min_size: None,
+        corner_radius: None,
+        wrap_mode: None,
     }
 }
 
