@@ -2304,6 +2304,129 @@ impl CampaignStore {
         )?;
         Ok(removed > 0)
     }
+
+    pub fn reconcile_character_compendium_snapshots(
+        &self,
+        now_unix: i64,
+    ) -> Result<ReconciledSnapshots, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let actors = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, owner_peer_id, owner_name, sheet_json, rev, vault_linked, created_at, updated_at
+                 FROM actors
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(ActorRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner_peer_id: r.get(2)?,
+                        owner_name: r.get(3)?,
+                        sheet_json: r.get(4)?,
+                        rev: r.get(5)?,
+                        vault_linked: r.get::<_, i64>(6)? != 0,
+                        created_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let desired =
+            crate::compendium::derive_campaign_compendium_snapshots(&actors, now_unix);
+        let desired_ids: std::collections::HashSet<&str> =
+            desired.iter().map(|s| s.id.as_str()).collect();
+
+        let existing_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, source_pack_id, category, name, payload_json, added_at
+                 FROM compendium_snapshots
+                 WHERE source_pack_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![crate::compendium::CHARACTER_DERIVED_PACK_ID], |r| {
+                    Ok(CompendiumSnapshot {
+                        id: r.get(0)?,
+                        source_pack_id: r.get(1)?,
+                        category: r.get(2)?,
+                        name: r.get(3)?,
+                        payload_json: r.get(4)?,
+                        added_at: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let existing_by_id: std::collections::HashMap<&str, &CompendiumSnapshot> = existing_rows
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        let mut upserted = Vec::new();
+        for snap in &desired {
+            let changed = match existing_by_id.get(snap.id.as_str()) {
+                None => true,
+                Some(ex) => {
+                    ex.category != snap.category
+                        || ex.name != snap.name
+                        || ex.payload_json != snap.payload_json
+                }
+            };
+            if changed {
+                tx.execute(
+                    "INSERT INTO compendium_snapshots (id, source_pack_id, category, name, payload_json, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                         source_pack_id = excluded.source_pack_id,
+                         category = excluded.category,
+                         name = excluded.name,
+                         payload_json = excluded.payload_json,
+                         added_at = excluded.added_at",
+                    params![
+                        snap.id,
+                        snap.source_pack_id,
+                        snap.category,
+                        snap.name,
+                        snap.payload_json,
+                        snap.added_at
+                    ],
+                )?;
+                upserted.push(snap.clone());
+            }
+        }
+
+        let mut deleted_ids = Vec::new();
+        for ex in &existing_rows {
+            if !desired_ids.contains(ex.id.as_str()) {
+                tx.execute(
+                    "DELETE FROM compendium_snapshots WHERE id = ?1 AND source_pack_id = ?2",
+                    params![ex.id, crate::compendium::CHARACTER_DERIVED_PACK_ID],
+                )?;
+                deleted_ids.push(ex.id.clone());
+            }
+        }
+        deleted_ids.sort();
+
+        tx.commit()?;
+        Ok(ReconciledSnapshots {
+            upserted,
+            deleted_ids,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconciledSnapshots {
+    pub upserted: Vec<CompendiumSnapshot>,
+    pub deleted_ids: Vec<String>,
+}
+
+impl ReconciledSnapshots {
+    pub fn is_empty(&self) -> bool {
+        self.upserted.is_empty() && self.deleted_ids.is_empty()
+    }
 }
 
 fn read_compendium_snapshots(conn: &Connection) -> Result<Vec<CompendiumSnapshot>, StorageError> {
@@ -5457,5 +5580,368 @@ mod tests {
         assert!((up_p.grid_offset_y + 3.0).abs() < 1e-4);
         drop(upgraded);
         let _ = fs::remove_file(&legacy_v15_path);
+    }
+
+    #[test]
+    fn reconciles_character_derived_snapshots_with_dedup_exclusions_and_pruning() {
+        let path = temp_db_path("char_derived_reconcile");
+        let store = CampaignStore::create(&path, "Derived Snapshots", "dnd5e").unwrap();
+
+        // External snapshot colliding on name "Arc Bolt" must coexist untouched.
+        let external_arc_bolt = CompendiumEntry {
+            id: String::from("arc-bolt"),
+            name: String::from("Arc Bolt"),
+            category: String::from("spells"),
+            tags: vec![String::from("external")],
+            summary: String::from("External pack description."),
+            data: serde_json::json!({"description": "External pack description.", "spell_level": 1}),
+            sheet_patch: None,
+        };
+        let ext_saved = store
+            .upsert_compendium_snapshot(
+                &CompendiumSnapshot::from_entry("syn-pack", &external_arc_bolt, 50).unwrap(),
+            )
+            .unwrap();
+
+        // PC 1 (D&D Beyond-shaped sheet with structured spells, attacks, features, inventory, and bare identity strings).
+        let pc1_sheet = serde_json::json!({
+            "actor_kind": "pc",
+            "class": "Striker",
+            "species": "Wayfarer",
+            "background": "Courier",
+            "hp": 22,
+            "sheet_spells": [
+                {
+                    "id": "sp1",
+                    "name": "Arc Bolt",
+                    "activation": "1 action",
+                    "range": "60 ft",
+                    "spell_level": 2,
+                    "ritual": true,
+                    "concentration": true,
+                    "prepared": true,
+                    "uses_remaining": 1,
+                    "upcast_scaling": [{"mode": "per_slot_level", "target": {"damage": {"part_index": 0}}, "per_level_step": 1, "formula": "1d6"}],
+                    "upcast_note": "Adds 1d6 per higher slot.",
+                    "damage_parts": [{"formula": "2d6", "damage_type": "lightning"}],
+                    "description": "Short bolt."
+                },
+                {
+                    "id": "blank",
+                    "name": "   ",
+                    "description": "Ignored blank entry."
+                }
+            ],
+            "sheet_attacks": [
+                {
+                    "id": "atk1",
+                    "name": "Iron Slash",
+                    "activation": "1 action",
+                    "attack_bonus": 6,
+                    "attack_type": "melee_weapon",
+                    "damage_parts": [{"formula": "1d8+3", "damage_type": "slashing"}],
+                    "description": "Sweeping blade strike."
+                }
+            ],
+            "sheet_features": [
+                {
+                    "id": "feat1",
+                    "name": "Lantern Ward",
+                    "uses_max": 2,
+                    "uses_remaining": 1,
+                    "recharge": "short_rest",
+                    "description": "Brief ward."
+                }
+            ],
+            "sheet_inventory": [
+                {
+                    "id": "item1",
+                    "name": "Sunspire Cloak",
+                    "quantity": 3,
+                    "weight": 2.0,
+                    "cost": "120 gp",
+                    "category": "Gear",
+                    "rarity": "uncommon",
+                    "equipped": true,
+                    "attuned": true,
+                    "requires_attunement": true,
+                    "damage_resistances": ["cold"],
+                    "description": "Woven cloak resisting chill."
+                }
+            ]
+        });
+        let pc1 = store
+            .create_actor("Kestrel", None, &pc1_sheet.to_string())
+            .unwrap();
+
+        // PC 2 (custom sheet with richer "Arc Bolt" description, missing spell_level, plus custom bonus action).
+        let pc2_sheet = serde_json::json!({
+            "actor_kind": "pc",
+            "race": "Riverfolk",
+            "ancestry": "Marsh",
+            "sheet_spells": [
+                {
+                    "id": "sp2",
+                    "name": "  arc   bolt ",
+                    "prepared": false,
+                    "description": "Longer vivid description of an arcing lance of lightning energy."
+                }
+            ],
+            "bonus_actions": [
+                {
+                    "id": "ba1",
+                    "name": "Quick Step",
+                    "activation": "1 bonus action",
+                    "description": "Shift cleanly out of reach."
+                }
+            ]
+        });
+        let _pc2 = store
+            .create_actor("Rowan", None, &pc2_sheet.to_string())
+            .unwrap();
+
+        // Monster and NPC actors must NEVER publish derived snapshots.
+        let monster_sheet = serde_json::json!({
+            "actor_kind": "monster",
+            "actions": [
+                {"id": "m1", "name": "Marsh Breath", "description": "Secret GM breath."}
+            ]
+        });
+        let _monster = store
+            .create_actor("Marsh Drake", None, &monster_sheet.to_string())
+            .unwrap();
+
+        let npc_sheet = serde_json::json!({
+            "actor_kind": "npc",
+            "sheet_inventory": [
+                {"id": "n1", "name": "Guard Whistle", "quantity": 1, "description": "NPC only."}
+            ]
+        });
+        let _npc = store
+            .create_actor("Watchman", None, &npc_sheet.to_string())
+            .unwrap();
+
+        let diff1 = store
+            .reconcile_character_compendium_snapshots(1000)
+            .unwrap();
+        assert_eq!(diff1.deleted_ids.len(), 0);
+        assert_eq!(diff1.upserted.len(), 5);
+
+        let all = store.list_compendium_snapshots().unwrap();
+        assert_eq!(all.len(), 6);
+        assert!(all.iter().any(|s| s == &ext_saved));
+        assert!(!all.iter().any(|s| s.name == "Marsh Breath"));
+        assert!(!all.iter().any(|s| s.name == "Guard Whistle"));
+        assert!(!all.iter().any(|s| matches!(
+            s.name.as_str(),
+            "Striker" | "Wayfarer" | "Courier" | "Riverfolk" | "Marsh"
+        )));
+
+        let derived_arc = all
+            .iter()
+            .find(|s| {
+                s.source_pack_id == crate::compendium::CHARACTER_DERIVED_PACK_ID
+                    && s.id == "campaign-characters:spells:arc_bolt"
+            })
+            .expect("derived Arc Bolt snapshot");
+        let parsed_arc = derived_arc.parse_entry().unwrap();
+        assert_eq!(parsed_arc.tags, vec![String::from("character-derived")]);
+        assert_eq!(parsed_arc.data["spell_level"], 2);
+        assert_eq!(parsed_arc.data["ritual"], true);
+        assert_eq!(parsed_arc.data["concentration"], true);
+        assert_eq!(
+            parsed_arc.data["description"],
+            "Longer vivid description of an arcing lance of lightning energy."
+        );
+        assert!(parsed_arc.data.get("prepared").is_none());
+        assert!(parsed_arc.data.get("uses_remaining").is_none());
+
+        let derived_cloak = all
+            .iter()
+            .find(|s| s.id == "campaign-characters:items:sunspire_cloak")
+            .unwrap()
+            .parse_entry()
+            .unwrap();
+        assert!(derived_cloak.data.get("quantity").is_none());
+        assert!(derived_cloak.data.get("equipped").is_none());
+        assert!(derived_cloak.data.get("attuned").is_none());
+
+        // Ephemeral play-state ticks must produce an empty diff and preserve added_at.
+        let mut pc1_tick = pc1.clone();
+        pc1_tick.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "hp": 5,
+            "sheet_spells": pc1_sheet["sheet_spells"].as_array().unwrap().iter().map(|s| {
+                let mut v = s.clone();
+                if v["name"] == "Arc Bolt" {
+                    v["uses_remaining"] = serde_json::json!(0);
+                    v["prepared"] = serde_json::json!(false);
+                }
+                v
+            }).collect::<Vec<_>>(),
+            "sheet_attacks": pc1_sheet["sheet_attacks"],
+            "sheet_features": [
+                {
+                    "id": "feat1",
+                    "name": "Lantern Ward",
+                    "uses_max": 2,
+                    "uses_remaining": 0,
+                    "recharge": "short_rest",
+                    "description": "Brief ward."
+                }
+            ],
+            "sheet_inventory": [
+                {
+                    "id": "item1",
+                    "name": "Sunspire Cloak",
+                    "quantity": 1,
+                    "weight": 2.0,
+                    "cost": "120 gp",
+                    "category": "Gear",
+                    "rarity": "uncommon",
+                    "equipped": false,
+                    "attuned": false,
+                    "requires_attunement": true,
+                    "damage_resistances": ["cold"],
+                    "description": "Woven cloak resisting chill."
+                }
+            ]
+        })
+        .to_string();
+        store.update_actor(&pc1_tick).unwrap();
+        let diff_noop = store
+            .reconcile_character_compendium_snapshots(2000)
+            .unwrap();
+        assert!(diff_noop.is_empty());
+        assert_eq!(
+            store
+                .list_compendium_snapshots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == "campaign-characters:spells:arc_bolt")
+                .unwrap()
+                .added_at,
+            1000
+        );
+
+        // Edit Lantern Ward and delete PC 2 -> update Lantern Ward and keep Arc Bolt (still on PC 1).
+        let mut pc1_edit = pc1_tick.clone();
+        pc1_edit.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "sheet_features": [
+                {
+                    "id": "feat1",
+                    "name": "Lantern Ward",
+                    "uses_max": 3,
+                    "description": "Updated radiant ward."
+                }
+            ],
+            "sheet_attacks": [
+                {
+                    "id": "atk1",
+                    "name": "Iron Slash",
+                    "activation": "1 action",
+                    "attack_bonus": 6,
+                    "attack_type": "melee_weapon",
+                    "damage_parts": [{"formula": "1d8+3", "damage_type": "slashing"}],
+                    "description": "Sweeping blade strike."
+                }
+            ]
+        })
+        .to_string();
+        store.update_actor(&pc1_edit).unwrap();
+        store.delete_actor(_pc2.id).unwrap();
+
+        let diff_prune = store
+            .reconcile_character_compendium_snapshots(3000)
+            .unwrap();
+        assert_eq!(
+            diff_prune.upserted.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["campaign-characters:feats:lantern_ward"]
+        );
+        assert_eq!(
+            diff_prune.deleted_ids,
+            vec![
+                "campaign-characters:actions:quick_step",
+                "campaign-characters:items:sunspire_cloak",
+                "campaign-characters:spells:arc_bolt",
+            ]
+        );
+        // External Arc Bolt survives untouched.
+        assert!(store
+            .list_compendium_snapshots()
+            .unwrap()
+            .iter()
+            .any(|s| s == &ext_saved));
+
+        // Round-trip apply derived "actions" entry ("Iron Slash") and derived "spells" entry onto another sheet.
+        let derived_slash = store
+            .list_compendium_snapshots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "campaign-characters:actions:iron_slash")
+            .unwrap()
+            .parse_entry()
+            .unwrap();
+        assert!(crate::compendium::is_entry_applicable_to_character(&derived_slash));
+        let mut target_sheet = serde_json::Map::new();
+        crate::compendium::apply_entry_to_sheet(
+            &mut target_sheet,
+            crate::compendium::CHARACTER_DERIVED_PACK_ID,
+            &derived_slash,
+        );
+        assert_eq!(target_sheet["sheet_attacks"][0]["name"], "Iron Slash");
+        crate::compendium::apply_entry_to_sheet(
+            &mut target_sheet,
+            crate::compendium::CHARACTER_DERIVED_PACK_ID,
+            &parsed_arc,
+        );
+        assert_eq!(target_sheet["sheet_spells"][0]["spell_level"], 2);
+        assert_eq!(target_sheet["sheet_spells"][0]["ritual"], true);
+        assert_eq!(target_sheet["sheet_spells"][0]["concentration"], true);
+        assert_eq!(
+            target_sheet["sheet_spells"][0]["upcast_note"],
+            "Adds 1d6 per higher slot."
+        );
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn derived_slugs_disambiguate_non_ascii_and_colliding_ascii_names() {
+        let a1 = ActorRecord {
+            id: 1,
+            name: String::from("PC"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: serde_json::json!({
+                "actor_kind": "pc",
+                "sheet_spells": [
+                    {"id": "1", "name": "光の矢", "description": "First"},
+                    {"id": "2", "name": "月の盾", "description": "Second"},
+                    {"id": "3", "name": "A-B", "description": "Third"},
+                    {"id": "4", "name": "A/B", "description": "Fourth"}
+                ]
+            })
+            .to_string(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let snaps1 = crate::compendium::derive_campaign_compendium_snapshots(&[a1.clone()], 10);
+        let snaps2 = crate::compendium::derive_campaign_compendium_snapshots(&[a1], 10);
+        assert_eq!(snaps1.len(), 4);
+        assert_eq!(
+            snaps1.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            snaps2.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
+        );
+        let unique_ids: std::collections::HashSet<&str> =
+            snaps1.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 4);
+        assert!(snaps1
+            .iter()
+            .all(|s| s.id.starts_with("campaign-characters:spells:")));
     }
 }

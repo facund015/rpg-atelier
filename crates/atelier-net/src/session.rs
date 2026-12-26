@@ -2933,6 +2933,246 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replicates_reconciled_character_derived_snapshots_without_leaking_monsters() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_char_derived_net_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+        let db_path = base_dir.join("campaign.atelier");
+        let cache_a = base_dir.join("cache_a");
+        let cache_b = base_dir.join("cache_b");
+
+        let store = atelier_core::campaign::CampaignStore::create(
+            &db_path,
+            "Derived Sync",
+            DEFAULT_SYSTEM_ID,
+        )
+        .unwrap();
+        let external_snap = CompendiumSnapshot {
+            id: String::from("syn-pack:item_lantern"),
+            source_pack_id: String::from("syn-pack"),
+            category: String::from("items"),
+            name: String::from("Example Lantern"),
+            payload_json: String::from(r#"{"id":"item_lantern","name":"Example Lantern"}"#),
+            added_at: 100,
+        };
+        store.upsert_compendium_snapshot(&external_snap).unwrap();
+
+        let pc_sheet_initial = serde_json::json!({
+            "actor_kind": "pc",
+            "sheet_spells": [
+                {"id": "sp1", "name": "Arc Bolt", "spell_level": 1, "description": "Initial bolt."}
+            ]
+        });
+        let pc = store
+            .create_actor("Kestrel", None, &pc_sheet_initial.to_string())
+            .unwrap();
+        store
+            .create_actor(
+                "Marsh Drake",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "monster",
+                    "actions": [{"id": "m1", "name": "Marsh Breath", "description": "GM only."}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        store
+            .create_actor(
+                "Watchman",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "npc",
+                    "sheet_inventory": [{"id": "n1", "name": "Guard Whistle", "quantity": 1}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let initial_diff = store.reconcile_character_compendium_snapshots(150).unwrap();
+        assert_eq!(initial_diff.upserted.len(), 1);
+        assert_eq!(
+            initial_diff.upserted[0].id,
+            "campaign-characters:spells:arc_bolt"
+        );
+        let initial_snapshot = store.load_snapshot().unwrap();
+
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [101u8; 32],
+            initial_snapshot,
+            vec![],
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Connect Peer A and verify Welcome includes external + derived PC snapshot only.
+        let (tx_a, mut rx_a) = tokio_mpsc::unbounded_channel();
+        let (ev_tx_a, ev_rx_a) = std_mpsc::channel();
+        let cache_a_move = cache_a.clone();
+        let repaint_a = repaint.clone();
+        let host_addr_a = host_addr.clone();
+        let task_a = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Kestrel"),
+                String::from("#22c55e"),
+                [102u8; 32],
+                InviteTarget::Addr(host_addr_a),
+                cache_a_move,
+                1024 * 1024,
+                &mut rx_a,
+                ev_tx_a,
+                repaint_a,
+                false,
+            )
+            .await
+        });
+
+        let mut welcome_a = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && welcome_a.is_none() {
+            while let Ok(ev) = ev_rx_a.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_a = Some(snapshot.compendium_snapshots);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let welcome_a = welcome_a.expect("peer A welcome");
+        assert!(welcome_a.iter().any(|s| s.id == external_snap.id));
+        assert!(welcome_a
+            .iter()
+            .any(|s| s.id == "campaign-characters:spells:arc_bolt"));
+        assert!(!welcome_a
+            .iter()
+            .any(|s| s.name == "Marsh Breath" || s.name == "Guard Whistle"));
+
+        // Update PC to drop Arc Bolt and gain Sunspire Cloak; reconcile and broadcast diff.
+        let mut pc_updated = pc.clone();
+        pc_updated.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "sheet_inventory": [
+                {"id": "item1", "name": "Sunspire Cloak", "quantity": 1, "description": "Warm cloak."}
+            ]
+        })
+        .to_string();
+        store.update_actor(&pc_updated).unwrap();
+        let diff2 = store.reconcile_character_compendium_snapshots(250).unwrap();
+        assert_eq!(diff2.upserted.len(), 1);
+        assert_eq!(
+            diff2.upserted[0].id,
+            "campaign-characters:items:sunspire_cloak"
+        );
+        assert_eq!(
+            diff2.deleted_ids,
+            vec![String::from("campaign-characters:spells:arc_bolt")]
+        );
+        let upserted_cloak = diff2.upserted[0].clone();
+        for snap in diff2.upserted {
+            host.shared
+                .broadcast_server_message(ServerBroadcast::CompendiumSnapshotUpserted {
+                    snapshot: snap,
+                })
+                .await;
+        }
+        for snapshot_id in diff2.deleted_ids {
+            host.shared
+                .broadcast_server_message(ServerBroadcast::CompendiumSnapshotDeleted {
+                    snapshot_id,
+                })
+                .await;
+        }
+
+        let mut saw_upsert = false;
+        let mut saw_delete = false;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && !(saw_upsert && saw_delete) {
+            while let Ok(ev) = ev_rx_a.try_recv() {
+                match ev {
+                    NetEvent::ClientBroadcast(ServerBroadcast::CompendiumSnapshotUpserted {
+                        snapshot,
+                    }) => {
+                        assert_ne!(snapshot.name, "Marsh Breath");
+                        assert_ne!(snapshot.name, "Guard Whistle");
+                        if snapshot == upserted_cloak {
+                            saw_upsert = true;
+                        }
+                    }
+                    NetEvent::ClientBroadcast(ServerBroadcast::CompendiumSnapshotDeleted {
+                        snapshot_id,
+                    }) => {
+                        if snapshot_id == "campaign-characters:spells:arc_bolt" {
+                            saw_delete = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(saw_upsert);
+        assert!(saw_delete);
+
+        // Connect Peer B after reconciliation and verify Welcome reflects current derived set.
+        let (tx_b, mut rx_b) = tokio_mpsc::unbounded_channel();
+        let (ev_tx_b, ev_rx_b) = std_mpsc::channel();
+        let cache_b_move = cache_b.clone();
+        let repaint_b = repaint.clone();
+        let task_b = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Rowan"),
+                String::from("#3b82f6"),
+                [103u8; 32],
+                InviteTarget::Addr(host_addr),
+                cache_b_move,
+                1024 * 1024,
+                &mut rx_b,
+                ev_tx_b,
+                repaint_b,
+                false,
+            )
+            .await
+        });
+
+        let mut welcome_b = None;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < dl && welcome_b.is_none() {
+            while let Ok(ev) = ev_rx_b.try_recv() {
+                if let NetEvent::ClientConnected { snapshot, .. } = ev {
+                    welcome_b = Some(snapshot.compendium_snapshots);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let welcome_b = welcome_b.expect("peer B welcome");
+        assert!(welcome_b.iter().any(|s| s.id == external_snap.id));
+        assert!(welcome_b
+            .iter()
+            .any(|s| s.id == "campaign-characters:items:sunspire_cloak"));
+        assert!(!welcome_b
+            .iter()
+            .any(|s| s.id == "campaign-characters:spells:arc_bolt"));
+        assert!(!welcome_b
+            .iter()
+            .any(|s| s.name == "Marsh Breath" || s.name == "Guard Whistle"));
+
+        let _ = tx_a.send(ClientCommand::Disconnect);
+        let _ = tx_b.send(ClientCommand::Disconnect);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = host.router.shutdown().await;
+        drop(store);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
     async fn validates_vault_create_and_linked_draft_push_ownership_and_system() {
         let key_owner = [93u8; 32];
         let key_other = [94u8; 32];
