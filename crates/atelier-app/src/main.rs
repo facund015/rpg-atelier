@@ -23418,6 +23418,47 @@ fn format_rest_status_message(name: &str, kind: RestKind, summary: &RestSummary)
     }
 }
 
+fn visible_dnd5e_identity_pairs(
+    sheet: &serde_json::Map<String, serde_json::Value>,
+    is_2024: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let pairs: [(&'static str, &'static str); 4] = if is_2024 {
+        [
+            ("Class", "class_name"),
+            ("Species", "species"),
+            ("Background", "background"),
+            ("Origin", "origin_feat"),
+        ]
+    } else {
+        [
+            ("Class", "class_name"),
+            ("Race", "race"),
+            ("Background", "background"),
+            ("Alignment", "alignment"),
+        ]
+    };
+    let is_monster = sheet
+        .get("actor_kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("monster"));
+    if !is_monster {
+        return pairs.to_vec();
+    }
+    pairs
+        .into_iter()
+        .filter(|&(_, key)| {
+            if matches!(key, "class_name" | "background" | "origin_feat") {
+                sheet
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty())
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_dnd5e_identity_and_notes(
     ui: &mut egui::Ui,
@@ -23444,21 +23485,7 @@ fn render_dnd5e_identity_and_notes(
     ui.separator();
     ui.add_space(4.0);
 
-    let pairs: [(&str, &str); 4] = if is_2024 {
-        [
-            ("Class", "class_name"),
-            ("Species", "species"),
-            ("Background", "background"),
-            ("Origin", "origin_feat"),
-        ]
-    } else {
-        [
-            ("Class", "class_name"),
-            ("Race", "race"),
-            ("Background", "background"),
-            ("Alignment", "alignment"),
-        ]
-    };
+    let visible_pairs = visible_dnd5e_identity_pairs(sheet, is_2024);
 
     const ID_LABEL_W: f32 = 72.0;
     let draw_text_field = |ui: &mut egui::Ui,
@@ -23499,17 +23526,18 @@ fn render_dnd5e_identity_and_notes(
         });
     };
 
-    if ui.available_width() >= 460.0 {
+    if visible_pairs.len() >= 2 && ui.available_width() >= 460.0 {
+        let split = visible_pairs.len().div_ceil(2);
         ui.columns(2, |cols| {
-            for (label, key) in &pairs[..2] {
+            for &(label, key) in &visible_pairs[..split] {
                 draw_text_field(&mut cols[0], label, key, sheet, actor_changed);
             }
-            for (label, key) in &pairs[2..] {
+            for &(label, key) in &visible_pairs[split..] {
                 draw_text_field(&mut cols[1], label, key, sheet, actor_changed);
             }
         });
     } else {
-        for (label, key) in &pairs {
+        for &(label, key) in &visible_pairs {
             draw_text_field(ui, label, key, sheet, actor_changed);
         }
     }
@@ -41186,6 +41214,469 @@ mod tests {
         app.ddb_auth.invalidate_cached_session(&pid);
         assert!(app.ddb_auth.has_saved_session(&pid));
         assert_eq!(sub_store.get_count.load(Ordering::SeqCst), 2);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monster_identity_field_visibility_campaign_and_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_monster_identity_visibility_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_map = |val: serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
+            val.as_object().unwrap().clone()
+        };
+
+        // 1. Pure helper assertions.
+        assert_eq!(
+            visible_dnd5e_identity_pairs(
+                &make_map(serde_json::json!({
+                    "actor_kind": "monster",
+                    "background": "  ",
+                    "race": "Drake",
+                    "alignment": "Neutral"
+                })),
+                false
+            ),
+            vec![("Race", "race"), ("Alignment", "alignment")]
+        );
+        assert_eq!(
+            visible_dnd5e_identity_pairs(
+                &make_map(serde_json::json!({
+                    "actor_kind": "monster",
+                    "class_name": "",
+                    "background": "   ",
+                    "origin_feat": "",
+                    "species": "Drake"
+                })),
+                true
+            ),
+            vec![("Species", "species")]
+        );
+        assert_eq!(
+            visible_dnd5e_identity_pairs(
+                &make_map(serde_json::json!({
+                    "actor_kind": "monster",
+                    "class_name": "Skirmisher",
+                    "background": "  ",
+                    "race": "Construct",
+                    "alignment": "Neutral"
+                })),
+                false
+            ),
+            vec![
+                ("Class", "class_name"),
+                ("Race", "race"),
+                ("Alignment", "alignment")
+            ]
+        );
+        assert_eq!(
+            visible_dnd5e_identity_pairs(
+                &make_map(serde_json::json!({
+                    "actor_kind": "monster",
+                    "background": "Marshland",
+                    "origin_feat": "Lantern Sigil",
+                    "species": "Construct"
+                })),
+                true
+            ),
+            vec![
+                ("Species", "species"),
+                ("Background", "background"),
+                ("Origin", "origin_feat")
+            ]
+        );
+        for sheet in [
+            make_map(serde_json::json!({ "actor_kind": "pc" })),
+            make_map(serde_json::json!({ "actor_kind": "npc" })),
+            make_map(serde_json::json!({})),
+        ] {
+            assert_eq!(
+                visible_dnd5e_identity_pairs(&sheet, false),
+                vec![
+                    ("Class", "class_name"),
+                    ("Race", "race"),
+                    ("Background", "background"),
+                    ("Alignment", "alignment")
+                ]
+            );
+            assert_eq!(
+                visible_dnd5e_identity_pairs(&sheet, true),
+                vec![
+                    ("Class", "class_name"),
+                    ("Species", "species"),
+                    ("Background", "background"),
+                    ("Origin", "origin_feat")
+                ]
+            );
+        }
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let render_campaign = |app: &mut AtelierApp, panel_id: &'static str| {
+            let _ = ctx.run_ui(idle(), |ui| {
+                egui::Panel::right(panel_id)
+                    .exact_size(760.0)
+                    .show_inside(ui, |ui| app.render_characters_tab(ui));
+            });
+            ctx.run_ui(idle(), |ui| {
+                egui::Panel::right(panel_id)
+                    .exact_size(760.0)
+                    .show_inside(ui, |ui| app.render_characters_tab(ui));
+            })
+        };
+        let find_text_rect = |out: &egui::FullOutput, needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        app.launcher_role = Some(LauncherRole::Gm);
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Characters;
+
+        // 2a. Campaign 2014 assertions.
+        app.campaign_name_input = String::from("Monster Id 2014");
+        app.campaign_path_input = dir.join("camp_2014.sqlite").display().to_string();
+        app.campaign_pack_selection =
+            PackSelection::from([(String::from("edition"), vec![String::from("2014")])]);
+        app.create_campaign();
+        let store_14 = app.store.as_ref().unwrap();
+        let drake_14 = store_14
+            .create_actor(
+                "Marsh Drake",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "monster",
+                    "class_name": "",
+                    "background": "   ",
+                    "race": "Drake",
+                    "alignment": "Neutral",
+                    "hp": 20,
+                    "max_hp": 20
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let construct_14 = store_14
+            .create_actor(
+                "Iron Construct",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "monster",
+                    "class_name": "Skirmisher",
+                    "background": "Marshland",
+                    "race": "Construct",
+                    "alignment": "Neutral",
+                    "hp": 30,
+                    "max_hp": 30
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let pc_14 = store_14
+            .create_actor(
+                "Kestrel",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "pc",
+                    "class_name": "",
+                    "background": "",
+                    "race": "",
+                    "alignment": "",
+                    "hp": 12,
+                    "max_hp": 12
+                })
+                .to_string(),
+            )
+            .unwrap();
+        app.snapshot = Some(store_14.load_snapshot().unwrap());
+
+        app.selected_actor_id = Some(drake_14.id);
+        let out = render_campaign(&mut app, "monster_id_14_drake");
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t == "Race"));
+        assert!(texts.iter().any(|t| t == "Alignment"));
+        assert!(!texts.iter().any(|t| t == "Class"));
+        assert!(!texts.iter().any(|t| t == "Background"));
+        let race_rect = find_text_rect(&out, "Race");
+        let align_rect = find_text_rect(&out, "Alignment");
+        assert!(
+            align_rect.left() > race_rect.right() + 100.0,
+            "expected Race ({race_rect:?}) and Alignment ({align_rect:?}) in two columns"
+        );
+
+        app.selected_actor_id = Some(construct_14.id);
+        let out = render_campaign(&mut app, "monster_id_14_construct");
+        let texts = collect_rendered_texts(&out);
+        for expected in [
+            "Class",
+            "Background",
+            "Race",
+            "Alignment",
+            "Skirmisher",
+            "Marshland",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "2014 populated monster missing '{expected}': {texts:?}"
+            );
+        }
+
+        app.selected_actor_id = Some(pc_14.id);
+        let out = render_campaign(&mut app, "monster_id_14_pc");
+        let texts = collect_rendered_texts(&out);
+        for expected in ["Class", "Race", "Background", "Alignment"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "2014 PC missing '{expected}': {texts:?}"
+            );
+        }
+
+        // 2b. Campaign 2024 assertions.
+        app.campaign_name_input = String::from("Monster Id 2024");
+        app.campaign_path_input = dir.join("camp_2024.sqlite").display().to_string();
+        app.campaign_pack_selection =
+            PackSelection::from([(String::from("edition"), vec![String::from("2024")])]);
+        app.create_campaign();
+        let store_24 = app.store.as_ref().unwrap();
+        let drake_24 = store_24
+            .create_actor(
+                "Marsh Drake",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "monster",
+                    "species": "Drake",
+                    "class_name": "",
+                    "background": "",
+                    "origin_feat": "",
+                    "hp": 20,
+                    "max_hp": 20
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let construct_24 = store_24
+            .create_actor(
+                "Iron Construct",
+                None,
+                &serde_json::json!({
+                    "actor_kind": "monster",
+                    "species": "Construct",
+                    "origin_feat": "Lantern Sigil",
+                    "class_name": "",
+                    "background": "",
+                    "hp": 30,
+                    "max_hp": 30
+                })
+                .to_string(),
+            )
+            .unwrap();
+        app.snapshot = Some(store_24.load_snapshot().unwrap());
+
+        app.selected_actor_id = Some(drake_24.id);
+        let out = render_campaign(&mut app, "monster_id_24_drake");
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t == "Species"));
+        for hidden in ["Class", "Background", "Origin"] {
+            assert!(
+                !texts.iter().any(|t| t == hidden),
+                "2024 empty monster should hide '{hidden}': {texts:?}"
+            );
+        }
+        let drake_val_rect = find_text_rect(&out, "Drake");
+        let species_box_width = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.contains(drake_val_rect.center()) && r.rect.height() < 40.0 =>
+                {
+                    Some(r.rect.width())
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            species_box_width > 420.0,
+            "expected single-column Species TextEdit to span > 420px, got {species_box_width}"
+        );
+
+        app.selected_actor_id = Some(construct_24.id);
+        let out = render_campaign(&mut app, "monster_id_24_construct");
+        let texts = collect_rendered_texts(&out);
+        for expected in ["Species", "Origin", "Lantern Sigil"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "2024 populated monster missing '{expected}': {texts:?}"
+            );
+        }
+        assert!(!texts.iter().any(|t| t == "Class"));
+        assert!(!texts.iter().any(|t| t == "Background"));
+
+        // 3. Standalone Character Vault assertions.
+        app.snapshot = None;
+        app.store = None;
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        app.local_vault_creating = true;
+        app.local_vault_editing = true;
+
+        let create_vault = |app: &mut AtelierApp,
+                            name: &str,
+                            edition: &str,
+                            patch: serde_json::Value|
+         -> String {
+            app.vault_new_name = String::from(name);
+            app.vault_new_system_id = Some(String::from("dnd5e"));
+            app.vault_new_pack_selection =
+                PackSelection::from([(String::from("edition"), vec![String::from(edition)])]);
+            assert!(app.create_vault_character());
+            let id = app.local_vault_selected_id.clone().unwrap();
+            let mut sheet: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&app.character_vault.get(&id).unwrap().sheet_json).unwrap();
+            for (k, v) in patch.as_object().unwrap() {
+                sheet.insert(k.clone(), v.clone());
+            }
+            app.character_vault
+                .update_sheet(&id, name, &serde_json::to_string(&sheet).unwrap(), 1)
+                .unwrap();
+            id
+        };
+        let render_vault = |app: &mut AtelierApp, id: &str| {
+            app.local_vault_selected_id = Some(id.to_string());
+            app.standalone_pack_cache = None;
+            app.standalone_sheet_cache = None;
+            let _ = ctx.run_ui(idle(), |ui| {
+                egui::CentralPanel::default()
+                    .show_inside(ui, |ui| app.render_local_character_vault(ui));
+            });
+            let out = ctx.run_ui(idle(), |ui| {
+                egui::CentralPanel::default()
+                    .show_inside(ui, |ui| app.render_local_character_vault(ui));
+            });
+            collect_rendered_texts(&out)
+        };
+
+        let v_drake_14 = create_vault(
+            &mut app,
+            "Marsh Drake",
+            "2014",
+            serde_json::json!({
+                "actor_kind": "monster",
+                "class_name": "",
+                "background": "",
+                "race": "Drake",
+                "alignment": "Neutral"
+            }),
+        );
+        let v_drake_24 = create_vault(
+            &mut app,
+            "Marsh Drake",
+            "2024",
+            serde_json::json!({
+                "actor_kind": "monster",
+                "species": "Drake",
+                "class_name": "",
+                "background": "",
+                "origin_feat": ""
+            }),
+        );
+        let v_construct_24 = create_vault(
+            &mut app,
+            "Iron Construct",
+            "2024",
+            serde_json::json!({
+                "actor_kind": "monster",
+                "species": "Construct",
+                "class_name": "",
+                "background": "Marshland",
+                "origin_feat": "Lantern Sigil"
+            }),
+        );
+        let v_pc_14 = create_vault(
+            &mut app,
+            "Kestrel",
+            "2014",
+            serde_json::json!({
+                "actor_kind": "pc",
+                "class_name": "",
+                "background": "",
+                "race": "",
+                "alignment": ""
+            }),
+        );
+        let v_pc_24 = create_vault(
+            &mut app,
+            "Rowan",
+            "2024",
+            serde_json::json!({
+                "actor_kind": "pc",
+                "class_name": "",
+                "background": "",
+                "species": "",
+                "origin_feat": ""
+            }),
+        );
+
+        let t = render_vault(&mut app, &v_drake_14);
+        assert!(t.iter().any(|x| x == "Race"));
+        assert!(t.iter().any(|x| x == "Alignment"));
+        assert!(!t.iter().any(|x| x == "Class"));
+        assert!(!t.iter().any(|x| x == "Background"));
+
+        let t = render_vault(&mut app, &v_drake_24);
+        assert!(t.iter().any(|x| x == "Species"));
+        for hidden in ["Class", "Background", "Origin"] {
+            assert!(!t.iter().any(|x| x == hidden), "vault 2024 monster hid '{hidden}' fail");
+        }
+
+        let t = render_vault(&mut app, &v_construct_24);
+        for expected in ["Species", "Background", "Origin", "Marshland", "Lantern Sigil"] {
+            assert!(
+                t.iter().any(|x| x == expected),
+                "vault 2024 populated monster missing '{expected}': {t:?}"
+            );
+        }
+        assert!(!t.iter().any(|x| x == "Class"));
+
+        let t = render_vault(&mut app, &v_pc_14);
+        for expected in ["Class", "Race", "Background", "Alignment"] {
+            assert!(
+                t.iter().any(|x| x == expected),
+                "vault 2014 PC missing '{expected}': {t:?}"
+            );
+        }
+
+        let t = render_vault(&mut app, &v_pc_24);
+        for expected in ["Class", "Species", "Background", "Origin"] {
+            assert!(
+                t.iter().any(|x| x == expected),
+                "vault 2024 PC missing '{expected}': {t:?}"
+            );
+        }
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
