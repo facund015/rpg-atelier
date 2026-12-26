@@ -45,12 +45,16 @@ When `CompendiumManifest.edition` specifies a comma-separated list of edition ta
 - **WHEN** a pack manifest declares `"edition": "2014, 2024"` for shared entries
 - **THEN** filtering by `"2014"`, `"2024"`, or unfiltered all-editions returns each shared entry once, while unrelated editions exclude it
 
-### Requirement: Document optional structured payload schemas in compendium-pack.schema.json
-`schemas/compendium-pack.schema.json` SHALL remain compatible with `schema_version: 1` while defining optional system-agnostic `$defs` for structured actions, damage parts, creatures, spells, items, classes (including `hp_level_1`, `hp_per_level`, and `multiclassing`), subclasses, species, backgrounds, feats, traits, and tables inside `CompendiumEntry.data`.
+### Requirement: Enforce schema_version 2 canonical payload schemas in compendium-pack.schema.json
+`schemas/compendium-pack.schema.json` SHALL require `schema_version: 2` and define canonical v2 `$defs` for structured payloads (`spell_level`, `activation`, `range`, `uses_max`, `recharge`, `upcast_scaling`, `upcast_note`, canonical `attack_type`/`save_ability`/`weapon_properties`, symbolic formula tokens, and `"actions"` category). The loader SHALL reject `schema_version: 1` manifests and deprecated legacy keys with actionable validation errors.
 
-#### Scenario: Preserving backward compatibility while documenting structured payloads
-- **WHEN** an existing minimal `schema_version: 1` pack or a rich structured pack is loaded
-- **THEN** both pass validation without requiring migration of `schema_version`
+#### Scenario: Loading a valid schema_version 2 structured compendium pack
+- **WHEN** a folder or `.zip` pack declares `schema_version: 2` with canonical v2 fields (`spell_level`, `activation`, `range`, `uses_max`, `recharge`, `upcast_scaling`, `upcast_note`, and `"actions"` entries)
+- **THEN** validation succeeds and indexes every entry cleanly with zero errors
+
+#### Scenario: Rejecting a legacy schema_version 1 pack or deprecated keys
+- **WHEN** a pack declares `schema_version: 1` or uses deprecated v1 keys (`level` on spells, `casting_time`, `higher_levels`, `reach_or_range`, or `uses` on action entries)
+- **THEN** the loader rejects the pack with an actionable error naming the manifest or offending entry key without crashing or corrupting installed packs
 
 ### Requirement: Lazy on-demand entry payload loading and virtualized dropdown filtering in Compendium Browser
 `CompendiumRegistry::reload_from_dir` SHALL index entry metadata and byte locators without retaining full entry payloads (`data` and `sheet_patch`) in RAM, resolving the full entry payload on demand only for the active selected entry or copy action. The Compendium Browser SHALL provide dropdown filters for System, edition (5e / 5.5e when `"dnd5e"` is active), and Entry Type, virtualize rendered entry rows to only visible rows, format structured entry previews with inline/block Markdown and full-width tables, hide empty property cards, and avoid duplicating structured feature lists already represented by structured fields.

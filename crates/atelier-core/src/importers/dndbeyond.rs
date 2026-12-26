@@ -851,10 +851,11 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
             spell_misc_bonus += m.resolved_value(&ability_mods).unwrap_or(0);
         }
     }
-    if spell_misc_bonus != 0 {
+    let clamped_spell_misc = spell_misc_bonus.clamp(-5, 10);
+    if clamped_spell_misc != 0 {
         sheet.insert(
             String::from("spell_misc_bonus"),
-            Value::from(spell_misc_bonus.clamp(-5, 10)),
+            Value::from(clamped_spell_misc),
         );
     }
     extract_spell_and_pact_slots(data_obj, &mut sheet);
@@ -884,7 +885,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     sheet_attacks.extend(custom_attacks);
     sheet_features.extend(item_use_features);
 
-    let mut sheet_spells = extract_spells(data_obj, &ability_mods, prof_bonus);
+    let mut sheet_spells = extract_spells(data_obj, &ability_mods, prof_bonus, clamped_spell_misc);
     extract_actions_and_traits(data_obj, &ability_mods, prof_bonus, &mut sheet_features);
 
     apply_action_character_value_overrides(&mut sheet_attacks, &cv_overrides);
@@ -1345,7 +1346,7 @@ fn update_live_i64(
 }
 
 fn is_ddb_managed_action(act: &SheetAction) -> bool {
-    act.external_ref.is_some() || act.id.starts_with("ddb:")
+    act.external_ref.is_some() || act.id.starts_with("ddb_") || act.id.starts_with("ddb:")
 }
 
 /// Applies live D&D Beyond play-state fields onto an existing sheet JSON without overwriting
@@ -1491,7 +1492,7 @@ pub fn apply_ddb_inbound_live_sync(
             if let Some(ext) = inc.external_ref {
                 by_ext_ref.insert((ext.id, ext.entity_type_id), inc);
             }
-            if inc.id.starts_with("ddb:") {
+            if inc.id.starts_with("ddb_") || inc.id.starts_with("ddb:") {
                 by_id.insert(inc.id.as_str(), inc);
             }
             let norm = normalize_slug(&inc.name);
@@ -1867,6 +1868,7 @@ fn enrich_action_from_entry(act: &mut SheetAction, entry: &CompendiumEntry) -> b
         if let Some(range) = entry
             .data
             .get("range")
+            .or_else(|| entry.data.get("reach_or_range"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1878,13 +1880,76 @@ fn enrich_action_from_entry(act: &mut SheetAction, entry: &CompendiumEntry) -> b
     if act.activation.trim().is_empty() {
         if let Some(act_str) = entry
             .data
-            .get("casting_time")
-            .or_else(|| entry.data.get("activation"))
+            .get("activation")
+            .or_else(|| entry.data.get("casting_time"))
+            .and_then(Value::as_str)
+            .map(crate::combat::normalize_activation)
+            .filter(|s| !s.is_empty())
+        {
+            act.activation = act_str;
+            changed = true;
+        }
+    }
+    if act.attack_type.is_none() {
+        if let Some(atk_type) = entry
+            .data
+            .get("attack_type")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            act.activation = act_str.to_string();
+            let normalized = if act.category == "spell" && !atk_type.to_ascii_lowercase().contains("spell") {
+                format!("{atk_type}_spell")
+            } else {
+                atk_type.to_string()
+            };
+            act.attack_type = Some(normalized);
+            changed = true;
+        }
+    }
+    if act.save_ability.is_none() {
+        if let Some(save_ab) = entry
+            .data
+            .get("save_ability")
+            .and_then(Value::as_str)
+            .and_then(crate::combat::normalize_save_ability)
+        {
+            act.save_ability = Some(save_ab.to_string());
+            changed = true;
+        }
+    }
+    if !act.save_half_on_success
+        && entry
+            .data
+            .get("save_half_on_success")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        act.save_half_on_success = true;
+        changed = true;
+    }
+    if act.uses_max.is_none() {
+        if let Some(u) = entry
+            .data
+            .get("uses_max")
+            .or_else(|| entry.data.get("uses"))
+            .and_then(crate::combat::parse_uses_value)
+        {
+            act.uses_max = Some(u);
+            if act.uses_remaining.is_none() {
+                act.uses_remaining = Some(u);
+            }
+            changed = true;
+        }
+    }
+    if act.recharge.is_none() {
+        if let Some(rec) = entry
+            .data
+            .get("recharge")
+            .and_then(Value::as_str)
+            .and_then(crate::combat::normalize_recharge)
+        {
+            act.recharge = Some(rec);
             changed = true;
         }
     }
@@ -1925,11 +1990,46 @@ fn enrich_action_from_entry(act: &mut SheetAction, entry: &CompendiumEntry) -> b
         if act.spell_level.is_none() {
             if let Some(lvl) = entry
                 .data
-                .get("level")
+                .get("spell_level")
+                .or_else(|| entry.data.get("level"))
                 .and_then(Value::as_i64)
                 .filter(|&l| (0..=9).contains(&l))
             {
                 act.spell_level = Some(lvl as i32);
+                changed = true;
+            }
+        }
+        let raw_note = entry
+            .data
+            .get("upcast_note")
+            .or_else(|| entry.data.get("higher_levels"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if act.upcast_scaling.is_empty() {
+            if let Some(scaling) = entry
+                .data
+                .get("upcast_scaling")
+                .and_then(|v| serde_json::from_value::<Vec<SpellUpcastScaling>>(v.clone()).ok())
+                .filter(|s| !s.is_empty())
+            {
+                act.upcast_scaling = scaling;
+                changed = true;
+            } else if let Some(note_str) = raw_note {
+                let (parsed, _) = crate::combat::parse_higher_levels_text(
+                    note_str,
+                    !act.damage_parts.is_empty(),
+                    act.healing_formula.is_some(),
+                );
+                if !parsed.is_empty() {
+                    act.upcast_scaling = parsed;
+                    changed = true;
+                }
+            }
+        }
+        if act.upcast_note.is_none() {
+            if let Some(note_str) = raw_note {
+                act.upcast_note = Some(note_str.to_string());
                 changed = true;
             }
         }
@@ -3980,6 +4080,8 @@ fn extract_inventory_and_weapons(
                 concentration: false,
                 upcast_scaling: Vec::new(),
                 upcast_note: None,
+                attack_ability: None,
+                attack_bonus_misc: None,
             };
             action.normalize_resolution();
             weapon_attacks.push(action);
@@ -4014,6 +4116,8 @@ fn extract_inventory_and_weapons(
                 concentration: false,
                 upcast_scaling: Vec::new(),
                 upcast_note: None,
+                attack_ability: None,
+                attack_bonus_misc: None,
             });
         }
     }
@@ -4141,6 +4245,8 @@ fn extract_custom_actions(
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         action.normalize_resolution();
         if is_attack {
@@ -4381,6 +4487,7 @@ fn parse_spell_entry(
     ability_mods: &[i64; 6],
     default_cast_mod: i64,
     prof_bonus: i64,
+    spell_misc_bonus: i64,
     idx: usize,
 ) -> Option<(i64, SheetAction)> {
     let obj = entry.as_object()?;
@@ -4414,7 +4521,10 @@ fn parse_spell_entry(
         } else {
             String::from("ranged_spell")
         };
-        (Some((prof_bonus + cast_mod) as i32), Some(kind))
+        (
+            Some((prof_bonus + cast_mod + spell_misc_bonus) as i32),
+            Some(kind),
+        )
     } else {
         (None, None)
     };
@@ -4427,7 +4537,7 @@ fn parse_spell_entry(
     let needs_save = def.get("requiresSavingThrow").and_then(Value::as_bool) == Some(true)
         || save_ability.is_some();
     let save_dc = if needs_save && save_ability.is_some() {
-        Some((8 + prof_bonus + cast_mod) as i32)
+        Some((8 + prof_bonus + cast_mod + spell_misc_bonus) as i32)
     } else {
         None
     };
@@ -4557,6 +4667,8 @@ fn parse_spell_entry(
         concentration,
         upcast_scaling,
         upcast_note,
+        attack_ability: None,
+        attack_bonus_misc: None,
     };
     action.normalize_resolution();
     Some((level, action))
@@ -4566,6 +4678,7 @@ fn extract_spells(
     data: &Map<String, Value>,
     ability_mods: &[i64; 6],
     prof_bonus: i64,
+    spell_misc_bonus: i64,
 ) -> Vec<SheetAction> {
     let mut class_cast_stat: HashMap<i64, i64> = HashMap::new();
     let mut default_cast_stat: Option<i64> = None;
@@ -4600,7 +4713,14 @@ fn extract_spells(
     let mut used_spell_ids: HashSet<String> = HashSet::new();
     let mut push_spell = |entry: &Value, cast_mod: i64, idx: usize| {
         if let Some((lvl, mut action)) =
-            parse_spell_entry(entry, ability_mods, cast_mod, prof_bonus, idx)
+            parse_spell_entry(
+                entry,
+                ability_mods,
+                cast_mod,
+                prof_bonus,
+                spell_misc_bonus,
+                idx,
+            )
         {
             let key = (action.name.to_ascii_lowercase(), lvl);
             if seen.insert(key) {
@@ -4798,6 +4918,8 @@ fn extract_actions_and_traits(
                     concentration: false,
                     upcast_scaling: Vec::new(),
                     upcast_note: None,
+                    attack_ability: None,
+                    attack_bonus_misc: None,
                 };
                 push_or_enrich_feature(features, &mut seen_index, candidate);
             }
@@ -4859,6 +4981,8 @@ fn extract_actions_and_traits(
                         concentration: false,
                         upcast_scaling: Vec::new(),
                         upcast_note: None,
+                        attack_ability: None,
+                        attack_bonus_misc: None,
                     };
                     push_or_enrich_feature(features, &mut seen_index, candidate);
                 }
@@ -4911,6 +5035,8 @@ fn extract_actions_and_traits(
                 concentration: false,
                 upcast_scaling: Vec::new(),
                 upcast_note: None,
+                attack_ability: None,
+                attack_bonus_misc: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -4965,6 +5091,8 @@ fn extract_actions_and_traits(
                 concentration: false,
                 upcast_scaling: Vec::new(),
                 upcast_note: None,
+                attack_ability: None,
+                attack_bonus_misc: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -5888,6 +6016,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         });
         sheet.insert(
             String::from("sheet_attacks"),
@@ -6455,7 +6585,7 @@ mod tests {
 
         let pack_2014 = LoadedCompendiumPack {
             manifest: CompendiumManifest {
-                schema_version: 1,
+                schema_version: 2,
                 id: String::from("test-2014"),
                 name: String::from("Test Pack 2014"),
                 system_id: String::from("dnd5e"),
@@ -6495,7 +6625,7 @@ mod tests {
         };
         let pack_2024 = LoadedCompendiumPack {
             manifest: CompendiumManifest {
-                schema_version: 1,
+                schema_version: 2,
                 id: String::from("test-2024"),
                 name: String::from("Test Pack 2024"),
                 system_id: String::from("dnd5e"),
@@ -7433,6 +7563,8 @@ mod tests {
                 steps: Vec::new(),
             }],
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         });
         sheet.insert(
             String::from("sheet_spells"),
@@ -7463,5 +7595,129 @@ mod tests {
             custom_after.upcast_scaling[0].formula.as_deref(),
             Some("1d6")
         );
+    }
+
+    #[test]
+    fn ddb_managed_prefix_spell_misc_bonus_and_v2_enrichment_work() {
+        // 1. is_ddb_managed_action accepts both ddb_ and legacy ddb: IDs.
+        let mut ddb_act = SheetAction {
+            id: String::from("ddb_spell_42"),
+            name: String::from("Ember Ray"),
+            category: String::from("spell"),
+            activation: String::new(),
+            range: String::new(),
+            attack_bonus: Some(7),
+            attack_type: Some(String::from("ranged_spell")),
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: Vec::new(),
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            description: String::new(),
+            source_array_key: Some(String::from("sheet_spells")),
+            external_ref: None,
+            spell_level: None,
+            prepared: Some(true),
+            ritual: false,
+            concentration: false,
+            upcast_scaling: Vec::new(),
+            upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
+        };
+        assert!(is_ddb_managed_action(&ddb_act));
+
+        // 2. enrich_action_from_entry fills v2 fields without clobbering DDB ID or computed attack_bonus.
+        let v2_entry = CompendiumEntry {
+            id: String::from("ember_ray"),
+            name: String::from("Ember Ray"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Solar ray."),
+            data: json!({
+                "spell_level": 2,
+                "activation": "bonus_action",
+                "range": "90 ft",
+                "save_ability": "Dexterity",
+                "save_half_on_success": true,
+                "uses_max": 3,
+                "recharge": "1/Day",
+                "upcast_note": "Increases by 1d6 for each slot level above 2nd.",
+                "damage_parts": [{ "formula": "3d6", "damage_type": "fire" }],
+                "description": "Projects a lance of heat."
+            }),
+            sheet_patch: None,
+        };
+        assert!(enrich_action_from_entry(&mut ddb_act, &v2_entry));
+        assert_eq!(ddb_act.id, "ddb_spell_42");
+        assert_eq!(ddb_act.attack_bonus, Some(7));
+        assert_eq!(ddb_act.spell_level, Some(2));
+        assert_eq!(ddb_act.activation, "Bonus Action");
+        assert_eq!(ddb_act.save_ability.as_deref(), Some("dex"));
+        assert!(ddb_act.save_half_on_success);
+        assert_eq!(ddb_act.uses_max, Some(3));
+        assert_eq!(ddb_act.uses_remaining, Some(3));
+        assert_eq!(ddb_act.recharge.as_deref(), Some("Daily"));
+        assert_eq!(ddb_act.upcast_scaling.len(), 1);
+        assert_eq!(ddb_act.upcast_scaling[0].formula.as_deref(), Some("1d6"));
+
+        // 3. spell_misc_bonus flows into baked DDB spell attack_bonus and save_dc.
+        let payload = json!({
+            "data": {
+                "name": "Kestrel",
+                "stats": [
+                    { "id": 1, "value": 10 },
+                    { "id": 2, "value": 10 },
+                    { "id": 3, "value": 10 },
+                    { "id": 4, "value": 16 },
+                    { "id": 5, "value": 10 },
+                    { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "id": 1, "level": 1, "definition": { "name": "Mage", "spellCastingAbilityId": 4 } }],
+                "modifiers": {
+                    "item": [{
+                        "type": "bonus",
+                        "subType": "spell-attacks",
+                        "value": 2,
+                        "isGranted": true
+                    }]
+                },
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        {
+                            "id": 101,
+                            "definition": {
+                                "id": 101,
+                                "name": "Spark Bolt",
+                                "level": 1,
+                                "requiresAttackRoll": true,
+                                "attackType": 2
+                            }
+                        },
+                        {
+                            "id": 102,
+                            "definition": {
+                                "id": 102,
+                                "name": "Frost Burst",
+                                "level": 1,
+                                "requiresSavingThrow": true,
+                                "saveDcAbilityId": 2
+                            }
+                        }
+                    ]
+                }]
+            }
+        });
+        let parsed = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let sheet: Map<String, Value> = serde_json::from_str(&parsed.character.sheet_json).unwrap();
+        let spells = parse_action_array(sheet.get("sheet_spells"));
+        let spark = spells.iter().find(|s| s.name == "Spark Bolt").unwrap();
+        let frost = spells.iter().find(|s| s.name == "Frost Burst").unwrap();
+        assert_eq!(spark.attack_bonus, Some(7)); // prof +2, int +3, misc +2
+        assert_eq!(frost.save_dc, Some(15)); // 8 + prof +2 + int +3 + misc +2
     }
 }

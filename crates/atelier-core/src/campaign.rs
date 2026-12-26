@@ -4382,7 +4382,7 @@ mod tests {
         fs::create_dir_all(&pack_dir).unwrap();
         fs::write(
             pack_dir.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-temp","name":"Temp Pack","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-temp","name":"Temp Pack","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(

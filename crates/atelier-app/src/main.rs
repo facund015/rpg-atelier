@@ -5138,16 +5138,18 @@ impl AtelierApp {
         let actors = self.visible_actors();
         let Some(mut actor) = self
             .selected_actor_id
-            .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
-            .or_else(|| actors.first().cloned())
+            .and_then(|id| {
+                actors
+                    .iter()
+                    .find(|a| a.id == id && self.can_edit_actor(a))
+                    .cloned()
+            })
+            .or_else(|| actors.into_iter().find(|a| self.can_edit_actor(a)))
         else {
-            self.status_message = String::from("Select a character before applying a compendium entry.");
+            self.status_message =
+                String::from("Select an editable character before applying a compendium entry.");
             return false;
         };
-        if !self.can_edit_actor(&actor) {
-            self.status_message = String::from("Selected character is read-only.");
-            return false;
-        }
         let mut sheet = self
             .active_pack
             .as_ref()
@@ -7171,10 +7173,15 @@ impl AtelierApp {
             }
         } else if action.attack_bonus.is_some() || action.attack_type.is_some() {
             let atk_bonus = action.attack_bonus.unwrap_or(0);
+            let d20_base = match self.actor_roll_mode_id.as_str() {
+                "advantage" => "2d20kh1",
+                "disadvantage" => "2d20kl1",
+                _ => "1d20",
+            };
             let atk_expr = if atk_bonus >= 0 {
-                format!("1d20+{atk_bonus}")
+                format!("{d20_base}+{atk_bonus}")
             } else {
-                format!("1d20{atk_bonus}")
+                format!("{d20_base}{atk_bonus}")
             };
             if let Ok(atk_out) = dice::evaluate(&atk_expr) {
                 let is_crit = atk_out
@@ -22141,6 +22148,8 @@ impl AtelierApp {
                     concentration: false,
                     upcast_scaling,
                     upcast_note: None,
+                    attack_ability: None,
+                    attack_bonus_misc: None,
                 };
                 if let Some(patched) =
                     upsert_custom_sheet_action(&updated_actor.sheet_json, array_key, &action)
@@ -22358,7 +22367,7 @@ impl AtelierApp {
                         let mut grouped: std::collections::BTreeMap<i32, Vec<&SheetAction>> =
                             std::collections::BTreeMap::new();
                         for act in spell_actions {
-                            let lvl = act.spell_level.unwrap_or(0).clamp(0, 9);
+                            let lvl = act.spell_level.map(|l| l.clamp(0, 9)).unwrap_or(10);
                             grouped.entry(lvl).or_default().push(*act);
                         }
                         for lvl in 1..=9 {
@@ -22583,17 +22592,18 @@ impl AtelierApp {
                             };
 
                         for (group_idx, (lvl, spells)) in grouped.into_iter().enumerate() {
-                            let group_hdr = if lvl == 0 {
-                                String::from("Cantrips")
-                            } else {
-                                format!("Level {lvl}")
+                            let group_hdr = match lvl {
+                                0 => String::from("Cantrips"),
+                                1..=9 => format!("Level {lvl}"),
+                                _ => String::from("Other Spells"),
                             };
-                            let std_max = if lvl > 0 {
+                            let std_max = if (1..=9).contains(&lvl) {
                                 read_i64(sheet, &format!("spell_slot_{lvl}_max")).max(0)
                             } else {
                                 0
                             };
-                            let is_pact_lvl = lvl > 0 && pact_max > 0 && lvl == pact_lvl;
+                            let is_pact_lvl =
+                                (1..=9).contains(&lvl) && pact_max > 0 && lvl == pact_lvl;
 
                             ui.add_space(if group_idx == 0 { 4.0 } else { 10.0 });
                             ui.horizontal(|ui| {
@@ -22605,7 +22615,7 @@ impl AtelierApp {
                                 );
                                 let line_left = ui.cursor().left();
                                 let mut line_right = ui.max_rect().right();
-                                if lvl >= 1 {
+                                if (1..=9).contains(&lvl) {
                                     if is_pact_lvl && std_max == 0 {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -24614,12 +24624,12 @@ fn visible_dnd5e_identity_pairs(
         .get("actor_kind")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|k| k.trim().eq_ignore_ascii_case("monster"));
-    if !is_monster {
-        return pairs.to_vec();
-    }
-    pairs
+    let mut out: Vec<(&'static str, &'static str)> = pairs
         .into_iter()
         .filter(|&(_, key)| {
+            if !is_monster {
+                return true;
+            }
             if matches!(key, "class_name" | "background" | "origin_feat") {
                 sheet
                     .get(key)
@@ -24629,7 +24639,20 @@ fn visible_dnd5e_identity_pairs(
                 true
             }
         })
-        .collect()
+        .collect();
+    if sheet
+        .get("subclass")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        let insert_at = out
+            .iter()
+            .position(|&(_, k)| k == "class_name")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        out.insert(insert_at, ("Subclass", "subclass"));
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24644,15 +24667,20 @@ fn render_dnd5e_identity_and_notes(
     can_edit: bool,
     actor_changed: &mut bool,
 ) {
-    let is_2024 = edition == Some("2024")
-        || pack
-            .manifest
+    let explicit_edition = edition.or_else(|| {
+        pack.manifest
             .config
             .get("edition")
             .and_then(serde_json::Value::as_str)
-            == Some("2024")
-        || sheet.contains_key("species")
-        || sheet.contains_key("heroic_inspiration");
+    });
+    let is_2024 = match explicit_edition {
+        Some("2024") => true,
+        Some("2014") => false,
+        _ => {
+            sheet.contains_key("heroic_inspiration")
+                || (sheet.contains_key("species") && !sheet.contains_key("race"))
+        }
+    };
 
     ui.add_space(6.0);
     ui.separator();
@@ -27427,18 +27455,46 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
             continue;
         };
         let mut meta = Vec::new();
-        if let Some(act) = item.get("activation").and_then(serde_json::Value::as_str) {
-            if !act.is_empty() && !act.eq_ignore_ascii_case("passive") {
-                meta.push(preview_title_case(act));
+        if let Some(act) = item
+            .get("activation")
+            .or_else(|| item.get("casting_time"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let norm = atelier_core::combat::normalize_activation(act);
+            if !norm.is_empty() && !norm.eq_ignore_ascii_case("passive") {
+                meta.push(norm);
             }
         }
-        if let Some(rec) = item.get("recharge").and_then(serde_json::Value::as_str) {
-            if !rec.is_empty() {
+        if let Some(rng) = item
+            .get("range")
+            .or_else(|| item.get("reach_or_range"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(rng.to_string());
+        }
+        if let Some(rec) = item
+            .get("recharge")
+            .and_then(serde_json::Value::as_str)
+            .and_then(atelier_core::combat::normalize_recharge)
+        {
+            if rec.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 meta.push(format!("Recharge {rec}"));
+            } else {
+                meta.push(rec);
             }
         }
-        if let Some(uses) = item.get("uses").and_then(serde_json::Value::as_i64) {
-            meta.push(format!("{uses}/use"));
+        if let Some(uses) = item
+            .get("uses_max")
+            .or_else(|| item.get("uses"))
+            .and_then(atelier_core::combat::parse_uses_value)
+        {
+            meta.push(if uses == 1 {
+                String::from("1 use")
+            } else {
+                format!("{uses} uses")
+            });
         }
         if let Some(atk) = item.get("attack_bonus").and_then(serde_json::Value::as_i64) {
             let kind = item
@@ -27448,6 +27504,12 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
                 .unwrap_or_else(|| String::from("Attack"));
             let sign = if atk >= 0 { "+" } else { "" };
             meta.push(format!("{kind} {sign}{atk}"));
+        } else if let Some(atk_type) = item
+            .get("attack_type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta.push(preview_title_case(atk_type));
         }
         if let Some(dc) = item.get("save_dc").and_then(serde_json::Value::as_i64) {
             let ab = item
@@ -27455,7 +27517,31 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_ascii_uppercase)
                 .unwrap_or_else(|| String::from("Save"));
-            meta.push(format!("{ab} DC {dc}"));
+            let half = if item
+                .get("save_half_on_success")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                " (half)"
+            } else {
+                ""
+            };
+            meta.push(format!("{ab} DC {dc}{half}"));
+        } else if let Some(save_ab) = item
+            .get("save_ability")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let half = if item
+                .get("save_half_on_success")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                " (half)"
+            } else {
+                ""
+            };
+            meta.push(format!("{} save{half}", save_ab.to_ascii_uppercase()));
         }
         if let Some(dmg) = item.get("damage_parts").and_then(format_damage_parts) {
             meta.push(dmg);
@@ -27701,9 +27787,55 @@ fn render_creature_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, ser
     }
 }
 
+fn format_upcast_scaling_summary(val: &serde_json::Value) -> Option<String> {
+    let rules = serde_json::from_value::<Vec<SpellUpcastScaling>>(val.clone()).ok()?;
+    let mut parts = Vec::new();
+    for rule in rules {
+        let target_label = match rule.target {
+            UpcastTarget::Healing => "healing",
+            UpcastTarget::Damage { .. } => "damage",
+        };
+        match rule.mode {
+            UpcastMode::PerSlotLevel => {
+                if let Some(f) = rule.formula.filter(|s| !s.trim().is_empty()) {
+                    if rule.per_level_step > 1 {
+                        parts.push(format!(
+                            "+{f} {target_label} per {} slot levels",
+                            rule.per_level_step
+                        ));
+                    } else {
+                        parts.push(format!("+{f} {target_label} per slot level"));
+                    }
+                }
+            }
+            UpcastMode::AtSlotLevel => {
+                let steps: Vec<String> = rule
+                    .steps
+                    .into_iter()
+                    .map(|s| format!("L{}: {}", s.slot_level, s.formula))
+                    .collect();
+                if !steps.is_empty() {
+                    parts.push(format!("{target_label} ({})", steps.join(", ")));
+                }
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn format_recharge_display(raw: &str) -> Option<String> {
+    let rec = atelier_core::combat::normalize_recharge(raw)?;
+    if rec.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(format!("Recharge {rec}"))
+    } else {
+        Some(rec)
+    }
+}
+
 fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
     let level_text = data
-        .get("level")
+        .get("spell_level")
+        .or_else(|| data.get("level"))
         .and_then(serde_json::Value::as_i64)
         .map(|lvl| {
             if lvl == 0 {
@@ -27740,10 +27872,21 @@ fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_
     }
 
     let mut card_rows = Vec::new();
-    if let Some(ct) = data.get("casting_time").and_then(serde_json::Value::as_str) {
-        card_rows.push(("Casting Time", ct.to_string()));
+    if let Some(ct) = data
+        .get("activation")
+        .or_else(|| data.get("casting_time"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let norm = atelier_core::combat::normalize_activation(ct);
+        if !norm.is_empty() {
+            card_rows.push(("Casting Time", norm));
+        }
     }
-    if let Some(range) = data.get("range").and_then(serde_json::Value::as_str) {
+    if let Some(range) = data
+        .get("range")
+        .or_else(|| data.get("reach_or_range"))
+        .and_then(serde_json::Value::as_str)
+    {
         card_rows.push(("Range", range.to_string()));
     }
     if let Some(comp) = data.get("components") {
@@ -27760,6 +27903,20 @@ fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_
     }
     if let Some(area) = data.get("area").and_then(serde_json::Value::as_str) {
         card_rows.push(("Area", area.to_string()));
+    }
+    if let Some(uses) = data
+        .get("uses_max")
+        .or_else(|| data.get("uses"))
+        .and_then(atelier_core::combat::parse_uses_value)
+    {
+        card_rows.push(("Uses", uses.to_string()));
+    }
+    if let Some(rec) = data
+        .get("recharge")
+        .and_then(serde_json::Value::as_str)
+        .and_then(format_recharge_display)
+    {
+        card_rows.push(("Recharge", rec));
     }
     if let Some(atk) = data.get("attack_type").and_then(serde_json::Value::as_str) {
         card_rows.push(("Attack", preview_title_case(atk)));
@@ -27798,10 +27955,22 @@ fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_
             render_preview_markdown_text(ui, "spell_desc", desc);
         }
     }
-    if let Some(hl) = data.get("higher_levels").and_then(serde_json::Value::as_str) {
-        if !hl.trim().is_empty() {
-            ui.add_space(6.0);
-            ui.strong("At Higher Levels");
+    let upcast_summary = data
+        .get("upcast_scaling")
+        .and_then(format_upcast_scaling_summary);
+    let hl_note = data
+        .get("upcast_note")
+        .or_else(|| data.get("higher_levels"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if upcast_summary.is_some() || hl_note.is_some() {
+        ui.add_space(6.0);
+        ui.strong("At Higher Levels");
+        if let Some(summary) = upcast_summary {
+            ui.add(egui::Label::new(theme::muted(summary)).wrap());
+        }
+        if let Some(hl) = hl_note {
             render_preview_markdown_text(ui, "spell_hl", hl);
         }
     }
@@ -27809,7 +27978,7 @@ fn render_spell_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_
 
 fn render_item_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
     let mut header = Vec::new();
-    for field in ["subtype", "item_type", "rarity"] {
+    for field in ["subtype", "item_type", "category", "rarity"] {
         if let Some(val) = data.get(field).and_then(serde_json::Value::as_str) {
             let formatted = if field == "item_type" {
                 preview_title_case(val)
@@ -27877,8 +28046,19 @@ fn render_item_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_j
     if data.get("stealth_disadvantage").and_then(serde_json::Value::as_bool) == Some(true) {
         card_rows.push(("Stealth", String::from("Disadvantage")));
     }
-    if let Some(charges) = data.get("charges").and_then(serde_json::Value::as_i64) {
-        card_rows.push(("Charges", charges.to_string()));
+    if let Some(charges) = data
+        .get("uses_max")
+        .or_else(|| data.get("charges"))
+        .and_then(atelier_core::combat::parse_uses_value)
+    {
+        card_rows.push(("Uses / Charges", charges.to_string()));
+    }
+    if let Some(rec) = data
+        .get("recharge")
+        .and_then(serde_json::Value::as_str)
+        .and_then(format_recharge_display)
+    {
+        card_rows.push(("Recharge", rec));
     }
     let has_ac_bonus = data.get("ac_bonus").and_then(serde_json::Value::as_i64).is_some();
     let mut dynamic_bonus_rows: Vec<(String, String)> = Vec::new();
@@ -28462,6 +28642,142 @@ fn render_background_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, s
     }
 }
 
+fn append_action_metadata_rows(
+    card_rows: &mut Vec<(&'static str, String)>,
+    data: &serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(act) = data
+        .get("activation")
+        .or_else(|| data.get("casting_time"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let norm = atelier_core::combat::normalize_activation(act);
+        if !norm.is_empty() {
+            card_rows.push(("Activation", norm));
+        }
+    }
+    if let Some(rng) = data
+        .get("range")
+        .or_else(|| data.get("reach_or_range"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card_rows.push(("Range", rng.to_string()));
+    }
+    if let Some(uses) = data
+        .get("uses_max")
+        .or_else(|| data.get("uses"))
+        .and_then(atelier_core::combat::parse_uses_value)
+    {
+        card_rows.push(("Uses", uses.to_string()));
+    }
+    if let Some(rec) = data
+        .get("recharge")
+        .and_then(serde_json::Value::as_str)
+        .and_then(format_recharge_display)
+    {
+        card_rows.push(("Recharge", rec));
+    }
+    if let Some(atk_bonus) = data.get("attack_bonus").and_then(serde_json::Value::as_i64) {
+        let label = data
+            .get("attack_type")
+            .and_then(serde_json::Value::as_str)
+            .map(preview_title_case)
+            .unwrap_or_else(|| String::from("Attack"));
+        let sign = if atk_bonus >= 0 { "+" } else { "" };
+        card_rows.push(("Attack", format!("{label} {sign}{atk_bonus}")));
+    } else if let Some(atk_type) = data
+        .get("attack_type")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        card_rows.push(("Attack", preview_title_case(atk_type)));
+    }
+    if let Some(save_ab) = data
+        .get("save_ability")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let half = if data
+            .get("save_half_on_success")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            " (half on success)"
+        } else {
+            ""
+        };
+        let label = if let Some(dc) = data.get("save_dc").and_then(serde_json::Value::as_i64) {
+            format!("{} DC {dc}{half}", save_ab.to_ascii_uppercase())
+        } else {
+            format!("{}{half}", save_ab.to_ascii_uppercase())
+        };
+        card_rows.push(("Saving Throw", label));
+    }
+    if let Some(dmg) = data.get("damage_parts").and_then(format_damage_parts) {
+        card_rows.push(("Damage", dmg));
+    }
+    if let Some(heal) = data
+        .get("healing_formula")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        card_rows.push(("Healing", heal.to_string()));
+    }
+    if let Some(conds) = data.get("conditions") {
+        let list = json_string_list(conds);
+        if !list.is_empty() {
+            card_rows.push(("Conditions", list.join(", ")));
+        }
+    }
+}
+
+fn effect_has_unique_info(
+    effect: &serde_json::Value,
+    parent_desc: Option<&str>,
+) -> bool {
+    let has_mechanics = effect
+        .get("uses_max")
+        .or_else(|| effect.get("uses"))
+        .and_then(atelier_core::combat::parse_uses_value)
+        .is_some()
+        || effect
+            .get("recharge")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || effect.get("attack_bonus").is_some_and(|v| !v.is_null())
+        || effect
+            .get("attack_type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || effect
+            .get("save_ability")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || effect.get("save_dc").is_some_and(|v| !v.is_null())
+        || effect
+            .get("damage_parts")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || effect
+            .get("healing_formula")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    if has_mechanics {
+        return true;
+    }
+    let Some(parent) = parent_desc else {
+        return true;
+    };
+    let eff_desc = effect
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    !eff_desc.is_empty() && !parent.contains(eff_desc)
+}
+
 fn render_feat_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
     let mut card_rows = Vec::new();
     if let Some(cat) = data.get("category").and_then(serde_json::Value::as_str) {
@@ -28479,6 +28795,7 @@ fn render_feat_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_j
     if data.get("repeatable").and_then(serde_json::Value::as_bool) == Some(true) {
         card_rows.push(("Repeatable", String::from("Yes")));
     }
+    append_action_metadata_rows(&mut card_rows, data);
     render_preview_kv_card(ui, &card_rows);
     let desc_opt = data
         .get("description")
@@ -28488,8 +28805,70 @@ fn render_feat_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_j
     if let Some(desc) = desc_opt {
         ui.add_space(6.0);
         render_preview_markdown_text(ui, "feat_desc", desc);
-    } else if let Some(effects) = data.get("effects").and_then(serde_json::Value::as_array) {
-        render_compendium_action_block(ui, "Benefits", effects);
+    }
+    if let Some(effects) = data
+        .get("effects")
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let visible: Vec<serde_json::Value> = effects
+            .iter()
+            .filter(|e| effect_has_unique_info(e, desc_opt))
+            .cloned()
+            .collect();
+        if !visible.is_empty() {
+            render_compendium_action_block(ui, "Effects", &visible);
+        }
+    }
+}
+
+fn render_trait_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    if let Some(tt) = data.get("trait_type").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Type", preview_title_case(tt)));
+    }
+    if let Some(sk) = data.get("source_kind").and_then(serde_json::Value::as_str) {
+        card_rows.push(("Source", preview_title_case(sk)));
+    }
+    append_action_metadata_rows(&mut card_rows, data);
+    render_preview_kv_card(ui, &card_rows);
+    let desc_opt = data
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(desc) = desc_opt {
+        ui.add_space(6.0);
+        render_preview_markdown_text(ui, "trait_desc", desc);
+    }
+    if let Some(effects) = data
+        .get("effects")
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let visible: Vec<serde_json::Value> = effects
+            .iter()
+            .filter(|e| effect_has_unique_info(e, desc_opt))
+            .cloned()
+            .collect();
+        if !visible.is_empty() {
+            render_compendium_action_block(ui, "Effects", &visible);
+        }
+    }
+}
+
+fn render_action_preview(ui: &mut egui::Ui, data: &serde_json::Map<String, serde_json::Value>) {
+    let mut card_rows = Vec::new();
+    append_action_metadata_rows(&mut card_rows, data);
+    render_preview_kv_card(ui, &card_rows);
+    if let Some(desc) = data
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ui.add_space(6.0);
+        render_preview_markdown_text(ui, "action_desc", desc);
     }
 }
 
@@ -28554,7 +28933,15 @@ fn render_generic_structured_object(
                 if arr.is_empty() {
                     continue;
                 }
-                if arr.iter().all(|v| v.is_string() || v.is_number() || v.is_boolean()) {
+                if key == "damage_parts" {
+                    if let Some(dmg) = format_damage_parts(val) {
+                        preview_kv_line(ui, &label, &dmg);
+                    }
+                } else if key == "upcast_scaling" {
+                    if let Some(summary) = format_upcast_scaling_summary(val) {
+                        preview_kv_line(ui, &label, &summary);
+                    }
+                } else if arr.iter().all(|v| v.is_string() || v.is_number() || v.is_boolean()) {
                     let items: Vec<String> = arr.iter().filter_map(json_string_opt).collect();
                     preview_kv_line(ui, &label, &items.join(", "));
                 } else {
@@ -28627,6 +29014,8 @@ fn render_compendium_entry_preview(
                     "species" | "ancestries" => render_species_preview(ui, obj),
                     "backgrounds" => render_background_preview(ui, obj),
                     "feats" => render_feat_preview(ui, obj),
+                    "traits" => render_trait_preview(ui, obj),
+                    "actions" => render_action_preview(ui, obj),
                     "tables" => render_table_preview(ui, obj),
                     _ => render_generic_structured_object(ui, obj, 0),
                 }
@@ -32851,7 +33240,7 @@ mod tests {
         fs::create_dir_all(&pack_2014).unwrap();
         fs::write(
             pack_2014.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"classes":"classes.json","items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"classes":"classes.json","items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -32869,7 +33258,7 @@ mod tests {
         fs::create_dir_all(&pack_2024).unwrap();
         fs::write(
             pack_2024.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"classes":"classes.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"classes":"classes.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -32882,7 +33271,7 @@ mod tests {
         fs::create_dir_all(&pack_pf).unwrap();
         fs::write(
             pack_pf.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-pf","name":"Synthetic Pathfinder","system_id":"pathfinder","categories":{"ancestries":"ancestries.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-pf","name":"Synthetic Pathfinder","system_id":"pathfinder","categories":{"ancestries":"ancestries.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -33042,7 +33431,7 @@ mod tests {
         fs::create_dir_all(&picked_pack).unwrap();
         fs::write(
             picked_pack.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-picked","name":"Synthetic Picked","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-picked","name":"Synthetic Picked","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -33105,7 +33494,7 @@ mod tests {
         fs::create_dir_all(&pack_2014).unwrap();
         fs::write(
             pack_2014.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-2014","name":"Synthetic 2014","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -33163,7 +33552,7 @@ mod tests {
         fs::create_dir_all(&pack_2024).unwrap();
         fs::write(
             pack_2024.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"spells":"spells.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-2024","name":"Synthetic 2024","system_id":"dnd5e","edition":"2024","categories":{"spells":"spells.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -33175,9 +33564,9 @@ mod tests {
                     "tags": ["utility"],
                     "summary": "Synthetic light pulse.",
                     "data": {
-                        "level": 2,
+                        "spell_level": 2,
                         "school": "Evocation",
-                        "casting_time": "Action",
+                        "activation": "Action",
                         "range": "60 feet",
                         "components": ["V", "S"],
                         "duration": "Instantaneous",
@@ -36439,7 +36828,7 @@ mod tests {
         fs::create_dir_all(&pack_2014).unwrap();
         fs::write(
             pack_2014.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-mm-2014","name":"Synthetic 2014 Monsters","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-mm-2014","name":"Synthetic 2014 Monsters","system_id":"dnd5e","edition":"2014","categories":{"monsters":"monsters.json","items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -36460,7 +36849,7 @@ mod tests {
         fs::create_dir_all(&pack_2024).unwrap();
         fs::write(
             pack_2024.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-mm-2024","name":"Synthetic 2024 Monsters","system_id":"dnd5e","edition":"2024","categories":{"monsters":"monsters.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-mm-2024","name":"Synthetic 2024 Monsters","system_id":"dnd5e","edition":"2024","categories":{"monsters":"monsters.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -36473,7 +36862,7 @@ mod tests {
         fs::create_dir_all(&pack_pf).unwrap();
         fs::write(
             pack_pf.join("pack.json"),
-            r#"{"schema_version":1,"id":"syn-pf-monsters","name":"Synthetic PF Monsters","system_id":"pathfinder","categories":{"monsters":"monsters.json"}}"#,
+            r#"{"schema_version":2,"id":"syn-pf-monsters","name":"Synthetic PF Monsters","system_id":"pathfinder","categories":{"monsters":"monsters.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -38640,7 +39029,7 @@ mod tests {
         fs::write(
             pack_dir.join("pack.json"),
             serde_json::json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "id": "syn-browser-fixes",
                 "name": "Synthetic Fixes Pack",
                 "system_id": "dnd5e",
@@ -39280,7 +39669,7 @@ mod tests {
         fs::write(
             pack_dir.join("pack.json"),
             serde_json::json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "id": "syn-enrich-pack",
                 "name": "Synthetic Enrich Pack",
                 "system_id": "dnd5e",
@@ -39957,6 +40346,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None, None, false);
         assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
@@ -43924,6 +44315,234 @@ mod tests {
         let snaps = &app.snapshot.as_ref().unwrap().compendium_snapshots;
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].id, "syn-pack:arc-bolt");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_previews_other_spells_edition_ui_fallback_and_vault_roll_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_schema_v2_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Preview renderer: feat shows BOTH description and effects; traits/actions show formatted damage_parts; spell shows upcast_scaling.
+        let feat_entry = CompendiumEntry {
+            id: String::from("f1"),
+            name: String::from("Lantern Ward"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "description": "Parent feat description prose.",
+                "effects": [{
+                    "name": "Flash",
+                    "activation": "reaction",
+                    "uses_max": 2,
+                    "recharge": "1/Day",
+                    "description": "Dazzles attacker."
+                }]
+            }),
+            sheet_patch: None,
+        };
+        let action_entry = CompendiumEntry {
+            id: String::from("a1"),
+            name: String::from("Iron Slash"),
+            category: String::from("actions"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "activation": "action",
+                "range": "5 ft.",
+                "attack_type": "melee_weapon",
+                "damage_parts": [{ "formula": "1d8+3", "damage_type": "slashing" }],
+                "description": "Clean steel strike."
+            }),
+            sheet_patch: None,
+        };
+        let spell_entry = CompendiumEntry {
+            id: String::from("s1"),
+            name: String::from("Ember Bolt"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "spell_level": 1,
+                "activation": "action",
+                "upcast_scaling": [{
+                    "mode": "per_slot_level",
+                    "target": { "damage": { "part_index": 0 } },
+                    "per_level_step": 1,
+                    "formula": "1d6"
+                }],
+                "upcast_note": "Burns brighter at higher slots.",
+                "description": "Launches an ember."
+            }),
+            sheet_patch: None,
+        };
+        let feat_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &feat_entry, "Pack", None, None, 240.0);
+        });
+        let action_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &action_entry, "Pack", None, None, 240.0);
+        });
+        let spell_out = ctx.run_ui(input.clone(), |ui| {
+            render_compendium_entry_preview(ui, &spell_entry, "Pack", None, None, 240.0);
+        });
+        let feat_texts = collect_rendered_texts(&feat_out);
+        let action_texts = collect_rendered_texts(&action_out);
+        let spell_texts = collect_rendered_texts(&spell_out);
+        assert!(feat_texts.iter().any(|t| t.contains("Parent feat description prose.")));
+        assert!(feat_texts.iter().any(|t| t.contains("Flash")));
+        assert!(feat_texts.iter().any(|t| t.contains("2 uses")));
+        assert!(action_texts.iter().any(|t| t.contains("(1d8+3) slashing")));
+        assert!(spell_texts.iter().any(|t| t.contains("+1d6 damage per slot level")));
+        assert!(spell_texts.iter().any(|t| t.contains("Burns brighter at higher slots.")));
+
+        // 2. Edition-safe species patch keeps 2014 sheet in 2014 UI and displays populated Subclass.
+        let mut sheet_2014 = serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(
+            serde_json::json!({
+                "class_name": "Guardian",
+                "subclass": "Shieldbearer",
+                "race": "Wayfarer",
+                "alignment": "Neutral"
+            }),
+        )
+        .unwrap();
+        let pairs_2014 = visible_dnd5e_identity_pairs(&sheet_2014, false);
+        assert!(pairs_2014.iter().any(|&(l, k)| l == "Subclass" && k == "subclass"));
+        let species_entry = CompendiumEntry {
+            id: String::from("sp_river"),
+            name: String::from("Riverfolk"),
+            category: String::from("species"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({}),
+            sheet_patch: Some(
+                serde_json::from_value(serde_json::json!({ "species": "Riverfolk" })).unwrap(),
+            ),
+        };
+        apply_entry_to_sheet(&mut sheet_2014, "syn", &species_entry);
+        assert_eq!(sheet_2014["race"], "Riverfolk");
+        assert!(sheet_2014.get("species").is_none());
+
+        // 3. Spell with spell_level: None groups under "Other Spells", never "Cantrips".
+        let sel_2014 = default_pack_selection("dnd5e").unwrap();
+        let (pack, _, _) = atelier_core::system_pack::assemble_pack("dnd5e", &sel_2014).unwrap();
+        let mut sc_sheet: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "actor_kind": "pc",
+                "spellcasting_ability": "int",
+                "sheet_spells": [{
+                    "id": "unleveled_1",
+                    "name": "Mystery Ward",
+                    "activation": "Action",
+                    "description": "Missing level."
+                }]
+            }),
+        )
+        .unwrap();
+        let mut dummy_actor = ActorRecord {
+            id: 1,
+            name: String::from("Kestrel"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: serde_json::to_string(&sc_sheet).unwrap(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mut changed = false;
+        let mut dummy_app = AtelierApp {
+            campaign_name_input: String::from("V2 UI Test"),
+            campaign_path_input: dir.join("campaign.atelier").display().to_string(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        let derived_map = HashMap::new();
+        let mut ops = CharSheetDeferredOps::default();
+        let actions = extract_actor_actions(&sc_sheet, &serde_json::Map::new());
+        let spell_refs: Vec<&SheetAction> = actions.iter().collect();
+        let sc_out = ctx.run_ui(input.clone(), |ui| {
+            dummy_app.render_unified_spellcasting_card(
+                ui,
+                &pack,
+                &derived_map,
+                &mut sc_sheet,
+                &spell_refs,
+                &mut dummy_actor,
+                true,
+                &mut changed,
+                &mut ops,
+            );
+        });
+        let sc_texts = collect_rendered_texts(&sc_out);
+        assert!(
+            sc_texts.iter().any(|t| t == "Other Spells"),
+            "expected 'Other Spells' header, got: {sc_texts:?}"
+        );
+        assert!(
+            !sc_texts.iter().any(|t| t == "Cantrips"),
+            "spell_level None must never bucket into Cantrips, got: {sc_texts:?}"
+        );
+
+        // 4. Add to Character falls back to writable actor when selected_actor_id is read-only.
+        dummy_app.create_campaign();
+        let my_peer = dummy_app.local_peer_id();
+        dummy_app.is_remote_player = true;
+        let snap = dummy_app.snapshot.as_mut().unwrap();
+        snap.actors = vec![
+            ActorRecord {
+                id: 10,
+                name: String::from("Other PC"),
+                owner_peer_id: Some(String::from("other-peer")),
+                owner_name: None,
+                sheet_json: String::from("{}"),
+                rev: 1,
+                vault_linked: false,
+                created_at: 1,
+                updated_at: 1,
+            },
+            ActorRecord {
+                id: 20,
+                name: String::from("My PC"),
+                owner_peer_id: Some(my_peer),
+                owner_name: None,
+                sheet_json: String::from("{}"),
+                rev: 1,
+                vault_linked: false,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+        dummy_app.selected_actor_id = Some(10);
+        assert!(dummy_app.add_compendium_entry_to_selected_character("syn", &action_entry));
+        let my_sheet: serde_json::Value = serde_json::from_str(
+            &dummy_app
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .actors
+                .iter()
+                .find(|a| a.id == 20)
+                .unwrap()
+                .sheet_json,
+        )
+        .unwrap();
+        assert_eq!(my_sheet["sheet_attacks"][0]["name"], "Iron Slash");
 
         let _ = fs::remove_dir_all(&dir);
     }

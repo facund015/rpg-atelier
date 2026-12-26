@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use thiserror::Error;
 
-pub const COMPENDIUM_SCHEMA_VERSION: u32 = 1;
+pub const COMPENDIUM_SCHEMA_VERSION: u32 = 2;
 pub const CHARACTER_DERIVED_PACK_ID: &str = "campaign-characters";
 pub const COMPENDIUM_PACK_SCHEMA_JSON: &str =
     include_str!("../../../schemas/compendium-pack.schema.json");
@@ -20,6 +20,7 @@ pub const STANDARD_CATEGORIES: &[&str] = &[
     "backgrounds",
     "items",
     "spells",
+    "actions",
     "monsters",
     "feats",
     "traits",
@@ -204,8 +205,10 @@ pub fn derive_campaign_compendium_snapshots(
             if !range.is_empty() {
                 data.insert(String::from("range"), Value::String(range.to_string()));
             }
-            if let Some(bonus) = action.attack_bonus {
-                data.insert(String::from("attack_bonus"), Value::from(bonus));
+            if category != "spells" {
+                if let Some(bonus) = action.attack_bonus {
+                    data.insert(String::from("attack_bonus"), Value::from(bonus));
+                }
             }
             if let Some(atk_type) = action
                 .attack_type
@@ -229,8 +232,10 @@ pub fn derive_campaign_compendium_snapshots(
                     Value::String(save_ab.to_string()),
                 );
             }
-            if let Some(save_dc) = action.save_dc {
-                data.insert(String::from("save_dc"), Value::from(save_dc));
+            if category != "spells" {
+                if let Some(save_dc) = action.save_dc {
+                    data.insert(String::from("save_dc"), Value::from(save_dc));
+                }
             }
             if action.save_half_on_success {
                 data.insert(String::from("save_half_on_success"), Value::Bool(true));
@@ -311,6 +316,13 @@ pub fn derive_campaign_compendium_snapshots(
             }
             let item_cat = item.category.trim();
             if !item_cat.is_empty() {
+                let item_type_slug = derived_ascii_slug(&item_cat.to_ascii_lowercase());
+                if !item_type_slug.is_empty() {
+                    data.insert(
+                        String::from("item_type"),
+                        Value::String(item_type_slug),
+                    );
+                }
                 data.insert(
                     String::from("category"),
                     Value::String(item_cat.to_string()),
@@ -2025,7 +2037,264 @@ fn append_validated_category_entries(
                 file: file_display.to_string(),
             });
         }
+        validate_v2_entry(&entry, file_display)?;
         out.push(entry);
+    }
+    Ok(())
+}
+
+fn reject_deprecated_keys(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    entry_id: &str,
+    context: &str,
+    file_display: &str,
+) -> Result<(), CompendiumError> {
+    for &key in keys {
+        if obj.contains_key(key) {
+            return Err(CompendiumError::Validation {
+                path: file_display.to_string(),
+                message: format!(
+                    "entry '{entry_id}' ({context}) uses deprecated v1 key '{key}' (schema_version 2 required)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_formulas(
+    obj: &Map<String, Value>,
+    entry_id: &str,
+    context: &str,
+    file_display: &str,
+) -> Result<(), CompendiumError> {
+    if let Some(parts_val) = obj.get("damage_parts").filter(|v| !v.is_null()) {
+        let Some(parts) = parts_val.as_array() else {
+            return Err(CompendiumError::Validation {
+                path: file_display.to_string(),
+                message: format!("entry '{entry_id}' ({context}) field 'damage_parts' must be an array"),
+            });
+        };
+        for part in parts {
+            let Some(pobj) = part.as_object() else {
+                return Err(CompendiumError::Validation {
+                    path: file_display.to_string(),
+                    message: format!("entry '{entry_id}' ({context}) damage_parts entries must be objects"),
+                });
+            };
+            let Some(formula) = pobj.get("formula").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(CompendiumError::Validation {
+                    path: file_display.to_string(),
+                    message: format!("entry '{entry_id}' ({context}) damage_parts entry missing non-empty 'formula'"),
+                });
+            };
+            if formula.to_ascii_lowercase().contains("spellcasting ability modifier") {
+                return Err(CompendiumError::Validation {
+                    path: file_display.to_string(),
+                    message: format!("entry '{entry_id}' ({context}) damage formula must use symbolic token 'spell_mod' instead of prose"),
+                });
+            }
+            if !pobj.get("damage_type").is_some_and(Value::is_string) {
+                return Err(CompendiumError::Validation {
+                    path: file_display.to_string(),
+                    message: format!("entry '{entry_id}' ({context}) damage_parts entry missing string 'damage_type'"),
+                });
+            }
+        }
+    }
+    if let Some(heal) = obj.get("healing_formula").and_then(Value::as_str) {
+        if heal.to_ascii_lowercase().contains("spellcasting ability modifier") {
+            return Err(CompendiumError::Validation {
+                path: file_display.to_string(),
+                message: format!("entry '{entry_id}' ({context}) healing_formula must use symbolic token 'spell_mod' instead of prose"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_save_ability(
+    obj: &Map<String, Value>,
+    entry_id: &str,
+    context: &str,
+    file_display: &str,
+) -> Result<(), CompendiumError> {
+    if let Some(ab) = obj.get("save_ability").and_then(Value::as_str) {
+        let trimmed = ab.trim();
+        if !trimmed.is_empty()
+            && !matches!(trimmed, "str" | "dex" | "con" | "int" | "wis" | "cha")
+        {
+            return Err(CompendiumError::Validation {
+                path: file_display.to_string(),
+                message: format!(
+                    "entry '{entry_id}' ({context}) save_ability '{ab}' must be lowercase 3-letter ('str'..'cha')"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_uses_max(
+    obj: &Map<String, Value>,
+    entry_id: &str,
+    context: &str,
+    file_display: &str,
+) -> Result<(), CompendiumError> {
+    if let Some(val) = obj.get("uses_max").filter(|v| !v.is_null()) {
+        if !val.as_i64().is_some_and(|n| n >= 0) {
+            return Err(CompendiumError::Validation {
+                path: file_display.to_string(),
+                message: format!("entry '{entry_id}' ({context}) uses_max must be a non-negative integer"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_action_obj(
+    obj: &Map<String, Value>,
+    entry_id: &str,
+    context: &str,
+    file_display: &str,
+) -> Result<(), CompendiumError> {
+    reject_deprecated_keys(
+        obj,
+        &["reach_or_range", "uses", "casting_time", "higher_levels"],
+        entry_id,
+        context,
+        file_display,
+    )?;
+    validate_v2_save_ability(obj, entry_id, context, file_display)?;
+    validate_v2_uses_max(obj, entry_id, context, file_display)?;
+    validate_v2_formulas(obj, entry_id, context, file_display)?;
+    Ok(())
+}
+
+fn validate_v2_entry(entry: &CompendiumEntry, file_display: &str) -> Result<(), CompendiumError> {
+    let Some(obj) = entry.data.as_object() else {
+        return Ok(());
+    };
+    let id = entry.id.as_str();
+    let cat = entry.category.trim().to_ascii_lowercase();
+    match cat.as_str() {
+        "spells" => {
+            reject_deprecated_keys(
+                obj,
+                &["level", "casting_time", "higher_levels", "reach_or_range", "uses"],
+                id,
+                "spell",
+                file_display,
+            )?;
+            if let Some(lvl_val) = obj.get("spell_level").filter(|v| !v.is_null()) {
+                if !lvl_val.as_i64().is_some_and(|n| (0..=9).contains(&n)) {
+                    return Err(CompendiumError::Validation {
+                        path: file_display.to_string(),
+                        message: format!("entry '{id}' (spell) spell_level must be an integer 0..=9"),
+                    });
+                }
+            }
+            if let Some(atk_type) = obj.get("attack_type").and_then(Value::as_str) {
+                let t = atk_type.trim();
+                if !t.is_empty() && !matches!(t, "melee_spell" | "ranged_spell") {
+                    return Err(CompendiumError::Validation {
+                        path: file_display.to_string(),
+                        message: format!(
+                            "entry '{id}' (spell) attack_type '{atk_type}' must be 'melee_spell' or 'ranged_spell'"
+                        ),
+                    });
+                }
+            }
+            validate_v2_save_ability(obj, id, "spell", file_display)?;
+            validate_v2_uses_max(obj, id, "spell", file_display)?;
+            validate_v2_formulas(obj, id, "spell", file_display)?;
+            if let Some(scaling) = obj.get("upcast_scaling").filter(|v| !v.is_null()) {
+                serde_json::from_value::<Vec<crate::combat::SpellUpcastScaling>>(scaling.clone())
+                    .map_err(|e| CompendiumError::Validation {
+                        path: file_display.to_string(),
+                        message: format!("entry '{id}' (spell) invalid upcast_scaling: {e}"),
+                    })?;
+            }
+        }
+        "items" => {
+            reject_deprecated_keys(
+                obj,
+                &["charges", "reach_or_range", "uses"],
+                id,
+                "item",
+                file_display,
+            )?;
+            validate_v2_uses_max(obj, id, "item", file_display)?;
+            validate_v2_formulas(obj, id, "item", file_display)?;
+            if let Some(effects) = obj.get("effects").and_then(Value::as_array) {
+                for eff in effects {
+                    if let Some(eobj) = eff.as_object() {
+                        validate_v2_action_obj(eobj, id, "item.effect", file_display)?;
+                    }
+                }
+            }
+        }
+        "monsters" => {
+            for arr_key in ["traits", "actions", "bonus_actions", "reactions", "legendary_actions"] {
+                if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(aobj) = item.as_object() {
+                            validate_v2_action_obj(aobj, id, arr_key, file_display)?;
+                        }
+                    }
+                }
+            }
+        }
+        "feats" | "traits" | "features" => {
+            reject_deprecated_keys(
+                obj,
+                &["uses", "reach_or_range", "casting_time", "higher_levels"],
+                id,
+                &cat,
+                file_display,
+            )?;
+            validate_v2_uses_max(obj, id, &cat, file_display)?;
+            validate_v2_formulas(obj, id, &cat, file_display)?;
+            if let Some(effects) = obj.get("effects").and_then(Value::as_array) {
+                for eff in effects {
+                    if let Some(eobj) = eff.as_object() {
+                        validate_v2_action_obj(eobj, id, "effect", file_display)?;
+                    }
+                }
+            }
+        }
+        "actions" => {
+            validate_v2_action_obj(obj, id, "action", file_display)?;
+        }
+        "classes" | "subclasses" => {
+            if let Some(fbl) = obj.get("features_by_level").and_then(Value::as_object) {
+                for (lvl_key, arr_val) in fbl {
+                    if let Some(arr) = arr_val.as_array() {
+                        for item in arr {
+                            if let Some(fobj) = item.as_object() {
+                                validate_v2_action_obj(
+                                    fobj,
+                                    id,
+                                    &format!("features_by_level.{lvl_key}"),
+                                    file_display,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "species" | "ancestries" => {
+            if let Some(traits) = obj.get("traits").and_then(Value::as_array) {
+                for item in traits {
+                    if let Some(tobj) = item.as_object() {
+                        validate_v2_action_obj(tobj, id, "species.trait", file_display)?;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -2140,8 +2409,22 @@ pub fn apply_entry_to_sheet(
     pack_id: &str,
     entry: &CompendiumEntry,
 ) {
+    let cat = entry.category.trim().to_ascii_lowercase();
+    let has_race = sheet.contains_key("race");
+    let has_species = sheet.contains_key("species");
+    let is_2024_sheet = sheet.contains_key("origin_feat")
+        || sheet.contains_key("heroic_inspiration")
+        || (has_species && !has_race);
+
     if let Some(patch) = &entry.sheet_patch {
-        for (key, value) in patch {
+        for (raw_key, value) in patch {
+            let key = if raw_key == "species" && has_race && !has_species {
+                "race"
+            } else if raw_key == "race" && has_species && !has_race {
+                "species"
+            } else {
+                raw_key.as_str()
+            };
             match (sheet.get_mut(key), value) {
                 (Some(Value::Array(existing)), Value::Array(addition)) => {
                     for item in addition {
@@ -2151,12 +2434,12 @@ pub fn apply_entry_to_sheet(
                     }
                 }
                 _ => {
-                    sheet.insert(key.clone(), value.clone());
+                    sheet.insert(key.to_string(), value.clone());
                 }
             }
         }
     } else {
-        match entry.category.as_str() {
+        match cat.as_str() {
             "classes" => {
                 let target_key = if sheet.contains_key("class_name") {
                     "class_name"
@@ -2164,16 +2447,26 @@ pub fn apply_entry_to_sheet(
                     "class"
                 };
                 sheet.insert(target_key.to_string(), Value::String(entry.name.clone()));
+                if let Some(hd) = entry
+                    .data
+                    .as_object()
+                    .and_then(|d| d.get("hit_die"))
+                    .and_then(Value::as_i64)
+                {
+                    if !sheet.contains_key("hit_die_size") {
+                        sheet.insert(String::from("hit_die_size"), Value::from(hd));
+                    }
+                }
             }
             "subclasses" => {
                 sheet.insert(String::from("subclass"), Value::String(entry.name.clone()));
             }
             "species" | "ancestries" => {
-                let target_key = if sheet.contains_key("species") {
+                let target_key = if has_species {
                     "species"
-                } else if sheet.contains_key("race") {
+                } else if has_race {
                     "race"
-                } else if sheet.contains_key("ancestry") || entry.category == "ancestries" {
+                } else if sheet.contains_key("ancestry") || cat == "ancestries" {
                     "ancestry"
                 } else {
                     "species"
@@ -2183,11 +2476,68 @@ pub fn apply_entry_to_sheet(
             "backgrounds" => {
                 sheet.insert(String::from("background"), Value::String(entry.name.clone()));
             }
-            "items" => {
-                append_sheet_note(sheet, "inventory_notes", &entry.name);
+            _ => {}
+        }
+    }
+
+    if let Some(data_obj) = entry.data.as_object() {
+        match cat.as_str() {
+            "classes" => {
+                if let Some(ab) = data_obj
+                    .get("spellcasting")
+                    .and_then(Value::as_object)
+                    .and_then(|sc| sc.get("ability"))
+                    .and_then(Value::as_str)
+                    .and_then(crate::combat::normalize_save_ability)
+                {
+                    let cur_empty = sheet
+                        .get("spellcasting_ability")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if cur_empty {
+                        sheet.insert(
+                            String::from("spellcasting_ability"),
+                            Value::String(ab.to_string()),
+                        );
+                    }
+                }
             }
-            "spells" => {
-                append_sheet_note(sheet, "spell_notes", &entry.name);
+            "backgrounds" if is_2024_sheet => {
+                if let Some(feat_name) = data_obj
+                    .get("feat")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cur_empty = sheet
+                        .get("origin_feat")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if cur_empty {
+                        sheet.insert(
+                            String::from("origin_feat"),
+                            Value::String(feat_name.to_string()),
+                        );
+                    }
+                }
+            }
+            "feats" if is_2024_sheet => {
+                let is_origin = data_obj
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case("origin"));
+                if is_origin {
+                    let cur_empty = sheet
+                        .get("origin_feat")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if cur_empty {
+                        sheet.insert(
+                            String::from("origin_feat"),
+                            Value::String(entry.name.clone()),
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -2207,10 +2557,7 @@ pub fn apply_entry_to_sheet(
         provenance.insert(String::from("snapshot_id"), Value::String(snapshot_id.clone()));
         provenance.insert(String::from("pack_id"), Value::String(pack_id.to_string()));
         provenance.insert(String::from("entry_id"), Value::String(entry.id.clone()));
-        provenance.insert(
-            String::from("category"),
-            Value::String(entry.category.clone()),
-        );
+        provenance.insert(String::from("category"), Value::String(cat));
         provenance.insert(String::from("name"), Value::String(entry.name.clone()));
         refs.push(Value::Object(provenance));
         sheet.insert(String::from("_compendium_refs"), Value::Array(refs));
@@ -2219,12 +2566,15 @@ pub fn apply_entry_to_sheet(
     populate_structured_sheet_actions_from_entry(sheet, &snapshot_id, entry);
 }
 
-fn push_unique_sheet_action_value(sheet: &mut Map<String, Value>, array_key: &str, action: Value) {
+fn push_unique_sheet_action_value(sheet: &mut Map<String, Value>, array_key: &str, mut action: Value) {
     let id_str = action.get("id").and_then(Value::as_str).map(str::to_string);
     let name_str = action
         .get("name")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let is_scoped_sub_effect = id_str
+        .as_deref()
+        .is_some_and(|id| id.contains(":eff:") || id.contains(":trait:") || id.ends_with(":charges"));
     let arr = sheet
         .entry(array_key.to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -2232,44 +2582,55 @@ fn push_unique_sheet_action_value(sheet: &mut Map<String, Value>, array_key: &st
         *arr = Value::Array(Vec::new());
     }
     if let Some(items) = arr.as_array_mut() {
-        let pos = items.iter().position(|existing| {
-            id_str
-                .as_deref()
-                .is_some_and(|id| existing.get("id").and_then(Value::as_str) == Some(id))
-                || name_str
+        let pos = items
+            .iter()
+            .position(|existing| {
+                id_str
                     .as_deref()
-                    .is_some_and(|n| existing.get("name").and_then(Value::as_str) == Some(n))
-        });
+                    .is_some_and(|id| existing.get("id").and_then(Value::as_str) == Some(id))
+            })
+            .or_else(|| {
+                if is_scoped_sub_effect {
+                    return None;
+                }
+                items.iter().position(|existing| {
+                    let existing_id = existing.get("id").and_then(Value::as_str).unwrap_or("");
+                    let existing_is_ddb = existing.get("external_ref").is_some()
+                        || existing_id.starts_with("ddb_")
+                        || existing_id.starts_with("ddb:");
+                    if existing_is_ddb {
+                        return false;
+                    }
+                    name_str.as_deref().is_some_and(|n| {
+                        existing
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|en| en.eq_ignore_ascii_case(n))
+                    })
+                })
+            });
         if let Some(idx) = pos {
+            if let (Some(existing_obj), Some(new_obj)) =
+                (items[idx].as_object(), action.as_object_mut())
+            {
+                if !new_obj.contains_key("external_ref") {
+                    if let Some(ext) = existing_obj.get("external_ref") {
+                        new_obj.insert(String::from("external_ref"), ext.clone());
+                    }
+                }
+                if let (Some(old_rem), Some(new_max)) = (
+                    existing_obj.get("uses_remaining").and_then(Value::as_i64),
+                    new_obj.get("uses_max").and_then(Value::as_i64),
+                ) {
+                    new_obj.insert(
+                        String::from("uses_remaining"),
+                        Value::from(old_rem.clamp(0, new_max)),
+                    );
+                }
+            }
             items[idx] = action;
         } else {
             items.push(action);
-        }
-    }
-}
-
-fn merge_defense_strings(sheet: &mut Map<String, Value>, field_key: &str, src: &Map<String, Value>) {
-    let Some(items) = src.get(field_key).and_then(Value::as_array) else {
-        return;
-    };
-    let arr = sheet
-        .entry(field_key.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !arr.is_array() {
-        *arr = Value::Array(Vec::new());
-    }
-    if let Some(dest) = arr.as_array_mut() {
-        for item in items {
-            if let Some(raw) = item.as_str() {
-                let norm = raw.trim().to_ascii_lowercase();
-                if !norm.is_empty()
-                    && !dest
-                        .iter()
-                        .any(|d| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&norm)))
-                {
-                    dest.push(Value::String(norm));
-                }
-            }
         }
     }
 }
@@ -2295,25 +2656,29 @@ fn action_value_from_obj(
         .get("activation")
         .or_else(|| obj.get("casting_time"))
         .and_then(Value::as_str)
+        .map(crate::combat::normalize_activation)
+        .filter(|s| !s.is_empty())
     {
-        out.insert(String::from("activation"), Value::String(act.to_string()));
+        out.insert(String::from("activation"), Value::String(act));
     }
     if let Some(rng) = obj
         .get("range")
         .or_else(|| obj.get("reach_or_range"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         out.insert(String::from("range"), Value::String(rng.to_string()));
     }
     for key in [
         "attack_bonus",
         "attack_type",
-        "save_ability",
+        "attack_ability",
+        "attack_bonus_misc",
         "save_dc",
         "save_half_on_success",
         "damage_parts",
         "healing_formula",
-        "recharge",
     ] {
         if let Some(val) = obj.get(key) {
             if !val.is_null() {
@@ -2321,45 +2686,91 @@ fn action_value_from_obj(
             }
         }
     }
-    if let Some(level) = obj
-        .get("spell_level")
-        .and_then(Value::as_i64)
-        .or_else(|| obj.get("level").and_then(Value::as_i64))
-    {
-        out.insert(String::from("spell_level"), Value::from(level));
-    }
-    for flag in ["ritual", "concentration"] {
-        if let Some(b) = obj.get(flag).and_then(Value::as_bool) {
-            if b {
-                out.insert(flag.to_string(), Value::Bool(true));
-            }
-        }
-    }
-    if let Some(scaling) = obj
-        .get("upcast_scaling")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        out.insert(String::from("upcast_scaling"), Value::Array(scaling.clone()));
-    }
-    if let Some(note) = obj
-        .get("upcast_note")
+    if let Some(save_ab) = obj
+        .get("save_ability")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        out.insert(String::from("upcast_note"), Value::String(note.to_string()));
+        let canonical = crate::combat::normalize_save_ability(save_ab)
+            .map(str::to_string)
+            .unwrap_or_else(|| save_ab.to_ascii_lowercase());
+        out.insert(String::from("save_ability"), Value::String(canonical));
     }
-    if let Some(uses_val) = obj.get("uses_max").or_else(|| obj.get("uses")) {
-        if let Some(n) = uses_val.as_i64() {
-            out.insert(String::from("uses_max"), Value::from(n));
-            out.insert(String::from("uses_remaining"), Value::from(n));
-        } else if let Some(s) = uses_val.as_str() {
-            if let Ok(n) = s.trim().parse::<i64>() {
-                out.insert(String::from("uses_max"), Value::from(n));
-                out.insert(String::from("uses_remaining"), Value::from(n));
+    if let Some(rec) = obj
+        .get("recharge")
+        .and_then(Value::as_str)
+        .and_then(crate::combat::normalize_recharge)
+    {
+        out.insert(String::from("recharge"), Value::String(rec));
+    }
+    if category == "spell" {
+        if let Some(level) = obj
+            .get("spell_level")
+            .and_then(Value::as_i64)
+            .or_else(|| obj.get("level").and_then(Value::as_i64))
+            .filter(|&l| (0..=9).contains(&l))
+        {
+            out.insert(String::from("spell_level"), Value::from(level));
+        }
+        let prepared = obj
+            .get("prepared")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert(String::from("prepared"), Value::Bool(prepared));
+        for flag in ["ritual", "concentration"] {
+            if let Some(b) = obj.get(flag).and_then(Value::as_bool) {
+                if b {
+                    out.insert(flag.to_string(), Value::Bool(true));
+                }
             }
         }
+        let has_damage = obj
+            .get("damage_parts")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_healing = obj
+            .get("healing_formula")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let existing_scaling = obj
+            .get("upcast_scaling")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .cloned();
+        let existing_note = obj
+            .get("upcast_note")
+            .or_else(|| obj.get("higher_levels"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(scaling) = existing_scaling {
+            out.insert(String::from("upcast_scaling"), Value::Array(scaling));
+            if let Some(note) = existing_note {
+                out.insert(String::from("upcast_note"), Value::String(note));
+            }
+        } else if let Some(note_raw) = existing_note {
+            let (parsed_scaling, parsed_note) =
+                crate::combat::parse_higher_levels_text(&note_raw, has_damage, has_healing);
+            if !parsed_scaling.is_empty() {
+                if let Ok(val) = serde_json::to_value(parsed_scaling) {
+                    out.insert(String::from("upcast_scaling"), val);
+                }
+            }
+            if let Some(note) = parsed_note {
+                out.insert(String::from("upcast_note"), Value::String(note));
+            }
+        }
+    }
+    if let Some(n) = obj
+        .get("uses_max")
+        .or_else(|| obj.get("uses"))
+        .or_else(|| obj.get("charges"))
+        .and_then(crate::combat::parse_uses_value)
+    {
+        out.insert(String::from("uses_max"), Value::from(n));
+        out.insert(String::from("uses_remaining"), Value::from(n));
     }
     let desc = obj
         .get("description")
@@ -2373,13 +2784,41 @@ fn action_value_from_obj(
     Value::Object(out)
 }
 
+fn append_symbolic_mod_to_formula(base: &str, mod_token: &str, magic_bonus: i64) -> String {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_mod_tok = [
+        "str_mod",
+        "dex_mod",
+        "finesse_mod",
+        "spell_mod",
+        "spellcasting ability modifier",
+    ]
+    .iter()
+    .any(|t| lower.contains(t));
+    let mut out = trimmed.to_string();
+    if !has_mod_tok {
+        out.push_str(&format!(" + {mod_token}"));
+    }
+    if magic_bonus > 0 {
+        out.push_str(&format!(" + {magic_bonus}"));
+    } else if magic_bonus < 0 {
+        out.push_str(&format!(" - {}", magic_bonus.abs()));
+    }
+    out
+}
+
 fn populate_structured_sheet_actions_from_entry(
     sheet: &mut Map<String, Value>,
     snapshot_id: &str,
     entry: &CompendiumEntry,
 ) {
     let data = entry.data.as_object();
-    match entry.category.as_str() {
+    let cat = entry.category.trim().to_ascii_lowercase();
+    match cat.as_str() {
         "spells" => {
             let empty = Map::new();
             let obj = data.unwrap_or(&empty);
@@ -2422,11 +2861,29 @@ fn populate_structured_sheet_actions_from_entry(
             push_unique_sheet_action_value(sheet, "sheet_attacks", val);
         }
         "items" => {
+            // Item defenses live strictly on InventoryItem so they gate on equipped/attuned state.
             let inv_item = crate::inventory::inventory_item_from_compendium(snapshot_id, entry);
             crate::inventory::upsert_inventory_in_map(sheet, inv_item);
             if let Some(obj) = data {
-                merge_defense_strings(sheet, "damage_resistances", obj);
-                merge_defense_strings(sheet, "damage_immunities", obj);
+                let item_type_lower = obj
+                    .get("item_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_spell_item = matches!(
+                    item_type_lower.as_str(),
+                    "wand" | "staff" | "rod" | "scroll"
+                );
+                let parent_uses = obj
+                    .get("uses_max")
+                    .or_else(|| obj.get("uses"))
+                    .or_else(|| obj.get("charges"))
+                    .and_then(crate::combat::parse_uses_value);
+                let parent_recharge = obj
+                    .get("recharge")
+                    .and_then(Value::as_str)
+                    .and_then(crate::combat::normalize_recharge);
+
                 let has_dmg = obj
                     .get("damage_parts")
                     .and_then(Value::as_array)
@@ -2440,22 +2897,39 @@ fn populate_structured_sheet_actions_from_entry(
                         obj,
                     );
                     if let Some(map) = val.as_object_mut() {
+                        if !map.contains_key("activation") {
+                            map.insert(
+                                String::from("activation"),
+                                Value::String(String::from("Action")),
+                            );
+                        }
+                        let props: Vec<String> = obj
+                            .get("weapon_properties")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let is_finesse = props.iter().any(|p| p.contains("finesse"));
+                        let is_thrown = props.iter().any(|p| p.contains("thrown"));
+                        let is_ammo = props.iter().any(|p| p.contains("ammunition"));
+                        let is_firearm = item_type_lower == "firearm";
+                        let is_ranged_subtype = obj
+                            .get("subtype")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("ranged"));
+                        let is_ranged = is_ranged_subtype
+                            || is_ammo
+                            || is_firearm
+                            || (!is_thrown
+                                && map
+                                    .get("range")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|r| r.contains('/')));
                         if !map.contains_key("attack_type") {
-                            let is_ranged = map
-                                .get("range")
-                                .and_then(Value::as_str)
-                                .is_some_and(|r| r.contains('/'))
-                                || obj
-                                    .get("weapon_properties")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|props| {
-                                        props.iter().any(|p| {
-                                            p.as_str().is_some_and(|s| {
-                                                let low = s.to_ascii_lowercase();
-                                                low.contains("ammunition") || low.contains("thrown")
-                                            })
-                                        })
-                                    });
                             map.insert(
                                 String::from("attack_type"),
                                 Value::String(String::from(if is_ranged {
@@ -2465,12 +2939,79 @@ fn populate_structured_sheet_actions_from_entry(
                                 })),
                             );
                         }
+                        let atk_ability = if is_finesse {
+                            "finesse"
+                        } else if is_ranged {
+                            "dex"
+                        } else {
+                            "str"
+                        };
+                        if !map.contains_key("attack_ability") {
+                            map.insert(
+                                String::from("attack_ability"),
+                                Value::String(atk_ability.to_string()),
+                            );
+                        }
+                        let bonuses = obj.get("bonuses").and_then(Value::as_object);
+                        let magic_atk = bonuses
+                            .and_then(|b| b.get("attack"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let magic_dmg = bonuses
+                            .and_then(|b| b.get("damage"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        if magic_atk != 0 && !map.contains_key("attack_bonus_misc") {
+                            map.insert(
+                                String::from("attack_bonus_misc"),
+                                Value::from(magic_atk),
+                            );
+                        }
+                        if !map.contains_key("attack_bonus") {
+                            if let Some(parts) =
+                                map.get_mut("damage_parts").and_then(Value::as_array_mut)
+                            {
+                                if let Some(first_obj) =
+                                    parts.first_mut().and_then(Value::as_object_mut)
+                                {
+                                    if let Some(raw_formula) = first_obj
+                                        .get("formula")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                    {
+                                        let mod_tok = match atk_ability {
+                                            "finesse" => "finesse_mod",
+                                            "dex" => "dex_mod",
+                                            _ => "str_mod",
+                                        };
+                                        let updated = append_symbolic_mod_to_formula(
+                                            &raw_formula,
+                                            mod_tok,
+                                            magic_dmg,
+                                        );
+                                        first_obj.insert(
+                                            String::from("formula"),
+                                            Value::String(updated),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     push_unique_sheet_action_value(sheet, "sheet_attacks", val);
                 }
+                let mut any_effect_has_uses = false;
                 if let Some(effects) = obj.get("effects").and_then(Value::as_array) {
                     for (idx, eff) in effects.iter().enumerate() {
                         if let Some(eobj) = eff.as_object() {
+                            if eobj
+                                .get("uses_max")
+                                .or_else(|| eobj.get("uses"))
+                                .and_then(crate::combat::parse_uses_value)
+                                .is_some()
+                            {
+                                any_effect_has_uses = true;
+                            }
                             let target_arr = if eobj.contains_key("attack_type")
                                 || eobj
                                     .get("damage_parts")
@@ -2481,27 +3022,101 @@ fn populate_structured_sheet_actions_from_entry(
                             } else {
                                 "sheet_features"
                             };
-                            let cat = if target_arr == "sheet_attacks" {
+                            let eff_cat = if target_arr == "sheet_attacks" {
                                 "attack"
                             } else {
                                 "feature"
                             };
-                            let val = action_value_from_obj(
+                            let mut val = action_value_from_obj(
                                 format!("{snapshot_id}:eff:{idx}"),
                                 &entry.name,
-                                cat,
+                                eff_cat,
                                 &entry.summary,
                                 eobj,
                             );
+                            if let Some(map) = val.as_object_mut() {
+                                if is_spell_item {
+                                    if let Some(t) = map
+                                        .get("attack_type")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                    {
+                                        if t == "melee" || t == "ranged" {
+                                            map.insert(
+                                                String::from("attack_type"),
+                                                Value::String(format!("{t}_spell")),
+                                            );
+                                        }
+                                    }
+                                }
+                                let eff_name = map
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !eff_name.is_empty()
+                                    && !eff_name.eq_ignore_ascii_case(&entry.name)
+                                    && !eff_name
+                                        .to_ascii_lowercase()
+                                        .contains(&entry.name.to_ascii_lowercase())
+                                {
+                                    map.insert(
+                                        String::from("name"),
+                                        Value::String(format!("{} — {eff_name}", entry.name)),
+                                    );
+                                }
+                            }
                             push_unique_sheet_action_value(sheet, target_arr, val);
                         }
                     }
                 }
+                if !has_dmg && !any_effect_has_uses {
+                    if let Some(uses) = parent_uses {
+                        let mut tracker = Map::new();
+                        tracker.insert(
+                            String::from("id"),
+                            Value::String(format!("{snapshot_id}:charges")),
+                        );
+                        tracker.insert(String::from("name"), Value::String(entry.name.clone()));
+                        tracker.insert(
+                            String::from("category"),
+                            Value::String(String::from("feature")),
+                        );
+                        tracker.insert(
+                            String::from("activation"),
+                            Value::String(String::from("Action")),
+                        );
+                        tracker.insert(String::from("uses_max"), Value::from(uses));
+                        tracker.insert(String::from("uses_remaining"), Value::from(uses));
+                        if let Some(rec) = parent_recharge {
+                            tracker.insert(String::from("recharge"), Value::String(rec));
+                        }
+                        if !entry.summary.trim().is_empty() {
+                            tracker.insert(
+                                String::from("description"),
+                                Value::String(entry.summary.trim().to_string()),
+                            );
+                        }
+                        push_unique_sheet_action_value(
+                            sheet,
+                            "sheet_features",
+                            Value::Object(tracker),
+                        );
+                    }
+                }
             }
         }
-        "feats" | "traits" => {
+        "feats" | "traits" | "features" => {
             let empty = Map::new();
             let obj = data.unwrap_or(&empty);
+            let parent_uses = obj
+                .get("uses_max")
+                .or_else(|| obj.get("uses"))
+                .and_then(crate::combat::parse_uses_value);
+            let parent_recharge = obj
+                .get("recharge")
+                .and_then(Value::as_str)
+                .and_then(crate::combat::normalize_recharge);
             let effects = obj
                 .get("effects")
                 .and_then(Value::as_array)
@@ -2509,13 +3124,42 @@ fn populate_structured_sheet_actions_from_entry(
             if let Some(eff_list) = effects {
                 for (idx, eff) in eff_list.iter().enumerate() {
                     if let Some(eobj) = eff.as_object() {
-                        let val = action_value_from_obj(
+                        let mut val = action_value_from_obj(
                             format!("{snapshot_id}:eff:{idx}"),
                             &entry.name,
                             "feature",
                             &entry.summary,
                             eobj,
                         );
+                        if let Some(map) = val.as_object_mut() {
+                            if !map.contains_key("uses_max") {
+                                if let Some(u) = parent_uses {
+                                    map.insert(String::from("uses_max"), Value::from(u));
+                                    map.insert(String::from("uses_remaining"), Value::from(u));
+                                }
+                            }
+                            if !map.contains_key("recharge") {
+                                if let Some(r) = &parent_recharge {
+                                    map.insert(String::from("recharge"), Value::String(r.clone()));
+                                }
+                            }
+                            let eff_name = map
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if !eff_name.is_empty()
+                                && !eff_name.eq_ignore_ascii_case(&entry.name)
+                                && !eff_name
+                                    .to_ascii_lowercase()
+                                    .contains(&entry.name.to_ascii_lowercase())
+                            {
+                                map.insert(
+                                    String::from("name"),
+                                    Value::String(format!("{} — {eff_name}", entry.name)),
+                                );
+                            }
+                        }
                         push_unique_sheet_action_value(sheet, "sheet_features", val);
                     }
                 }
@@ -2530,29 +3174,41 @@ fn populate_structured_sheet_actions_from_entry(
                 push_unique_sheet_action_value(sheet, "sheet_features", val);
             }
         }
+        "species" | "ancestries" => {
+            if let Some(traits) = data.and_then(|d| d.get("traits")).and_then(Value::as_array) {
+                for (idx, tr) in traits.iter().enumerate() {
+                    if let Some(tobj) = tr.as_object() {
+                        let val = action_value_from_obj(
+                            format!("{snapshot_id}:trait:{idx}"),
+                            &entry.name,
+                            "feature",
+                            &entry.summary,
+                            tobj,
+                        );
+                        push_unique_sheet_action_value(sheet, "sheet_features", val);
+                    }
+                }
+            }
+        }
+        "backgrounds" => {
+            if let Some(feat) = data.and_then(|d| d.get("feature")).and_then(Value::as_object) {
+                if feat
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    let val = action_value_from_obj(
+                        format!("{snapshot_id}:feature"),
+                        &entry.name,
+                        "feature",
+                        &entry.summary,
+                        feat,
+                    );
+                    push_unique_sheet_action_value(sheet, "sheet_features", val);
+                }
+            }
+        }
         _ => {}
-    }
-}
-
-fn append_sheet_note(sheet: &mut Map<String, Value>, key: &str, entry_name: &str) {
-    let existing = sheet
-        .get(key)
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .trim();
-    if existing.is_empty() {
-        sheet.insert(key.to_string(), Value::String(entry_name.to_string()));
-        return;
-    }
-    let already_present = existing
-        .split([',', '\n'])
-        .map(str::trim)
-        .any(|item| item == entry_name);
-    if !already_present {
-        sheet.insert(
-            key.to_string(),
-            Value::String(format!("{existing}, {entry_name}")),
-        );
     }
 }
 
@@ -3069,7 +3725,7 @@ mod tests {
     #[test]
     fn embedded_schema_parses_as_valid_json() {
         let parsed: Value = serde_json::from_str(COMPENDIUM_PACK_SCHEMA_JSON).unwrap();
-        assert_eq!(parsed["$defs"]["PackManifest"]["properties"]["schema_version"]["const"], 1);
+        assert_eq!(parsed["$defs"]["PackManifest"]["properties"]["schema_version"]["const"], 2);
     }
 
     #[test]
@@ -3205,7 +3861,7 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         let good_zip = src_dir.join("synthetic-pack.zip");
         let manifest_json = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-zip-pack",
             "name": "Synthetic Zip Pack",
             "system_id": "dnd5e",
@@ -3252,7 +3908,7 @@ mod tests {
         fs::create_dir_all(&dup_entry_dir).unwrap();
         fs::write(
             dup_entry_dir.join("pack.json"),
-            r#"{"schema_version":1,"id":"dup-e","name":"Dup","system_id":"dnd5e","categories":{"items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"dup-e","name":"Dup","system_id":"dnd5e","categories":{"items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(
@@ -3274,7 +3930,7 @@ mod tests {
         fs::create_dir_all(&escape_dir).unwrap();
         fs::write(
             escape_dir.join("pack.json"),
-            r#"{"schema_version":1,"id":"escape","name":"Escape","system_id":"dnd5e","categories":{"items":"../secret.json"}}"#,
+            r#"{"schema_version":2,"id":"escape","name":"Escape","system_id":"dnd5e","categories":{"items":"../secret.json"}}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -3286,7 +3942,7 @@ mod tests {
         fs::create_dir_all(&bad_json_dir).unwrap();
         fs::write(
             bad_json_dir.join("pack.json"),
-            r#"{"schema_version":1,"id":"bad-json","name":"BadJson","system_id":"dnd5e","categories":{"items":"items.json"}}"#,
+            r#"{"schema_version":2,"id":"bad-json","name":"BadJson","system_id":"dnd5e","categories":{"items":"items.json"}}"#,
         )
         .unwrap();
         fs::write(bad_json_dir.join("items.json"), "{not-an-array").unwrap();
@@ -3371,7 +4027,9 @@ mod tests {
         };
         apply_entry_to_sheet(&mut sheet, "syn-pack", &item_entry);
         apply_entry_to_sheet(&mut sheet, "syn-pack", &item_entry);
-        assert_eq!(sheet["inventory_notes"], "Example Lantern");
+        assert!(sheet.get("inventory_notes").is_none());
+        assert_eq!(sheet["sheet_inventory"][0]["name"], "Example Lantern");
+        assert_eq!(sheet["sheet_inventory"][0]["quantity"], 2);
         assert_eq!(sheet["_compendium_refs"].as_array().unwrap().len(), 2);
     }
 
@@ -3512,7 +4170,7 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
 
         let pack_a_manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-alpha",
             "name": "Alpha",
             "system_id": "dnd5e",
@@ -3524,7 +4182,7 @@ mod tests {
             { "id": "alpha_item", "name": "Alpha Old", "summary": "Old alpha." }
         ]);
         let pack_b_manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-beta",
             "name": "Beta",
             "system_id": "dnd5e",
@@ -3551,7 +4209,7 @@ mod tests {
 
         // Import a renamed zip replacing only syn-alpha; syn-beta must survive cleanly.
         let pack_a_v2_manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-alpha",
             "name": "Alpha",
             "system_id": "dnd5e",
@@ -3650,7 +4308,7 @@ mod tests {
         let dir_pack = dest_root.join("dnd5e").join("syn-dir-lazy");
         fs::create_dir_all(&dir_pack).unwrap();
         let dir_manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-dir-lazy",
             "name": "Lazy Dir Pack",
             "system_id": "dnd5e",
@@ -3677,7 +4335,7 @@ mod tests {
         fs::write(dir_pack.join("monsters.json"), serde_json::to_vec_pretty(&dir_monsters).unwrap()).unwrap();
 
         let zip_manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-zip-lazy",
             "name": "Lazy Zip Pack",
             "system_id": "dnd5e",
@@ -3736,7 +4394,7 @@ mod tests {
         let shared_dir = root.join("dnd5e").join("shared-items");
         fs::create_dir_all(&shared_dir).unwrap();
         let manifest = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "id": "syn-shared-pack",
             "name": "Synthetic Shared Pack",
             "system_id": "dnd5e",
@@ -3843,6 +4501,89 @@ mod tests {
     }
 
     #[test]
+    fn rejects_v1_manifest_and_deprecated_v1_keys_with_clear_errors() {
+        let root = temp_compendium_dir("reject_v1");
+
+        // 1. Reject schema_version: 1 manifest
+        let v1_dir = root.join("v1-manifest");
+        fs::create_dir_all(&v1_dir).unwrap();
+        fs::write(
+            v1_dir.join("pack.json"),
+            r#"{"schema_version":1,"id":"old-v1","name":"Old","system_id":"dnd5e","categories":{"items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(v1_dir.join("items.json"), "[]").unwrap();
+        assert!(matches!(
+            load_packs_from_path(&v1_dir),
+            Err(CompendiumError::UnsupportedSchemaVersion { found: 1, expected: 2, .. })
+        ));
+
+        // 2. Reject deprecated v1 keys across categories
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "spells",
+                r#"[{"id":"s1","name":"Ember Bolt","data":{"level":1}}]"#,
+                "level",
+            ),
+            (
+                "spells",
+                r#"[{"id":"s2","name":"Ember Bolt","data":{"casting_time":"Action"}}]"#,
+                "casting_time",
+            ),
+            (
+                "spells",
+                r#"[{"id":"s3","name":"Ember Bolt","data":{"higher_levels":"More damage."}}]"#,
+                "higher_levels",
+            ),
+            (
+                "spells",
+                r#"[{"id":"s4","name":"Tide Mend","data":{"healing_formula":"1d4 + spellcasting ability modifier"}}]"#,
+                "spell_mod",
+            ),
+            (
+                "items",
+                r#"[{"id":"i1","name":"Sunspire Wand","data":{"charges":7}}]"#,
+                "charges",
+            ),
+            (
+                "actions",
+                r#"[{"id":"a1","name":"Iron Slash","data":{"reach_or_range":"5 ft."}}]"#,
+                "reach_or_range",
+            ),
+            (
+                "feats",
+                r#"[{"id":"f1","name":"Lantern Ward","data":{"uses":1}}]"#,
+                "uses",
+            ),
+            (
+                "spells",
+                r#"[{"id":"s5","name":"Arc Ray","data":{"attack_type":"ranged"}}]"#,
+                "ranged_spell",
+            ),
+        ];
+        for (idx, (cat, json_body, expected_substr)) in cases.iter().enumerate() {
+            let dir = root.join(format!("bad-case-{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("pack.json"),
+                format!(
+                    r#"{{"schema_version":2,"id":"bad-{idx}","name":"Bad {idx}","system_id":"dnd5e","categories":{{"{cat}":"{cat}.json"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join(format!("{cat}.json")), json_body).unwrap();
+            let err = load_packs_from_path(&dir).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_substr),
+                "case {idx} ({cat}): expected '{expected_substr}' in error '{msg}'"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn apply_entry_to_sheet_populates_structured_actions_and_defenses() {
         let mut sheet = Map::new();
         let spell = CompendiumEntry {
@@ -3900,8 +4641,208 @@ mod tests {
         assert_eq!(sheet["sheet_attacks"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["sheet_features"].as_array().unwrap().len(), 1);
         assert_eq!(sheet["sheet_inventory"].as_array().unwrap().len(), 1);
-        assert_eq!(sheet["damage_resistances"].as_array().unwrap(), &vec![serde_json::json!("radiant")]);
+        // Item defenses remain gated on InventoryItem (never leaked onto base sheet).
+        assert!(sheet.get("damage_resistances").is_none());
+        assert_eq!(
+            sheet["sheet_inventory"][0]["damage_resistances"],
+            serde_json::json!(["radiant"])
+        );
+        // Clean notes: no spell_notes / inventory_notes dumps.
+        assert!(sheet.get("spell_notes").is_none());
+        assert!(sheet.get("inventory_notes").is_none());
+        assert_eq!(sheet["sheet_spells"][0]["prepared"], true);
+        assert_eq!(sheet["sheet_attacks"][0]["activation"], "Action");
+        assert_eq!(sheet["sheet_features"][0]["recharge"], "Short Rest");
         assert_eq!(sheet["_compendium_refs"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn standardize_v2_weapons_charges_species_class_and_derived_bonuses() {
+        let mut sheet: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "level": 5,
+            "str": 16,
+            "dex": 12,
+            "race": "Wayfarer",
+            "sheet_features": [{
+                "id": "ddb_feat_99",
+                "name": "Lantern Ward",
+                "external_ref": { "id": 99, "entity_type_id": 1 },
+                "uses_max": 2,
+                "uses_remaining": 1
+            }]
+        }))
+        .unwrap();
+
+        // Thrown melee weapon stays melee_weapon with str_mod + magic bonus.
+        let javelin = CompendiumEntry {
+            id: String::from("jav_plus_1"),
+            name: String::from("Arc Javelin"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Thrown spear."),
+            data: serde_json::json!({
+                "item_type": "weapon",
+                "category": "Weapon",
+                "range": "30/120 ft.",
+                "weapon_properties": ["Thrown"],
+                "damage_parts": [{ "formula": "1d6", "damage_type": "piercing" }],
+                "bonuses": { "attack": 1, "damage": 1 },
+                "cost": 250.5,
+                "attunement_requirement": "by a spellcaster"
+            }),
+            sheet_patch: None,
+        };
+        // Charged wand gets charge tracker + *_spell attack type on effects.
+        let wand = CompendiumEntry {
+            id: String::from("sunspire_wand"),
+            name: String::from("Sunspire Wand"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::from("Solar wand."),
+            data: serde_json::json!({
+                "item_type": "wand",
+                "category": "Wand",
+                "uses_max": 7,
+                "recharge": "Dawn",
+                "damage_resistances": ["fire"],
+                "effects": [{
+                    "name": "Sunbeam",
+                    "activation": "action",
+                    "attack_type": "ranged",
+                    "description": "Projects solar bolt."
+                }]
+            }),
+            sheet_patch: None,
+        };
+        // Species patch with "species" maps to "race" on 2014 sheets and adds traits.
+        let species = CompendiumEntry {
+            id: String::from("riverfolk"),
+            name: String::from("Riverfolk"),
+            category: String::from("species"),
+            tags: vec![],
+            summary: String::from("River dwellers."),
+            data: serde_json::json!({
+                "traits": [{ "name": "Keen Eyes", "description": "Sharp vision." }]
+            }),
+            sheet_patch: Some(serde_json::from_value(serde_json::json!({ "species": "Riverfolk" })).unwrap()),
+        };
+        // Class sets spellcasting_ability when empty.
+        let cls = CompendiumEntry {
+            id: String::from("oracle"),
+            name: String::from("Oracle"),
+            category: String::from("classes"),
+            tags: vec![],
+            summary: String::from("Caster class."),
+            data: serde_json::json!({ "spellcasting": { "ability": "Wisdom", "type": "full" } }),
+            sheet_patch: None,
+        };
+        // Feat with generic sub-effect name never clobbers DDB entry or other feat.
+        let feat_a = CompendiumEntry {
+            id: String::from("feat_a"),
+            name: String::from("Lantern Ward"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::from("Ward feat."),
+            data: serde_json::json!({
+                "effects": [{ "name": "Benefit", "description": "First benefit." }]
+            }),
+            sheet_patch: None,
+        };
+        let feat_b = CompendiumEntry {
+            id: String::from("feat_b"),
+            name: String::from("Storm Step"),
+            category: String::from("feats"),
+            tags: vec![],
+            summary: String::from("Step feat."),
+            data: serde_json::json!({
+                "effects": [{ "name": "Benefit", "description": "Second benefit." }]
+            }),
+            sheet_patch: None,
+        };
+        let spell = CompendiumEntry {
+            id: String::from("ember_bolt"),
+            name: String::from("Ember Bolt"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Hot bolt."),
+            data: serde_json::json!({
+                "spell_level": 3,
+                "activation": "action",
+                "range": "120 ft.",
+                "upcast_note": "Increases by 1d6 for each slot level above 3rd.",
+                "damage_parts": [{ "formula": "6d6", "damage_type": "fire" }]
+            }),
+            sheet_patch: None,
+        };
+
+        for entry in [&javelin, &wand, &species, &cls, &feat_a, &feat_b, &spell] {
+            apply_entry_to_sheet(&mut sheet, "syn", entry);
+        }
+
+        // 2014 sheet keeps "race" and never acquires "species".
+        assert_eq!(sheet["race"], "Riverfolk");
+        assert!(sheet.get("species").is_none());
+        assert_eq!(sheet["spellcasting_ability"], "wis");
+        assert_eq!(sheet["sheet_inventory"][0]["cost"], "250.5 gp");
+        assert_eq!(sheet["sheet_inventory"][0]["category"], "Weapon");
+        assert!(sheet.get("damage_resistances").is_none());
+
+        let actions = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let jav_act = actions.iter().find(|a| a.name == "Arc Javelin").unwrap();
+        assert_eq!(jav_act.attack_type.as_deref(), Some("melee_weapon"));
+        assert_eq!(jav_act.attack_ability.as_deref(), Some("str"));
+        assert_eq!(jav_act.attack_bonus_misc, Some(1));
+        assert_eq!(jav_act.attack_bonus, Some(7)); // str +3, prof +3, misc +1
+        assert_eq!(jav_act.damage_parts[0].formula, "1d6+3+1");
+
+        let sunbeam = actions.iter().find(|a| a.name.contains("Sunbeam")).unwrap();
+        assert_eq!(sunbeam.attack_type.as_deref(), Some("ranged_spell"));
+
+        let wand_tracker = actions.iter().find(|a| a.id.ends_with(":charges")).unwrap();
+        assert_eq!(wand_tracker.uses_max, Some(7));
+        assert_eq!(wand_tracker.recharge.as_deref(), Some("Dawn"));
+
+        // Sub-effects stay scoped and never overwrite DDB entry or each other.
+        assert!(actions.iter().any(|a| a.id == "ddb_feat_99"));
+        assert!(actions.iter().any(|a| a.name == "Lantern Ward — Benefit"));
+        assert!(actions.iter().any(|a| a.name == "Storm Step — Benefit"));
+
+        // Spell preserves level, prepared, and auto-parsed upcast_scaling.
+        let sp = actions.iter().find(|a| a.name == "Ember Bolt").unwrap();
+        assert_eq!(sp.spell_level, Some(3));
+        assert_eq!(sp.prepared, Some(true));
+        assert_eq!(sp.upcast_scaling.len(), 1);
+        assert_eq!(sp.upcast_scaling[0].formula.as_deref(), Some("1d6"));
+
+        // Derived PC spell snapshot omits PC-specific baked attack_bonus / save_dc.
+        let actor = crate::campaign::ActorRecord {
+            id: 1,
+            name: String::from("Kestrel"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: serde_json::json!({
+                "actor_kind": "pc",
+                "sheet_spells": [{
+                    "id": "ddb_spell_1",
+                    "name": "Ember Bolt",
+                    "spell_level": 3,
+                    "attack_bonus": 9,
+                    "attack_type": "ranged_spell",
+                    "save_dc": 17,
+                    "save_ability": "dex",
+                    "description": "Baked bonuses must not leak."
+                }]
+            })
+            .to_string(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let derived = derive_campaign_compendium_snapshots(&[actor], 10);
+        let parsed = derived[0].parse_entry().unwrap();
+        assert!(parsed.data.get("attack_bonus").is_none());
+        assert!(parsed.data.get("save_dc").is_none());
     }
 
     #[test]
