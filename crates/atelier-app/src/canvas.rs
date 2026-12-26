@@ -1,6 +1,8 @@
 use crate::theme;
-use atelier_core::campaign::{SceneRecord, TokenRecord, MIN_TOKEN_SIZE};
-use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind, MapKind};
+use atelier_core::campaign::{
+    MapRecord, SceneRecord, TokenRecord, MAX_MAP_SCALE, MIN_MAP_SCALE, MIN_TOKEN_SIZE,
+};
+use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::collections::HashMap;
 
@@ -79,17 +81,18 @@ impl Camera2D {
         self.center += before.to_vec2() - after.to_vec2();
     }
 
-    pub fn reset(&mut self, map_size: Option<[u32; 2]>) {
+    pub fn reset_to_bounds(&mut self, bounds: Option<(f32, f32, f32, f32)>) {
         self.zoom = 1.0;
-        self.center = match map_size {
-            Some([w, h]) => Vec2::new(w as f32 * 0.5, h as f32 * 0.5),
+        self.center = match bounds {
+            Some((min_x, min_y, max_x, max_y)) => {
+                Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+            }
             None => Vec2::ZERO,
         };
     }
 }
 
 pub struct CachedMapTexture {
-    pub hash: String,
     pub texture: TextureHandle,
     pub size: [u32; 2],
 }
@@ -114,7 +117,13 @@ pub struct CanvasState {
     pub ruler_end: Option<Pos2>,
     pub marquee_start: Option<Pos2>,
     pub marquee_end: Option<Pos2>,
-    pub map_texture: Option<CachedMapTexture>,
+    pub selected_placement_id: Option<i64>,
+    pub dragging_placement_id: Option<i64>,
+    placement_drag_grab_offset: Vec2,
+    placement_drag_moved: bool,
+    pub move_tokens_with_map: bool,
+    drag_carried_tokens: Vec<(i64, Vec2)>,
+    pub map_textures: HashMap<String, CachedMapTexture>,
     pub map_thumbnails: HashMap<String, CachedMapTexture>,
     pub token_textures: HashMap<String, CachedMapTexture>,
 }
@@ -141,7 +150,13 @@ impl Default for CanvasState {
             ruler_end: None,
             marquee_start: None,
             marquee_end: None,
-            map_texture: None,
+            selected_placement_id: None,
+            dragging_placement_id: None,
+            placement_drag_grab_offset: Vec2::ZERO,
+            placement_drag_moved: false,
+            move_tokens_with_map: false,
+            drag_carried_tokens: Vec::new(),
+            map_textures: HashMap::new(),
             map_thumbnails: HashMap::new(),
             token_textures: HashMap::new(),
         }
@@ -150,6 +165,7 @@ impl Default for CanvasState {
 
 pub enum CanvasAction {
     TokenMoved { token_id: i64, x: f32, y: f32 },
+    PlacementMoved { placement_id: i64, x: f32, y: f32 },
 }
 
 #[derive(Debug, Clone)]
@@ -281,26 +297,42 @@ impl CanvasState {
             egui::TextureOptions::LINEAR,
         );
         self.token_textures.insert(
-            hash.clone(),
+            hash,
             CachedMapTexture {
-                hash,
                 texture,
                 size: decoded.size,
             },
         );
     }
 
+    pub fn clear_placement_selection(&mut self) {
+        self.selected_placement_id = None;
+        self.dragging_placement_id = None;
+        self.placement_drag_grab_offset = Vec2::ZERO;
+        self.placement_drag_moved = false;
+        self.move_tokens_with_map = false;
+        self.drag_carried_tokens.clear();
+    }
+
+    pub fn retain_map_textures(&mut self, keep_hashes: &[String]) {
+        self.map_textures
+            .retain(|hash, _| keep_hashes.contains(hash));
+    }
+
     pub fn upload_decoded_map(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
+        let hash = decoded.hash.clone();
         let texture = ctx.load_texture(
-            format!("battlemap_{}", decoded.hash),
+            format!("battlemap_{hash}"),
             decoded.color_image,
             egui::TextureOptions::LINEAR,
         );
-        self.map_texture = Some(CachedMapTexture {
-            hash: decoded.hash,
-            texture,
-            size: decoded.size,
-        });
+        self.map_textures.insert(
+            hash,
+            CachedMapTexture {
+                texture,
+                size: decoded.size,
+            },
+        );
     }
 
     pub fn upload_decoded_thumbnail(&mut self, ctx: &egui::Context, decoded: DecodedMapImage) {
@@ -311,9 +343,8 @@ impl CanvasState {
             egui::TextureOptions::LINEAR,
         );
         self.map_thumbnails.insert(
-            hash.clone(),
+            hash,
             CachedMapTexture {
-                hash,
                 texture,
                 size: decoded.size,
             },
@@ -323,8 +354,10 @@ impl CanvasState {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        scene: &SceneRecord,
+        scene: &mut SceneRecord,
+        maps: &[MapRecord],
         tokens: &mut [TokenRecord],
+        allow_map_edit: bool,
     ) -> Vec<CanvasAction> {
         let mut actions = Vec::new();
         let available = ui.available_size();
@@ -332,6 +365,21 @@ impl CanvasState {
         let painter = ui.painter_at(rect);
 
         painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
+
+        if !allow_map_edit
+            || self.tool != CanvasTool::Select
+            || self
+                .selected_placement_id
+                .is_some_and(|pid| !scene.placements.iter().any(|p| p.id == pid))
+        {
+            self.clear_placement_selection();
+        }
+        if allow_map_edit
+            && self.selected_placement_id.is_some()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.clear_placement_selection();
+        }
 
         // Pinch-to-zoom, Ctrl/Cmd+scroll zoom, and auto/manual trackpad vs mouse scroll handling.
         if response.hovered() {
@@ -362,24 +410,80 @@ impl CanvasState {
             self.camera.center -= response.drag_delta() / self.camera.zoom;
         }
 
-        // Draw battlemap image.
-        if let Some(map) = &self.map_texture {
-            let min = self.camera.world_to_screen(Pos2::ZERO, rect);
-            let max = self.camera.world_to_screen(
-                Pos2::new(map.size[0] as f32, map.size[1] as f32),
-                rect,
-            );
-            painter.image(
-                map.texture.id(),
-                Rect::from_min_max(min, max),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        // Draw active-scene map placements in ascending z-order with per-map clipped grids.
+        for placement in &scene.placements {
+            let Some(map) = maps.iter().find(|m| m.id == placement.map_id) else {
+                continue;
+            };
+            let (min_x, min_y, max_x, max_y) = placement.world_bounds(map);
+            let s_min = self.camera.world_to_screen(Pos2::new(min_x, min_y), rect);
+            let s_max = self.camera.world_to_screen(Pos2::new(max_x, max_y), rect);
+            let map_rect = Rect::from_min_max(s_min, s_max);
+            if !map_rect.intersects(rect) {
+                continue;
+            }
+            if let Some(tex) = self.map_textures.get(&map.asset_hash) {
+                painter.image(
+                    tex.texture.id(),
+                    map_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.rect_filled(map_rect, 0.0, theme::BG_PANEL);
+                painter.rect_stroke(
+                    map_rect,
+                    0.0,
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    map_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("Loading '{}'...", map.name),
+                    FontId::proportional(13.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+
+            if !placement.is_gridless() {
+                let clip = map_rect.intersect(rect);
+                if clip.width() > 0.0 && clip.height() > 0.0 {
+                    let eff_scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+                    let eff_size = (placement.grid_size * eff_scale).max(8.0);
+                    let eff_ox = placement.x + placement.grid_offset_x * eff_scale;
+                    let eff_oy = placement.y + placement.grid_offset_y * eff_scale;
+                    draw_clipped_grid(
+                        &painter.with_clip_rect(clip),
+                        rect,
+                        &self.camera,
+                        placement.grid_kind,
+                        eff_size,
+                        eff_ox,
+                        eff_oy,
+                    );
+                }
+            }
+
+            if allow_map_edit && self.selected_placement_id == Some(placement.id) {
+                painter.rect_stroke(
+                    map_rect,
+                    0.0,
+                    Stroke::new(2.5_f32, theme::ACCENT_BRASS),
+                    StrokeKind::Outside,
+                );
+                for corner in [
+                    map_rect.left_top(),
+                    map_rect.right_top(),
+                    map_rect.left_bottom(),
+                    map_rect.right_bottom(),
+                ] {
+                    painter.circle_filled(corner, 4.5, theme::ACCENT_BRASS);
+                }
+            }
         }
 
-        draw_grid(&painter, rect, &self.camera, scene);
-
-        // Primary pointer interactions (Select/Drag token or Ruler).
+        // Primary pointer interactions (Select/Drag token, GM double-click map, or Ruler).
         let (primary_down, primary_pressed, press_origin, pointer_latest) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
@@ -401,21 +505,42 @@ impl CanvasState {
         if !space_held {
             match self.tool {
                 CanvasTool::Select => {
-                    self.handle_token_input(
+                    self.handle_select_input(
                         &response,
                         rect,
                         scene,
+                        maps,
                         tokens,
+                        allow_map_edit,
                         primary_down,
                         primary_pressed,
                         press_origin,
                         pointer_latest,
                         &mut actions,
                     );
-                    if self.dragging_token_id.is_some() {
+                    if self.dragging_token_id.is_some() || self.dragging_placement_id.is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     } else if self.hovered_token_id.is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    } else if allow_map_edit
+                        && self.selected_placement_id.is_some_and(|sel_id| {
+                            response.hover_pos().is_some_and(|pos| {
+                                let w = self.camera.screen_to_world(pos, rect);
+                                scene
+                                    .placements
+                                    .iter()
+                                    .find(|p| p.id == sel_id)
+                                    .and_then(|p| {
+                                        maps.iter().find(|m| m.id == p.map_id).map(|m| {
+                                            let (a, b, c, d) = p.world_bounds(m);
+                                            w.x >= a && w.x <= c && w.y >= b && w.y <= d
+                                        })
+                                    })
+                                    .unwrap_or(false)
+                            })
+                        })
+                    {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
                     }
                 }
                 CanvasTool::AreaSelect => {
@@ -423,6 +548,7 @@ impl CanvasState {
                         &response,
                         rect,
                         scene,
+                        maps,
                         tokens,
                         primary_down,
                         primary_pressed,
@@ -444,7 +570,9 @@ impl CanvasState {
                     let pointer_world = response
                         .interact_pointer_pos()
                         .map(|pos| self.camera.screen_to_world(pos, rect))
-                        .map(|world| self.snap_ruler_world(world, scene, alt_held, shift_held));
+                        .map(|world| {
+                            self.snap_ruler_world(world, scene, maps, alt_held, shift_held)
+                        });
                     self.update_ruler_state(
                         primary_down,
                         response.drag_started_by(egui::PointerButton::Primary),
@@ -461,6 +589,7 @@ impl CanvasState {
             rect,
             &self.camera,
             scene,
+            maps,
             tokens,
             &selected_ids,
             self.hovered_token_id,
@@ -491,7 +620,7 @@ impl CanvasState {
         }
 
         if let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end) {
-            draw_ruler(&painter, rect, &self.camera, scene, a, b);
+            draw_ruler(&painter, rect, &self.camera, scene, maps, a, b);
         }
 
         actions
@@ -564,12 +693,23 @@ impl CanvasState {
         &self,
         world: Pos2,
         scene: &SceneRecord,
+        maps: &[MapRecord],
         free_measure: bool,
         flip_target: bool,
     ) -> Pos2 {
-        if free_measure || !self.snap_to_grid || scene_is_gridless(scene) {
+        if free_measure || !self.snap_to_grid {
             return world;
         }
+        let Some((placement, _)) = scene.topmost_placement_at(maps, world.x, world.y) else {
+            return world;
+        };
+        if placement.is_gridless() {
+            return world;
+        }
+        let eff_scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+        let eff_size = (placement.grid_size * eff_scale).max(8.0);
+        let eff_ox = placement.x + placement.grid_offset_x * eff_scale;
+        let eff_oy = placement.y + placement.grid_offset_y * eff_scale;
         let target = match (self.ruler_snap_mode, flip_target) {
             (RulerSnapMode::Center, false) | (RulerSnapMode::Vertex, true) => RulerSnapMode::Center,
             (RulerSnapMode::Vertex, false) | (RulerSnapMode::Center, true) => RulerSnapMode::Vertex,
@@ -578,18 +718,18 @@ impl CanvasState {
             RulerSnapMode::Center => snap_to_cell_center(
                 world.x,
                 world.y,
-                scene.grid_kind,
-                scene.grid_size,
-                scene.grid_offset_x,
-                scene.grid_offset_y,
+                placement.grid_kind,
+                eff_size,
+                eff_ox,
+                eff_oy,
             ),
             RulerSnapMode::Vertex => snap_to_vertex(
                 world.x,
                 world.y,
-                scene.grid_kind,
-                scene.grid_size,
-                scene.grid_offset_x,
-                scene.grid_offset_y,
+                placement.grid_kind,
+                eff_size,
+                eff_ox,
+                eff_oy,
             ),
         };
         Pos2::new(sx, sy)
@@ -624,12 +764,14 @@ impl CanvasState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_token_input(
+    fn handle_select_input(
         &mut self,
         response: &egui::Response,
         rect: Rect,
-        scene: &SceneRecord,
+        scene: &mut SceneRecord,
+        maps: &[MapRecord],
         tokens: &mut [TokenRecord],
+        allow_map_edit: bool,
         primary_down: bool,
         primary_pressed: bool,
         press_origin: Option<Pos2>,
@@ -638,17 +780,66 @@ impl CanvasState {
     ) {
         self.hovered_token_id = response.hover_pos().and_then(|pos| {
             let world = self.camera.screen_to_world(pos, rect);
-            hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
+            let cell = token_cell_size(scene, maps, world.x, world.y);
+            hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
         });
 
-        // Acquire grab on initial press using press_origin so quick drags near token edges still hit.
+        // GM-only double-click on a placed map (when no token is under cursor) selects it for editing.
+        if allow_map_edit && response.double_clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos().or(press_origin) {
+                let world = self.camera.screen_to_world(pos, rect);
+                let cell = token_cell_size(scene, maps, world.x, world.y);
+                if hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world).is_none() {
+                    if let Some((p, _)) = scene.topmost_placement_at(maps, world.x, world.y) {
+                        self.selected_placement_id = Some(p.id);
+                        self.dragging_placement_id = None;
+                        self.placement_drag_moved = false;
+                        self.move_tokens_with_map = false;
+                        self.drag_carried_tokens.clear();
+                        self.clear_token_selection();
+                    } else {
+                        self.clear_placement_selection();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Acquire grab on initial press; tokens always take precedence over placed maps.
         if (primary_pressed && response.hovered())
             || (response.drag_started_by(egui::PointerButton::Primary)
-                && self.dragging_token_id.is_none())
+                && self.dragging_token_id.is_none()
+                && self.dragging_placement_id.is_none())
         {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
-                self.begin_scene_token_grab(world, scene.id, scene.grid_size, tokens);
+                let cell = token_cell_size(scene, maps, world.x, world.y);
+                if hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world).is_some() {
+                    self.clear_placement_selection();
+                    self.begin_scene_token_grab(world, scene.id, cell, tokens);
+                } else if allow_map_edit {
+                    if let Some(sel_id) = self.selected_placement_id {
+                        let inside_selected = scene
+                            .placements
+                            .iter()
+                            .find(|p| p.id == sel_id)
+                            .and_then(|p| {
+                                maps.iter().find(|m| m.id == p.map_id).map(|m| {
+                                    let bounds = p.world_bounds(m);
+                                    let inside = world.x >= bounds.0
+                                        && world.x <= bounds.2
+                                        && world.y >= bounds.1
+                                        && world.y <= bounds.3;
+                                    (p.x, p.y, bounds, inside)
+                                })
+                            });
+                        if let Some((px, py, bounds, true)) = inside_selected {
+                            self.begin_placement_grab(sel_id, px, py, bounds, world, scene.id, tokens);
+                        } else {
+                            self.clear_placement_selection();
+                        }
+                    }
+                }
             }
         }
 
@@ -660,17 +851,136 @@ impl CanvasState {
                         self.drag_moved = true;
                     }
                 }
+            } else if let Some(sel_id) = self.dragging_placement_id {
+                if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(screen_pos, rect);
+                    if self.update_dragged_placement(sel_id, world, scene, tokens) {
+                        self.placement_drag_moved = true;
+                    }
+                }
             }
         } else if self.dragging_token_id.is_some() {
-            self.finish_token_grab(scene, tokens, actions);
+            self.finish_token_grab(scene, maps, tokens, actions);
+        } else if self.dragging_placement_id.is_some() {
+            self.finish_placement_grab(scene, tokens, actions);
         }
 
-        if response.clicked_by(egui::PointerButton::Primary) && !self.drag_moved {
+        if response.clicked_by(egui::PointerButton::Primary)
+            && !self.drag_moved
+            && !self.placement_drag_moved
+        {
             if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(pos, rect);
-                let hit =
-                    hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world);
-                self.set_single_selected_token(hit);
+                let cell = token_cell_size(scene, maps, world.x, world.y);
+                let hit = hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world);
+                if hit.is_some() {
+                    self.clear_placement_selection();
+                    self.set_single_selected_token(hit);
+                } else if self.selected_placement_id.is_some_and(|sel_id| {
+                    !scene
+                        .placements
+                        .iter()
+                        .find(|p| p.id == sel_id)
+                        .and_then(|p| maps.iter().find(|m| m.id == p.map_id).map(|m| p.world_bounds(m)))
+                        .is_some_and(|(a, b, c, d)| {
+                            world.x >= a && world.x <= c && world.y >= b && world.y <= d
+                        })
+                }) {
+                    self.clear_placement_selection();
+                } else {
+                    self.set_single_selected_token(None);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_placement_grab(
+        &mut self,
+        placement_id: i64,
+        px: f32,
+        py: f32,
+        bounds: (f32, f32, f32, f32),
+        world: Pos2,
+        scene_id: i64,
+        tokens: &[TokenRecord],
+    ) {
+        self.dragging_placement_id = Some(placement_id);
+        self.placement_drag_grab_offset = world - Pos2::new(px, py);
+        self.placement_drag_moved = false;
+        self.drag_carried_tokens = if self.move_tokens_with_map {
+            let (min_x, min_y, max_x, max_y) = bounds;
+            tokens
+                .iter()
+                .filter(|t| {
+                    t.scene_id == scene_id
+                        && t.x >= min_x
+                        && t.x <= max_x
+                        && t.y >= min_y
+                        && t.y <= max_y
+                })
+                .map(|t| (t.id, Vec2::new(t.x - px, t.y - py)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn update_dragged_placement(
+        &self,
+        placement_id: i64,
+        pointer_world: Pos2,
+        scene: &mut SceneRecord,
+        tokens: &mut [TokenRecord],
+    ) -> bool {
+        let Some(p) = scene.placements.iter_mut().find(|p| p.id == placement_id) else {
+            return false;
+        };
+        let target = pointer_world - self.placement_drag_grab_offset;
+        if (p.x - target.x).abs() > 0.25 || (p.y - target.y).abs() > 0.25 {
+            p.x = target.x;
+            p.y = target.y;
+            let (px, py) = (p.x, p.y);
+            for &(tid, rel) in &self.drag_carried_tokens {
+                if let Some(tok) = tokens.iter_mut().find(|t| t.id == tid) {
+                    tok.x = px + rel.x;
+                    tok.y = py + rel.y;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn finish_placement_grab(
+        &mut self,
+        scene: &SceneRecord,
+        tokens: &[TokenRecord],
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        let Some(placement_id) = self.dragging_placement_id.take() else {
+            return;
+        };
+        let moved = std::mem::take(&mut self.placement_drag_moved);
+        let carried = std::mem::take(&mut self.drag_carried_tokens);
+        self.placement_drag_grab_offset = Vec2::ZERO;
+        if !moved {
+            return;
+        }
+        if let Some(p) = scene.placements.iter().find(|p| p.id == placement_id) {
+            actions.push(CanvasAction::PlacementMoved {
+                placement_id,
+                x: p.x,
+                y: p.y,
+            });
+        }
+        for (tid, _) in carried {
+            if let Some(tok) = tokens.iter().find(|t| t.id == tid) {
+                actions.push(CanvasAction::TokenMoved {
+                    token_id: tid,
+                    x: tok.x,
+                    y: tok.y,
+                });
             }
         }
     }
@@ -681,6 +991,7 @@ impl CanvasState {
         response: &egui::Response,
         rect: Rect,
         scene: &SceneRecord,
+        maps: &[MapRecord],
         tokens: &mut [TokenRecord],
         primary_down: bool,
         primary_pressed: bool,
@@ -690,7 +1001,8 @@ impl CanvasState {
     ) {
         self.hovered_token_id = response.hover_pos().and_then(|pos| {
             let world = self.camera.screen_to_world(pos, rect);
-            hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
+            let cell = token_cell_size(scene, maps, world.x, world.y);
+            hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
         });
 
         if (primary_pressed && response.hovered())
@@ -700,8 +1012,9 @@ impl CanvasState {
         {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
+                let cell = token_cell_size(scene, maps, world.x, world.y);
                 if let Some(hit_id) =
-                    hit_test_scene_token(tokens, scene.id, scene.grid_size, self.camera.zoom, world)
+                    hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
                 {
                     if self.is_token_selected(hit_id) {
                         self.latch_token_grab(hit_id, world, tokens);
@@ -731,15 +1044,16 @@ impl CanvasState {
                 }
             }
         } else if self.dragging_token_id.is_some() {
-            self.finish_token_grab(scene, tokens, actions);
+            self.finish_token_grab(scene, maps, tokens, actions);
         } else if let (Some(a), Some(b)) = (self.marquee_start.take(), self.marquee_end.take()) {
-            self.apply_marquee_selection(scene, tokens, a, b);
+            self.apply_marquee_selection(scene, maps, tokens, a, b);
         }
     }
 
     fn apply_marquee_selection(
         &mut self,
         scene: &SceneRecord,
+        maps: &[MapRecord],
         tokens: &[TokenRecord],
         world_a: Pos2,
         world_b: Pos2,
@@ -754,13 +1068,8 @@ impl CanvasState {
                 .collect();
             self.set_selected_tokens(ids);
         } else {
-            let hit = hit_test_scene_token(
-                tokens,
-                scene.id,
-                scene.grid_size,
-                self.camera.zoom,
-                world_b,
-            );
+            let cell = token_cell_size(scene, maps, world_b.x, world_b.y);
+            let hit = hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world_b);
             self.set_single_selected_token(hit);
         }
     }
@@ -874,6 +1183,7 @@ impl CanvasState {
     fn finish_token_grab(
         &mut self,
         scene: &SceneRecord,
+        maps: &[MapRecord],
         tokens: &mut [TokenRecord],
         actions: &mut Vec<CanvasAction>,
     ) {
@@ -893,17 +1203,25 @@ impl CanvasState {
         };
         for tid in ids {
             if let Some(token) = tokens.iter_mut().find(|t| t.id == tid) {
-                if self.snap_to_grid && !scene_is_gridless(scene) {
-                    let (sx, sy) = snap_to_cell_center(
-                        token.x,
-                        token.y,
-                        scene.grid_kind,
-                        scene.grid_size,
-                        scene.grid_offset_x,
-                        scene.grid_offset_y,
-                    );
-                    token.x = sx;
-                    token.y = sy;
+                if self.snap_to_grid {
+                    if let Some((placement, _)) = scene.topmost_placement_at(maps, token.x, token.y) {
+                        if !placement.is_gridless() {
+                            let eff_scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+                            let eff_size = (placement.grid_size * eff_scale).max(8.0);
+                            let eff_ox = placement.x + placement.grid_offset_x * eff_scale;
+                            let eff_oy = placement.y + placement.grid_offset_y * eff_scale;
+                            let (sx, sy) = snap_to_cell_center(
+                                token.x,
+                                token.y,
+                                placement.grid_kind,
+                                eff_size,
+                                eff_ox,
+                                eff_oy,
+                            );
+                            token.x = sx;
+                            token.y = sy;
+                        }
+                    }
                 }
                 actions.push(CanvasAction::TokenMoved {
                     token_id: token.id,
@@ -953,40 +1271,51 @@ fn hit_test_filtered_tokens<'a>(
         .map(|token| token.id)
 }
 
-fn scene_is_gridless(scene: &SceneRecord) -> bool {
-    scene.map_kind == MapKind::World || scene.grid_kind == GridKind::None
+pub fn token_cell_size(scene: &SceneRecord, maps: &[MapRecord], wx: f32, wy: f32) -> f32 {
+    if let Some((p, _)) = scene.topmost_placement_at(maps, wx, wy) {
+        if !p.is_gridless() {
+            let eff_scale = p.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+            return (p.grid_size * eff_scale).max(8.0);
+        }
+    }
+    scene.default_grid_size.max(8.0)
 }
 
-fn draw_grid(painter: &egui::Painter, rect: Rect, camera: &Camera2D, scene: &SceneRecord) {
-    if scene_is_gridless(scene) {
-        return;
-    }
-
-    let size = scene.grid_size.max(8.0);
-    if size * camera.zoom < 6.0 {
+fn draw_clipped_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera2D,
+    grid_kind: GridKind,
+    grid_size: f32,
+    grid_offset_x: f32,
+    grid_offset_y: f32,
+) {
+    let size = grid_size.max(8.0);
+    if size * camera.zoom < 6.0 || grid_kind == GridKind::None {
         return;
     }
 
     let stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
-    let world_min = camera.screen_to_world(rect.min, rect);
-    let world_max = camera.screen_to_world(rect.max, rect);
+    let clip = painter.clip_rect();
+    let world_min = camera.screen_to_world(clip.min.max(rect.min), rect);
+    let world_max = camera.screen_to_world(clip.max.min(rect.max), rect);
 
-    match scene.grid_kind {
+    match grid_kind {
         GridKind::None => {}
         GridKind::Square => {
-            let start_col = ((world_min.x - scene.grid_offset_x) / size).floor() as i32;
-            let end_col = ((world_max.x - scene.grid_offset_x) / size).ceil() as i32;
-            let start_row = ((world_min.y - scene.grid_offset_y) / size).floor() as i32;
-            let end_row = ((world_max.y - scene.grid_offset_y) / size).ceil() as i32;
+            let start_col = ((world_min.x - grid_offset_x) / size).floor() as i32;
+            let end_col = ((world_max.x - grid_offset_x) / size).ceil() as i32;
+            let start_row = ((world_min.y - grid_offset_y) / size).floor() as i32;
+            let end_row = ((world_max.y - grid_offset_y) / size).ceil() as i32;
 
             for col in start_col..=end_col {
-                let wx = scene.grid_offset_x + col as f32 * size;
+                let wx = grid_offset_x + col as f32 * size;
                 let top = camera.world_to_screen(Pos2::new(wx, world_min.y), rect);
                 let bottom = camera.world_to_screen(Pos2::new(wx, world_max.y), rect);
                 painter.line_segment([top, bottom], stroke);
             }
             for row in start_row..=end_row {
-                let wy = scene.grid_offset_y + row as f32 * size;
+                let wy = grid_offset_y + row as f32 * size;
                 let left = camera.world_to_screen(Pos2::new(world_min.x, wy), rect);
                 let right = camera.world_to_screen(Pos2::new(world_max.x, wy), rect);
                 painter.line_segment([left, right], stroke);
@@ -995,19 +1324,19 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, camera: &Camera2D, scene: &Sce
         GridKind::Hex => {
             let radius = size / 3.0_f32.sqrt();
             let row_h = radius * 1.5;
-            let start_r = ((world_min.y - scene.grid_offset_y) / row_h).floor() as i32 - 1;
-            let end_r = ((world_max.y - scene.grid_offset_y) / row_h).ceil() as i32 + 1;
+            let start_r = ((world_min.y - grid_offset_y) / row_h).floor() as i32 - 1;
+            let end_r = ((world_max.y - grid_offset_y) / row_h).ceil() as i32 + 1;
 
             for r in start_r..=end_r {
                 let row_shift = r as f32 * 0.5;
                 let start_q =
-                    (((world_min.x - scene.grid_offset_x) / size) - row_shift).floor() as i32 - 1;
+                    (((world_min.x - grid_offset_x) / size) - row_shift).floor() as i32 - 1;
                 let end_q =
-                    (((world_max.x - scene.grid_offset_x) / size) - row_shift).ceil() as i32 + 1;
+                    (((world_max.x - grid_offset_x) / size) - row_shift).ceil() as i32 + 1;
 
                 for q in start_q..=end_q {
-                    let cx = scene.grid_offset_x + size * (q as f32 + row_shift);
-                    let cy = scene.grid_offset_y + row_h * r as f32;
+                    let cx = grid_offset_x + size * (q as f32 + row_shift);
+                    let cy = grid_offset_y + row_h * r as f32;
                     let mut corners = [Pos2::ZERO; 6];
                     for (idx, corner) in corners.iter_mut().enumerate() {
                         let angle = std::f32::consts::FRAC_PI_6
@@ -1031,14 +1360,15 @@ fn draw_tokens(
     rect: Rect,
     camera: &Camera2D,
     scene: &SceneRecord,
+    maps: &[MapRecord],
     tokens: &[TokenRecord],
     selected_ids: &[i64],
     hovered_id: Option<i64>,
     active_turn_id: Option<i64>,
     token_textures: &HashMap<String, CachedMapTexture>,
 ) {
-    let cell = scene.grid_size.max(8.0);
     for token in tokens.iter().filter(|t| t.scene_id == scene.id) {
+        let cell = token_cell_size(scene, maps, token.x, token.y);
         let center = camera.world_to_screen(Pos2::new(token.x, token.y), rect);
         let radius = token.size.max(MIN_TOKEN_SIZE) * cell * 0.45 * camera.zoom;
         let base_fill = parse_hex_color(&token.color);
@@ -1284,6 +1614,7 @@ fn draw_ruler(
     rect: Rect,
     camera: &Camera2D,
     scene: &SceneRecord,
+    maps: &[MapRecord],
     a: Pos2,
     b: Pos2,
 ) {
@@ -1293,15 +1624,25 @@ fn draw_ruler(
     painter.circle_filled(sa, 4.5, theme::RULER_GOLD);
     painter.circle_filled(sb, 4.5, theme::RULER_GOLD);
 
-    let (cells, units) = measure_distance(
-        a.x,
-        a.y,
-        b.x,
-        b.y,
-        scene.grid_size,
-        scene.unit_per_cell,
-    );
-    let label = format!("{units:.1} {} ({cells:.1} cells)", scene.unit_label);
+    let (grid_size, unit_per_cell, unit_label) = scene
+        .topmost_placement_at(maps, a.x, a.y)
+        .or_else(|| scene.topmost_placement_at(maps, b.x, b.y))
+        .filter(|(p, _)| !p.is_gridless())
+        .map(|(p, _)| {
+            let eff_scale = p.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+            (
+                (p.grid_size * eff_scale).max(8.0),
+                p.unit_per_cell,
+                p.unit_label.as_str(),
+            )
+        })
+        .unwrap_or((
+            scene.default_grid_size.max(8.0),
+            scene.default_unit_per_cell,
+            scene.default_unit_label.as_str(),
+        ));
+    let (cells, units) = measure_distance(a.x, a.y, b.x, b.y, grid_size, unit_per_cell);
+    let label = format!("{units:.1} {unit_label} ({cells:.1} cells)");
     let galley = painter.layout_no_wrap(label, FontId::monospace(12.5), theme::RULER_GOLD);
     let anchor = Pos2::new(
         (sa.x + sb.x) * 0.5 - galley.size().x * 0.5,
@@ -1365,6 +1706,7 @@ fn classify_scroll_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atelier_core::grid::MapKind;
 
     #[test]
     fn camera_world_screen_roundtrip_and_cursor_zoom() {
@@ -1415,18 +1757,15 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Arena"),
-            map_kind: MapKind::Zone,
-            grid_kind: GridKind::Square,
-            grid_size: 64.0,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell: 5.0,
-            unit_label: String::from("ft"),
-            map_asset_hash: None,
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         };
+        let maps: Vec<MapRecord> = Vec::new();
         let mut tokens = vec![TokenRecord {
             id: 42,
             scene_id: 1,
@@ -1443,11 +1782,11 @@ mod tests {
 
         // At zoom 0.2x, world radius (~28.8) expands to at least 14px / 0.2 = 70 world units.
         assert_eq!(
-            hit_test_token(&tokens, scene.grid_size, 0.2, Pos2::new(155.0, 100.0)),
+            hit_test_token(&tokens, scene.default_grid_size, 0.2, Pos2::new(155.0, 100.0)),
             Some(42)
         );
         assert_eq!(
-            hit_test_token(&tokens, scene.grid_size, 1.0, Pos2::new(155.0, 100.0)),
+            hit_test_token(&tokens, scene.default_grid_size, 1.0, Pos2::new(155.0, 100.0)),
             None
         );
 
@@ -1456,35 +1795,54 @@ mod tests {
             ..Default::default()
         };
         // Grab near perimeter (offset +20, -10) and drag cleanly without center-snapping jump.
-        let grabbed = state.begin_token_grab(Pos2::new(120.0, 90.0), scene.grid_size, &tokens);
+        let grabbed =
+            state.begin_token_grab(Pos2::new(120.0, 90.0), scene.default_grid_size, &tokens);
         assert_eq!(grabbed, Some(42));
         assert!(state.update_dragged_token(42, Pos2::new(160.0, 140.0), &mut tokens));
         state.drag_moved = true;
         let mut actions = Vec::new();
-        state.finish_token_grab(&scene, &mut tokens, &mut actions);
+        state.finish_token_grab(&scene, &maps, &mut tokens, &mut actions);
         assert!((tokens[0].x - 140.0).abs() < 1e-4);
         assert!((tokens[0].y - 150.0).abs() < 1e-4);
         assert_eq!(actions.len(), 1);
         assert_eq!(
-            hit_test_scene_token(&tokens, 1, scene.grid_size, 1.0, Pos2::new(140.0, 150.0)),
+            hit_test_scene_token(
+                &tokens,
+                1,
+                scene.default_grid_size,
+                1.0,
+                Pos2::new(140.0, 150.0)
+            ),
             Some(42)
         );
         assert_eq!(
-            hit_test_scene_token(&tokens, 2, scene.grid_size, 1.0, Pos2::new(140.0, 150.0)),
+            hit_test_scene_token(
+                &tokens,
+                2,
+                scene.default_grid_size,
+                1.0,
+                Pos2::new(140.0, 150.0)
+            ),
             None
         );
 
         // Small world-map tokens (`MIN_TOKEN_SIZE`) remain selectable via minimum hit radius.
         tokens[0].size = MIN_TOKEN_SIZE;
         assert_eq!(
-            hit_test_scene_token(&tokens, 1, scene.grid_size, 1.0, Pos2::new(148.0, 150.0)),
+            hit_test_scene_token(
+                &tokens,
+                1,
+                scene.default_grid_size,
+                1.0,
+                Pos2::new(148.0, 150.0)
+            ),
             Some(42)
         );
     }
 
     #[test]
     fn ruler_snaps_to_centers_vertices_and_free_measure() {
-        let mut scene = SceneRecord {
+        let map = MapRecord {
             id: 1,
             name: String::from("Square"),
             map_kind: MapKind::Zone,
@@ -1494,10 +1852,22 @@ mod tests {
             grid_offset_y: 5.0,
             unit_per_cell: 5.0,
             unit_label: String::from("ft"),
-            map_asset_hash: None,
+            asset_hash: String::from("h"),
+            width: 500,
+            height: 500,
+        };
+        let mut scene = SceneRecord {
+            id: 1,
+            name: String::from("Square"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
+                1, 1, &map, 0.0, 0.0, 1.0, 0,
+            )],
         };
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
@@ -1507,46 +1877,98 @@ mod tests {
         };
 
         // Square cell center (`(71, 132)` sits inside col=0, row=1 with center `(42, 101)`).
-        let c = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, false);
+        let c = state.snap_ruler_world(
+            Pos2::new(71.0, 132.0),
+            &scene,
+            std::slice::from_ref(&map),
+            false,
+            false,
+        );
         assert!((c.x - 42.0).abs() < 1e-4 && (c.y - 101.0).abs() < 1e-4);
 
         // Holding Shift temporarily flips Center -> Vertex.
-        let v_shift = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, true);
+        let v_shift = state.snap_ruler_world(
+            Pos2::new(71.0, 132.0),
+            &scene,
+            std::slice::from_ref(&map),
+            false,
+            true,
+        );
         assert!((v_shift.x - 74.0).abs() < 1e-4 && (v_shift.y - 133.0).abs() < 1e-4);
 
         // Explicit Vertex mode snaps square and hex corners.
         state.ruler_snap_mode = RulerSnapMode::Vertex;
-        let v = state.snap_ruler_world(Pos2::new(71.0, 132.0), &scene, false, false);
+        let v = state.snap_ruler_world(
+            Pos2::new(71.0, 132.0),
+            &scene,
+            std::slice::from_ref(&map),
+            false,
+            false,
+        );
         assert!((v.x - 74.0).abs() < 1e-4 && (v.y - 133.0).abs() < 1e-4);
 
-        scene.grid_kind = GridKind::Hex;
-        scene.grid_offset_x = 0.0;
-        scene.grid_offset_y = 0.0;
+        scene.placements[0].grid_kind = GridKind::Hex;
+        scene.placements[0].grid_offset_x = 0.0;
+        scene.placements[0].grid_offset_y = 0.0;
         let radius = 64.0 / 3.0_f32.sqrt();
-        let hv = state.snap_ruler_world(Pos2::new(30.0, radius * 0.5 - 1.0), &scene, false, false);
+        let hv = state.snap_ruler_world(
+            Pos2::new(30.0, radius * 0.5 - 1.0),
+            &scene,
+            std::slice::from_ref(&map),
+            false,
+            false,
+        );
         assert!((hv.x - 32.0).abs() < 1e-3 && (hv.y - radius * 0.5).abs() < 1e-3);
 
-        // Alt held, snap off, or GridKind::None leaves raw pointer coordinates intact.
+        // Alt held, snap off, GridKind::None, World map, or empty canvas leaves raw coords intact.
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, true, false),
+            state.snap_ruler_world(
+                Pos2::new(19.5, 42.25),
+                &scene,
+                std::slice::from_ref(&map),
+                true,
+                false
+            ),
             Pos2::new(19.5, 42.25)
         );
         state.snap_to_grid = false;
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            state.snap_ruler_world(
+                Pos2::new(19.5, 42.25),
+                &scene,
+                std::slice::from_ref(&map),
+                false,
+                false
+            ),
             Pos2::new(19.5, 42.25)
         );
         state.snap_to_grid = true;
-        scene.grid_kind = GridKind::None;
+        scene.placements[0].grid_kind = GridKind::None;
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            state.snap_ruler_world(
+                Pos2::new(19.5, 42.25),
+                &scene,
+                std::slice::from_ref(&map),
+                false,
+                false
+            ),
             Pos2::new(19.5, 42.25)
         );
-        scene.grid_kind = GridKind::Square;
-        scene.map_kind = MapKind::World;
+        scene.placements[0].grid_kind = GridKind::Square;
+        scene.placements[0].map_kind = MapKind::World;
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(19.5, 42.25), &scene, false, false),
+            state.snap_ruler_world(
+                Pos2::new(19.5, 42.25),
+                &scene,
+                std::slice::from_ref(&map),
+                false,
+                false
+            ),
             Pos2::new(19.5, 42.25)
+        );
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(900.0, 900.0), &scene, &[map], false, false),
+            Pos2::new(900.0, 900.0)
         );
     }
 
@@ -1655,18 +2077,15 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Arena"),
-            map_kind: MapKind::Zone,
-            grid_kind: GridKind::Square,
-            grid_size: 64.0,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell: 5.0,
-            unit_label: String::from("ft"),
-            map_asset_hash: None,
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         };
+        let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
             TokenRecord {
                 id: 1,
@@ -1723,6 +2142,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -1737,6 +2157,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -1769,18 +2190,15 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Arena"),
-            map_kind: MapKind::Zone,
-            grid_kind: GridKind::Square,
-            grid_size: 64.0,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell: 5.0,
-            unit_label: String::from("ft"),
-            map_asset_hash: None,
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         };
+        let maps: Vec<MapRecord> = Vec::new();
         let mk = |id, x, y| TokenRecord {
             id,
             scene_id: 1,
@@ -1803,6 +2221,7 @@ mod tests {
 
         state.apply_marquee_selection(
             &scene,
+            &maps,
             &tokens,
             Pos2::new(60.0, 60.0),
             Pos2::new(220.0, 220.0),
@@ -1811,13 +2230,17 @@ mod tests {
         assert_eq!(state.selected_token_id, None);
 
         // Grabbing token 1 drags both token 1 and token 2 by the same delta.
-        let grabbed =
-            state.begin_scene_token_grab(Pos2::new(105.0, 105.0), 1, scene.grid_size, &tokens);
+        let grabbed = state.begin_scene_token_grab(
+            Pos2::new(105.0, 105.0),
+            1,
+            scene.default_grid_size,
+            &tokens,
+        );
         assert_eq!(grabbed, Some(1));
         assert!(state.update_dragged_tokens(Pos2::new(155.0, 165.0), &mut tokens));
         state.drag_moved = true;
         let mut actions = Vec::new();
-        state.finish_token_grab(&scene, &mut tokens, &mut actions);
+        state.finish_token_grab(&scene, &maps, &mut tokens, &mut actions);
         assert_eq!(actions.len(), 2);
         assert!((tokens[0].x - 150.0).abs() < 1e-4 && (tokens[0].y - 160.0).abs() < 1e-4);
         assert!((tokens[1].x - 210.0).abs() < 1e-4 && (tokens[1].y - 200.0).abs() < 1e-4);
@@ -1843,18 +2266,15 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Crypt"),
-            map_kind: MapKind::Zone,
-            grid_kind: GridKind::Square,
-            grid_size: 64.0,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell: 5.0,
-            unit_label: String::from("ft"),
-            map_asset_hash: None,
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         };
+        let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![TokenRecord {
             id: 1,
             scene_id: 1,
@@ -1883,6 +2303,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -1897,6 +2318,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -1931,18 +2353,15 @@ mod tests {
         let scene = SceneRecord {
             id: 1,
             name: String::from("Arena"),
-            map_kind: MapKind::Zone,
-            grid_kind: GridKind::Square,
-            grid_size: 64.0,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell: 5.0,
-            unit_label: String::from("ft"),
-            map_asset_hash: None,
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         };
+        let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
             TokenRecord {
                 id: 1,
@@ -1987,6 +2406,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -2001,6 +2421,7 @@ mod tests {
                 rect,
                 &camera,
                 &scene,
+                &maps,
                 &tokens,
                 &[],
                 None,
@@ -2034,5 +2455,282 @@ mod tests {
         }
         assert!(texts.iter().any(|t| t == "TURN"));
         assert!(green_strokes >= 1);
+    }
+
+    #[test]
+    fn multi_map_topmost_grid_snap_and_empty_canvas_freeform() {
+        let base_map = MapRecord {
+            id: 1,
+            name: String::from("Base Floor"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 80.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: String::from("h1"),
+            width: 500,
+            height: 500,
+        };
+        let top_map = MapRecord {
+            id: 2,
+            name: String::from("Inset Room"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 50.0,
+            grid_offset_x: 5.0,
+            grid_offset_y: 5.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: String::from("h2"),
+            width: 100,
+            height: 100,
+        };
+        let world_map = MapRecord {
+            id: 3,
+            name: String::from("World Sheet"),
+            map_kind: MapKind::World,
+            grid_kind: GridKind::None,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 1.0,
+            unit_label: String::from("mi"),
+            asset_hash: String::from("h3"),
+            width: 200,
+            height: 200,
+        };
+        let maps = vec![base_map, top_map, world_map];
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Tavern Hall"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![
+                atelier_core::campaign::SceneMapPlacement::from_map(
+                    1, 1, &maps[0], 0.0, 0.0, 1.0, 0,
+                ),
+                atelier_core::campaign::SceneMapPlacement::from_map(
+                    2, 1, &maps[1], 100.0, 100.0, 2.0, 1,
+                ),
+                atelier_core::campaign::SceneMapPlacement::from_map(
+                    3, 1, &maps[2], 600.0, 0.0, 1.0, 2,
+                ),
+            ],
+        };
+
+        // Topmost map at (160, 160) is scaled 2x Inset Room (effective cell 100, offset 110).
+        assert!((token_cell_size(&scene, &maps, 160.0, 160.0) - 100.0).abs() < 1e-4);
+        assert!((token_cell_size(&scene, &maps, 20.0, 20.0) - 80.0).abs() < 1e-4);
+        assert!((token_cell_size(&scene, &maps, 650.0, 50.0) - 64.0).abs() < 1e-4);
+
+        let state = CanvasState {
+            snap_to_grid: true,
+            ..Default::default()
+        };
+        let snapped_top = state.snap_ruler_world(Pos2::new(160.0, 160.0), &scene, &maps, false, false);
+        assert!((snapped_top.x - 160.0).abs() < 1e-4 && (snapped_top.y - 160.0).abs() < 1e-4);
+        let snapped_top2 = state.snap_ruler_world(Pos2::new(130.0, 140.0), &scene, &maps, false, false);
+        assert!((snapped_top2.x - 160.0).abs() < 1e-4 && (snapped_top2.y - 160.0).abs() < 1e-4);
+
+        // World map and empty canvas remain free-form.
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(633.5, 41.25), &scene, &maps, false, false),
+            Pos2::new(633.5, 41.25)
+        );
+        assert_eq!(
+            state.snap_ruler_world(Pos2::new(999.5, 888.25), &scene, &maps, false, false),
+            Pos2::new(999.5, 888.25)
+        );
+    }
+
+    #[test]
+    fn gm_double_click_selects_and_drags_map_with_optional_carried_tokens() {
+        let map = MapRecord {
+            id: 1,
+            name: String::from("Tavern Hall"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 50.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: String::from("h_tavern"),
+            width: 300,
+            height: 200,
+        };
+        let mut scene = SceneRecord {
+            id: 1,
+            name: String::from("Tavern Hall"),
+            default_grid_size: 50.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
+                7, 1, &map, 100.0, 100.0, 1.0, 0,
+            )],
+        };
+        let mut tokens = vec![
+            TokenRecord {
+                id: 1,
+                scene_id: 1,
+                label: String::from("Inside"),
+                x: 200.0,
+                y: 180.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+                actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+            TokenRecord {
+                id: 2,
+                scene_id: 1,
+                label: String::from("Outside"),
+                x: 500.0,
+                y: 400.0,
+                size: 1.0,
+                color: String::from("#ef4444"),
+                actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut state = CanvasState::default();
+        state.camera.center = Vec2::new(400.0, 300.0);
+
+        let run_ev = |state: &mut CanvasState,
+                      scene: &mut SceneRecord,
+                      tokens: &mut [TokenRecord],
+                      allow_map_edit: bool,
+                      events: Vec<egui::Event>,
+                      time: f64| {
+            let mut out_actions = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    out_actions =
+                        state.show(ui, scene, std::slice::from_ref(&map), tokens, allow_map_edit);
+                },
+            );
+            out_actions
+        };
+        let click_at = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Remote player double-click cannot select or move map.
+        let p = Pos2::new(150.0, 140.0);
+        let _ = run_ev(&mut state, &mut scene, &mut tokens, false, click_at(p), 0.1);
+        let _ = run_ev(&mut state, &mut scene, &mut tokens, false, click_at(p), 0.2);
+        assert_eq!(state.selected_placement_id, None);
+
+        // GM single-click drag does not move map.
+        let _ = run_ev(
+            &mut state,
+            &mut scene,
+            &mut tokens,
+            true,
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(Pos2::new(210.0, 180.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(210.0, 180.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            1.0,
+        );
+        assert_eq!(scene.placements[0].x, 100.0);
+        assert_eq!(state.selected_placement_id, None);
+
+        // GM double-click selects map with move_tokens_with_map defaulting to false.
+        let _ = run_ev(&mut state, &mut scene, &mut tokens, true, click_at(p), 2.0);
+        let _ = run_ev(&mut state, &mut scene, &mut tokens, true, click_at(p), 2.1);
+        assert_eq!(state.selected_placement_id, Some(7));
+        assert!(!state.move_tokens_with_map);
+
+        // Dragging with toggle off moves map only.
+        state.begin_placement_grab(7, 100.0, 100.0, (100.0, 100.0, 400.0, 300.0), p, 1, &tokens);
+        assert!(state.update_dragged_placement(7, Pos2::new(200.0, 190.0), &mut scene, &mut tokens));
+        state.placement_drag_moved = true;
+        let mut actions = Vec::new();
+        state.finish_placement_grab(&scene, &tokens, &mut actions);
+        assert!((scene.placements[0].x - 150.0).abs() < 1e-4);
+        assert!((scene.placements[0].y - 150.0).abs() < 1e-4);
+        assert!((tokens[0].x - 200.0).abs() < 1e-4);
+        assert!(matches!(
+            actions.as_slice(),
+            [CanvasAction::PlacementMoved { placement_id: 7, .. }]
+        ));
+
+        // Dragging with move_tokens_with_map enabled carries Inside token only.
+        state.move_tokens_with_map = true;
+        state.begin_placement_grab(
+            7,
+            150.0,
+            150.0,
+            (150.0, 150.0, 450.0, 350.0),
+            Pos2::new(200.0, 200.0),
+            1,
+            &tokens,
+        );
+        assert!(state.update_dragged_placement(7, Pos2::new(240.0, 230.0), &mut scene, &mut tokens));
+        state.placement_drag_moved = true;
+        let mut carried_actions = Vec::new();
+        state.finish_placement_grab(&scene, &tokens, &mut carried_actions);
+        assert!((scene.placements[0].x - 190.0).abs() < 1e-4);
+        assert!((scene.placements[0].y - 180.0).abs() < 1e-4);
+        assert!((tokens[0].x - 240.0).abs() < 1e-4);
+        assert!((tokens[0].y - 210.0).abs() < 1e-4);
+        assert!((tokens[1].x - 500.0).abs() < 1e-4);
+        assert!((tokens[1].y - 400.0).abs() < 1e-4);
+        assert_eq!(carried_actions.len(), 2);
+
+        // Deselect resets move_tokens_with_map back to false.
+        state.clear_placement_selection();
+        assert_eq!(state.selected_placement_id, None);
+        assert!(!state.move_tokens_with_map);
     }
 }

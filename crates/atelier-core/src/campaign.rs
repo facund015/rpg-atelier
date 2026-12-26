@@ -14,16 +14,21 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
+pub const MIN_MAP_SCALE: f32 = 0.1;
+pub const MAX_MAP_SCALE: f32 = 8.0;
+pub const DEFAULT_FALLBACK_GRID_SIZE: f32 = 64.0;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("campaign name must not be blank")]
     BlankCampaignName,
-    #[error("map name must not be blank")]
+    #[error("scene name must not be blank")]
     BlankSceneName,
-    #[error("cannot delete the last remaining map in a campaign")]
+    #[error("map name must not be blank")]
+    BlankMapName,
+    #[error("cannot delete the last remaining scene in a campaign")]
     CannotDeleteLastScene,
     #[error("token label must not be blank")]
     BlankTokenLabel,
@@ -56,8 +61,24 @@ pub struct CampaignMetadata {
     pub ddb_campaign_id: Option<u64>,
 }
 
+fn default_placement_scale() -> f32 {
+    1.0
+}
+
+fn default_scene_grid_size() -> f32 {
+    DEFAULT_FALLBACK_GRID_SIZE
+}
+
+fn default_scene_unit_per_cell() -> f32 {
+    1.0
+}
+
+fn default_scene_unit_label() -> String {
+    String::from("cell")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SceneRecord {
+pub struct MapRecord {
     pub id: i64,
     pub name: String,
     #[serde(default)]
@@ -68,13 +89,162 @@ pub struct SceneRecord {
     pub grid_offset_y: f32,
     pub unit_per_cell: f32,
     pub unit_label: String,
-    pub map_asset_hash: Option<String>,
+    pub asset_hash: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+impl MapRecord {
+    pub fn is_gridless(&self) -> bool {
+        self.map_kind == MapKind::World || self.grid_kind == GridKind::None
+    }
+}
+
+fn default_placement_grid_kind() -> GridKind {
+    GridKind::Square
+}
+
+fn parse_grid_fields(map_kind_raw: &str, grid_kind_raw: &str) -> (MapKind, GridKind) {
+    let map_kind: MapKind = map_kind_raw.parse().unwrap_or(MapKind::Zone);
+    let grid_kind = match map_kind {
+        MapKind::World => GridKind::None,
+        MapKind::Zone => grid_kind_raw
+            .parse()
+            .ok()
+            .filter(|k| *k != GridKind::None)
+            .unwrap_or(GridKind::Square),
+    };
+    (map_kind, grid_kind)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneMapPlacement {
+    pub id: i64,
+    pub scene_id: i64,
+    pub map_id: i64,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_placement_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub z_index: i32,
+    #[serde(default)]
+    pub map_kind: MapKind,
+    #[serde(default = "default_placement_grid_kind")]
+    pub grid_kind: GridKind,
+    #[serde(default = "default_scene_grid_size")]
+    pub grid_size: f32,
+    #[serde(default)]
+    pub grid_offset_x: f32,
+    #[serde(default)]
+    pub grid_offset_y: f32,
+    #[serde(default = "default_scene_unit_per_cell")]
+    pub unit_per_cell: f32,
+    #[serde(default = "default_scene_unit_label")]
+    pub unit_label: String,
+}
+
+impl SceneMapPlacement {
+    pub fn from_map(
+        id: i64,
+        scene_id: i64,
+        map: &MapRecord,
+        x: f32,
+        y: f32,
+        scale: f32,
+        z_index: i32,
+    ) -> Self {
+        let grid_kind = match map.map_kind {
+            MapKind::World => GridKind::None,
+            MapKind::Zone => map.grid_kind,
+        };
+        Self {
+            id,
+            scene_id,
+            map_id: map.id,
+            x,
+            y,
+            scale: scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE),
+            z_index,
+            map_kind: map.map_kind,
+            grid_kind,
+            grid_size: map.grid_size.max(8.0),
+            grid_offset_x: map.grid_offset_x,
+            grid_offset_y: map.grid_offset_y,
+            unit_per_cell: map.unit_per_cell.max(0.1),
+            unit_label: map.unit_label.clone(),
+        }
+    }
+
+    pub fn is_gridless(&self) -> bool {
+        self.map_kind == MapKind::World || self.grid_kind == GridKind::None
+    }
+
+    pub fn world_bounds(&self, map: &MapRecord) -> (f32, f32, f32, f32) {
+        let s = self.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+        let w = (map.width.max(1) as f32) * s;
+        let h = (map.height.max(1) as f32) * s;
+        (self.x, self.y, self.x + w, self.y + h)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneRecord {
+    pub id: i64,
+    pub name: String,
+    #[serde(default = "default_scene_grid_size")]
+    pub default_grid_size: f32,
+    #[serde(default = "default_scene_unit_per_cell")]
+    pub default_unit_per_cell: f32,
+    #[serde(default = "default_scene_unit_label")]
+    pub default_unit_label: String,
     #[serde(default)]
     pub camera_center_x: Option<f32>,
     #[serde(default)]
     pub camera_center_y: Option<f32>,
     #[serde(default)]
     pub camera_zoom: Option<f32>,
+    #[serde(default)]
+    pub placements: Vec<SceneMapPlacement>,
+}
+
+impl SceneRecord {
+    pub fn topmost_placement_at<'a>(
+        &'a self,
+        maps: &'a [MapRecord],
+        wx: f32,
+        wy: f32,
+    ) -> Option<(&'a SceneMapPlacement, &'a MapRecord)> {
+        self.placements.iter().rev().find_map(|p| {
+            let map = maps.iter().find(|m| m.id == p.map_id)?;
+            let (min_x, min_y, max_x, max_y) = p.world_bounds(map);
+            (wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y).then_some((p, map))
+        })
+    }
+
+    pub fn union_world_bounds(&self, maps: &[MapRecord]) -> Option<(f32, f32, f32, f32)> {
+        let mut iter = self.placements.iter().filter_map(|p| {
+            let map = maps.iter().find(|m| m.id == p.map_id)?;
+            Some(p.world_bounds(map))
+        });
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = iter.next()?;
+        for (a, b, c, d) in iter {
+            min_x = min_x.min(a);
+            min_y = min_y.min(b);
+            max_x = max_x.max(c);
+            max_y = max_y.max(d);
+        }
+        Some((min_x, min_y, max_x, max_y))
+    }
+
+    pub fn next_placement_origin(&self, maps: &[MapRecord]) -> (f32, f32) {
+        match self.union_world_bounds(maps) {
+            Some((_, min_y, max_x, _)) => (max_x + 48.0, min_y),
+            None => (0.0, 0.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -582,6 +752,8 @@ pub struct CampaignSnapshot {
     pub metadata: CampaignMetadata,
     #[serde(default)]
     pub active_scene_id: Option<i64>,
+    #[serde(default)]
+    pub maps: Vec<MapRecord>,
     pub scenes: Vec<SceneRecord>,
     pub tokens: Vec<TokenRecord>,
     pub log_entries: Vec<LogEntry>,
@@ -600,18 +772,42 @@ pub struct CampaignSnapshot {
 }
 
 impl CampaignSnapshot {
-    pub fn active_scene(&self) -> Option<&SceneRecord> {
+    pub fn active_scene_index(&self) -> Option<usize> {
         self.active_scene_id
-            .and_then(|id| self.scenes.iter().find(|s| s.id == id))
-            .or_else(|| self.scenes.first())
+            .and_then(|id| self.scenes.iter().position(|s| s.id == id))
+            .or_else(|| (!self.scenes.is_empty()).then_some(0))
+    }
+
+    pub fn active_scene(&self) -> Option<&SceneRecord> {
+        self.active_scene_index().and_then(|i| self.scenes.get(i))
     }
 
     pub fn active_scene_mut(&mut self) -> Option<&mut SceneRecord> {
-        let target_id = self
-            .active_scene_id
-            .filter(|id| self.scenes.iter().any(|s| s.id == *id))
-            .or_else(|| self.scenes.first().map(|s| s.id))?;
-        self.scenes.iter_mut().find(|s| s.id == target_id)
+        self.active_scene_index()
+            .and_then(|i| self.scenes.get_mut(i))
+    }
+
+    pub fn map_by_id(&self, map_id: i64) -> Option<&MapRecord> {
+        self.maps.iter().find(|m| m.id == map_id)
+    }
+
+    pub fn map_by_id_mut(&mut self, map_id: i64) -> Option<&mut MapRecord> {
+        self.maps.iter_mut().find(|m| m.id == map_id)
+    }
+
+    pub fn active_scene_asset_hashes(&self) -> Vec<String> {
+        let Some(scene) = self.active_scene() else {
+            return Vec::new();
+        };
+        let mut hashes = Vec::new();
+        for p in &scene.placements {
+            if let Some(map) = self.map_by_id(p.map_id) {
+                if !map.asset_hash.is_empty() && !hashes.contains(&map.asset_hash) {
+                    hashes.push(map.asset_hash.clone());
+                }
+            }
+        }
+        hashes
     }
 }
 
@@ -685,20 +881,47 @@ impl CampaignStore {
                 height INTEGER NOT NULL,
                 data BLOB NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS scenes (
+            CREATE TABLE IF NOT EXISTS maps (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 map_kind TEXT NOT NULL DEFAULT 'zone',
-                grid_kind TEXT NOT NULL DEFAULT 'none',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
                 grid_size REAL NOT NULL DEFAULT 64.0,
                 grid_offset_x REAL NOT NULL DEFAULT 0.0,
                 grid_offset_y REAL NOT NULL DEFAULT 0.0,
                 unit_per_cell REAL NOT NULL DEFAULT 1.0,
                 unit_label TEXT NOT NULL DEFAULT 'cell',
-                map_asset_hash TEXT,
+                asset_hash TEXT NOT NULL,
+                width INTEGER NOT NULL DEFAULT 1024,
+                height INTEGER NOT NULL DEFAULT 1024
+            );
+            CREATE TABLE IF NOT EXISTS scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                default_grid_size REAL NOT NULL DEFAULT 64.0,
+                default_unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                default_unit_label TEXT NOT NULL DEFAULT 'cell',
                 camera_center_x REAL,
                 camera_center_y REAL,
                 camera_zoom REAL
+            );
+            CREATE TABLE IF NOT EXISTS scene_maps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                map_id INTEGER NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                scale REAL NOT NULL DEFAULT 1.0,
+                z_index INTEGER NOT NULL DEFAULT 0,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
+                FOREIGN KEY (scene_id) REFERENCES scenes(id),
+                FOREIGN KEY (map_id) REFERENCES maps(id)
             );
             CREATE TABLE IF NOT EXISTS tokens (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -787,18 +1010,11 @@ impl CampaignStore {
             conn.query_row("SELECT COUNT(*) FROM scenes", [], |r| r.get(0))?;
         if scene_count == 0 {
             let defaults = &pack.manifest.scene_defaults;
-            let default_map_kind = if defaults.grid_kind.eq_ignore_ascii_case("none") {
-                "world"
-            } else {
-                "zone"
-            };
             conn.execute(
-                "INSERT INTO scenes (name, map_kind, grid_kind, grid_size, unit_per_cell, unit_label) VALUES ('Default Scene', ?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO scenes (name, default_grid_size, default_unit_per_cell, default_unit_label) VALUES ('Default Scene', ?1, ?2, ?3)",
                 params![
-                    default_map_kind,
-                    defaults.grid_kind,
-                    defaults.grid_size,
-                    defaults.unit_per_cell,
+                    defaults.grid_size.max(8.0),
+                    defaults.unit_per_cell.max(0.1),
                     defaults.unit_label
                 ],
             )?;
@@ -894,6 +1110,10 @@ impl CampaignStore {
         if version < 14 {
             migrate_v13_to_v14(&mut conn)?;
         }
+        if version < 15 {
+            migrate_v14_to_v15(&mut conn)?;
+        }
+        ensure_scene_maps_grid_columns(&mut conn)?;
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
         Ok(Self {
@@ -984,23 +1204,15 @@ impl CampaignStore {
             },
         )?;
 
-        let mut scene_stmt = self.conn.prepare(
-            "SELECT id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash, camera_center_x, camera_center_y, camera_zoom FROM scenes ORDER BY id ASC",
+        let mut map_stmt = self.conn.prepare(
+            "SELECT id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, asset_hash, width, height FROM maps ORDER BY id ASC",
         )?;
-        let scenes = scene_stmt
+        let maps = map_stmt
             .query_map([], |r| {
                 let map_kind_raw: String = r.get(2)?;
                 let kind_raw: String = r.get(3)?;
-                let map_kind: MapKind = map_kind_raw.parse().unwrap_or(MapKind::Zone);
-                let grid_kind = match map_kind {
-                    MapKind::World => GridKind::None,
-                    MapKind::Zone => kind_raw
-                        .parse()
-                        .ok()
-                        .filter(|k| *k != GridKind::None)
-                        .unwrap_or(GridKind::Square),
-                };
-                Ok(SceneRecord {
+                let (map_kind, grid_kind) = parse_grid_fields(&map_kind_raw, &kind_raw);
+                Ok(MapRecord {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     map_kind,
@@ -1010,13 +1222,63 @@ impl CampaignStore {
                     grid_offset_y: r.get(6)?,
                     unit_per_cell: r.get(7)?,
                     unit_label: r.get(8)?,
-                    map_asset_hash: r.get(9)?,
-                    camera_center_x: r.get(10)?,
-                    camera_center_y: r.get(11)?,
-                    camera_zoom: r.get(12)?,
+                    asset_hash: r.get(9)?,
+                    width: r.get::<_, i64>(10)?.max(1) as u32,
+                    height: r.get::<_, i64>(11)?.max(1) as u32,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut placement_stmt = self.conn.prepare(
+            "SELECT id, scene_id, map_id, x, y, scale, z_index, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label FROM scene_maps ORDER BY z_index ASC, id ASC",
+        )?;
+        let all_placements = placement_stmt
+            .query_map([], |r| {
+                let map_kind_raw: String = r.get(7)?;
+                let kind_raw: String = r.get(8)?;
+                let (map_kind, grid_kind) = parse_grid_fields(&map_kind_raw, &kind_raw);
+                Ok(SceneMapPlacement {
+                    id: r.get(0)?,
+                    scene_id: r.get(1)?,
+                    map_id: r.get(2)?,
+                    x: r.get(3)?,
+                    y: r.get(4)?,
+                    scale: r.get::<_, f32>(5)?.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE),
+                    z_index: r.get::<_, i64>(6)? as i32,
+                    map_kind,
+                    grid_kind,
+                    grid_size: r.get::<_, f32>(9)?.max(8.0),
+                    grid_offset_x: r.get(10)?,
+                    grid_offset_y: r.get(11)?,
+                    unit_per_cell: r.get::<_, f32>(12)?.max(0.1),
+                    unit_label: r.get(13)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut scene_stmt = self.conn.prepare(
+            "SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom FROM scenes ORDER BY id ASC",
+        )?;
+        let mut scenes = scene_stmt
+            .query_map([], |r| {
+                Ok(SceneRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    default_grid_size: r.get(2)?,
+                    default_unit_per_cell: r.get(3)?,
+                    default_unit_label: r.get(4)?,
+                    camera_center_x: r.get(5)?,
+                    camera_center_y: r.get(6)?,
+                    camera_zoom: r.get(7)?,
+                    placements: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for p in all_placements {
+            if let Some(scene) = scenes.iter_mut().find(|s| s.id == p.scene_id) {
+                scene.placements.push(p);
+            }
+        }
         let active_scene_id = raw_active_scene_id
             .filter(|id| scenes.iter().any(|s| s.id == *id))
             .or_else(|| scenes.first().map(|s| s.id));
@@ -1132,6 +1394,7 @@ impl CampaignStore {
         Ok(CampaignSnapshot {
             metadata,
             active_scene_id,
+            maps,
             scenes,
             tokens,
             log_entries,
@@ -1219,33 +1482,284 @@ impl CampaignStore {
         }
     }
 
-    pub fn update_scene(&self, scene: &SceneRecord) -> Result<(), StorageError> {
-        let trimmed = scene.name.trim();
+    pub fn create_map(
+        &self,
+        name: &str,
+        map_kind: MapKind,
+        asset_hash: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<MapRecord, StorageError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::BlankMapName);
+        }
+        let pack = self.active_pack()?;
+        let defaults = &pack.manifest.scene_defaults;
+        let grid_kind = match map_kind {
+            MapKind::World => GridKind::None,
+            MapKind::Zone => defaults
+                .grid_kind
+                .parse::<GridKind>()
+                .ok()
+                .filter(|k| *k != GridKind::None)
+                .unwrap_or(GridKind::Square),
+        };
+        let grid_size = defaults.grid_size.max(8.0);
+        let unit_per_cell = defaults.unit_per_cell.max(0.1);
+        let w = width.max(1);
+        let h = height.max(1);
+        self.conn.execute(
+            "INSERT INTO maps (name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, asset_hash, width, height) VALUES (?1, ?2, ?3, ?4, 0.0, 0.0, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                trimmed,
+                map_kind.as_str(),
+                grid_kind.as_str(),
+                grid_size,
+                unit_per_cell,
+                defaults.unit_label,
+                asset_hash,
+                w as i64,
+                h as i64
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(MapRecord {
+            id,
+            name: trimmed.to_string(),
+            map_kind,
+            grid_kind,
+            grid_size,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell,
+            unit_label: defaults.unit_label.clone(),
+            asset_hash: asset_hash.to_string(),
+            width: w,
+            height: h,
+        })
+    }
+
+    pub fn update_map(&self, map: &MapRecord) -> Result<(), StorageError> {
+        let trimmed = map.name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::BlankMapName);
+        }
+        let grid_kind = match map.map_kind {
+            MapKind::World => GridKind::None,
+            MapKind::Zone if map.grid_kind == GridKind::None => GridKind::Square,
+            MapKind::Zone => map.grid_kind,
+        };
+        self.conn.execute(
+            "UPDATE maps SET name = ?1, map_kind = ?2, grid_kind = ?3, grid_size = ?4, grid_offset_x = ?5, grid_offset_y = ?6, unit_per_cell = ?7, unit_label = ?8, asset_hash = ?9, width = ?10, height = ?11 WHERE id = ?12",
+            params![
+                trimmed,
+                map.map_kind.as_str(),
+                grid_kind.as_str(),
+                map.grid_size.max(8.0),
+                map.grid_offset_x,
+                map.grid_offset_y,
+                map.unit_per_cell.max(0.1),
+                map.unit_label,
+                map.asset_hash,
+                map.width.max(1) as i64,
+                map.height.max(1) as i64,
+                map.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_map(&self, map_id: i64) -> Result<Vec<i64>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let affected_scenes: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT DISTINCT scene_id FROM scene_maps WHERE map_id = ?1")?;
+            let rows = stmt
+                .query_map(params![map_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        tx.execute("DELETE FROM scene_maps WHERE map_id = ?1", params![map_id])?;
+        tx.execute("DELETE FROM maps WHERE id = ?1", params![map_id])?;
+        tx.commit()?;
+        Ok(affected_scenes)
+    }
+
+    pub fn add_map_to_scene(
+        &self,
+        scene_id: i64,
+        map_id: i64,
+        x: f32,
+        y: f32,
+        scale: f32,
+    ) -> Result<SceneMapPlacement, StorageError> {
+        let clamped_scale = scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+        let (map_kind_raw, grid_kind_raw, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label): (
+            String,
+            String,
+            f32,
+            f32,
+            f32,
+            f32,
+            String,
+        ) = self.conn.query_row(
+            "SELECT map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label FROM maps WHERE id = ?1",
+            params![map_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        let (map_kind, grid_kind) = parse_grid_fields(&map_kind_raw, &grid_kind_raw);
+        let grid_size = grid_size.max(8.0);
+        let unit_per_cell = unit_per_cell.max(0.1);
+        let next_z: i32 = self.conn.query_row(
+            "SELECT COALESCE(MAX(z_index), -1) + 1 FROM scene_maps WHERE scene_id = ?1",
+            params![scene_id],
+            |r| Ok(r.get::<_, i64>(0)? as i32),
+        )?;
+        self.conn.execute(
+            "INSERT INTO scene_maps (scene_id, map_id, x, y, scale, z_index, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                scene_id,
+                map_id,
+                x,
+                y,
+                clamped_scale,
+                next_z as i64,
+                map_kind.as_str(),
+                grid_kind.as_str(),
+                grid_size,
+                grid_offset_x,
+                grid_offset_y,
+                unit_per_cell,
+                unit_label
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(SceneMapPlacement {
+            id,
+            scene_id,
+            map_id,
+            x,
+            y,
+            scale: clamped_scale,
+            z_index: next_z,
+            map_kind,
+            grid_kind,
+            grid_size,
+            grid_offset_x,
+            grid_offset_y,
+            unit_per_cell,
+            unit_label,
+        })
+    }
+
+    pub fn update_scene_map_placement(
+        &self,
+        placement: &SceneMapPlacement,
+    ) -> Result<(), StorageError> {
+        let grid_kind = match placement.map_kind {
+            MapKind::World => GridKind::None,
+            MapKind::Zone => placement.grid_kind,
+        };
+        self.conn.execute(
+            "UPDATE scene_maps SET x = ?1, y = ?2, scale = ?3, z_index = ?4, map_kind = ?5, grid_kind = ?6, grid_size = ?7, grid_offset_x = ?8, grid_offset_y = ?9, unit_per_cell = ?10, unit_label = ?11 WHERE id = ?12",
+            params![
+                placement.x,
+                placement.y,
+                placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE),
+                placement.z_index as i64,
+                placement.map_kind.as_str(),
+                grid_kind.as_str(),
+                placement.grid_size.max(8.0),
+                placement.grid_offset_x,
+                placement.grid_offset_y,
+                placement.unit_per_cell.max(0.1),
+                placement.unit_label,
+                placement.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reorder_scene_map_placement(
+        &self,
+        scene_id: i64,
+        placement_id: i64,
+        delta: i32,
+    ) -> Result<Vec<SceneMapPlacement>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut placements = {
+            let mut stmt = tx.prepare(
+                "SELECT id, scene_id, map_id, x, y, scale, z_index, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label FROM scene_maps WHERE scene_id = ?1 ORDER BY z_index ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![scene_id], |r| {
+                    let map_kind_raw: String = r.get(7)?;
+                    let kind_raw: String = r.get(8)?;
+                    let (map_kind, grid_kind) = parse_grid_fields(&map_kind_raw, &kind_raw);
+                    Ok(SceneMapPlacement {
+                        id: r.get(0)?,
+                        scene_id: r.get(1)?,
+                        map_id: r.get(2)?,
+                        x: r.get(3)?,
+                        y: r.get(4)?,
+                        scale: r.get::<_, f32>(5)?.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE),
+                        z_index: r.get::<_, i64>(6)? as i32,
+                        map_kind,
+                        grid_kind,
+                        grid_size: r.get::<_, f32>(9)?.max(8.0),
+                        grid_offset_x: r.get(10)?,
+                        grid_offset_y: r.get(11)?,
+                        unit_per_cell: r.get::<_, f32>(12)?.max(0.1),
+                        unit_label: r.get(13)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if let Some(pos) = placements.iter().position(|p| p.id == placement_id) {
+            let len = placements.len() as i32;
+            let target = (pos as i32 + delta).clamp(0, (len - 1).max(0)) as usize;
+            let item = placements.remove(pos);
+            placements.insert(target, item);
+        }
+        for (idx, p) in placements.iter_mut().enumerate() {
+            p.z_index = idx as i32;
+            tx.execute(
+                "UPDATE scene_maps SET z_index = ?1 WHERE id = ?2",
+                params![idx as i64, p.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(placements)
+    }
+
+    pub fn remove_map_from_scene(&self, placement_id: i64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM scene_maps WHERE id = ?1",
+            params![placement_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_scene(&self, scene_id: i64, name: &str) -> Result<(), StorageError> {
+        let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankSceneName);
         }
-        let grid_kind = match scene.map_kind {
-            MapKind::World => GridKind::None,
-            MapKind::Zone if scene.grid_kind == GridKind::None => GridKind::Square,
-            MapKind::Zone => scene.grid_kind,
-        };
         self.conn.execute(
-            "UPDATE scenes SET name = ?1, map_kind = ?2, grid_kind = ?3, grid_size = ?4, grid_offset_x = ?5, grid_offset_y = ?6, unit_per_cell = ?7, unit_label = ?8, map_asset_hash = ?9, camera_center_x = ?10, camera_center_y = ?11, camera_zoom = ?12 WHERE id = ?13",
-            params![
-                trimmed,
-                scene.map_kind.as_str(),
-                grid_kind.as_str(),
-                scene.grid_size.max(8.0),
-                scene.grid_offset_x,
-                scene.grid_offset_y,
-                scene.unit_per_cell.max(0.1),
-                scene.unit_label,
-                scene.map_asset_hash,
-                scene.camera_center_x,
-                scene.camera_center_y,
-                scene.camera_zoom,
-                scene.id
-            ],
+            "UPDATE scenes SET name = ?1 WHERE id = ?2",
+            params![trimmed, scene_id],
         )?;
         Ok(())
     }
@@ -1267,40 +1781,23 @@ impl CampaignStore {
         Ok(())
     }
 
-    pub fn create_scene(
-        &self,
-        name: &str,
-        map_kind: MapKind,
-        map_asset_hash: Option<String>,
-    ) -> Result<SceneRecord, StorageError> {
+    pub fn create_scene(&self, name: &str) -> Result<SceneRecord, StorageError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::BlankSceneName);
         }
         let pack = self.active_pack()?;
         let defaults = &pack.manifest.scene_defaults;
-        let grid_kind = match map_kind {
-            MapKind::World => GridKind::None,
-            MapKind::Zone => defaults
-                .grid_kind
-                .parse::<GridKind>()
-                .ok()
-                .filter(|k| *k != GridKind::None)
-                .unwrap_or(GridKind::Square),
-        };
-        let grid_size = defaults.grid_size.max(8.0);
-        let unit_per_cell = defaults.unit_per_cell.max(0.1);
+        let default_grid_size = defaults.grid_size.max(8.0);
+        let default_unit_per_cell = defaults.unit_per_cell.max(0.1);
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO scenes (name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash) VALUES (?1, ?2, ?3, ?4, 0.0, 0.0, ?5, ?6, ?7)",
+            "INSERT INTO scenes (name, default_grid_size, default_unit_per_cell, default_unit_label) VALUES (?1, ?2, ?3, ?4)",
             params![
                 trimmed,
-                map_kind.as_str(),
-                grid_kind.as_str(),
-                grid_size,
-                unit_per_cell,
-                defaults.unit_label,
-                map_asset_hash
+                default_grid_size,
+                default_unit_per_cell,
+                defaults.unit_label
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -1312,17 +1809,13 @@ impl CampaignStore {
         Ok(SceneRecord {
             id,
             name: trimmed.to_string(),
-            map_kind,
-            grid_kind,
-            grid_size,
-            grid_offset_x: 0.0,
-            grid_offset_y: 0.0,
-            unit_per_cell,
-            unit_label: defaults.unit_label.clone(),
-            map_asset_hash,
+            default_grid_size,
+            default_unit_per_cell,
+            default_unit_label: defaults.unit_label.clone(),
             camera_center_x: None,
             camera_center_y: None,
             camera_zoom: None,
+            placements: Vec::new(),
         })
     }
 
@@ -1362,6 +1855,7 @@ impl CampaignStore {
                 "scene {scene_id} does not exist"
             )));
         }
+        tx.execute("DELETE FROM scene_maps WHERE scene_id = ?1", params![scene_id])?;
         tx.execute("DELETE FROM tokens WHERE scene_id = ?1", params![scene_id])?;
         tx.execute("DELETE FROM scenes WHERE id = ?1", params![scene_id])?;
         let current_active: Option<i64> = tx.query_row(
@@ -2149,6 +2643,281 @@ fn migrate_v13_to_v14(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn migrate_v14_to_v15(conn: &mut Connection) -> Result<(), StorageError> {
+    type OldSceneRow = (
+        i64,
+        String,
+        String,
+        String,
+        f32,
+        f32,
+        f32,
+        f32,
+        String,
+        Option<String>,
+        Option<f32>,
+        Option<f32>,
+        Option<f32>,
+    );
+    // SQLite ignores PRAGMA foreign_keys changes inside an active transaction.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let has_legacy_map_col = {
+        let mut stmt = conn.prepare("PRAGMA table_info(scenes)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "map_asset_hash")
+    };
+    let res = (|| -> Result<(), StorageError> {
+        let tx = conn.transaction()?;
+        if !has_legacy_map_col {
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS maps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    map_kind TEXT NOT NULL DEFAULT 'zone',
+                    grid_kind TEXT NOT NULL DEFAULT 'square',
+                    grid_size REAL NOT NULL DEFAULT 64.0,
+                    grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                    grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                    unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                    unit_label TEXT NOT NULL DEFAULT 'cell',
+                    asset_hash TEXT NOT NULL,
+                    width INTEGER NOT NULL DEFAULT 1024,
+                    height INTEGER NOT NULL DEFAULT 1024
+                );
+                CREATE TABLE IF NOT EXISTS scene_maps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scene_id INTEGER NOT NULL,
+                    map_id INTEGER NOT NULL,
+                    x REAL NOT NULL DEFAULT 0.0,
+                    y REAL NOT NULL DEFAULT 0.0,
+                    scale REAL NOT NULL DEFAULT 1.0,
+                    z_index INTEGER NOT NULL DEFAULT 0,
+                    map_kind TEXT NOT NULL DEFAULT 'zone',
+                    grid_kind TEXT NOT NULL DEFAULT 'square',
+                    grid_size REAL NOT NULL DEFAULT 64.0,
+                    grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                    grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                    unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                    unit_label TEXT NOT NULL DEFAULT 'cell',
+                    FOREIGN KEY (scene_id) REFERENCES scenes(id),
+                    FOREIGN KEY (map_id) REFERENCES maps(id)
+                );
+                DELETE FROM schema_meta;
+                INSERT INTO schema_meta (version) VALUES (15);
+                ",
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        let old_scenes: Vec<OldSceneRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash, camera_center_x, camera_center_y, camera_zoom FROM scenes ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS maps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
+                asset_hash TEXT NOT NULL,
+                width INTEGER NOT NULL DEFAULT 1024,
+                height INTEGER NOT NULL DEFAULT 1024
+            );
+            CREATE TABLE IF NOT EXISTS scene_maps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                map_id INTEGER NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                scale REAL NOT NULL DEFAULT 1.0,
+                z_index INTEGER NOT NULL DEFAULT 0,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'square',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
+                FOREIGN KEY (scene_id) REFERENCES scenes(id),
+                FOREIGN KEY (map_id) REFERENCES maps(id)
+            );
+            DROP TABLE IF EXISTS scenes_v15;
+            CREATE TABLE scenes_v15 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                default_grid_size REAL NOT NULL DEFAULT 64.0,
+                default_unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                default_unit_label TEXT NOT NULL DEFAULT 'cell',
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            ",
+        )?;
+
+        for (
+            old_id,
+            name,
+            map_kind_raw,
+            grid_kind_raw,
+            grid_size,
+            grid_offset_x,
+            grid_offset_y,
+            unit_per_cell,
+            unit_label,
+            map_asset_hash,
+            camera_center_x,
+            camera_center_y,
+            camera_zoom,
+        ) in old_scenes
+        {
+            tx.execute(
+                "INSERT INTO scenes_v15 (id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    old_id,
+                    name,
+                    grid_size.max(8.0),
+                    unit_per_cell.max(0.1),
+                    unit_label,
+                    camera_center_x,
+                    camera_center_y,
+                    camera_zoom
+                ],
+            )?;
+            if let Some(hash) = map_asset_hash.filter(|h| !h.trim().is_empty()) {
+                let (width, height): (i64, i64) = tx
+                    .query_row(
+                        "SELECT width, height FROM assets WHERE hash = ?1",
+                        params![hash],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((1024, 1024));
+                let map_kind: MapKind = map_kind_raw.parse().unwrap_or(MapKind::Zone);
+                let grid_kind = match map_kind {
+                    MapKind::World => GridKind::None,
+                    MapKind::Zone => grid_kind_raw
+                        .parse()
+                        .ok()
+                        .filter(|k| *k != GridKind::None)
+                        .unwrap_or(GridKind::Square),
+                };
+                tx.execute(
+                    "INSERT INTO maps (name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, asset_hash, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        name,
+                        map_kind.as_str(),
+                        grid_kind.as_str(),
+                        grid_size.max(8.0),
+                        grid_offset_x,
+                        grid_offset_y,
+                        unit_per_cell.max(0.1),
+                        unit_label,
+                        hash,
+                        width.max(1),
+                        height.max(1)
+                    ],
+                )?;
+                let map_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO scene_maps (scene_id, map_id, x, y, scale, z_index, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label) VALUES (?1, ?2, 0.0, 0.0, 1.0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        old_id,
+                        map_id,
+                        map_kind.as_str(),
+                        grid_kind.as_str(),
+                        grid_size.max(8.0),
+                        grid_offset_x,
+                        grid_offset_y,
+                        unit_per_cell.max(0.1),
+                        unit_label
+                    ],
+                )?;
+            }
+        }
+
+        tx.execute_batch(
+            "
+            DROP TABLE scenes;
+            ALTER TABLE scenes_v15 RENAME TO scenes;
+            DELETE FROM schema_meta;
+            INSERT INTO schema_meta (version) VALUES (15);
+            ",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    res
+}
+
+fn ensure_scene_maps_grid_columns(conn: &mut Connection) -> Result<(), StorageError> {
+    let has_grid_kind = {
+        let mut stmt = conn.prepare("PRAGMA table_info(scene_maps)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "grid_kind")
+    };
+    if has_grid_kind {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        ALTER TABLE scene_maps ADD COLUMN map_kind TEXT NOT NULL DEFAULT 'zone';
+        ALTER TABLE scene_maps ADD COLUMN grid_kind TEXT NOT NULL DEFAULT 'square';
+        ALTER TABLE scene_maps ADD COLUMN grid_size REAL NOT NULL DEFAULT 64.0;
+        ALTER TABLE scene_maps ADD COLUMN grid_offset_x REAL NOT NULL DEFAULT 0.0;
+        ALTER TABLE scene_maps ADD COLUMN grid_offset_y REAL NOT NULL DEFAULT 0.0;
+        ALTER TABLE scene_maps ADD COLUMN unit_per_cell REAL NOT NULL DEFAULT 1.0;
+        ALTER TABLE scene_maps ADD COLUMN unit_label TEXT NOT NULL DEFAULT 'cell';
+        UPDATE scene_maps
+        SET
+            map_kind = (SELECT m.map_kind FROM maps m WHERE m.id = scene_maps.map_id),
+            grid_kind = (SELECT m.grid_kind FROM maps m WHERE m.id = scene_maps.map_id),
+            grid_size = (SELECT m.grid_size FROM maps m WHERE m.id = scene_maps.map_id),
+            grid_offset_x = (SELECT m.grid_offset_x FROM maps m WHERE m.id = scene_maps.map_id),
+            grid_offset_y = (SELECT m.grid_offset_y FROM maps m WHERE m.id = scene_maps.map_id),
+            unit_per_cell = (SELECT m.unit_per_cell FROM maps m WHERE m.id = scene_maps.map_id),
+            unit_label = (SELECT m.unit_label FROM maps m WHERE m.id = scene_maps.map_id)
+        WHERE EXISTS (SELECT 1 FROM maps m WHERE m.id = scene_maps.map_id);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn refresh_builtin_dnd5e_pack(conn: &mut Connection) -> Result<(), StorageError> {
     let stored: Option<(String, String, String)> = conn
         .query_row(
@@ -2418,8 +3187,9 @@ mod tests {
         assert_eq!(snap.metadata.name, "Northern Keep");
         assert_eq!(snap.metadata.system_id, "dnd5e");
         assert_eq!(snap.scenes.len(), 1);
-        assert_eq!(snap.scenes[0].grid_kind, GridKind::Square);
-        assert_eq!(snap.scenes[0].unit_label, "ft");
+        assert!(snap.maps.is_empty());
+        assert!(snap.scenes[0].placements.is_empty());
+        assert_eq!(snap.scenes[0].default_unit_label, "ft");
         assert!(snap.tokens.is_empty());
         assert!(snap.log_entries.is_empty());
         drop(store);
@@ -2499,8 +3269,8 @@ mod tests {
         let store = CampaignStore::open(&path).unwrap();
         let snap = store.load_snapshot().unwrap();
         assert_eq!(snap.metadata.name, "Legacy Campaign");
-        assert_eq!(snap.scenes[0].grid_kind, GridKind::Hex);
-        assert!((snap.scenes[0].unit_per_cell - 5.0).abs() < 1e-4);
+        assert_eq!(snap.scenes[0].name, "Tavern");
+        assert!((snap.scenes[0].default_unit_per_cell - 5.0).abs() < 1e-4);
         assert_eq!(snap.tokens[0].label, "Bard");
         assert_eq!(snap.tokens[0].color, "#3b82f6");
         assert_eq!(snap.log_entries.len(), 1);
@@ -2523,13 +3293,18 @@ mod tests {
                 .unwrap();
             assert_eq!(asset_count, 1);
 
-            let mut scene = store.load_snapshot().unwrap().scenes.remove(0);
-            scene.grid_kind = GridKind::Hex;
-            scene.grid_size = 72.0;
-            scene.grid_offset_x = 12.0;
-            scene.grid_offset_y = -8.0;
-            scene.map_asset_hash = Some(h1.clone());
-            store.update_scene(&scene).unwrap();
+            let scene = store.load_snapshot().unwrap().scenes.remove(0);
+            let mut map = store
+                .create_map("Courtyard", MapKind::Zone, &h1, img.width, img.height)
+                .unwrap();
+            map.grid_kind = GridKind::Hex;
+            map.grid_size = 72.0;
+            map.grid_offset_x = 12.0;
+            map.grid_offset_y = -8.0;
+            store.update_map(&map).unwrap();
+            store
+                .add_map_to_scene(scene.id, map.id, 0.0, 0.0, 1.0)
+                .unwrap();
 
             let mut hero = store
                 .create_token(scene.id, "Hero", 10.0, 20.0, 1.0, "#22c55e")
@@ -2548,9 +3323,12 @@ mod tests {
 
         let reopened = CampaignStore::open(&path).unwrap();
         let snap = reopened.load_snapshot().unwrap();
-        assert_eq!(snap.scenes[0].grid_kind, GridKind::Hex);
-        assert!((snap.scenes[0].grid_size - 72.0).abs() < 1e-4);
-        assert_eq!(snap.scenes[0].map_asset_hash.as_deref(), Some(img.hash.as_str()));
+        assert_eq!(snap.maps.len(), 1);
+        assert_eq!(snap.maps[0].grid_kind, GridKind::Hex);
+        assert!((snap.maps[0].grid_size - 72.0).abs() < 1e-4);
+        assert_eq!(snap.maps[0].asset_hash, img.hash);
+        assert_eq!(snap.scenes[0].placements.len(), 1);
+        assert_eq!(snap.scenes[0].placements[0].map_id, snap.maps[0].id);
         assert!(reopened.load_asset(&img.hash).unwrap().is_some());
         assert_eq!(snap.tokens.len(), 1);
         assert_eq!(snap.tokens[0].label, "Hero Prime");
@@ -2714,9 +3492,8 @@ mod tests {
             let store = CampaignStore::create(&cortex_path, "Starlight", "cortex").unwrap();
             let snap = store.load_snapshot().unwrap();
             assert_eq!(snap.metadata.system_id, "cortex");
-            assert_eq!(snap.scenes[0].grid_kind, GridKind::None);
-            assert_eq!(snap.scenes[0].unit_label, "zone");
-            assert!((snap.scenes[0].unit_per_cell - 1.0).abs() < 1e-4);
+            assert_eq!(snap.scenes[0].default_unit_label, "zone");
+            assert!((snap.scenes[0].default_unit_per_cell - 1.0).abs() < 1e-4);
 
             let cfg_sys: String = store
                 .conn
@@ -3068,57 +3845,67 @@ mod tests {
 
         let snap = store.load_snapshot().unwrap();
         assert_eq!(snap.scenes.len(), 2);
-        assert_eq!(snap.scenes[0].map_kind, MapKind::Zone);
-        assert_eq!(snap.scenes[0].grid_kind, GridKind::Square);
-        assert_eq!(snap.scenes[1].map_kind, MapKind::World);
-        assert_eq!(snap.scenes[1].grid_kind, GridKind::None);
+        assert_eq!(snap.scenes[0].name, "Legacy Tavern");
+        assert_eq!(snap.scenes[1].name, "Legacy Realm");
         assert_eq!(snap.active_scene_id, Some(snap.scenes[0].id));
         assert_eq!(snap.active_scene().unwrap().name, "Legacy Tavern");
 
-        // Blank map name rejected.
+        // Blank scene and map names rejected.
         assert!(matches!(
-            store.create_scene("   ", MapKind::World, None),
+            store.create_scene("   "),
             Err(StorageError::BlankSceneName)
         ));
+        assert!(matches!(
+            store.create_map("   ", MapKind::World, "abc", 100, 100),
+            Err(StorageError::BlankMapName)
+        ));
 
-        // Create a World map and a Zone map with per-map tokens and verify local file clone exists.
+        // Create a World map and a Zone map, verify local file clone exists, and place into scenes.
         let img = prepare_map_image(&sample_png_bytes()).unwrap();
         let hash = store.store_asset(&img).unwrap();
         let cloned_path = store.cloned_map_path(&hash, &img.mime);
         assert!(cloned_path.exists());
         assert_eq!(fs::read(&cloned_path).unwrap(), img.data);
-        let world_scene = store
-            .create_scene("Northern Realm", MapKind::World, Some(hash.clone()))
+        let world_map = store
+            .create_map("Northern Realm", MapKind::World, &hash, img.width, img.height)
             .unwrap();
-        assert_eq!(world_scene.map_kind, MapKind::World);
-        assert_eq!(world_scene.grid_kind, GridKind::None);
+        assert_eq!(world_map.map_kind, MapKind::World);
+        assert_eq!(world_map.grid_kind, GridKind::None);
+        let world_scene = store.create_scene("Northern Realm").unwrap();
+        store
+            .add_map_to_scene(world_scene.id, world_map.id, 0.0, 0.0, 1.0)
+            .unwrap();
 
-        let mut arena_scene = store
-            .create_scene("Goblin Ambush", MapKind::Zone, Some(hash.clone()))
+        let mut arena_map = store
+            .create_map("Ambush", MapKind::Zone, &hash, img.width, img.height)
             .unwrap();
-        assert_eq!(arena_scene.map_kind, MapKind::Zone);
-        assert_eq!(arena_scene.grid_kind, GridKind::Square);
+        assert_eq!(arena_map.map_kind, MapKind::Zone);
+        assert_eq!(arena_map.grid_kind, GridKind::Square);
+        let arena_scene = store.create_scene("Ambush").unwrap();
+        store
+            .add_map_to_scene(arena_scene.id, arena_map.id, 0.0, 0.0, 1.0)
+            .unwrap();
 
         let arena_token = store
-            .create_token(arena_scene.id, "Bugbear", 64.0, 64.0, 1.0, "#ef4444")
+            .create_token(arena_scene.id, "Scout", 64.0, 64.0, 1.0, "#ef4444")
             .unwrap();
         let world_token = store
             .create_token(world_scene.id, "Party Ship", 200.0, 140.0, 1.0, "#22c55e")
             .unwrap();
 
-        // Rename arena scene and switch active scene to world_scene.
-        arena_scene.name = String::from("River Crossing");
-        arena_scene.grid_kind = GridKind::Hex;
-        store.update_scene(&arena_scene).unwrap();
+        // Rename arena scene, calibrate map grid, and switch active scene to world_scene.
+        arena_map.grid_kind = GridKind::Hex;
+        store.update_map(&arena_map).unwrap();
+        store.rename_scene(arena_scene.id, "River Crossing").unwrap();
         store.set_active_scene(world_scene.id).unwrap();
 
-        // Delete the two legacy scenes so only Northern Realm & River Crossing remain, then delete River Crossing to check token cleanup.
+        // Delete the two legacy scenes plus arena scene to check token cleanup.
         store.delete_scene(snap.scenes[0].id).unwrap();
         store.delete_scene(snap.scenes[1].id).unwrap();
         let remaining_active = store.delete_scene(arena_scene.id).unwrap();
         assert_eq!(remaining_active, world_scene.id);
 
-        // Cannot delete the last remaining map in a campaign.
+        // Cannot delete the last remaining scene in a campaign.
         assert!(matches!(
             store.delete_scene(world_scene.id),
             Err(StorageError::CannotDeleteLastScene)
@@ -3130,7 +3917,9 @@ mod tests {
         assert_eq!(snap2.scenes.len(), 1);
         assert_eq!(snap2.scenes[0].id, world_scene.id);
         assert_eq!(snap2.scenes[0].name, "Northern Realm");
-        assert_eq!(snap2.scenes[0].map_kind, MapKind::World);
+        assert_eq!(snap2.scenes[0].placements.len(), 1);
+        assert_eq!(snap2.map_by_id(world_map.id).unwrap().map_kind, MapKind::World);
+        assert_eq!(snap2.map_by_id(arena_map.id).unwrap().grid_kind, GridKind::Hex);
         assert_eq!(snap2.active_scene_id, Some(world_scene.id));
         assert_eq!(snap2.tokens.len(), 1);
         assert_eq!(snap2.tokens[0].id, world_token.id);
@@ -3921,20 +4710,17 @@ mod tests {
                 ddb_campaign_id: None,
             },
             active_scene_id: Some(1),
+            maps: Vec::new(),
             scenes: vec![SceneRecord {
                 id: 1,
                 name: String::from("Hall"),
-                map_kind: MapKind::Zone,
-                grid_kind: crate::grid::GridKind::Square,
-                grid_size: 48.0,
-                grid_offset_x: 0.0,
-                grid_offset_y: 0.0,
-                unit_per_cell: 5.0,
-                unit_label: String::from("ft"),
-                map_asset_hash: None,
+                default_grid_size: 48.0,
+                default_unit_per_cell: 5.0,
+                default_unit_label: String::from("ft"),
                 camera_center_x: None,
                 camera_center_y: None,
                 camera_zoom: None,
+                placements: Vec::new(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -4318,5 +5104,358 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrate_v14_to_v15_converts_imaged_and_blank_scenes_preserving_tokens_and_camera() {
+        let path = temp_db_path("migrate_v14_v15");
+        let (pack, manifest_json, script_src) =
+            assemble_pack("dnd5e", &default_pack_selection("dnd5e").unwrap()).unwrap();
+        let sheet_ddl = create_sheet_table_sql("dnd5e_sheets", &pack.manifest).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE schema_meta (version INTEGER NOT NULL);
+            INSERT INTO schema_meta (version) VALUES (14);
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                host_secret_key BLOB,
+                system_id TEXT NOT NULL,
+                active_scene_id INTEGER,
+                ddb_campaign_id INTEGER
+            );
+            CREATE TABLE system_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                system_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                pack_version TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                script_src TEXT NOT NULL
+            );
+            CREATE TABLE assets (
+                hash TEXT PRIMARY KEY,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                map_kind TEXT NOT NULL DEFAULT 'zone',
+                grid_kind TEXT NOT NULL DEFAULT 'none',
+                grid_size REAL NOT NULL DEFAULT 64.0,
+                grid_offset_x REAL NOT NULL DEFAULT 0.0,
+                grid_offset_y REAL NOT NULL DEFAULT 0.0,
+                unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                unit_label TEXT NOT NULL DEFAULT 'cell',
+                map_asset_hash TEXT,
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                x REAL NOT NULL DEFAULT 0.0,
+                y REAL NOT NULL DEFAULT 0.0,
+                size REAL NOT NULL DEFAULT 1.0,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                actor_id INTEGER,
+                image_asset_hash TEXT,
+                visible_to_players INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE actors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                owner_peer_id TEXT,
+                owner_name TEXT,
+                sheet_json TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 1,
+                vault_linked INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE compendium_snapshots (
+                id TEXT PRIMARY KEY,
+                source_pack_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL
+            );
+            CREATE TABLE initiative_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                active INTEGER NOT NULL DEFAULT 0,
+                round INTEGER NOT NULL DEFAULT 1,
+                active_entry_id INTEGER
+            );
+            CREATE TABLE initiative_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                token_id INTEGER,
+                name TEXT NOT NULL,
+                initiative INTEGER NOT NULL DEFAULT 0,
+                tiebreaker INTEGER NOT NULL DEFAULT 0,
+                actor_kind TEXT NOT NULL DEFAULT 'pc',
+                hidden_from_players INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO campaigns (id, name, created_at, host_secret_key, system_id, active_scene_id)
+                VALUES (1, 'Legacy V14', 100, zeroblob(32), 'dnd5e', 10);
+            INSERT INTO assets (hash, mime, width, height, data)
+                VALUES ('hash_tavern', 'image/png', 1600, 900, X'0102');
+            INSERT INTO scenes (id, name, map_kind, grid_kind, grid_size, grid_offset_x, grid_offset_y, unit_per_cell, unit_label, map_asset_hash, camera_center_x, camera_center_y, camera_zoom)
+                VALUES (10, 'Tavern Hall', 'zone', 'hex', 52.0, 4.0, -6.0, 5.0, 'ft', 'hash_tavern', 250.0, 120.0, 1.5);
+            INSERT INTO scenes (id, name, map_kind, grid_kind, grid_size, unit_per_cell, unit_label, map_asset_hash)
+                VALUES (20, 'Blank Stage', 'world', 'none', 64.0, 1.0, 'zone', NULL);
+            INSERT INTO actors (id, name, sheet_json, created_at, updated_at)
+                VALUES (1, 'Kestrel', '{\"hp\":18,\"max_hp\":20}', 100, 100);
+            INSERT INTO tokens (id, scene_id, label, x, y, size, actor_id)
+                VALUES (1, 10, 'Kestrel', 120.0, 80.0, 1.0, 1);
+            INSERT INTO log_entries (id, kind, actor, content, created_at)
+                VALUES (1, 'roll', 'Kestrel', '19', 101);
+            INSERT INTO initiative_state (id, active, round, active_entry_id)
+                VALUES (1, 0, 1, NULL);
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO system_config VALUES (1, 'dnd5e', ?1, ?2, ?3, ?4)",
+            params![pack.manifest.name, pack.manifest.version, manifest_json, script_src],
+        )
+        .unwrap();
+        conn.execute_batch(&sheet_ddl).unwrap();
+        drop(conn);
+
+        let store = CampaignStore::open(&path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 15);
+
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.active_scene_id, Some(10));
+        assert_eq!(snap.maps.len(), 1);
+        assert_eq!(snap.maps[0].name, "Tavern Hall");
+        assert_eq!(snap.maps[0].map_kind, MapKind::Zone);
+        assert_eq!(snap.maps[0].grid_kind, GridKind::Hex);
+        assert!((snap.maps[0].grid_size - 52.0).abs() < 1e-4);
+        assert!((snap.maps[0].grid_offset_x - 4.0).abs() < 1e-4);
+        assert!((snap.maps[0].grid_offset_y + 6.0).abs() < 1e-4);
+        assert_eq!(snap.maps[0].width, 1600);
+        assert_eq!(snap.maps[0].height, 900);
+
+        let tavern = snap.scenes.iter().find(|s| s.id == 10).unwrap();
+        assert_eq!(tavern.placements.len(), 1);
+        assert_eq!(tavern.placements[0].map_id, snap.maps[0].id);
+        assert_eq!((tavern.placements[0].x, tavern.placements[0].y), (0.0, 0.0));
+        assert!((tavern.placements[0].scale - 1.0).abs() < 1e-4);
+        assert_eq!(tavern.camera_center_x, Some(250.0));
+        assert_eq!(tavern.camera_center_y, Some(120.0));
+        assert_eq!(tavern.camera_zoom, Some(1.5));
+
+        let blank = snap.scenes.iter().find(|s| s.id == 20).unwrap();
+        assert!(blank.placements.is_empty());
+        assert_eq!(snap.tokens.len(), 1);
+        assert_eq!(snap.tokens[0].scene_id, 10);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.log_entries.len(), 1);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn multi_map_scene_crud_independent_placement_grids_reorder_and_delete() {
+        let path = temp_db_path("multi_map_crud");
+        let store = CampaignStore::create(&path, "Multi Map Keep", "dnd5e").unwrap();
+        let tavern = store.create_scene("Tavern Hall").unwrap();
+        let vault = store.create_scene("Lower Vault").unwrap();
+
+        let shared_map = store
+            .create_map("Main Floor", MapKind::Zone, "hash_floor", 800, 600)
+            .unwrap();
+        let inset_map = store
+            .create_map("Sunspire Overlook", MapKind::World, "hash_overlook", 400, 300)
+            .unwrap();
+
+        let mut p_t1 = store
+            .add_map_to_scene(tavern.id, shared_map.id, 0.0, 0.0, 1.0)
+            .unwrap();
+        let p_t1_copy = store
+            .add_map_to_scene(tavern.id, shared_map.id, 900.0, 0.0, 1.0)
+            .unwrap();
+        let p_t2 = store
+            .add_map_to_scene(tavern.id, inset_map.id, 50.0, 50.0, 1.5)
+            .unwrap();
+        let p_v1 = store
+            .add_map_to_scene(vault.id, shared_map.id, 100.0, 200.0, 2.0)
+            .unwrap();
+        assert_eq!(p_t1.z_index, 0);
+        assert_eq!(p_t1_copy.z_index, 1);
+        assert_eq!(p_t2.z_index, 2);
+
+        // Editing grid settings on one placed copy leaves sibling copies and library defaults untouched.
+        let orig_grid_kind = shared_map.grid_kind;
+        let orig_grid_size = shared_map.grid_size;
+        p_t1.grid_kind = GridKind::Hex;
+        p_t1.grid_size = 75.0;
+        p_t1.grid_offset_x = 6.0;
+        p_t1.grid_offset_y = -4.0;
+        store.update_scene_map_placement(&p_t1).unwrap();
+
+        // Reordering p_t2 backward places it below p_t1_copy while preserving grid settings.
+        let ordered = store
+            .reorder_scene_map_placement(tavern.id, p_t2.id, -2)
+            .unwrap();
+        assert_eq!(ordered[0].id, p_t2.id);
+        assert_eq!(ordered[1].id, p_t1.id);
+        assert_eq!(ordered[2].id, p_t1_copy.id);
+        assert_eq!(ordered[1].grid_kind, GridKind::Hex);
+        assert!((ordered[1].grid_size - 75.0).abs() < 1e-4);
+        assert_eq!(ordered[2].grid_kind, orig_grid_kind);
+        assert!((ordered[2].grid_size - orig_grid_size).abs() < 1e-4);
+
+        drop(store);
+        let store = CampaignStore::open(&path).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        let lib_map = snap.map_by_id(shared_map.id).unwrap();
+        assert_eq!(lib_map.grid_kind, orig_grid_kind);
+        assert!((lib_map.grid_size - orig_grid_size).abs() < 1e-4);
+
+        let tavern_snap = snap.scenes.iter().find(|s| s.id == tavern.id).unwrap();
+        let edited = tavern_snap.placements.iter().find(|p| p.id == p_t1.id).unwrap();
+        assert_eq!(edited.grid_kind, GridKind::Hex);
+        assert!((edited.grid_size - 75.0).abs() < 1e-4);
+        assert!((edited.grid_offset_x - 6.0).abs() < 1e-4);
+        assert!((edited.grid_offset_y + 4.0).abs() < 1e-4);
+
+        let copy = tavern_snap
+            .placements
+            .iter()
+            .find(|p| p.id == p_t1_copy.id)
+            .unwrap();
+        assert_eq!(copy.grid_kind, orig_grid_kind);
+        assert!((copy.grid_size - orig_grid_size).abs() < 1e-4);
+        assert!((copy.grid_offset_x).abs() < 1e-4);
+        assert!((copy.grid_offset_y).abs() < 1e-4);
+
+        let vault_snap = snap.scenes.iter().find(|s| s.id == vault.id).unwrap();
+        let vault_p = &vault_snap.placements[0];
+        assert_eq!(vault_p.grid_kind, orig_grid_kind);
+        assert!((vault_p.grid_size - orig_grid_size).abs() < 1e-4);
+        assert_eq!(
+            snap.active_scene_asset_hashes(),
+            vec![String::from("hash_floor")]
+        );
+
+        let tok = store
+            .create_token(tavern.id, "Kestrel", 120.0, 120.0, 1.0, "#3b82f6")
+            .unwrap();
+
+        // Removing placement keeps map in library and in Lower Vault.
+        store.remove_map_from_scene(p_t1.id).unwrap();
+        store.remove_map_from_scene(p_t1_copy.id).unwrap();
+        let snap2 = store.load_snapshot().unwrap();
+        assert!(snap2.map_by_id(shared_map.id).is_some());
+        assert_eq!(
+            snap2
+                .scenes
+                .iter()
+                .find(|s| s.id == tavern.id)
+                .unwrap()
+                .placements
+                .len(),
+            1
+        );
+        assert_eq!(
+            snap2
+                .scenes
+                .iter()
+                .find(|s| s.id == vault.id)
+                .unwrap()
+                .placements[0]
+                .id,
+            p_v1.id
+        );
+
+        // Deleting map cascades only placements, preserving scenes and tokens.
+        let affected = store.delete_map(shared_map.id).unwrap();
+        assert_eq!(affected, vec![vault.id]);
+        let snap3 = store.load_snapshot().unwrap();
+        assert!(snap3.map_by_id(shared_map.id).is_none());
+        assert!(snap3
+            .scenes
+            .iter()
+            .find(|s| s.id == vault.id)
+            .unwrap()
+            .placements
+            .is_empty());
+        assert!(snap3.tokens.iter().any(|t| t.id == tok.id));
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+
+        // Older 7-column v15 scene_maps table upgrades cleanly and backfills from maps.
+        let legacy_v15_path = temp_db_path("legacy_v15_scene_maps");
+        {
+            let legacy = CampaignStore::create(&legacy_v15_path, "Legacy V15", "dnd5e").unwrap();
+            let mut m = legacy
+                .create_map("Backfill Hall", MapKind::Zone, "hash_bf", 640, 480)
+                .unwrap();
+            m.grid_kind = GridKind::Hex;
+            m.grid_size = 52.0;
+            m.grid_offset_x = 9.0;
+            m.grid_offset_y = -3.0;
+            legacy.update_map(&m).unwrap();
+            let sc_id = legacy.load_snapshot().unwrap().scenes[0].id;
+            legacy.add_map_to_scene(sc_id, m.id, 10.0, 20.0, 1.0).unwrap();
+            drop(legacy);
+
+            let conn = Connection::open(&legacy_v15_path).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA foreign_keys = OFF;
+                CREATE TABLE scene_maps_old (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scene_id INTEGER NOT NULL,
+                    map_id INTEGER NOT NULL,
+                    x REAL NOT NULL DEFAULT 0.0,
+                    y REAL NOT NULL DEFAULT 0.0,
+                    scale REAL NOT NULL DEFAULT 1.0,
+                    z_index INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (scene_id) REFERENCES scenes(id),
+                    FOREIGN KEY (map_id) REFERENCES maps(id)
+                );
+                INSERT INTO scene_maps_old (id, scene_id, map_id, x, y, scale, z_index)
+                SELECT id, scene_id, map_id, x, y, scale, z_index FROM scene_maps;
+                DROP TABLE scene_maps;
+                ALTER TABLE scene_maps_old RENAME TO scene_maps;
+                PRAGMA foreign_keys = ON;
+                ",
+            )
+            .unwrap();
+        }
+        let upgraded = CampaignStore::open(&legacy_v15_path).unwrap();
+        let up_snap = upgraded.load_snapshot().unwrap();
+        let up_p = &up_snap.active_scene().unwrap().placements[0];
+        assert_eq!(up_p.grid_kind, GridKind::Hex);
+        assert!((up_p.grid_size - 52.0).abs() < 1e-4);
+        assert!((up_p.grid_offset_x - 9.0).abs() < 1e-4);
+        assert!((up_p.grid_offset_y + 3.0).abs() < 1e-4);
+        drop(upgraded);
+        let _ = fs::remove_file(&legacy_v15_path);
     }
 }
