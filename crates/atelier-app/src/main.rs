@@ -29,9 +29,9 @@ use atelier_core::combat::{
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
-    import_compendium_sources, is_entry_applicable_to_character, remove_compendium_item,
-    CompendiumEntry, CompendiumImportReport, CompendiumItemStatus, CompendiumQuery,
-    CompendiumRegistry,
+    import_compendium_sources, is_character_derived_snapshot, is_entry_applicable_to_character,
+    remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
+    CompendiumQuery, CompendiumRegistry, CHARACTER_DERIVED_PACK_ID,
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
@@ -1327,6 +1327,7 @@ impl AtelierApp {
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.snapshot = Some(snap);
                     self.store = Some(store);
+                    self.sync_character_compendium_snapshots();
                     self.canvas = CanvasState::default();
                     self.restore_active_scene_camera();
                 }
@@ -1484,6 +1485,7 @@ impl AtelierApp {
                 self.canvas = CanvasState::default();
                 self.reset_session_map_state();
                 self.auto_sync_linked_vault_characters_on_local_open();
+                self.sync_character_compendium_snapshots();
                 self.restore_active_scene_camera();
                 self.queue_missing_map_thumbnails(other_hashes);
             }
@@ -4334,6 +4336,7 @@ impl AtelierApp {
                         }
                     }
                 }
+                self.sync_character_compendium_snapshots();
                 Some(saved)
             }
             Err(err) => {
@@ -4447,6 +4450,7 @@ impl AtelierApp {
                         ServerBroadcast::ActorUpserted { actor },
                     ));
                 }
+                self.sync_character_compendium_snapshots();
             }
             Err(err) => self.status_message = format!("Character create error: {err}"),
         }
@@ -4536,6 +4540,7 @@ impl AtelierApp {
                 ));
             }
         }
+        self.sync_character_compendium_snapshots();
     }
 
     fn delete_token(&mut self, token_id: i64) {
@@ -4990,6 +4995,57 @@ impl AtelierApp {
         (self.campaign_system_id.clone(), edition)
     }
 
+    fn sync_character_compendium_snapshots(&mut self) {
+        if self.is_remote_player {
+            return;
+        }
+        let now_unix = current_unix_seconds() as i64;
+        let diff = {
+            let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+                return;
+            };
+            match store.reconcile_character_compendium_snapshots(now_unix) {
+                Ok(diff) => {
+                    if diff.is_empty() {
+                        return;
+                    }
+                    for deleted_id in &diff.deleted_ids {
+                        snap.compendium_snapshots.retain(|s| s.id != *deleted_id);
+                    }
+                    for upserted in &diff.upserted {
+                        upsert_snapshot_in_memory(&mut snap.compendium_snapshots, upserted.clone());
+                    }
+                    if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                        for upserted in &diff.upserted {
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::CompendiumSnapshotUpserted {
+                                    snapshot: upserted.clone(),
+                                },
+                            ));
+                        }
+                        for deleted_id in &diff.deleted_ids {
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::CompendiumSnapshotDeleted {
+                                    snapshot_id: deleted_id.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    diff
+                }
+                Err(err) => {
+                    eprintln!("Character compendium snapshot sync error: {err}");
+                    return;
+                }
+            }
+        };
+        if !diff.is_empty() {
+            self.compendium_snapshot_preview_cache = None;
+        }
+    }
+
     fn save_and_broadcast_compendium_snapshot(&mut self, snapshot: CompendiumSnapshot) -> bool {
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return false;
@@ -4997,6 +5053,7 @@ impl AtelierApp {
         match store.upsert_compendium_snapshot(&snapshot) {
             Ok(saved) => {
                 upsert_snapshot_in_memory(&mut snap.compendium_snapshots, saved.clone());
+                self.compendium_snapshot_preview_cache = None;
                 if self.net.is_hosting() {
                     self.net
                         .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
@@ -5041,12 +5098,20 @@ impl AtelierApp {
         if self.is_remote_player {
             return;
         }
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.compendium_snapshots
+                .iter()
+                .any(|c| c.id == snapshot_id && is_character_derived_snapshot(c))
+        }) {
+            return;
+        }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
         match store.delete_compendium_snapshot(snapshot_id) {
             Ok(true) => {
                 snap.compendium_snapshots.retain(|s| s.id != snapshot_id);
+                self.compendium_snapshot_preview_cache = None;
                 if self.net.is_hosting() {
                     self.net
                         .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
@@ -5099,7 +5164,9 @@ impl AtelierApp {
         };
         actor.sheet_json = json;
         self.apply_actor_update(actor.clone());
-        let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+        if pack_id != CHARACTER_DERIVED_PACK_ID {
+            let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+        }
         if !self.is_remote_player
             && actor.owner_peer_id.is_some()
             && entry.category.eq_ignore_ascii_case("items")
@@ -5304,8 +5371,11 @@ impl AtelierApp {
             }
         };
         for comp_snap in local.compendium_snapshots {
-            let _ = self.save_and_broadcast_compendium_snapshot(comp_snap);
+            if !is_character_derived_snapshot(&comp_snap) {
+                let _ = self.save_and_broadcast_compendium_snapshot(comp_snap);
+            }
         }
+        self.sync_character_compendium_snapshots();
         if let Err(err) = self.character_vault.bind_link(
             &local.id,
             &lobby_id,
@@ -9608,6 +9678,7 @@ impl AtelierApp {
                         self.net.send_host(HostCommand::Broadcast(
                             ServerBroadcast::ActorUpserted { actor },
                         ));
+                        self.sync_character_compendium_snapshots();
                     }
                 }
             }
@@ -9968,7 +10039,7 @@ impl AtelierApp {
                 }
             }
             NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
-                if !self.is_remote_player {
+                if !self.is_remote_player && !is_character_derived_snapshot(&snapshot) {
                     let _ = self.save_and_broadcast_compendium_snapshot(snapshot);
                 }
             }
@@ -10364,11 +10435,13 @@ impl AtelierApp {
                         if let Some(snap) = &mut self.snapshot {
                             upsert_snapshot_in_memory(&mut snap.compendium_snapshots, snapshot);
                         }
+                        self.compendium_snapshot_preview_cache = None;
                     }
                     ServerBroadcast::CompendiumSnapshotDeleted { snapshot_id } => {
                         if let Some(snap) = &mut self.snapshot {
                             snap.compendium_snapshots.retain(|s| s.id != snapshot_id);
                         }
+                        self.compendium_snapshot_preview_cache = None;
                     }
                     ServerBroadcast::LogAppended { entry } => {
                         if let Some(snap) = &mut self.snapshot {
@@ -15290,11 +15363,17 @@ impl AtelierApp {
                 {
                     continue;
                 }
+                let source_tag = if is_character_derived_snapshot(snap) {
+                    "character-derived"
+                } else {
+                    ""
+                };
                 let hay = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     snap.name.to_ascii_lowercase(),
                     snap.category.to_ascii_lowercase(),
-                    snap.source_pack_id.to_ascii_lowercase()
+                    snap.source_pack_id.to_ascii_lowercase(),
+                    source_tag
                 );
                 if tokens.iter().all(|t| hay.contains(t.as_str())) {
                     filtered_snapshot_indices.push(idx);
@@ -15742,11 +15821,16 @@ impl AtelierApp {
                                                 egui::vec2(ui.available_width(), ROW_H),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            selected,
-                                                            format!("{} [{}]", snap.name, snap.category),
+                                                    let row_label = if is_character_derived_snapshot(snap) {
+                                                        format!(
+                                                            "{} [{}] · Character-derived",
+                                                            snap.name, snap.category
                                                         )
+                                                    } else {
+                                                        format!("{} [{}]", snap.name, snap.category)
+                                                    };
+                                                    if ui
+                                                        .selectable_label(selected, row_label)
                                                         .clicked()
                                                     {
                                                         *selected_key = Some(snap.id.clone());
@@ -15758,10 +15842,16 @@ impl AtelierApp {
                             };
                             let draw_snapshot_preview = |ui: &mut egui::Ui, add_target: &mut Option<(String, CompendiumEntry)>, spawn_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
                                 if let Some((snap_id, source_pack_id, entry)) = &resolved_snapshot_entry {
+                                    let is_derived = source_pack_id.trim() == CHARACTER_DERIVED_PACK_ID;
+                                    let pack_label = if is_derived {
+                                        "Character-derived"
+                                    } else {
+                                        source_pack_id.as_str()
+                                    };
                                     render_compendium_entry_preview(
                                         ui,
                                         entry,
-                                        source_pack_id,
+                                        pack_label,
                                         None,
                                         None,
                                         preview_max_h,
@@ -15799,7 +15889,11 @@ impl AtelierApp {
                                                 }
                                             }
                                         }
-                                        if !self.is_remote_player
+                                        if is_derived {
+                                            ui.label(theme::muted(
+                                                "Auto-synced from campaign PCs",
+                                            ));
+                                        } else if !self.is_remote_player
                                             && ui
                                                 .add(theme::danger_button(
                                                     icons::TRASH,
@@ -26754,6 +26848,7 @@ fn compendium_category_display_label(cat: &str) -> String {
         "feats" => String::from("Feats"),
         "items" => String::from("Items"),
         "spells" => String::from("Spells"),
+        "actions" => String::from("Actions"),
         "monsters" => String::from("Monsters"),
         "traits" => String::from("Traits"),
         "tables" => String::from("Tables"),
@@ -33805,10 +33900,15 @@ mod tests {
         assert_eq!(actor.name, "Aria");
         let actor_sheet: serde_json::Value = serde_json::from_str(&actor.sheet_json).unwrap();
         assert_eq!(actor_sheet["hp"], 14);
-        assert_eq!(
-            app.snapshot.as_ref().unwrap().compendium_snapshots.len(),
-            1
-        );
+        let snaps = &app.snapshot.as_ref().unwrap().compendium_snapshots;
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "syn-pack:beacon" && s.source_pack_id == "syn-pack"));
+        assert!(snaps.iter().any(|s| {
+            s.id == "campaign-characters:items:example_beacon"
+                && s.source_pack_id == CHARACTER_DERIVED_PACK_ID
+        }));
 
         let lobby_id = app.current_campaign_lobby_id().unwrap();
         assert_eq!(
@@ -43584,6 +43684,246 @@ mod tests {
         assert!((p2.grid_offset_y + 6.0).abs() < 1e-3);
         assert!((p2.unit_per_cell - 10.0).abs() < 1e-3);
         assert_eq!(p2.unit_label, "m");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compendium_browser_labels_applies_and_syncs_character_derived_snapshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_char_derived_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Derived UI Test"),
+            campaign_path_input: dir.join("campaign.atelier").display().to_string(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        // Add external snapshot colliding on name "Arc Bolt".
+        let external_arc = CompendiumEntry {
+            id: String::from("arc-bolt"),
+            name: String::from("Arc Bolt"),
+            category: String::from("spells"),
+            tags: vec![String::from("external")],
+            summary: String::from("External pack Arc Bolt."),
+            data: serde_json::json!({"description": "External pack Arc Bolt."}),
+            sheet_patch: None,
+        };
+        assert!(app.add_compendium_entry_to_campaign("syn-pack", &external_arc));
+
+        // Create PC 1 (Kestrel) with spell, attack, feature, and inventory item.
+        app.new_actor_name = String::from("Kestrel");
+        app.create_actor();
+        let mut kestrel = app.snapshot.as_ref().unwrap().actors[0].clone();
+        kestrel.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "sheet_spells": [
+                {"id": "sp1", "name": "Arc Bolt", "spell_level": 1, "description": "PC Arc Bolt."}
+            ],
+            "sheet_attacks": [
+                {"id": "atk1", "name": "Iron Slash", "activation": "1 action", "attack_bonus": 5, "description": "Crisp slash."}
+            ],
+            "sheet_features": [
+                {"id": "f1", "name": "Lantern Ward", "description": "Steady light."}
+            ],
+            "sheet_inventory": [
+                {"id": "i1", "name": "Sunspire Cloak", "quantity": 1, "description": "Warm cloak."}
+            ]
+        })
+        .to_string();
+        app.apply_actor_update(kestrel.clone());
+
+        // Create PC 2 (Rowan) who will receive derived "Iron Slash".
+        app.new_actor_name = String::from("Rowan");
+        app.create_actor();
+        let rowan_id = app.snapshot.as_ref().unwrap().actors[1].id;
+
+        // Create a monster via store + sync to ensure it never leaks into snapshots.
+        let monster_json = serde_json::json!({
+            "actor_kind": "monster",
+            "actions": [{"id": "m1", "name": "Marsh Breath", "description": "GM only."}]
+        })
+        .to_string();
+        let _monster = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor("Marsh Drake", None, &monster_json)
+            .unwrap();
+        app.sync_character_compendium_snapshots();
+
+        let snaps = &app.snapshot.as_ref().unwrap().compendium_snapshots;
+        assert!(snaps.iter().any(|s| s.id == "syn-pack:arc-bolt"));
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:spells:arc_bolt"));
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:actions:iron_slash"));
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:feats:lantern_ward"));
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:items:sunspire_cloak"));
+        assert!(!snaps.iter().any(|s| s.name == "Marsh Breath"));
+
+        // Render Compendium Browser on Campaign Snapshots filtered by "character-derived" + "actions".
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let run_browser = |app: &mut AtelierApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.render_compendium_browser_modal(ui.ctx());
+            })
+        };
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> egui::Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+
+        assert_eq!(compendium_category_display_label("actions"), "Actions");
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+        app.compendium_view_campaign_snapshots = true;
+        app.compendium_search_input = String::from("character-derived");
+        app.compendium_category_filter = String::from("actions");
+        app.selected_actor_id = Some(rowan_id);
+
+        // Warm-up + settled render pass.
+        let _ = run_browser(&mut app, vec![]);
+        let out = run_browser(&mut app, vec![]);
+        let texts = collect_texts(&out);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Iron Slash [actions] · Character-derived")),
+            "expected derived list label, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Character-derived · Actions")),
+            "expected derived preview metadata, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Auto-synced from campaign PCs")),
+            "expected auto-sync note, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Remove"),
+            "derived snapshot must hide manual Remove button, got: {texts:?}"
+        );
+
+        // Click "Add to Character" to apply derived Iron Slash to Rowan.
+        let add_pos = find_text_center(&out, "Add to Character");
+        let _ = run_browser(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(add_pos),
+                egui::Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: add_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let rowan_sheet: serde_json::Value = serde_json::from_str(
+            &app.snapshot
+                .as_ref()
+                .unwrap()
+                .actors
+                .iter()
+                .find(|a| a.id == rowan_id)
+                .unwrap()
+                .sheet_json,
+        )
+        .unwrap();
+        assert_eq!(rowan_sheet["sheet_attacks"][0]["name"], "Iron Slash");
+
+        // External snapshot still displays Remove button.
+        app.compendium_search_input.clear();
+        app.compendium_category_filter.clear();
+        app.compendium_selected_key = Some(String::from("syn-pack:arc-bolt"));
+        let _ = run_browser(&mut app, vec![]);
+        let ext_out = run_browser(&mut app, vec![]);
+        let ext_texts = collect_texts(&ext_out);
+        assert!(
+            ext_texts.iter().any(|t| t.contains("Remove")),
+            "external snapshot must keep manual Remove button, got: {ext_texts:?}"
+        );
+
+        // Attempted manual remove on a derived snapshot is ignored.
+        app.remove_compendium_snapshot_from_campaign("campaign-characters:spells:arc_bolt");
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .compendium_snapshots
+            .iter()
+            .any(|s| s.id == "campaign-characters:spells:arc_bolt"));
+
+        // Edit Kestrel to drop Arc Bolt & Sunspire Cloak -> auto-prunes them, keeps external Arc Bolt.
+        kestrel.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "sheet_features": [
+                {"id": "f1", "name": "Lantern Ward", "description": "Updated brighter light."}
+            ]
+        })
+        .to_string();
+        app.apply_actor_update(kestrel.clone());
+        let snaps = &app.snapshot.as_ref().unwrap().compendium_snapshots;
+        assert!(snaps.iter().any(|s| s.id == "syn-pack:arc-bolt"));
+        assert!(!snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:spells:arc_bolt"));
+        assert!(!snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:items:sunspire_cloak"));
+        // Iron Slash remains because Rowan still carries it!
+        assert!(snaps
+            .iter()
+            .any(|s| s.id == "campaign-characters:actions:iron_slash"));
+
+        // Deleting both PCs prunes all derived snapshots while preserving external Arc Bolt.
+        app.delete_actor(kestrel.id);
+        app.delete_actor(rowan_id);
+        let snaps = &app.snapshot.as_ref().unwrap().compendium_snapshots;
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].id, "syn-pack:arc-bolt");
 
         let _ = fs::remove_dir_all(&dir);
     }
