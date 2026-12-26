@@ -19,5 +19,5 @@ Work through one point at a time in order.
 4. [[OPEN-004 P2P Asset Sync and Caching]] — `resolved` -> [[DEC-010 Asset Sync and Caching]]
 5. [[OPEN-005 Open-Source License]] — `resolved` -> [[DEC-011 Open-Source License]]
 6. [[OPEN-006 UI Design Language and Visual Polish]] — `resolved` -> [[DEC-012 UI Design Language and Visual Polish]]
-7. [[OPEN-007 Multi-Map Scene Data Model and Canvas Semantics]] — `open` ([[DEC-015 Multi-Map Scenes]])
+7. [[OPEN-007 Multi-Map Scene Data Model and Canvas Semantics]] — `resolved` -> [[DEC-015 Multi-Map Scenes]]
 8. [[OPEN-008 Character-Derived Compendium Snapshot Lifecycle]] — `open` ([[DEC-016 Character-Derived Campaign Compendium Snapshots]])
