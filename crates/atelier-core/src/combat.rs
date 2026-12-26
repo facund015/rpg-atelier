@@ -162,6 +162,340 @@ pub struct SheetAction {
     pub upcast_scaling: Vec<SpellUpcastScaling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upcast_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_ability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_bonus_misc: Option<i32>,
+}
+
+/// Normalizes a saving throw ability string (code or full name) to lowercase 3-letter form.
+pub fn normalize_save_ability(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "str" | "strength" => Some("str"),
+        "dex" | "dexterity" => Some("dex"),
+        "con" | "constitution" => Some("con"),
+        "int" | "intelligence" => Some("int"),
+        "wis" | "wisdom" => Some("wis"),
+        "cha" | "charisma" => Some("cha"),
+        _ => None,
+    }
+}
+
+/// Normalizes an activation / casting time string to canonical Title Case labels matching D&D Beyond.
+pub fn normalize_activation(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "action" | "1 action" => String::from("Action"),
+        "bonus_action" | "bonus action" | "1 bonus action" => String::from("Bonus Action"),
+        "reaction" | "1 reaction" => String::from("Reaction"),
+        "passive" => String::from("Passive"),
+        "no action" | "no_action" | "none" => String::from("No Action"),
+        "feature" => String::from("Feature"),
+        "trait" => String::from("Trait"),
+        "feat" => String::from("Feat"),
+        "1 minute" | "minute" => String::from("1 Minute"),
+        "10 minutes" => String::from("10 Minutes"),
+        "1 hour" | "hour" => String::from("1 Hour"),
+        "8 hours" => String::from("8 Hours"),
+        "12 hours" => String::from("12 Hours"),
+        "24 hours" => String::from("24 Hours"),
+        "legendary" | "legendary_action" | "legendary action" => String::from("Legendary Action"),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Normalizes a recharge / reset frequency string to canonical labels matching D&D Beyond and rests.
+pub fn normalize_recharge(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("recharge ").map(str::trim).unwrap_or(&lower);
+    let canonical = match stripped {
+        "short_rest" | "short rest" | "after a short rest" => "Short Rest",
+        "long_rest" | "long rest" | "after a long rest" => "Long Rest",
+        "short_or_long_rest"
+        | "short or long rest"
+        | "after a short or long rest"
+        | "short/long rest" => "Short or Long Rest",
+        "dawn" | "at dawn" => "Dawn",
+        "day" | "daily" | "1/day" | "per day" | "each day" => "Daily",
+        "turn" | "per turn" => "Turn",
+        "none" => "None",
+        "5-6" | "5–6" => "5-6",
+        "4-6" | "4–6" => "4-6",
+        "6" => "6",
+        _ => {
+            if let Some(rest) = trimmed
+                .strip_prefix("Recharge ")
+                .or_else(|| trimmed.strip_prefix("recharge "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(rest.to_string());
+            }
+            return Some(trimmed.to_string());
+        }
+    };
+    Some(canonical.to_string())
+}
+
+/// Parses a non-negative integer use count from JSON integers or leading numeric tokens in strings,
+/// rejecting duration expressions such as `"10 days"` or `"1 hour"`.
+pub fn parse_uses_value(val: &Value) -> Option<i32> {
+    match val {
+        Value::Number(n) => n.as_i64().filter(|&v| v > 0 && v <= i32::MAX as i64).map(|v| v as i32),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if [
+                "day", "days", "hour", "hours", "minute", "minutes", "round", "rounds", "week",
+                "weeks", "month", "months", "year", "years",
+            ]
+            .iter()
+            .any(|unit| lower.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w == *unit))
+            {
+                return None;
+            }
+            let first = lower.split_whitespace().next()?;
+            let parsed = first.parse::<i32>().ok().or(match first {
+                "one" => Some(1),
+                "two" => Some(2),
+                "three" => Some(3),
+                "four" => Some(4),
+                "five" => Some(5),
+                "six" => Some(6),
+                "seven" => Some(7),
+                "eight" => Some(8),
+                "nine" => Some(9),
+                "ten" => Some(10),
+                _ => None,
+            })?;
+            (parsed > 0).then_some(parsed)
+        }
+        _ => None,
+    }
+}
+
+/// Parses standard higher-level spell text into structured `PerSlotLevel` scaling plus an optional note.
+pub fn parse_higher_levels_text(
+    raw: &str,
+    has_damage: bool,
+    has_healing: bool,
+) -> (Vec<SpellUpcastScaling>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut scaling = Vec::new();
+    let is_per_slot = lower.contains("for each slot level")
+        || lower.contains("each spell slot level")
+        || lower.contains("per slot level")
+        || lower.contains("every two slot levels")
+        || lower.contains("every 2 slot levels");
+    if is_per_slot {
+        let per_level_step = if lower.contains("every two slot levels")
+            || lower.contains("every 2 slot levels")
+        {
+            2u8
+        } else {
+            1u8
+        };
+        if let Some(formula) = extract_first_dice_formula(&lower) {
+            let target = if (has_healing && !has_damage)
+                || (lower.contains("healing") && !lower.contains("damage"))
+            {
+                UpcastTarget::Healing
+            } else {
+                UpcastTarget::Damage { part_index: 0 }
+            };
+            scaling.push(SpellUpcastScaling {
+                mode: UpcastMode::PerSlotLevel,
+                target,
+                per_level_step,
+                formula: Some(formula),
+                steps: Vec::new(),
+            });
+        }
+    }
+    (scaling, Some(trimmed.to_string()))
+}
+
+fn extract_first_dice_formula(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'd' || bytes[i] == b'D') {
+                let d_pos = i;
+                i += 1;
+                let sides_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > sides_start {
+                    let count_str = &text[start..d_pos];
+                    let sides_str = &text[sides_start..i];
+                    if count_str.parse::<u32>().is_ok_and(|n| n > 0)
+                        && sides_str.parse::<u32>().is_ok_and(|n| n > 0)
+                    {
+                        return Some(format!("{count_str}d{sides_str}"));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn sheet_ability_mod(
+    sheet: &Map<String, Value>,
+    derived: &Map<String, Value>,
+    ability: &str,
+) -> i32 {
+    let mod_key = format!("{ability}_mod");
+    if let Some(m) = derived
+        .get(&mod_key)
+        .or_else(|| sheet.get(&mod_key))
+        .and_then(value_as_i32)
+    {
+        return m;
+    }
+    let score = sheet.get(ability).and_then(value_as_i32).unwrap_or(10);
+    (score - 10).div_euclid(2)
+}
+
+fn sheet_prof_bonus(sheet: &Map<String, Value>, derived: &Map<String, Value>) -> i32 {
+    if let Some(p) = derived
+        .get("proficiency_bonus")
+        .or_else(|| sheet.get("proficiency_bonus"))
+        .and_then(value_as_i32)
+    {
+        return p;
+    }
+    let lvl = sheet.get("level").and_then(value_as_i32).unwrap_or(1).clamp(1, 20);
+    2 + (lvl - 1) / 4
+}
+
+fn sheet_spell_mod(sheet: &Map<String, Value>, derived: &Map<String, Value>) -> i32 {
+    let attr = sheet
+        .get("spellcasting_ability")
+        .and_then(Value::as_str)
+        .and_then(normalize_save_ability)
+        .unwrap_or("int");
+    sheet_ability_mod(sheet, derived, attr)
+}
+
+/// Resolves symbolic ability/proficiency tokens (`str_mod`, `dex_mod`, `finesse_mod`, `spell_mod`,
+/// `prof_bonus`, and legacy prose `"spellcasting ability modifier"`) against live sheet values.
+pub fn resolve_formula_tokens(
+    formula: &str,
+    sheet: &Map<String, Value>,
+    derived: &Map<String, Value>,
+) -> String {
+    let trimmed = formula.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let str_m = sheet_ability_mod(sheet, derived, "str");
+    let dex_m = sheet_ability_mod(sheet, derived, "dex");
+    let con_m = sheet_ability_mod(sheet, derived, "con");
+    let int_m = sheet_ability_mod(sheet, derived, "int");
+    let wis_m = sheet_ability_mod(sheet, derived, "wis");
+    let cha_m = sheet_ability_mod(sheet, derived, "cha");
+    let finesse_m = str_m.max(dex_m);
+    let spell_m = sheet_spell_mod(sheet, derived);
+    let prof = sheet_prof_bonus(sheet, derived);
+
+    let mut lower = trimmed.to_ascii_lowercase();
+    let has_token = [
+        "spellcasting ability modifier",
+        "spell_mod",
+        "finesse_mod",
+        "str_mod",
+        "dex_mod",
+        "con_mod",
+        "int_mod",
+        "wis_mod",
+        "cha_mod",
+        "prof_bonus",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok));
+    if !has_token {
+        return trimmed.to_string();
+    }
+
+    for (phrase, val) in [
+        ("your spellcasting ability modifier", spell_m),
+        ("spellcasting ability modifier", spell_m),
+        ("finesse_mod", finesse_m),
+        ("spell_mod", spell_m),
+        ("str_mod", str_m),
+        ("dex_mod", dex_m),
+        ("con_mod", con_m),
+        ("int_mod", int_m),
+        ("wis_mod", wis_m),
+        ("cha_mod", cha_m),
+        ("prof_bonus", prof),
+    ] {
+        if lower.contains(phrase) {
+            lower = lower.replace(phrase, &val.to_string());
+        }
+    }
+
+    cleanup_signed_arithmetic(&lower)
+}
+
+fn cleanup_signed_arithmetic(expr: &str) -> String {
+    let mut s = expr.replace("+ -", "- ").replace("+-", "-").replace("- -", "+ ").replace("--", "+");
+    // Fold trailing "+ 0" / "- 0" cleanly while keeping standalone "0".
+    while let Some(pos) = s.find("+ 0") {
+        let after = pos + 3;
+        let next_is_digit = s.as_bytes().get(after).is_some_and(u8::is_ascii_digit);
+        if next_is_digit {
+            break;
+        }
+        s.replace_range(pos..after, "");
+    }
+    while let Some(pos) = s.find("+0") {
+        let after = pos + 2;
+        let next_is_digit = s.as_bytes().get(after).is_some_and(u8::is_ascii_digit);
+        if next_is_digit {
+            break;
+        }
+        s.replace_range(pos..after, "");
+    }
+    while let Some(pos) = s.find("- 0") {
+        let after = pos + 3;
+        let next_is_digit = s.as_bytes().get(after).is_some_and(u8::is_ascii_digit);
+        if next_is_digit {
+            break;
+        }
+        s.replace_range(pos..after, "");
+    }
+    let compact: String = s.split_whitespace().collect();
+    if compact.is_empty() {
+        String::from("0")
+    } else if let Some(rest) = compact.strip_prefix('+') {
+        rest.to_string()
+    } else {
+        compact
+    }
 }
 
 pub fn is_active_activation(activation: &str) -> bool {
@@ -478,9 +812,16 @@ pub fn extract_actor_ac(sheet: &Map<String, Value>, derived: &Map<String, Value>
     let as_i32 = |v: &Value| v.as_i64().map(|n| n as i32);
     derived
         .get("effective_ac")
+        .or_else(|| derived.get("ac_total"))
+        .or_else(|| derived.get("ac"))
         .and_then(as_i32)
-        .or_else(|| sheet.get("effective_ac").and_then(as_i32))
-        .or_else(|| sheet.get("ac").and_then(as_i32))
+        .or_else(|| {
+            sheet
+                .get("effective_ac")
+                .or_else(|| sheet.get("ac_total"))
+                .or_else(|| sheet.get("ac"))
+                .and_then(as_i32)
+        })
 }
 
 fn value_as_i32(v: &Value) -> Option<i32> {
@@ -517,14 +858,31 @@ fn parse_action_entry(
             name.to_ascii_lowercase().replace(' ', "_")
         )
     });
-    let activation = str_field(obj, "activation").unwrap_or_default();
+    let activation = str_field(obj, "activation")
+        .or_else(|| str_field(obj, "casting_time"))
+        .map(|s| normalize_activation(&s))
+        .unwrap_or_default();
     let range = str_field(obj, "range")
         .or_else(|| str_field(obj, "reach_or_range"))
         .unwrap_or_default();
     let attack_type = str_field(obj, "attack_type");
+    let attack_ability = str_field(obj, "attack_ability").map(|s| s.to_ascii_lowercase());
+    let attack_bonus_misc = obj.get("attack_bonus_misc").and_then(value_as_i32);
     let mut attack_bonus = obj.get("attack_bonus").and_then(value_as_i32);
     if attack_bonus.is_none() {
-        if let Some(atype) = attack_type.as_deref() {
+        if let Some(ab) = attack_ability.as_deref() {
+            let prof = sheet_prof_bonus(sheet, derived);
+            let misc = attack_bonus_misc.unwrap_or(0);
+            let mod_val = match ab {
+                "finesse" => sheet_ability_mod(sheet, derived, "str")
+                    .max(sheet_ability_mod(sheet, derived, "dex")),
+                "dex" => sheet_ability_mod(sheet, derived, "dex"),
+                "str" => sheet_ability_mod(sheet, derived, "str"),
+                "spell" => sheet_spell_mod(sheet, derived),
+                other => sheet_ability_mod(sheet, derived, other),
+            };
+            attack_bonus = Some(mod_val + prof + misc);
+        } else if let Some(atype) = attack_type.as_deref() {
             let lower = atype.to_ascii_lowercase();
             let key = if lower.contains("spell") {
                 Some("spell_attack_bonus")
@@ -539,16 +897,25 @@ fn parse_action_entry(
                 attack_bonus = derived
                     .get(k)
                     .or_else(|| sheet.get(k))
-                    .and_then(value_as_i32);
+                    .and_then(value_as_i32)
+                    .map(|b| b + attack_bonus_misc.unwrap_or(0));
             }
         }
     }
-    let save_ability = str_field(obj, "save_ability");
+    let save_ability = str_field(obj, "save_ability").map(|raw| {
+        normalize_save_ability(&raw)
+            .map(str::to_string)
+            .unwrap_or(raw)
+    });
     let mut save_dc = obj.get("save_dc").and_then(value_as_i32);
     if save_dc.is_none() && save_ability.is_some() {
         save_dc = derived
             .get("spell_save_dc")
+            .or_else(|| derived.get("spell_dc"))
+            .or_else(|| derived.get("class_dc"))
             .or_else(|| sheet.get("spell_save_dc"))
+            .or_else(|| sheet.get("spell_dc"))
+            .or_else(|| sheet.get("class_dc"))
             .and_then(value_as_i32);
     }
     let save_half_on_success = obj
@@ -560,7 +927,8 @@ fn parse_action_entry(
     if let Some(parts) = obj.get("damage_parts").and_then(Value::as_array) {
         for part in parts {
             if let Some(pobj) = part.as_object() {
-                if let Some(formula) = str_field(pobj, "formula") {
+                if let Some(raw_formula) = str_field(pobj, "formula") {
+                    let formula = resolve_formula_tokens(&raw_formula, sheet, derived);
                     damage_parts.push(DamagePartSpec {
                         formula,
                         damage_type: str_field(pobj, "damage_type").unwrap_or_default(),
@@ -570,22 +938,32 @@ fn parse_action_entry(
         }
     }
 
-    let healing_formula = str_field(obj, "healing_formula");
+    let healing_formula = str_field(obj, "healing_formula")
+        .map(|f| resolve_formula_tokens(&f, sheet, derived));
     let uses_max = obj
         .get("uses_max")
         .or_else(|| obj.get("uses"))
-        .and_then(value_as_i32)
-        .filter(|&n| n > 0);
+        .and_then(parse_uses_value);
     let uses_remaining = obj
         .get("uses_remaining")
         .and_then(value_as_i32)
         .or(uses_max);
-    let recharge = str_field(obj, "recharge");
+    let recharge = str_field(obj, "recharge").and_then(|s| normalize_recharge(&s));
     let description = str_field(obj, "description").unwrap_or_default();
     let external_ref = obj
         .get("external_ref")
         .and_then(|v| serde_json::from_value::<ExternalActionRef>(v.clone()).ok());
-    let spell_level = obj.get("spell_level").and_then(value_as_i32);
+    let is_spell_entry = array_key == "sheet_spells" || category.eq_ignore_ascii_case("spell");
+    let spell_level = if is_spell_entry {
+        obj.get("spell_level")
+            .or_else(|| obj.get("level"))
+            .and_then(value_as_i32)
+            .filter(|&l| (0..=9).contains(&l))
+    } else {
+        obj.get("spell_level")
+            .and_then(value_as_i32)
+            .filter(|&l| (0..=9).contains(&l))
+    };
     let prepared = obj.get("prepared").and_then(Value::as_bool);
     let ritual = obj.get("ritual").and_then(Value::as_bool).unwrap_or(false);
     let concentration = obj
@@ -623,6 +1001,8 @@ fn parse_action_entry(
         concentration,
         upcast_scaling,
         upcast_note,
+        attack_ability,
+        attack_bonus_misc,
     };
     action.normalize_resolution();
     Some(action)
@@ -1142,7 +1522,11 @@ fn recharge_resets_on(recharge: Option<&str>, kind: RestKind) -> bool {
     match kind {
         RestKind::Short => norm.contains("short"),
         RestKind::Long => {
-            norm.contains("short") || norm.contains("long") || norm.contains("dawn")
+            norm.contains("short")
+                || norm.contains("long")
+                || norm.contains("dawn")
+                || norm.contains("day")
+                || norm.contains("daily")
         }
     }
 }
@@ -1179,8 +1563,7 @@ pub fn apply_dnd5e_rest(
                 let Some(max_uses) = obj
                     .get("uses_max")
                     .or_else(|| obj.get("uses"))
-                    .and_then(value_as_i32)
-                    .filter(|&n| n > 0)
+                    .and_then(parse_uses_value)
                 else {
                     continue;
                 };
@@ -1531,6 +1914,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         let mut norm = save_only.clone();
         norm.normalize_resolution();
@@ -1651,6 +2036,8 @@ mod tests {
             concentration: true,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         let sheet_json = upsert_custom_sheet_action("{}", "sheet_spells", &action).unwrap();
         let parsed: Map<String, Value> = serde_json::from_str(&sheet_json).unwrap();
@@ -1770,6 +2157,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
 
         // Spells (including utility spells) and attacks are always active.
@@ -1870,6 +2259,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
 
         assert_eq!(action_requires_spell_slot(&make_spell(Some(0), None)), None);
@@ -2006,6 +2397,8 @@ mod tests {
                 steps: Vec::new(),
             }],
             upcast_note: Some(String::from("+1 target at higher levels")),
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         assert_eq!(
             resolve_action_for_cast_level(&per_lvl_spell, 1).damage_parts[0].formula,
@@ -2068,5 +2461,122 @@ mod tests {
         let extracted = extract_actor_actions(&parsed, &Map::new());
         assert_eq!(extracted[0].upcast_scaling, per_lvl_spell.upcast_scaling);
         assert_eq!(extracted[0].upcast_note, per_lvl_spell.upcast_note);
+    }
+
+    #[test]
+    fn normalizers_symbolic_tokens_daily_reset_and_pf2e_fallbacks_work() {
+        assert_eq!(normalize_save_ability("Dexterity"), Some("dex"));
+        assert_eq!(normalize_save_ability("WIS"), Some("wis"));
+        assert_eq!(normalize_save_ability("unknown"), None);
+
+        assert_eq!(normalize_activation("bonus_action"), "Bonus Action");
+        assert_eq!(normalize_activation("1 action"), "Action");
+        assert_eq!(normalize_activation("passive"), "Passive");
+
+        assert_eq!(normalize_recharge("1/Day").as_deref(), Some("Daily"));
+        assert_eq!(normalize_recharge("Recharge 5-6").as_deref(), Some("5-6"));
+        assert_eq!(
+            normalize_recharge("after a Short or Long Rest").as_deref(),
+            Some("Short or Long Rest")
+        );
+
+        assert_eq!(parse_uses_value(&serde_json::json!(3)), Some(3));
+        assert_eq!(parse_uses_value(&serde_json::json!("6 charges")), Some(6));
+        assert_eq!(parse_uses_value(&serde_json::json!("three")), Some(3));
+        assert_eq!(parse_uses_value(&serde_json::json!("10 days")), None);
+
+        let (scaling, note) = parse_higher_levels_text(
+            "When you cast this spell using a spell slot of 2nd level or higher, the healing increases by 1d8 for each slot level above 1st.",
+            false,
+            true,
+        );
+        assert_eq!(scaling.len(), 1);
+        assert_eq!(scaling[0].mode, UpcastMode::PerSlotLevel);
+        assert_eq!(scaling[0].target, UpcastTarget::Healing);
+        assert_eq!(scaling[0].formula.as_deref(), Some("1d8"));
+        assert!(note.is_some());
+
+        // Dynamic formula tokens + weapon ability/misc attack bonus resolution.
+        let sheet: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "level": 5,
+            "str": 8,
+            "dex": 16,
+            "wis": 18,
+            "spellcasting_ability": "wis",
+            "sheet_spells": [
+                {
+                    "id": "sp1",
+                    "name": "Tide Mend",
+                    "level": 1,
+                    "healing_formula": "2d4 + spell_mod"
+                }
+            ],
+            "sheet_attacks": [
+                {
+                    "id": "atk1",
+                    "name": "Swift Blade",
+                    "attack_type": "melee_weapon",
+                    "attack_ability": "finesse",
+                    "attack_bonus_misc": 1,
+                    "damage_parts": [{ "formula": "1d8 + finesse_mod + 1", "damage_type": "piercing" }]
+                },
+                {
+                    "id": "atk2",
+                    "name": "Heavy Club",
+                    "attack_type": "melee_weapon",
+                    "attack_ability": "str",
+                    "damage_parts": [{ "formula": "1d6 + str_mod", "damage_type": "bludgeoning" }]
+                }
+            ],
+            "sheet_features": [
+                {
+                    "id": "f1",
+                    "name": "Dawn Beacon",
+                    "level": 9,
+                    "uses": "2 charges",
+                    "uses_remaining": 0,
+                    "recharge": "1/Day"
+                }
+            ]
+        }))
+        .unwrap();
+        let actions = extract_actor_actions(&sheet, &Map::new());
+        let mend = actions.iter().find(|a| a.name == "Tide Mend").unwrap();
+        assert_eq!(mend.spell_level, Some(1));
+        assert_eq!(mend.healing_formula.as_deref(), Some("2d4+4"));
+
+        let swift = actions.iter().find(|a| a.name == "Swift Blade").unwrap();
+        assert_eq!(swift.attack_bonus, Some(7)); // dex +3, prof +3, misc +1
+        assert_eq!(swift.damage_parts[0].formula, "1d8+3+1");
+
+        let club = actions.iter().find(|a| a.name == "Heavy Club").unwrap();
+        assert_eq!(club.attack_bonus, Some(2)); // str -1, prof +3
+        assert_eq!(club.damage_parts[0].formula, "1d6-1");
+
+        let beacon = actions.iter().find(|a| a.name == "Dawn Beacon").unwrap();
+        assert_eq!(beacon.spell_level, None); // Non-spell never gets spell_level from "level"
+        assert_eq!(beacon.uses_max, Some(2));
+        assert_eq!(beacon.recharge.as_deref(), Some("Daily"));
+
+        // Long rest resets "Daily" recharge counters.
+        let (rested_json, summary) =
+            apply_dnd5e_rest(&Value::Object(sheet).to_string(), RestKind::Long, "2024").unwrap();
+        assert_eq!(summary.actions_reset, 1);
+        let rested: Map<String, Value> = serde_json::from_str(&rested_json).unwrap();
+        assert_eq!(rested["sheet_features"][0]["uses_remaining"], 2);
+
+        // PF2e derived AC and DC fallbacks.
+        let pf_derived: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "ac_total": 19,
+            "spell_dc": 21
+        }))
+        .unwrap();
+        assert_eq!(extract_actor_ac(&Map::new(), &pf_derived), Some(19));
+        let pf_sheet: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "sheet_spells": [{ "id": "pf1", "name": "Arc Wave", "save_ability": "Reflex" }]
+        }))
+        .unwrap();
+        let pf_actions = extract_actor_actions(&pf_sheet, &pf_derived);
+        assert_eq!(pf_actions[0].save_dc, Some(21));
     }
 }

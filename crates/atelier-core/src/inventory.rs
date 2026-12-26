@@ -203,39 +203,84 @@ pub fn inventory_item_from_compendium(snapshot_id: &str, entry: &CompendiumEntry
             v.as_str()
                 .map(|s| s.trim().to_string())
                 .or_else(|| v.as_i64().map(|n| format!("{n} gp")))
+                .or_else(|| {
+                    v.as_f64().map(|f| {
+                        if f.fract() == 0.0 {
+                            format!("{} gp", f as i64)
+                        } else {
+                            format!("{f} gp")
+                        }
+                    })
+                })
         })
         .unwrap_or_default();
     let category = {
-        let it = str_field("item_type");
-        if it.is_empty() {
-            str_field("category")
+        let display = str_field("category");
+        if !display.is_empty() {
+            display
         } else {
-            it
+            let it = str_field("item_type");
+            if it.is_empty() {
+                String::new()
+            } else {
+                it.split(['_', '-', ' '])
+                    .filter(|p| !p.is_empty())
+                    .map(|p| {
+                        let mut chars = p.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                let mut s = first.to_uppercase().to_string();
+                                s.push_str(chars.as_str());
+                                s
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
         }
     };
     let rarity = str_field("rarity");
-    let requires_attunement = obj
-        .and_then(|m| {
-            m.get("requires_attunement")
-                .or_else(|| m.get("attunement"))
-        })
-        .is_some_and(|v| match v {
-            Value::Bool(b) => *b,
-            Value::String(s) => {
-                let low = s.trim().to_ascii_lowercase();
-                !low.is_empty() && low != "false" && low != "no" && low != "none"
-            }
-            _ => false,
-        });
+    let attunement_req = str_field("attunement_requirement");
+    let requires_attunement = !attunement_req.is_empty()
+        || obj
+            .and_then(|m| {
+                m.get("requires_attunement")
+                    .or_else(|| m.get("attunement"))
+            })
+            .is_some_and(|v| match v {
+                Value::Bool(b) => *b,
+                Value::String(s) => {
+                    let low = s.trim().to_ascii_lowercase();
+                    !low.is_empty() && low != "false" && low != "no" && low != "none"
+                }
+                _ => false,
+            });
     let damage_resistances =
         canonical_defense_list(obj.and_then(|m| m.get("damage_resistances")));
     let damage_immunities = canonical_defense_list(obj.and_then(|m| m.get("damage_immunities")));
     let description = {
-        let desc = str_field("description");
-        if desc.is_empty() {
-            entry.summary.trim().to_string()
+        let base = {
+            let desc = str_field("description");
+            if desc.is_empty() {
+                entry.summary.trim().to_string()
+            } else {
+                desc
+            }
+        };
+        if !attunement_req.is_empty()
+            && !base
+                .to_ascii_lowercase()
+                .contains(&attunement_req.to_ascii_lowercase())
+        {
+            if base.is_empty() {
+                format!("Requires attunement ({attunement_req}).")
+            } else {
+                format!("Requires attunement ({attunement_req}). {base}")
+            }
         } else {
-            desc
+            base
         }
     };
 

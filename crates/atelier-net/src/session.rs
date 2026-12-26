@@ -4145,6 +4145,8 @@ mod tests {
             concentration: false,
             upcast_scaling: Vec::new(),
             upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
         };
         // Verify legacy ExecuteActorAction JSON without preferred_slot_is_pact deserializes cleanly.
         let legacy_req_json = serde_json::json!({

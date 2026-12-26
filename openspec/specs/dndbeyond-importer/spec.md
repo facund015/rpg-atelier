@@ -73,10 +73,10 @@ The D&D Beyond importer SHALL populate `spellcasting_ability`, spell slots (leve
 - **THEN** the importer falls back to `definition.spellRules`, derives the expected level 1–9 or Pact Magic slot maximums, ignores the zero-valued `overrideSpellSlots` entries, and carries repaired slot maximums cleanly through `merge_dndbeyond_update` and `apply_ddb_inbound_live_sync`
 
 ### Requirement: Optionally enrich imported D&D Beyond sheets from loaded local compendium packs
-When local `"dnd5e"` compendium packs matching the imported character's edition are loaded, the importer SHALL optionally enrich missing descriptions or missing structured action details by normalized name/slug without overwriting D&D Beyond IDs, external references, or computed bonuses.
+When local `"dnd5e"` v2 compendium packs matching the imported character's edition are loaded, enrichment SHALL fill missing action fields (`description`, `range`, `activation`, `spell_level`, `upcast_scaling`, `upcast_note`, `save_ability`, `save_half_on_success`, `attack_type`, `damage_parts`, `healing_formula`, `ritual`, `concentration`, `uses_max`, `recharge`) by normalized name without overwriting D&D Beyond IDs, `external_ref`, or computed bonuses.
 
 #### Scenario: Enriching missing descriptions from a matching local compendium pack
-- **WHEN** an imported `"dnd5e"` character contains a spell or feature with an empty description and a matching entry exists in a loaded local pack for the same edition, versus when no packs are loaded
+- **WHEN** an imported `"dnd5e"` character contains a spell or feature with an empty description and missing v2 fields and a matching entry exists in a loaded local v2 pack for the same edition, versus when no packs are loaded
 - **THEN** enrichment fills only the missing fields while preserving D&D Beyond IDs, `external_ref`, and computed bonuses, and leaves the character unchanged when no matching packs are loaded
 
 ### Requirement: Sign in locally via on-demand native WebView subprocess or session-cookie fallback
@@ -190,11 +190,11 @@ When signed in with `ddb-auth` enabled, the import modal SHALL auto-load the acc
 - **THEN** signed-out and update modes keep the URL/ID input uncollapsed without auto-loading, switching profiles clears the cached list, and empty or failed loads show a clear message with manual URL/ID and local `.json` import available
 
 ### Requirement: Keep D&D Beyond and compendium notes free of redundant feat and equipment dumps
-`parse_dndbeyond_json` SHALL NOT populate `feats_notes` or `general_feats` with feat lists or equipped item names already imported into `sheet_features` and `sheet_inventory`, while keeping `origin_feat` populated on `"2024"` sheets and preserving existing non-empty local notes across `merge_dndbeyond_update` and `set_imported_character_edition`. `apply_entry_to_sheet` SHALL place `"feats"` and `"traits"` entries in `sheet_features` without appending them to `feats_notes` or `general_feats`.
+`parse_dndbeyond_json` SHALL NOT dump feats or equipped items into `feats_notes` or `general_feats`, preserving `origin_feat` on `"2024"` sheets and local notes across merges and edition toggles. `apply_entry_to_sheet` SHALL NOT append compendium entries to `feats_notes`, `general_feats`, `spell_notes`, or `inventory_notes`, and D&D Beyond managed-action checks SHALL match `"ddb_"` IDs.
 
 #### Scenario: Importing a D&D Beyond character or applying compendium feats without duplicating notes
-- **WHEN** a `"2014"` or `"2024"` D&D Beyond payload with feats and equipped items is imported via `parse_dndbeyond_json`, or a compendium `"feats"` or `"traits"` entry is applied via `apply_entry_to_sheet`
-- **THEN** `feats_notes` and `general_feats` remain empty, feats and traits appear in `sheet_features`, equipped items appear in `sheet_inventory`, and `"2024"` imports still set `origin_feat`
+- **WHEN** a `"2014"` or `"2024"` D&D Beyond payload with feats and equipped items is imported via `parse_dndbeyond_json`, or a compendium `"feats"`, `"traits"`, `"spells"`, or `"items"` entry is applied via `apply_entry_to_sheet`
+- **THEN** `feats_notes`, `general_feats`, `spell_notes`, and `inventory_notes` remain empty, feats and traits appear in `sheet_features`, spells appear in `sheet_spells`, equipped items appear in `sheet_inventory`, and `"2024"` imports still set `origin_feat`
 
 #### Scenario: Preserving manual local notes across re-import merges and edition toggles
 - **WHEN** a character with existing manual text in `feats_notes` or `general_feats` undergoes `merge_dndbeyond_update` or `set_imported_character_edition`
