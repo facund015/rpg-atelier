@@ -394,9 +394,175 @@ struct CachedCompendiumPreview {
     entry: CompendiumEntry,
 }
 
+enum CompendiumApplyTarget {
+    CampaignActor(i64),
+    VaultCharacter(String),
+}
+
+fn format_campaign_target_labels(actors: Vec<(i64, String, String)>) -> Vec<(i64, String)> {
+    let base: Vec<(i64, String)> = actors
+        .into_iter()
+        .map(|(id, name, kind)| {
+            let label = match kind.as_str() {
+                "npc" => format!("{name} (NPC)"),
+                "monster" => format!("{name} (Monster)"),
+                _ => name,
+            };
+            (id, label)
+        })
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (_, label) in &base {
+        *counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    base.into_iter()
+        .map(|(id, label)| {
+            if counts.get(&label).copied().unwrap_or(0) > 1 {
+                (id, format!("{label} #{id}"))
+            } else {
+                (id, label)
+            }
+        })
+        .collect()
+}
+
+fn format_vault_target_labels(chars: Vec<(&str, &str, Option<&str>)>) -> Vec<(String, String)> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for (_, name, _) in &chars {
+        *name_counts.entry(*name).or_insert(0) += 1;
+    }
+    let with_ed: Vec<(String, String)> = chars
+        .into_iter()
+        .map(|(id, name, edition)| {
+            let label = if name_counts.get(name).copied().unwrap_or(0) > 1 {
+                if let Some(ed) = edition.map(str::trim).filter(|e| !e.is_empty()) {
+                    format!("{name} ({ed})")
+                } else {
+                    name.to_string()
+                }
+            } else {
+                name.to_string()
+            };
+            (id.to_string(), label)
+        })
+        .collect();
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for (_, label) in &with_ed {
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    with_ed
+        .into_iter()
+        .map(|(id, label)| {
+            if label_counts.get(&label).copied().unwrap_or(0) > 1 {
+                let short = &id[..id.len().min(6)];
+                (id.clone(), format!("{label} ({short})"))
+            } else {
+                (id, label)
+            }
+        })
+        .collect()
+}
+
+fn render_compendium_target_apply_controls<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    targets: &[(T, String)],
+    selected_id: &mut Option<T>,
+    target_changed: &mut bool,
+) -> Option<T> {
+    let active_id = selected_id
+        .as_ref()
+        .filter(|id| targets.iter().any(|(tid, _)| tid == *id))
+        .cloned()
+        .or_else(|| targets.first().map(|(tid, _)| tid.clone()))?;
+    let active_label = targets
+        .iter()
+        .find(|(tid, _)| *tid == active_id)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or("Character");
+    let button_label = format!("Add to {active_label}");
+    let left_radius = egui::CornerRadius {
+        nw: theme::RADIUS_CONTROL,
+        sw: theme::RADIUS_CONTROL,
+        ne: 0,
+        se: 0,
+    };
+    let right_radius = egui::CornerRadius {
+        nw: 0,
+        sw: 0,
+        ne: theme::RADIUS_CONTROL,
+        se: theme::RADIUS_CONTROL,
+    };
+    let mut clicked_target = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let main_max_w = (ui.available_width() - 26.0).clamp(96.0, 230.0);
+        let main_resp = ui
+            .scope(|ui| {
+                ui.set_max_width(main_max_w);
+                ui.add(
+                    theme::primary_button(icons::PLUS, &button_label)
+                        .corner_radius(left_radius)
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                )
+            })
+            .inner
+            .on_hover_text(format!("Apply to '{active_label}'"));
+        if main_resp.clicked() {
+            clicked_target = Some(active_id.clone());
+        }
+        let arrow_resp = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding.x = 6.0;
+                ui.add(
+                    theme::primary_button(icons::CARET_DOWN, "")
+                        .corner_radius(right_radius)
+                        .min_size(egui::vec2(26.0, main_resp.rect.height())),
+                )
+            })
+            .inner
+            .on_hover_text("Choose target character");
+        let seam_x = arrow_resp.rect.left();
+        ui.painter().line_segment(
+            [
+                egui::pos2(seam_x, arrow_resp.rect.top() + 4.0),
+                egui::pos2(seam_x, arrow_resp.rect.bottom() - 4.0),
+            ],
+            egui::Stroke::new(1.0_f32, theme::TEXT_ON_ACCENT.gamma_multiply(0.28)),
+        );
+        let popup_id = ui.make_persistent_id("compendium_browser_target_menu");
+        let parent_layer = ui.layer_id();
+        egui::Popup::menu(&arrow_resp)
+            .id(popup_id)
+            .align(egui::RectAlign::BOTTOM_END)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                if parent_layer.order == ui.layer_id().order {
+                    ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                }
+                ui.set_min_width(160.0);
+                egui::ScrollArea::vertical()
+                    .max_height(ui.spacing().combo_height)
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        for (tid, label) in targets {
+                            if ui
+                                .selectable_label(*tid == active_id, label.as_str())
+                                .clicked()
+                            {
+                                *selected_id = Some(tid.clone());
+                                *target_changed = true;
+                            }
+                        }
+                    });
+            });
+    });
+    clicked_target
+}
+
 struct ActiveCompendiumPreview {
     pack_id: String,
     pack_name: String,
+    system_id: String,
     edition: Option<String>,
     source: Option<String>,
     entry: CompendiumEntry,
@@ -857,6 +1023,8 @@ struct AtelierApp {
     compendium_category_filter: String,
     compendium_search_input: String,
     compendium_selected_key: Option<String>,
+    compendium_browser_target_actor_id: Option<i64>,
+    compendium_browser_target_vault_id: Option<String>,
     compendium_view_campaign_snapshots: bool,
     compendium_browser_cache: CompendiumBrowserCache,
     compendium_preview_cache: Option<CachedCompendiumPreview>,
@@ -1188,6 +1356,8 @@ impl AtelierApp {
             compendium_category_filter: String::new(),
             compendium_search_input: String::new(),
             compendium_selected_key: None,
+            compendium_browser_target_actor_id: None,
+            compendium_browser_target_vault_id: None,
             compendium_view_campaign_snapshots: false,
             compendium_browser_cache: CompendiumBrowserCache::default(),
             compendium_preview_cache: None,
@@ -4061,6 +4231,7 @@ impl AtelierApp {
         self.set_active_pack(None);
         self.gm_sheet.clear();
         self.selected_actor_id = None;
+        self.compendium_browser_target_actor_id = None;
         self.push_roll_as_contest = false;
         self.contest_target_actor_id = None;
         self.peers.clear();
@@ -4104,6 +4275,7 @@ impl AtelierApp {
         self.set_active_pack(None);
         self.gm_sheet.clear();
         self.selected_actor_id = None;
+        self.compendium_browser_target_actor_id = None;
         self.push_roll_as_contest = false;
         self.contest_target_actor_id = None;
         self.peers.clear();
@@ -4890,6 +5062,8 @@ impl AtelierApp {
         self.compendium_manager_open = false;
         self.maps_popup_open = false;
         self.scenes_popup_open = false;
+        self.compendium_browser_target_actor_id = None;
+        self.compendium_browser_target_vault_id = None;
         let (active_sys, active_ed) = self.active_compendium_context();
         self.compendium_browser_system_filter = preferred_system
             .filter(|s| !s.is_empty())
@@ -5130,21 +5304,16 @@ impl AtelierApp {
         }
     }
 
-    fn add_compendium_entry_to_selected_character(
+    fn add_compendium_entry_to_actor(
         &mut self,
+        actor_id: i64,
         pack_id: &str,
         entry: &CompendiumEntry,
     ) -> bool {
-        let actors = self.visible_actors();
         let Some(mut actor) = self
-            .selected_actor_id
-            .and_then(|id| {
-                actors
-                    .iter()
-                    .find(|a| a.id == id && self.can_edit_actor(a))
-                    .cloned()
-            })
-            .or_else(|| actors.into_iter().find(|a| self.can_edit_actor(a)))
+            .visible_actors()
+            .into_iter()
+            .find(|a| a.id == actor_id && self.can_edit_actor(a))
         else {
             self.status_message =
                 String::from("Select an editable character before applying a compendium entry.");
@@ -5195,6 +5364,35 @@ impl AtelierApp {
         true
     }
 
+    #[cfg(test)]
+    fn add_compendium_entry_to_selected_character(
+        &mut self,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> bool {
+        let actors = self.visible_actors();
+        let Some(actor_id) = self
+            .selected_actor_id
+            .and_then(|id| {
+                actors
+                    .iter()
+                    .find(|a| a.id == id && self.can_edit_actor(a))
+                    .map(|a| a.id)
+            })
+            .or_else(|| {
+                actors
+                    .into_iter()
+                    .find(|a| self.can_edit_actor(a))
+                    .map(|a| a.id)
+            })
+        else {
+            self.status_message =
+                String::from("Select an editable character before applying a compendium entry.");
+            return false;
+        };
+        self.add_compendium_entry_to_actor(actor_id, pack_id, entry)
+    }
+
     fn current_campaign_lobby_id(&self) -> Option<String> {
         if self.is_remote_player {
             self.connected_lobby_id.clone()
@@ -5237,6 +5435,41 @@ impl AtelierApp {
         }
     }
 
+    fn add_compendium_entry_to_vault_character(
+        &mut self,
+        local_id: &str,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> bool {
+        let profile_id = self.active_vault_profile_id();
+        let belongs_to_profile = self
+            .character_vault
+            .list_for_profile(&profile_id)
+            .iter()
+            .any(|c| c.id == local_id);
+        if !belongs_to_profile {
+            self.status_message =
+                String::from("Create or select a local character before applying an entry.");
+            return false;
+        }
+        match self.character_vault.apply_compendium_entry(
+            local_id,
+            pack_id,
+            entry,
+            current_unix_seconds(),
+        ) {
+            Ok(updated) => {
+                self.status_message = format!("Applied '{}' to '{}'.", entry.name, updated.name);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to apply entry: {err}");
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn add_compendium_entry_to_selected_vault_character(
         &mut self,
         pack_id: &str,
@@ -5255,21 +5488,7 @@ impl AtelierApp {
                 String::from("Create or select a local character before applying an entry.");
             return false;
         };
-        match self.character_vault.apply_compendium_entry(
-            &local_id,
-            pack_id,
-            entry,
-            current_unix_seconds(),
-        ) {
-            Ok(updated) => {
-                self.status_message = format!("Applied '{}' to '{}'.", entry.name, updated.name);
-                true
-            }
-            Err(err) => {
-                self.status_message = format!("Failed to apply entry: {err}");
-                false
-            }
-        }
+        self.add_compendium_entry_to_vault_character(&local_id, pack_id, entry)
     }
 
     fn create_vault_character(&mut self) -> bool {
@@ -15330,27 +15549,37 @@ impl AtelierApp {
             self.compendium_browser_cache.categories.clone()
         };
 
-        let writable_actor_name = self
-            .visible_actors()
-            .into_iter()
-            .find(|a| Some(a.id) == self.selected_actor_id && self.can_edit_actor(a))
-            .or_else(|| {
-                self.visible_actors()
-                    .into_iter()
-                    .find(|a| self.can_edit_actor(a))
-            })
-            .map(|a| a.name);
-        let writable_vault_char_name = if !has_campaign && self.local_vault_view_open {
-            let profile_id = self.active_vault_profile_id();
-            let list = self.character_vault.list_for_profile(&profile_id);
-            self.local_vault_selected_id
-                .as_deref()
-                .and_then(|id| list.iter().find(|c| c.id == id).copied())
-                .or_else(|| list.first().copied())
-                .map(|c| c.name.clone())
+        let campaign_targets: Vec<(i64, String)> = if has_campaign {
+            let editable_actors: Vec<ActorRecord> = self
+                .visible_actors()
+                .into_iter()
+                .filter(|a| self.can_edit_actor(a))
+                .collect();
+            let editable: Vec<(i64, String, String)> = editable_actors
+                .into_iter()
+                .map(|a| {
+                    let kind = self.cached_actor_kind(&a);
+                    (a.id, a.name, kind)
+                })
+                .collect();
+            format_campaign_target_labels(editable)
         } else {
-            None
+            Vec::new()
         };
+        if let Some(target_id) = self.compendium_browser_target_actor_id {
+            if !campaign_targets.iter().any(|(id, _)| *id == target_id) {
+                self.compendium_browser_target_actor_id = None;
+            }
+        }
+        let mut selected_campaign_target: Option<i64> = self
+            .compendium_browser_target_actor_id
+            .filter(|id| campaign_targets.iter().any(|(tid, _)| tid == id))
+            .or_else(|| {
+                self.selected_actor_id
+                    .filter(|id| campaign_targets.iter().any(|(tid, _)| tid == id))
+            })
+            .or_else(|| campaign_targets.first().map(|(id, _)| *id));
+        let mut campaign_target_changed = false;
 
         let mut filtered_snapshot_indices: Vec<usize> = Vec::new();
         let mut resolved_snapshot_entry: Option<(String, String, CompendiumEntry)> = None;
@@ -15426,12 +15655,13 @@ impl AtelierApp {
                     })
                 });
             if let Some(idx) = chosen_idx {
-                let (key, pack_id, pack_name, edition, source) = {
+                let (key, pack_id, pack_name, system_id, edition, source) = {
                     let item = &entries[idx];
                     (
                         item.composite_key(),
                         item.pack_id.clone(),
                         item.pack_name.clone(),
+                        item.system_id.clone(),
                         item.edition.clone(),
                         item.source.clone(),
                     )
@@ -15441,6 +15671,7 @@ impl AtelierApp {
                 active_entry_meta = Some(ActiveCompendiumPreview {
                     pack_id,
                     pack_name,
+                    system_id,
                     edition,
                     source,
                     entry: resolved,
@@ -15448,9 +15679,46 @@ impl AtelierApp {
             }
         }
 
+        let vault_targets: Vec<(String, String)> =
+            if !has_campaign && (self.local_vault_view_open || self.launcher_role.is_some()) {
+                let entry_system_id = active_entry_meta
+                    .as_ref()
+                    .map(|a| a.system_id.as_str())
+                    .unwrap_or("");
+                let profile_id = self.active_vault_profile_id();
+                let compatible: Vec<(&str, &str, Option<&str>)> = self
+                    .character_vault
+                    .list_for_profile(&profile_id)
+                    .into_iter()
+                    .filter(|c| {
+                        c.system_id.is_empty()
+                            || entry_system_id.is_empty()
+                            || c.system_id.eq_ignore_ascii_case(entry_system_id)
+                    })
+                    .map(|c| (c.id.as_str(), c.name.as_str(), c.edition.as_deref()))
+                    .collect();
+                format_vault_target_labels(compatible)
+            } else {
+                Vec::new()
+            };
+        let mut selected_vault_target: Option<String> = self
+            .compendium_browser_target_vault_id
+            .as_deref()
+            .filter(|id| vault_targets.iter().any(|(tid, _)| tid == id))
+            .map(str::to_string)
+            .or_else(|| {
+                self.local_vault_selected_id
+                    .as_deref()
+                    .filter(|id| vault_targets.iter().any(|(tid, _)| tid == id))
+                    .map(str::to_string)
+            })
+            .or_else(|| vault_targets.first().map(|(id, _)| id.clone()));
+        let mut vault_target_changed = false;
+
         let mut open_manager = false;
         let mut add_campaign_target: Option<(String, CompendiumEntry)> = None;
-        let mut add_character_target: Option<(String, CompendiumEntry)> = None;
+        let mut add_character_target: Option<(CompendiumApplyTarget, String, CompendiumEntry)> =
+            None;
         let mut spawn_monster_target: Option<(String, CompendiumEntry)> = None;
         let mut remove_snapshot_id: Option<String> = None;
 
@@ -15615,11 +15883,15 @@ impl AtelierApp {
                                                  sys_filter: &mut String,
                                                  ed_filter: &mut String,
                                                  system_counts: &[(String, String, usize)]| {
+                            let parent_layer = ui.layer_id();
                             egui::ComboBox::from_id_salt("compendium_browser_system_combo")
                                 .width(sys_w)
                                 .truncate()
                                 .selected_text(selected_sys_label.as_str())
                                 .show_ui(ui, |ui| {
+                                    if parent_layer.order == ui.layer_id().order {
+                                        ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                                    }
                                     let all_label = if total_all > 0 {
                                         format!("All Systems ({total_all})")
                                     } else {
@@ -15653,11 +15925,15 @@ impl AtelierApp {
                         };
                         let draw_edition_combo =
                             |ui: &mut egui::Ui, ed_filter: &mut String| {
+                                let parent_layer = ui.layer_id();
                                 egui::ComboBox::from_id_salt("compendium_browser_edition_combo")
                                     .width(ed_w)
                                     .truncate()
                                     .selected_text(selected_ed_label.as_str())
                                     .show_ui(ui, |ui| {
+                                        if parent_layer.order == ui.layer_id().order {
+                                            ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                                        }
                                         ui.selectable_value(
                                             ed_filter,
                                             String::new(),
@@ -15677,11 +15953,15 @@ impl AtelierApp {
                             };
                         let draw_category_combo =
                             |ui: &mut egui::Ui, cat_filter: &mut String| {
+                                let parent_layer = ui.layer_id();
                                 egui::ComboBox::from_id_salt("compendium_browser_category_combo")
                                     .width(cat_w)
                                     .truncate()
                                     .selected_text(selected_cat_label.as_str())
                                     .show_ui(ui, |ui| {
+                                        if parent_layer.order == ui.layer_id().order {
+                                            ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                                        }
                                         ui.selectable_value(
                                             cat_filter,
                                             String::new(),
@@ -15847,7 +16127,12 @@ impl AtelierApp {
                                         }
                                     });
                             };
-                            let draw_snapshot_preview = |ui: &mut egui::Ui, add_target: &mut Option<(String, CompendiumEntry)>, spawn_target: &mut Option<(String, CompendiumEntry)>, remove_id: &mut Option<String>| {
+                            let draw_snapshot_preview = |ui: &mut egui::Ui,
+                                                         selected_actor: &mut Option<i64>,
+                                                         actor_changed: &mut bool,
+                                                         add_target: &mut Option<(CompendiumApplyTarget, String, CompendiumEntry)>,
+                                                         spawn_target: &mut Option<(String, CompendiumEntry)>,
+                                                         remove_id: &mut Option<String>| {
                                 if let Some((snap_id, source_pack_id, entry)) = &resolved_snapshot_entry {
                                     let is_derived = source_pack_id.trim() == CHARACTER_DERIVED_PACK_ID;
                                     let pack_label = if is_derived {
@@ -15879,21 +16164,22 @@ impl AtelierApp {
                                                 entry.clone(),
                                             ));
                                         }
-                                        if is_entry_applicable_to_character(entry) {
-                                            if let Some(char_name) = &writable_actor_name {
-                                                if ui
-                                                    .add(theme::primary_button(
-                                                        icons::PLUS,
-                                                        "Add to Character",
-                                                    ))
-                                                    .on_hover_text(format!("Apply to '{char_name}'"))
-                                                    .clicked()
-                                                {
-                                                    *add_target = Some((
-                                                        source_pack_id.clone(),
-                                                        entry.clone(),
-                                                    ));
-                                                }
+                                        if is_entry_applicable_to_character(entry)
+                                            && !campaign_targets.is_empty()
+                                        {
+                                            if let Some(target_id) =
+                                                render_compendium_target_apply_controls(
+                                                    ui,
+                                                    &campaign_targets,
+                                                    selected_actor,
+                                                    actor_changed,
+                                                )
+                                            {
+                                                *add_target = Some((
+                                                    CompendiumApplyTarget::CampaignActor(target_id),
+                                                    source_pack_id.clone(),
+                                                    entry.clone(),
+                                                ));
                                             }
                                         }
                                         if is_derived {
@@ -15923,6 +16209,8 @@ impl AtelierApp {
                                     draw_snapshot_list(&mut cols[0], &mut self.compendium_selected_key);
                                     draw_snapshot_preview(
                                         &mut cols[1],
+                                        &mut selected_campaign_target,
+                                        &mut campaign_target_changed,
                                         &mut add_character_target,
                                         &mut spawn_monster_target,
                                         &mut remove_snapshot_id,
@@ -15935,6 +16223,8 @@ impl AtelierApp {
                                 ui.add_space(6.0);
                                 draw_snapshot_preview(
                                     ui,
+                                    &mut selected_campaign_target,
+                                    &mut campaign_target_changed,
                                     &mut add_character_target,
                                     &mut spawn_monster_target,
                                     &mut remove_snapshot_id,
@@ -16005,7 +16295,14 @@ impl AtelierApp {
                                         }
                                     });
                             };
-                            let draw_entry_preview = |ui: &mut egui::Ui, add_campaign: &mut Option<(String, CompendiumEntry)>, add_char: &mut Option<(String, CompendiumEntry)>, spawn_mon: &mut Option<(String, CompendiumEntry)>| {
+                            let draw_entry_preview = |ui: &mut egui::Ui,
+                                                      selected_actor: &mut Option<i64>,
+                                                      actor_changed: &mut bool,
+                                                      selected_vault: &mut Option<String>,
+                                                      vault_changed: &mut bool,
+                                                      add_campaign: &mut Option<(String, CompendiumEntry)>,
+                                                      add_char: &mut Option<(CompendiumApplyTarget, String, CompendiumEntry)>,
+                                                      spawn_mon: &mut Option<(String, CompendiumEntry)>| {
                                 if let Some(active) = &active_entry_meta {
                                     render_compendium_entry_preview(
                                         ui,
@@ -16015,7 +16312,7 @@ impl AtelierApp {
                                         active.source.as_deref(),
                                         preview_max_h,
                                     );
-                                    if has_campaign || writable_vault_char_name.is_some() {
+                                    if has_campaign || !vault_targets.is_empty() {
                                         ui.add_space(8.0);
                                         ui.horizontal_wrapped(|ui| {
                                             if !self.is_remote_player
@@ -16047,21 +16344,37 @@ impl AtelierApp {
                                                 ));
                                             }
                                             if is_entry_applicable_to_character(&active.entry) {
-                                                if let Some(char_name) = writable_actor_name
-                                                    .as_ref()
-                                                    .or(writable_vault_char_name.as_ref())
-                                                {
-                                                    if ui
-                                                        .add(theme::primary_button(
-                                                            icons::PLUS,
-                                                            "Add to Character",
-                                                        ))
-                                                        .on_hover_text(format!(
-                                                            "Apply to '{char_name}'"
-                                                        ))
-                                                        .clicked()
+                                                if has_campaign && !campaign_targets.is_empty() {
+                                                    if let Some(target_id) =
+                                                        render_compendium_target_apply_controls(
+                                                            ui,
+                                                            &campaign_targets,
+                                                            selected_actor,
+                                                            actor_changed,
+                                                        )
                                                     {
                                                         *add_char = Some((
+                                                            CompendiumApplyTarget::CampaignActor(
+                                                                target_id,
+                                                            ),
+                                                            active.pack_id.clone(),
+                                                            active.entry.clone(),
+                                                        ));
+                                                    }
+                                                } else if !has_campaign && !vault_targets.is_empty()
+                                                {
+                                                    if let Some(target_id) =
+                                                        render_compendium_target_apply_controls(
+                                                            ui,
+                                                            &vault_targets,
+                                                            selected_vault,
+                                                            vault_changed,
+                                                        )
+                                                    {
+                                                        *add_char = Some((
+                                                            CompendiumApplyTarget::VaultCharacter(
+                                                                target_id,
+                                                            ),
                                                             active.pack_id.clone(),
                                                             active.entry.clone(),
                                                         ));
@@ -16082,6 +16395,10 @@ impl AtelierApp {
                                     draw_entry_list(&mut cols[0], &mut self.compendium_selected_key);
                                     draw_entry_preview(
                                         &mut cols[1],
+                                        &mut selected_campaign_target,
+                                        &mut campaign_target_changed,
+                                        &mut selected_vault_target,
+                                        &mut vault_target_changed,
                                         &mut add_campaign_target,
                                         &mut add_character_target,
                                         &mut spawn_monster_target,
@@ -16094,6 +16411,10 @@ impl AtelierApp {
                                 ui.add_space(6.0);
                                 draw_entry_preview(
                                     ui,
+                                    &mut selected_campaign_target,
+                                    &mut campaign_target_changed,
+                                    &mut selected_vault_target,
+                                    &mut vault_target_changed,
                                     &mut add_campaign_target,
                                     &mut add_character_target,
                                     &mut spawn_monster_target,
@@ -16105,6 +16426,12 @@ impl AtelierApp {
             });
 
         self.compendium_browser_open = open;
+        if campaign_target_changed {
+            self.compendium_browser_target_actor_id = selected_campaign_target;
+        }
+        if vault_target_changed {
+            self.compendium_browser_target_vault_id = selected_vault_target;
+        }
         if open_manager {
             self.open_compendium_manager();
         }
@@ -16114,11 +16441,15 @@ impl AtelierApp {
         if let Some((pack_id, entry)) = spawn_monster_target {
             let _ = self.spawn_monster_from_compendium(&pack_id, &entry);
         }
-        if let Some((pack_id, entry)) = add_character_target {
-            if has_campaign {
-                let _ = self.add_compendium_entry_to_selected_character(&pack_id, &entry);
-            } else if self.local_vault_view_open {
-                let _ = self.add_compendium_entry_to_selected_vault_character(&pack_id, &entry);
+        if let Some((target, pack_id, entry)) = add_character_target {
+            match target {
+                CompendiumApplyTarget::CampaignActor(actor_id) => {
+                    let _ = self.add_compendium_entry_to_actor(actor_id, &pack_id, &entry);
+                }
+                CompendiumApplyTarget::VaultCharacter(local_id) => {
+                    let _ =
+                        self.add_compendium_entry_to_vault_character(&local_id, &pack_id, &entry);
+                }
             }
         }
         if let Some(snapshot_id) = remove_snapshot_id {
@@ -39155,22 +39486,22 @@ mod tests {
         assert!(!n_ed.intersects(n_cat), "narrow ed/cat overlapped: {n_ed:?} vs {n_cat:?}");
         assert!(!n_sys.intersects(n_cat), "narrow sys/cat overlapped: {n_sys:?} vs {n_cat:?}");
 
-        // #68: Installed Packs — monster hides "Add to Character" and keeps "Spawn Monster".
+        // #68: Installed Packs — monster hides "Add to Synthetic Hero" and keeps "Spawn Monster".
         app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-beast"));
         let _ = run_browser(&mut app, 980.0);
         let monster_out = run_browser(&mut app, 980.0);
         let monster_texts = collect_rendered_texts(&monster_out);
         assert!(monster_texts.iter().any(|t| t.contains("Spawn Monster")));
-        assert!(!monster_texts.iter().any(|t| t.contains("Add to Character")));
+        assert!(!monster_texts.iter().any(|t| t.contains("Add to Synthetic Hero")));
 
-        // #68: Installed Packs — item shows "Add to Character".
+        // #68: Installed Packs — item shows "Add to Synthetic Hero".
         app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-blade"));
         let _ = run_browser(&mut app, 980.0);
         let item_out = run_browser(&mut app, 980.0);
         let item_texts = collect_rendered_texts(&item_out);
-        assert!(item_texts.iter().any(|t| t.contains("Add to Character")));
+        assert!(item_texts.iter().any(|t| t.contains("Add to Synthetic Hero")));
 
-        // #68: Campaign Snapshots — snapshot monster hides "Add to Character", snapshot item shows it.
+        // #68: Campaign Snapshots — snapshot monster hides "Add to Synthetic Hero", snapshot item shows it.
         let monster_entry = app
             .compendium_registry
             .entries()
@@ -39195,13 +39526,13 @@ mod tests {
         let snap_mon_out = run_browser(&mut app, 980.0);
         let snap_mon_texts = collect_rendered_texts(&snap_mon_out);
         assert!(snap_mon_texts.iter().any(|t| t.contains("Spawn Monster")));
-        assert!(!snap_mon_texts.iter().any(|t| t.contains("Add to Character")));
+        assert!(!snap_mon_texts.iter().any(|t| t.contains("Add to Synthetic Hero")));
 
         app.compendium_selected_key = Some(String::from("syn-browser-fixes:example-blade"));
         let _ = run_browser(&mut app, 980.0);
         let snap_item_out = run_browser(&mut app, 980.0);
         let snap_item_texts = collect_rendered_texts(&snap_item_out);
-        assert!(snap_item_texts.iter().any(|t| t.contains("Add to Character")));
+        assert!(snap_item_texts.iter().any(|t| t.contains("Add to Synthetic Hero")));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -44232,8 +44563,8 @@ mod tests {
             "derived snapshot must hide manual Remove button, got: {texts:?}"
         );
 
-        // Click "Add to Character" to apply derived Iron Slash to Rowan.
-        let add_pos = find_text_center(&out, "Add to Character");
+        // Click "Add to Rowan" to apply derived Iron Slash to Rowan.
+        let add_pos = find_text_center(&out, "Add to Rowan");
         let _ = run_browser(
             &mut app,
             vec![
@@ -44543,6 +44874,400 @@ mod tests {
         )
         .unwrap();
         assert_eq!(my_sheet["sheet_attacks"][0]["name"], "Iron Slash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compendium_browser_target_dropdown_switches_campaign_and_vault_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_browser_target_dd_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let compendiums_dir = dir.join("compendiums");
+        let pack_src = dir.join("src_pack");
+        fs::create_dir_all(&compendiums_dir).unwrap();
+        fs::create_dir_all(&pack_src).unwrap();
+        fs::write(
+            pack_src.join("pack.json"),
+            r#"{"schema_version":2,"id":"syn-target","name":"Synthetic Target Pack","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json","spells":"spells.json","monsters":"monsters.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_src.join("items.json"),
+            r#"[{"id":"iron-slash","name":"Iron Slash","tags":["weapon"],"summary":"Test blade.","data":{"item_type":"weapon","damage_parts":[{"formula":"1d8","damage_type":"slashing"}]}}]"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_src.join("spells.json"),
+            r#"[{"id":"ember-bolt","name":"Ember Bolt","tags":["evocation"],"summary":"Test spell.","data":{"spell_level":1,"activation":"action","range":"60 ft.","damage_parts":[{"formula":"2d6","damage_type":"fire"}]}}]"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_src.join("monsters.json"),
+            r#"[{"id":"marsh-beast","name":"Marsh Beast","tags":["beast"],"summary":"Test monster.","data":{"cr":"1"}}]"#,
+        )
+        .unwrap();
+
+        let mut app = AtelierApp {
+            compendiums_dir,
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(dir.join("character_vault.json")).unwrap(),
+            campaign_name_input: String::from("Target Selector Test"),
+            campaign_path_input: dir.join("campaign.atelier").display().to_string(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        app.import_compendium_paths(vec![pack_src]);
+        app.wait_for_compendium_load();
+        app.create_campaign();
+
+        // Create Kestrel (PC, selected), two duplicate-named Rowans (PCs), Bram (NPC), Marsh Drake (Monster).
+        let create_with_kind = |app: &mut AtelierApp, name: &str, kind: &str| -> i64 {
+            app.new_actor_name = name.to_string();
+            app.create_actor();
+            let mut rec = app
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .actors
+                .last()
+                .unwrap()
+                .clone();
+            rec.sheet_json = serde_json::json!({"actor_kind": kind}).to_string();
+            app.apply_actor_update(rec.clone());
+            rec.id
+        };
+        let kestrel_id = create_with_kind(&mut app, "Kestrel", "pc");
+        let rowan1_id = create_with_kind(&mut app, "Rowan", "pc");
+        let rowan2_id = create_with_kind(&mut app, "Rowan", "pc");
+        let _bram_npc_id = create_with_kind(&mut app, "Bram", "npc");
+        let _drake_id = create_with_kind(&mut app, "Marsh Drake", "monster");
+        app.selected_actor_id = Some(kestrel_id);
+
+        let ember_entry = app
+            .compendium_registry
+            .get("syn-target", "ember-bolt")
+            .unwrap()
+            .entry
+            .clone();
+        assert!(app.add_compendium_entry_to_campaign("syn-target", &ember_entry));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let run_browser = |app: &mut AtelierApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.render_compendium_browser_modal(ui.ctx());
+            })
+        };
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let click_events = |pos: egui::Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let find_text_center = |out: &egui::FullOutput, needle: &str| -> egui::Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text '{needle}'"))
+        };
+        let find_exact_text_center = |out: &egui::FullOutput, needle: &str| -> egui::Pos2 {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing exact text '{needle}'"))
+        };
+        let find_button_rect = |out: &egui::FullOutput, needle: &str| -> egui::Rect {
+            let text_pos = find_text_center(out, needle);
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Rect(r)
+                        if r.rect.contains(text_pos) && r.rect.height() <= 40.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or_else(|| panic!("missing button rect around '{needle}'"))
+        };
+        let find_split_arrow_rect = |out: &egui::FullOutput, main_rect: egui::Rect| -> egui::Rect {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Rect(r)
+                        if (r.rect.left() - main_rect.right()).abs() <= 1.0
+                            && (r.rect.top() - main_rect.top()).abs() <= 1.0
+                            && r.rect.width() >= 20.0
+                            && r.rect.width() <= 34.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or_else(|| panic!("missing split arrow button next to {main_rect:?}"))
+        };
+
+        // 1. Campaign mode: open browser on Installed Packs item "Iron Slash".
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+        app.compendium_browser_edition_filter.clear();
+        app.compendium_selected_key = Some(String::from("syn-target:iron-slash"));
+        let _ = run_browser(&mut app, vec![]);
+        let out = run_browser(&mut app, vec![]);
+
+        // Verify fused split button geometry ("Add to Kestrel" + flush right arrow extension).
+        let main_rect = find_button_rect(&out, "Add to Kestrel");
+        let arrow_rect = find_split_arrow_rect(&out, main_rect);
+        assert!(
+            (arrow_rect.left() - main_rect.right()).abs() <= 1.0
+                && (arrow_rect.height() - main_rect.height()).abs() <= 0.5,
+            "split button segments not fused flush: main={main_rect:?}, arrow={arrow_rect:?}"
+        );
+
+        // Click arrow extension to open popup without applying to Kestrel; verify labels.
+        let _ = run_browser(&mut app, click_events(arrow_rect.center()));
+        let popup_out = run_browser(&mut app, vec![]);
+        let popup_texts = collect_texts(&popup_out);
+        let rowan1_label = format!("Rowan #{rowan1_id}");
+        let rowan2_label = format!("Rowan #{rowan2_id}");
+        let rowan1_btn_label = format!("Add to {rowan1_label}");
+        assert!(popup_texts.iter().any(|t| t == "Bram (NPC)"), "missing NPC label: {popup_texts:?}");
+        assert!(
+            popup_texts.iter().any(|t| t == "Marsh Drake (Monster)"),
+            "missing Monster label: {popup_texts:?}"
+        );
+        assert!(popup_texts.iter().any(|t| t == &rowan1_label), "missing {rowan1_label}: {popup_texts:?}");
+        assert!(popup_texts.iter().any(|t| t == &rowan2_label), "missing {rowan2_label}: {popup_texts:?}");
+
+        // Select Rowan #id1 inside popup.
+        let r1_pos = find_exact_text_center(&popup_out, &rowan1_label);
+        let _ = run_browser(&mut app, click_events(r1_pos));
+        let after_pick = run_browser(&mut app, vec![]);
+        assert_eq!(app.compendium_browser_target_actor_id, Some(rowan1_id));
+        assert_eq!(app.selected_actor_id, Some(kestrel_id));
+
+        // Click fused "Add to Rowan #id1" button for Installed Packs item.
+        let add_pos = find_text_center(&after_pick, &rowan1_btn_label);
+        let _ = run_browser(&mut app, click_events(add_pos));
+
+        // Switch to Campaign Snapshots: button stays "Add to Rowan #id1".
+        app.compendium_view_campaign_snapshots = true;
+        app.compendium_selected_key = Some(String::from("syn-target:ember-bolt"));
+        let _ = run_browser(&mut app, vec![]);
+        let snap_out = run_browser(&mut app, vec![]);
+        assert!(collect_texts(&snap_out).iter().any(|t| t.contains(&rowan1_btn_label)));
+        let snap_add_pos = find_text_center(&snap_out, &rowan1_btn_label);
+        let _ = run_browser(&mut app, click_events(snap_add_pos));
+
+        let actor_sheet = |app: &AtelierApp, id: i64| -> serde_json::Value {
+            let s = app
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .actors
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .sheet_json
+                .clone();
+            serde_json::from_str(&s).unwrap()
+        };
+        let rowan1_sheet = actor_sheet(&app, rowan1_id);
+        let kestrel_sheet = actor_sheet(&app, kestrel_id);
+        assert_eq!(rowan1_sheet["sheet_inventory"][0]["name"], "Iron Slash");
+        assert_eq!(rowan1_sheet["sheet_spells"][0]["name"], "Ember Bolt");
+        assert!(kestrel_sheet.get("sheet_inventory").is_none());
+        assert!(kestrel_sheet.get("sheet_spells").is_none());
+        assert_eq!(app.selected_actor_id, Some(kestrel_id));
+
+        // Stale/deleted target falls back cleanly to "Add to Kestrel" without panicking.
+        app.compendium_browser_target_actor_id = Some(999_999);
+        let fallback_out = run_browser(&mut app, vec![]);
+        assert_eq!(app.compendium_browser_target_actor_id, None);
+        assert!(collect_texts(&fallback_out).iter().any(|t| t.contains("Add to Kestrel")));
+
+        // Monster entry hides both "Add to Kestrel" and the split arrow extension.
+        app.compendium_view_campaign_snapshots = false;
+        app.compendium_selected_key = Some(String::from("syn-target:marsh-beast"));
+        let _ = run_browser(&mut app, vec![]);
+        let mon_out = run_browser(&mut app, vec![]);
+        let mon_texts = collect_texts(&mon_out);
+        assert!(!mon_texts.iter().any(|t| t.contains("Add to Kestrel")));
+        assert!(!mon_texts.iter().any(|t| t.contains(icons::CARET_DOWN)));
+
+        // 2. Remote player ownership scoping.
+        let my_peer = app.local_peer_id();
+        let mut owned_rowan = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == rowan1_id)
+            .unwrap()
+            .clone();
+        owned_rowan.owner_peer_id = Some(my_peer);
+        app.apply_actor_update(owned_rowan);
+        let mut other_kestrel = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == kestrel_id)
+            .unwrap()
+            .clone();
+        other_kestrel.owner_peer_id = Some(String::from("other-peer"));
+        app.apply_actor_update(other_kestrel);
+        app.is_remote_player = true;
+        assert!(!app.add_compendium_entry_to_actor(kestrel_id, "syn-target", &ember_entry));
+        app.compendium_selected_key = Some(String::from("syn-target:iron-slash"));
+        let _ = run_browser(&mut app, vec![]);
+        let remote_out = run_browser(&mut app, vec![]);
+        let remote_main = find_button_rect(&remote_out, "Add to Rowan");
+        let remote_arrow = find_split_arrow_rect(&remote_out, remote_main);
+        let _ = run_browser(&mut app, click_events(remote_arrow.center()));
+        let remote_popup = run_browser(&mut app, vec![]);
+        let remote_texts = collect_texts(&remote_popup);
+        assert!(remote_texts.iter().any(|t| t == "Rowan"));
+        assert!(!remote_texts.iter().any(|t| t == "Kestrel"));
+
+        // Close popup before switching to vault mode.
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 720.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.render_compendium_browser_modal(ui.ctx()),
+        );
+
+        // 3. Character Vault mode outside campaign: compatible dnd5e targets only.
+        app.close_campaign();
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        let profile_id = app.active_vault_profile_id();
+        let aria_id = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Aria",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                100,
+            )
+            .unwrap()
+            .id
+            .clone();
+        let bram_id = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Bram",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                101,
+            )
+            .unwrap()
+            .id
+            .clone();
+        let _tamsin_id = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Tamsin",
+                "pathfinder",
+                default_pack_selection("pathfinder").unwrap(),
+                102,
+            )
+            .unwrap()
+            .id
+            .clone();
+        app.local_vault_selected_id = Some(aria_id.clone());
+
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+        app.compendium_browser_edition_filter.clear();
+        app.compendium_selected_key = Some(String::from("syn-target:iron-slash"));
+        let _ = run_browser(&mut app, vec![]);
+        let vault_out = run_browser(&mut app, vec![]);
+        let v_main = find_button_rect(&vault_out, "Add to Aria");
+        let v_arrow = find_split_arrow_rect(&vault_out, v_main);
+        let _ = run_browser(&mut app, click_events(v_arrow.center()));
+        let v_popup = run_browser(&mut app, vec![]);
+        let v_texts = collect_texts(&v_popup);
+        assert!(v_texts.iter().any(|t| t == "Aria"), "missing Aria: {v_texts:?}");
+        assert!(v_texts.iter().any(|t| t == "Bram"), "missing Bram: {v_texts:?}");
+        assert!(!v_texts.iter().any(|t| t == "Tamsin"), "pathfinder char leaked: {v_texts:?}");
+
+        let bram_pos = find_exact_text_center(&v_popup, "Bram");
+        let _ = run_browser(&mut app, click_events(bram_pos));
+        let v_after = run_browser(&mut app, vec![]);
+        assert_eq!(app.compendium_browser_target_vault_id.as_deref(), Some(bram_id.as_str()));
+        assert_eq!(app.local_vault_selected_id.as_deref(), Some(aria_id.as_str()));
+
+        let v_add_pos = find_text_center(&v_after, "Add to Bram");
+        let _ = run_browser(&mut app, click_events(v_add_pos));
+        let bram_sheet: serde_json::Value = serde_json::from_str(
+            &app.character_vault.get(&bram_id).unwrap().sheet_json,
+        )
+        .unwrap();
+        let aria_sheet: serde_json::Value = serde_json::from_str(
+            &app.character_vault.get(&aria_id).unwrap().sheet_json,
+        )
+        .unwrap();
+        assert_eq!(bram_sheet["sheet_inventory"][0]["name"], "Iron Slash");
+        assert!(aria_sheet.get("sheet_inventory").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
