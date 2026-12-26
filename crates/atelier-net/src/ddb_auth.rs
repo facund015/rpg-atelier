@@ -290,12 +290,22 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Cached OS keychain state for a profile so UI frames and JWT refreshes never re-prompt repeatedly.
+#[derive(Clone)]
+enum CachedCobaltSession {
+    Present(String),
+    Absent,
+    Error(String),
+}
+
 /// Manages per-profile `CobaltSession` credentials and in-memory short-term bearer JWT caching.
 pub struct DdbAuthManager {
     store: Arc<dyn CredentialStore>,
     auth_url: String,
     client: reqwest::Client,
     cache: AsyncMutex<HashMap<String, DdbAuthToken>>,
+    session_cache: StdMutex<HashMap<String, CachedCobaltSession>>,
+    store_io_lock: StdMutex<()>,
     refresh_margin_secs: u64,
 }
 
@@ -325,20 +335,129 @@ impl DdbAuthManager {
             auth_url,
             client,
             cache: AsyncMutex::new(HashMap::new()),
+            session_cache: StdMutex::new(HashMap::new()),
+            store_io_lock: StdMutex::new(()),
             refresh_margin_secs: TOKEN_REFRESH_MARGIN_SECS,
         }
     }
 
+    fn load_session_cached(&self, profile_id: &str) -> Result<Option<String>, DdbAuthError> {
+        if !is_valid_profile_id(profile_id) {
+            return Err(DdbAuthError::InvalidProfileId);
+        }
+        {
+            let guard = self
+                .session_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(profile_id) {
+                return match cached {
+                    CachedCobaltSession::Present(val) => Ok(Some(val.clone())),
+                    CachedCobaltSession::Absent => Ok(None),
+                    CachedCobaltSession::Error(msg) => Err(DdbAuthError::Keyring(msg.clone())),
+                };
+            }
+        }
+
+        // Serialize cold keychain reads so concurrent UI/background threads trigger at most one OS prompt.
+        let _io_guard = self.store_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let guard = self
+                .session_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(profile_id) {
+                return match cached {
+                    CachedCobaltSession::Present(val) => Ok(Some(val.clone())),
+                    CachedCobaltSession::Absent => Ok(None),
+                    CachedCobaltSession::Error(msg) => Err(DdbAuthError::Keyring(msg.clone())),
+                };
+            }
+        }
+
+        match self.store.get_cobalt_session(profile_id) {
+            Ok(Some(val)) => {
+                let trimmed = val.trim();
+                let entry = if trimmed.is_empty() {
+                    CachedCobaltSession::Absent
+                } else {
+                    CachedCobaltSession::Present(trimmed.to_string())
+                };
+                let ret = match &entry {
+                    CachedCobaltSession::Present(s) => Ok(Some(s.clone())),
+                    _ => Ok(None),
+                };
+                self.session_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(profile_id.to_string(), entry);
+                ret
+            }
+            Ok(None) => {
+                self.session_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(profile_id.to_string(), CachedCobaltSession::Absent);
+                Ok(None)
+            }
+            Err(DdbAuthError::Keyring(msg)) => {
+                self.session_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        profile_id.to_string(),
+                        CachedCobaltSession::Error(msg.clone()),
+                    );
+                Err(DdbAuthError::Keyring(msg))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub fn has_saved_session(&self, profile_id: &str) -> bool {
-        self.store
-            .get_cobalt_session(profile_id)
-            .ok()
-            .flatten()
-            .is_some()
+        matches!(self.load_session_cached(profile_id), Ok(Some(_)))
+    }
+
+    /// Returns any cached keychain error for `profile_id` without performing keychain I/O.
+    pub fn keychain_error(&self, profile_id: &str) -> Option<String> {
+        let guard = self
+            .session_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(profile_id) {
+            Some(CachedCobaltSession::Error(msg)) => Some(msg.clone()),
+            _ => None,
+        }
+    }
+
+    /// Clears the cached keychain session state and bearer JWT for `profile_id`.
+    pub fn invalidate_cached_session(&self, profile_id: &str) {
+        self.session_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(profile_id);
+        if let Ok(mut guard) = self.cache.try_lock() {
+            guard.remove(profile_id);
+        }
     }
 
     pub fn save_session(&self, profile_id: &str, cobalt: &str) -> Result<(), DdbAuthError> {
-        self.store.set_cobalt_session(profile_id, cobalt)?;
+        if !is_valid_profile_id(profile_id) {
+            return Err(DdbAuthError::InvalidProfileId);
+        }
+        let trimmed = cobalt.trim();
+        if trimmed.is_empty() {
+            return Err(DdbAuthError::EmptySessionCookie);
+        }
+        let _io_guard = self.store_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.store.set_cobalt_session(profile_id, trimmed)?;
+        self.session_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                profile_id.to_string(),
+                CachedCobaltSession::Present(trimmed.to_string()),
+            );
         if let Ok(mut guard) = self.cache.try_lock() {
             guard.remove(profile_id);
         }
@@ -346,7 +465,22 @@ impl DdbAuthManager {
     }
 
     pub fn sign_out(&self, profile_id: &str) -> Result<(), DdbAuthError> {
+        if !is_valid_profile_id(profile_id) {
+            return Err(DdbAuthError::InvalidProfileId);
+        }
+        let _io_guard = self.store_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let res = self.store.delete_cobalt_session(profile_id);
+        {
+            let mut guard = self
+                .session_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if res.is_ok() {
+                guard.insert(profile_id.to_string(), CachedCobaltSession::Absent);
+            } else {
+                guard.remove(profile_id);
+            }
+        }
         if let Ok(mut guard) = self.cache.try_lock() {
             guard.remove(profile_id);
         }
@@ -411,8 +545,7 @@ impl DdbAuthManager {
         now: u64,
     ) -> Result<DdbAuthToken, DdbAuthError> {
         let cobalt = self
-            .store
-            .get_cobalt_session(profile_id)?
+            .load_session_cached(profile_id)?
             .ok_or(DdbAuthError::NotSignedIn)?;
         let token = self.exchange_cobalt_token(&cobalt, now).await?;
         let mut guard = self.cache.lock().await;
@@ -664,5 +797,138 @@ mod tests {
         let err = auth.bearer_token("p1").await.unwrap_err().to_string();
         assert!(!err.contains(secret), "secret leaked in error: {err}");
         assert!(err.contains("[REDACTED]"));
+    }
+
+    struct CountingCredentialStore {
+        entries: StdMutex<HashMap<String, String>>,
+        fail_get: StdMutex<Option<String>>,
+        get_count: AtomicUsize,
+        get_delay: Duration,
+    }
+
+    impl CountingCredentialStore {
+        fn new(get_delay: Duration) -> Self {
+            Self {
+                entries: StdMutex::new(HashMap::new()),
+                fail_get: StdMutex::new(None),
+                get_count: AtomicUsize::new(0),
+                get_delay,
+            }
+        }
+    }
+
+    impl CredentialStore for CountingCredentialStore {
+        fn get_cobalt_session(&self, profile_id: &str) -> Result<Option<String>, DdbAuthError> {
+            self.get_count.fetch_add(1, Ordering::SeqCst);
+            if !self.get_delay.is_zero() {
+                std::thread::sleep(self.get_delay);
+            }
+            if let Some(msg) = self.fail_get.lock().unwrap().clone() {
+                return Err(DdbAuthError::Keyring(msg));
+            }
+            Ok(self.entries.lock().unwrap().get(profile_id).cloned())
+        }
+
+        fn set_cobalt_session(&self, profile_id: &str, cobalt: &str) -> Result<(), DdbAuthError> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(profile_id.to_string(), cobalt.to_string());
+            Ok(())
+        }
+
+        fn delete_cobalt_session(&self, profile_id: &str) -> Result<(), DdbAuthError> {
+            self.entries.lock().unwrap().remove(profile_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn caches_session_errors_and_serializes_concurrent_keychain_reads() {
+        let now = unix_now_secs();
+        let jwt1 = make_jwt(serde_json::json!({
+            CLAIM_NAME_IDENTIFIER: "420001",
+            "exp": now + 10
+        }));
+        let jwt2 = make_jwt(serde_json::json!({
+            CLAIM_NAME_IDENTIFIER: "420001",
+            "exp": now + 300
+        }));
+        let (url, _, _) = spawn_auth_server(vec![
+            (
+                "200 OK",
+                serde_json::json!({ "token": jwt1, "ttl": 10 }).to_string(),
+            ),
+            (
+                "200 OK",
+                serde_json::json!({ "token": jwt2, "ttl": 300 }).to_string(),
+            ),
+        ]);
+
+        // 1. Pre-populated entry read once across 50x UI checks + multiple JWT refreshes.
+        let store = Arc::new(CountingCredentialStore::new(Duration::ZERO));
+        store
+            .set_cobalt_session("p-preloaded", "secret-preloaded")
+            .unwrap();
+        let auth = DdbAuthManager::with_auth_url(store.clone(), url.clone());
+        for _ in 0..50 {
+            assert!(auth.has_saved_session("p-preloaded"));
+        }
+        assert_eq!(store.get_count.load(Ordering::SeqCst), 1);
+        let _ = auth.bearer_token("p-preloaded").await.unwrap();
+        let _ = auth.force_refresh("p-preloaded").await.unwrap();
+        assert_eq!(store.get_count.load(Ordering::SeqCst), 1);
+        assert!(!format!("{auth:?}").contains("secret-preloaded"));
+
+        // 2. save_session writes through without issuing any get_cobalt_session read.
+        let store2 = Arc::new(CountingCredentialStore::new(Duration::ZERO));
+        let (url2, _, _) = spawn_auth_server(vec![(
+            "200 OK",
+            serde_json::json!({ "token": jwt2, "ttl": 300 }).to_string(),
+        )]);
+        let auth2 = DdbAuthManager::with_auth_url(store2.clone(), url2);
+        auth2.save_session("p-write", "secret-write").unwrap();
+        assert!(auth2.has_saved_session("p-write"));
+        let _ = auth2.bearer_token("p-write").await.unwrap();
+        assert_eq!(store2.get_count.load(Ordering::SeqCst), 0);
+
+        // 3. Keychain error is cached until invalidate_cached_session clears it.
+        let store3 = Arc::new(CountingCredentialStore::new(Duration::ZERO));
+        *store3.fail_get.lock().unwrap() = Some(String::from("User canceled"));
+        let auth3 = DdbAuthManager::with_auth_url(store3.clone(), url);
+        assert!(!auth3.has_saved_session("p-err"));
+        assert!(!auth3.has_saved_session("p-err"));
+        assert_eq!(store3.get_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            auth3.keychain_error("p-err").as_deref(),
+            Some("User canceled")
+        );
+        *store3.fail_get.lock().unwrap() = None;
+        store3
+            .set_cobalt_session("p-err", "recovered-secret")
+            .unwrap();
+        auth3.invalidate_cached_session("p-err");
+        assert!(auth3.has_saved_session("p-err"));
+        assert!(auth3.keychain_error("p-err").is_none());
+        assert_eq!(store3.get_count.load(Ordering::SeqCst), 2);
+
+        // 4. Concurrent cold-launch readers serialize to a single store read.
+        let store4 = Arc::new(CountingCredentialStore::new(Duration::from_millis(40)));
+        store4
+            .set_cobalt_session("p-race", "race-secret")
+            .unwrap();
+        let auth4 = Arc::new(DdbAuthManager::with_auth_url(
+            store4.clone(),
+            String::from("http://127.0.0.1:9/v1/cobalt-token"),
+        ));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let a = Arc::clone(&auth4);
+            handles.push(std::thread::spawn(move || a.has_saved_session("p-race")));
+        }
+        for h in handles {
+            assert!(h.join().unwrap());
+        }
+        assert_eq!(store4.get_count.load(Ordering::SeqCst), 1);
     }
 }
