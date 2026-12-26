@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 pub const COMPENDIUM_SCHEMA_VERSION: u32 = 1;
+pub const CHARACTER_DERIVED_PACK_ID: &str = "campaign-characters";
 pub const COMPENDIUM_PACK_SCHEMA_JSON: &str =
     include_str!("../../../schemas/compendium-pack.schema.json");
 pub const STANDARD_CATEGORIES: &[&str] = &[
@@ -24,6 +25,381 @@ pub const STANDARD_CATEGORIES: &[&str] = &[
     "traits",
     "tables",
 ];
+
+pub fn is_character_derived_snapshot(snap: &crate::campaign::CompendiumSnapshot) -> bool {
+    snap.source_pack_id.trim() == CHARACTER_DERIVED_PACK_ID
+}
+
+struct DerivedDraft {
+    display_name: String,
+    description: String,
+    data: Map<String, Value>,
+}
+
+fn normalize_derived_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn derived_ascii_slug(normalized_name: &str) -> String {
+    let mut out = String::with_capacity(normalized_name.len());
+    for ch in normalized_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn concise_derived_summary(description: &str) -> String {
+    let first_line = description
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    const MAX_CHARS: usize = 160;
+    if first_line.chars().count() <= MAX_CHARS {
+        return first_line.to_string();
+    }
+    let truncated: String = first_line.chars().take(MAX_CHARS - 3).collect();
+    format!("{}...", truncated.trim_end())
+}
+
+fn classify_action_snapshot_category(action: &crate::combat::SheetAction) -> Option<&'static str> {
+    if let Some(src) = action.source_array_key.as_deref() {
+        match src {
+            "sheet_spells" => return Some("spells"),
+            "sheet_features" | "traits" => return Some("feats"),
+            "sheet_attacks"
+            | "actions"
+            | "bonus_actions"
+            | "reactions"
+            | "legendary_actions" => return Some("actions"),
+            _ => {}
+        }
+    }
+    match action.category.trim().to_ascii_lowercase().as_str() {
+        "spell" => Some("spells"),
+        "feature" | "trait" | "feat" => Some("feats"),
+        "attack" | "action" | "bonus_action" | "reaction" | "legendary_action" => Some("actions"),
+        _ => None,
+    }
+}
+
+fn insert_derived_draft(
+    buckets: &mut BTreeMap<(String, String), DerivedDraft>,
+    category: &str,
+    raw_name: &str,
+    description: &str,
+    data: Map<String, Value>,
+) {
+    let display_name = raw_name.trim();
+    if display_name.is_empty() {
+        return;
+    }
+    let normalized = normalize_derived_name(display_name);
+    if normalized.is_empty() {
+        return;
+    }
+    let desc = description.trim();
+    let key = (category.to_string(), normalized);
+    if let Some(existing) = buckets.get_mut(&key) {
+        if existing.display_name.trim().is_empty() {
+            existing.display_name = display_name.to_string();
+        }
+        if desc.len() > existing.description.len() {
+            existing.description = desc.to_string();
+            existing
+                .data
+                .insert(String::from("description"), Value::String(desc.to_string()));
+        }
+        for (k, v) in data {
+            if k == "description" {
+                continue;
+            }
+            match existing.data.get(&k) {
+                None => {
+                    existing.data.insert(k, v);
+                }
+                Some(Value::Array(cur_arr))
+                    if matches!(
+                        k.as_str(),
+                        "damage_parts"
+                            | "upcast_scaling"
+                            | "damage_resistances"
+                            | "damage_immunities"
+                    ) =>
+                {
+                    if let Value::Array(inc_arr) = &v {
+                        if cur_arr.is_empty() && !inc_arr.is_empty() {
+                            existing.data.insert(k, v);
+                        } else if inc_arr.len() > cur_arr.len() {
+                            existing.data.insert(k, v);
+                        }
+                    }
+                }
+                Some(Value::String(cur_str)) => {
+                    if let Value::String(inc_str) = &v {
+                        if cur_str.trim().is_empty() && !inc_str.trim().is_empty() {
+                            existing.data.insert(k, v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let mut merged_data = data;
+        if !desc.is_empty() {
+            merged_data.insert(String::from("description"), Value::String(desc.to_string()));
+        }
+        buckets.insert(
+            key,
+            DerivedDraft {
+                display_name: display_name.to_string(),
+                description: desc.to_string(),
+                data: merged_data,
+            },
+        );
+    }
+}
+
+/// Derives deterministic, deduplicated `campaign-characters` compendium snapshots
+/// from structured spells, items, feats/traits, and actions on PC actors only.
+pub fn derive_campaign_compendium_snapshots(
+    actors: &[crate::campaign::ActorRecord],
+    now_unix: i64,
+) -> Vec<crate::campaign::CompendiumSnapshot> {
+    let mut pc_actors: Vec<&crate::campaign::ActorRecord> = actors
+        .iter()
+        .filter(|a| crate::campaign::extract_actor_kind(&a.sheet_json).eq_ignore_ascii_case("pc"))
+        .collect();
+    pc_actors.sort_by_key(|a| a.id);
+
+    let mut buckets: BTreeMap<(String, String), DerivedDraft> = BTreeMap::new();
+    let empty_derived = Map::new();
+
+    for actor in pc_actors {
+        let Ok(sheet) = serde_json::from_str::<Map<String, Value>>(&actor.sheet_json) else {
+            continue;
+        };
+
+        for action in crate::combat::extract_actor_actions(&sheet, &empty_derived) {
+            let Some(category) = classify_action_snapshot_category(&action) else {
+                continue;
+            };
+            let mut data = Map::new();
+            let activation = action.activation.trim();
+            if !activation.is_empty() {
+                data.insert(
+                    String::from("activation"),
+                    Value::String(activation.to_string()),
+                );
+            }
+            let range = action.range.trim();
+            if !range.is_empty() {
+                data.insert(String::from("range"), Value::String(range.to_string()));
+            }
+            if let Some(bonus) = action.attack_bonus {
+                data.insert(String::from("attack_bonus"), Value::from(bonus));
+            }
+            if let Some(atk_type) = action
+                .attack_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data.insert(
+                    String::from("attack_type"),
+                    Value::String(atk_type.to_string()),
+                );
+            }
+            if let Some(save_ab) = action
+                .save_ability
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data.insert(
+                    String::from("save_ability"),
+                    Value::String(save_ab.to_string()),
+                );
+            }
+            if let Some(save_dc) = action.save_dc {
+                data.insert(String::from("save_dc"), Value::from(save_dc));
+            }
+            if action.save_half_on_success {
+                data.insert(String::from("save_half_on_success"), Value::Bool(true));
+            }
+            if !action.damage_parts.is_empty() {
+                if let Ok(val) = serde_json::to_value(&action.damage_parts) {
+                    data.insert(String::from("damage_parts"), val);
+                }
+            }
+            if let Some(heal) = action
+                .healing_formula
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data.insert(
+                    String::from("healing_formula"),
+                    Value::String(heal.to_string()),
+                );
+            }
+            if let Some(uses_max) = action.uses_max {
+                data.insert(String::from("uses_max"), Value::from(uses_max));
+            }
+            if let Some(recharge) = action
+                .recharge
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data.insert(
+                    String::from("recharge"),
+                    Value::String(recharge.to_string()),
+                );
+            }
+            if category == "spells" {
+                if let Some(level) = action.spell_level {
+                    data.insert(String::from("spell_level"), Value::from(level));
+                }
+                if action.ritual {
+                    data.insert(String::from("ritual"), Value::Bool(true));
+                }
+                if action.concentration {
+                    data.insert(String::from("concentration"), Value::Bool(true));
+                }
+                if !action.upcast_scaling.is_empty() {
+                    if let Ok(val) = serde_json::to_value(&action.upcast_scaling) {
+                        data.insert(String::from("upcast_scaling"), val);
+                    }
+                }
+                if let Some(note) = action
+                    .upcast_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    data.insert(String::from("upcast_note"), Value::String(note.to_string()));
+                }
+            }
+            insert_derived_draft(
+                &mut buckets,
+                category,
+                &action.name,
+                &action.description,
+                data,
+            );
+        }
+
+        for item in crate::inventory::extract_inventory(&actor.sheet_json) {
+            let mut data = Map::new();
+            if item.weight > 0.0 && item.weight.is_finite() {
+                if let Some(num) = serde_json::Number::from_f64(f64::from(item.weight)) {
+                    data.insert(String::from("weight"), Value::Number(num));
+                }
+            }
+            let cost = item.cost.trim();
+            if !cost.is_empty() {
+                data.insert(String::from("cost"), Value::String(cost.to_string()));
+            }
+            let item_cat = item.category.trim();
+            if !item_cat.is_empty() {
+                data.insert(
+                    String::from("category"),
+                    Value::String(item_cat.to_string()),
+                );
+            }
+            let rarity = item.rarity.trim();
+            if !rarity.is_empty() {
+                data.insert(String::from("rarity"), Value::String(rarity.to_string()));
+            }
+            if item.requires_attunement {
+                data.insert(String::from("requires_attunement"), Value::Bool(true));
+            }
+            if !item.damage_resistances.is_empty() {
+                if let Ok(val) = serde_json::to_value(&item.damage_resistances) {
+                    data.insert(String::from("damage_resistances"), val);
+                }
+            }
+            if !item.damage_immunities.is_empty() {
+                if let Ok(val) = serde_json::to_value(&item.damage_immunities) {
+                    data.insert(String::from("damage_immunities"), val);
+                }
+            }
+            insert_derived_draft(
+                &mut buckets,
+                "items",
+                &item.name,
+                &item.description,
+                data,
+            );
+        }
+    }
+
+    let mut base_slug_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut base_slugs: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (category, normalized) in buckets.keys() {
+        let base = derived_ascii_slug(normalized);
+        *base_slug_counts
+            .entry((category.clone(), base.clone()))
+            .or_insert(0) += 1;
+        base_slugs.insert((category.clone(), normalized.clone()), base);
+    }
+
+    let mut out = Vec::with_capacity(buckets.len());
+    for ((category, normalized), draft) in buckets {
+        let base = base_slugs
+            .get(&(category.clone(), normalized.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let collides = base_slug_counts
+            .get(&(category.clone(), base.clone()))
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        let slug = if base.is_empty() || collides {
+            let hash = blake3::hash(normalized.as_bytes()).to_hex();
+            let hash8 = &hash[..8];
+            if base.is_empty() {
+                hash8.to_string()
+            } else {
+                format!("{base}_{hash8}")
+            }
+        } else {
+            base
+        };
+
+        let entry = CompendiumEntry {
+            id: format!("{category}:{slug}"),
+            name: draft.display_name,
+            category,
+            tags: vec![String::from("character-derived")],
+            summary: concise_derived_summary(&draft.description),
+            data: Value::Object(draft.data),
+            sheet_patch: None,
+        };
+        if let Ok(snap) =
+            crate::campaign::CompendiumSnapshot::from_entry(CHARACTER_DERIVED_PACK_ID, &entry, now_unix)
+        {
+            out.push(snap);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
 
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
@@ -1754,6 +2130,7 @@ pub fn is_entry_applicable_to_character(entry: &CompendiumEntry) -> bool {
             | "feats"
             | "traits"
             | "features"
+            | "actions"
     )
 }
 
@@ -1944,6 +2321,35 @@ fn action_value_from_obj(
             }
         }
     }
+    if let Some(level) = obj
+        .get("spell_level")
+        .and_then(Value::as_i64)
+        .or_else(|| obj.get("level").and_then(Value::as_i64))
+    {
+        out.insert(String::from("spell_level"), Value::from(level));
+    }
+    for flag in ["ritual", "concentration"] {
+        if let Some(b) = obj.get(flag).and_then(Value::as_bool) {
+            if b {
+                out.insert(flag.to_string(), Value::Bool(true));
+            }
+        }
+    }
+    if let Some(scaling) = obj
+        .get("upcast_scaling")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.insert(String::from("upcast_scaling"), Value::Array(scaling.clone()));
+    }
+    if let Some(note) = obj
+        .get("upcast_note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(String::from("upcast_note"), Value::String(note.to_string()));
+    }
     if let Some(uses_val) = obj.get("uses_max").or_else(|| obj.get("uses")) {
         if let Some(n) = uses_val.as_i64() {
             out.insert(String::from("uses_max"), Value::from(n));
@@ -1975,33 +2381,45 @@ fn populate_structured_sheet_actions_from_entry(
     let data = entry.data.as_object();
     match entry.category.as_str() {
         "spells" => {
-            if let Some(obj) = data {
-                let mut val = action_value_from_obj(
-                    snapshot_id.to_string(),
-                    &entry.name,
-                    "spell",
-                    &entry.summary,
-                    obj,
-                );
-                if let Some(map) = val.as_object_mut() {
-                    if map
+            let empty = Map::new();
+            let obj = data.unwrap_or(&empty);
+            let mut val = action_value_from_obj(
+                snapshot_id.to_string(),
+                &entry.name,
+                "spell",
+                &entry.summary,
+                obj,
+            );
+            if let Some(map) = val.as_object_mut() {
+                if map
+                    .get("attack_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.to_ascii_lowercase().contains("spell"))
+                {
+                    let existing = map
                         .get("attack_type")
                         .and_then(Value::as_str)
-                        .is_some_and(|t| !t.to_ascii_lowercase().contains("spell"))
-                    {
-                        let existing = map
-                            .get("attack_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        map.insert(
-                            String::from("attack_type"),
-                            Value::String(format!("{existing}_spell")),
-                        );
-                    }
+                        .unwrap_or_default()
+                        .to_string();
+                    map.insert(
+                        String::from("attack_type"),
+                        Value::String(format!("{existing}_spell")),
+                    );
                 }
-                push_unique_sheet_action_value(sheet, "sheet_spells", val);
             }
+            push_unique_sheet_action_value(sheet, "sheet_spells", val);
+        }
+        "actions" => {
+            let empty = Map::new();
+            let obj = data.unwrap_or(&empty);
+            let val = action_value_from_obj(
+                snapshot_id.to_string(),
+                &entry.name,
+                "attack",
+                &entry.summary,
+                obj,
+            );
+            push_unique_sheet_action_value(sheet, "sheet_attacks", val);
         }
         "items" => {
             let inv_item = crate::inventory::inventory_item_from_compendium(snapshot_id, entry);
