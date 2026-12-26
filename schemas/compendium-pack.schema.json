@@ -29,7 +29,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1,
+          "const": 2,
           "description": "External compendium pack schema version."
         },
         "id": {
@@ -79,6 +79,7 @@
             "backgrounds": { "$ref": "#/$defs/CategoryPath" },
             "items": { "$ref": "#/$defs/CategoryPath" },
             "spells": { "$ref": "#/$defs/CategoryPath" },
+            "actions": { "$ref": "#/$defs/CategoryPath" },
             "monsters": { "$ref": "#/$defs/CategoryPath" },
             "feats": { "$ref": "#/$defs/CategoryPath" },
             "traits": { "$ref": "#/$defs/CategoryPath" },
@@ -131,6 +132,7 @@
           "anyOf": [
             { "$ref": "#/$defs/CreatureData" },
             { "$ref": "#/$defs/SpellData" },
+            { "$ref": "#/$defs/ActionEntry" },
             { "$ref": "#/$defs/ItemData" },
             { "$ref": "#/$defs/ClassData" },
             { "$ref": "#/$defs/SubclassData" },
@@ -165,6 +167,48 @@
         "condition": { "type": "string" }
       }
     },
+    "UpcastLevelStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot_level", "formula"],
+      "properties": {
+        "slot_level": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "formula": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SpellUpcastScaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "target"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["per_slot_level", "at_slot_level"] },
+        "target": {
+          "oneOf": [
+            { "type": "string", "const": "healing" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["damage"],
+              "properties": {
+                "damage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "part_index": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "per_level_step": { "type": "integer", "minimum": 1 },
+        "formula": { "type": "string" },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UpcastLevelStep" }
+        }
+      }
+    },
     "ActionEntry": {
       "type": "object",
       "additionalProperties": true,
@@ -175,9 +219,11 @@
         "activation": { "type": "string" },
         "attack_bonus": { "type": "integer" },
         "attack_type": { "type": "string" },
-        "reach_or_range": { "type": "string" },
+        "attack_ability": { "type": "string", "enum": ["str", "dex", "finesse", "spell"] },
+        "attack_bonus_misc": { "type": "integer" },
+        "range": { "type": "string" },
         "target": { "type": "string" },
-        "save_ability": { "type": "string" },
+        "save_ability": { "type": "string", "enum": ["str", "dex", "con", "int", "wis", "cha"] },
         "save_dc": { "type": "integer" },
         "save_half_on_success": { "type": "boolean" },
         "damage_parts": {
@@ -186,7 +232,7 @@
         },
         "healing_formula": { "type": "string" },
         "conditions": { "type": "array", "items": { "type": "string" } },
-        "uses": { "type": "integer" },
+        "uses_max": { "type": "integer", "minimum": 0 },
         "recharge": { "type": "string" },
         "description": { "type": "string" }
       }
@@ -234,24 +280,30 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
-        "level": { "type": "integer", "minimum": 0 },
+        "spell_level": { "type": "integer", "minimum": 0, "maximum": 9 },
         "school": { "type": "string" },
         "ritual": { "type": "boolean" },
         "concentration": { "type": "boolean" },
-        "casting_time": { "type": "string" },
+        "activation": { "type": "string" },
         "range": { "type": "string" },
         "components": { "type": "array", "items": { "type": "string" } },
         "material": { "type": "string" },
         "duration": { "type": "string" },
         "classes": { "type": "array", "items": { "type": "string" } },
-        "attack_type": { "type": "string" },
-        "save_ability": { "type": "string" },
+        "attack_type": { "type": "string", "enum": ["melee_spell", "ranged_spell"] },
+        "save_ability": { "type": "string", "enum": ["str", "dex", "con", "int", "wis", "cha"] },
         "save_half_on_success": { "type": "boolean" },
         "damage_parts": { "type": "array", "items": { "$ref": "#/$defs/DamagePart" } },
         "healing_formula": { "type": "string" },
+        "uses_max": { "type": "integer", "minimum": 0 },
+        "recharge": { "type": "string" },
         "conditions": { "type": "array", "items": { "type": "string" } },
         "area": { "type": "string" },
-        "higher_levels": { "type": "string" },
+        "upcast_scaling": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SpellUpcastScaling" }
+        },
+        "upcast_note": { "type": "string" },
         "description": { "type": "string" }
       }
     },
@@ -276,7 +328,8 @@
         "weapon_properties": { "type": "array", "items": { "type": "string" } },
         "mastery": { "type": "string" },
         "range": { "type": "string" },
-        "charges": { "type": "integer" },
+        "uses_max": { "type": "integer", "minimum": 0 },
+        "recharge": { "type": "string" },
         "bonuses": { "type": "object", "additionalProperties": true },
         "damage_resistances": { "type": "array", "items": { "type": "string" } },
         "damage_immunities": { "type": "array", "items": { "type": "string" } },
@@ -357,6 +410,8 @@
         "prerequisites": { "type": "string" },
         "ability_bonuses": { "type": "array", "items": { "type": "string" } },
         "repeatable": { "type": "boolean" },
+        "uses_max": { "type": "integer", "minimum": 0 },
+        "recharge": { "type": "string" },
         "effects": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
         "description": { "type": "string" }
       }
@@ -367,7 +422,7 @@
       "properties": {
         "trait_type": { "type": "string" },
         "source_kind": { "type": "string" },
-        "uses": { "type": "string" },
+        "uses_max": { "type": "integer", "minimum": 0 },
         "recharge": { "type": "string" },
         "effects": { "type": "array", "items": { "$ref": "#/$defs/ActionEntry" } },
         "description": { "type": "string" }
