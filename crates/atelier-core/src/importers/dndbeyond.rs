@@ -4,7 +4,7 @@ use crate::combat::{
     UpcastMode, UpcastTarget, DAMAGE_TYPES,
 };
 use crate::compendium::{CompendiumEntry, CompendiumRegistry};
-use crate::inventory::{CurrencyWallet, InventoryItem};
+use crate::inventory::{CurrencyWallet, InventoryItem, ItemStatBonuses};
 use crate::system_pack::{assemble_pack, PackError, PackSelection, DEFAULT_SYSTEM_ID};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -840,6 +840,7 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     if let Some(cast_ability) = extract_primary_spellcasting_ability(data_obj) {
         sheet.insert(String::from("spellcasting_ability"), Value::from(cast_ability));
     }
+    let grants = extract_item_grants(data_obj, &mut handled_mods);
     let mut spell_misc_bonus = 0_i64;
     for m in &active_mods {
         if m.mod_type == "bonus"
@@ -848,6 +849,12 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
                 || m.matches_slug("spell-save-dc"))
         {
             handled_mods.insert((m.mod_type.clone(), m.sub_type.clone()));
+            if m.is_item_bucket
+                && m.component_id
+                    .is_some_and(|cid| grants.inventory_def_ids.contains(&cid))
+            {
+                continue;
+            }
             spell_misc_bonus += m.resolved_value(&ability_mods).unwrap_or(0);
         }
     }
@@ -860,15 +867,13 @@ pub fn parse_dndbeyond_json(bytes: &[u8]) -> Result<ImportResult, DndBeyondImpor
     }
     extract_spell_and_pact_slots(data_obj, &mut sheet);
 
-    let (item_def_defenses, item_magic_bonuses) = extract_item_grants(data_obj, &mut handled_mods);
     extract_character_defenses(data_obj, &mut sheet, &mut handled_mods);
     extract_currency(data_obj, &mut sheet);
 
     let (inventory_items, mut sheet_attacks, item_use_features) = extract_inventory_and_weapons(
         data_obj,
         &active_mods,
-        &item_def_defenses,
-        &item_magic_bonuses,
+        &grants,
         &ability_mods,
         prof_bonus,
         &cv_overrides,
@@ -2195,6 +2200,8 @@ struct RawModifier {
     stat_id: Option<i64>,
     friendly_subtype: Option<String>,
     friendly_slug: Option<String>,
+    is_item_bucket: bool,
+    component_id: Option<i64>,
 }
 
 impl RawModifier {
@@ -2549,6 +2556,7 @@ fn collect_active_modifiers(data: &Map<String, Value>) -> Vec<RawModifier> {
                 .and_then(Value::as_i64)
                 .or_else(|| obj.get("fixedValue").and_then(Value::as_i64));
             let stat_id = obj.get("statId").and_then(Value::as_i64);
+            let component_id = obj.get("componentId").and_then(Value::as_i64);
             out.push(RawModifier {
                 mod_type,
                 sub_type,
@@ -2556,6 +2564,8 @@ fn collect_active_modifiers(data: &Map<String, Value>) -> Vec<RawModifier> {
                 stat_id,
                 friendly_subtype,
                 friendly_slug,
+                is_item_bucket: bucket == "item",
+                component_id,
             });
         }
     }
@@ -3600,12 +3610,33 @@ fn extract_spell_and_pact_slots(data: &Map<String, Value>, sheet: &mut Map<Strin
 
 type ItemDefenseMap = HashMap<i64, (Vec<String>, Vec<String>)>;
 
+struct ItemGrants {
+    defenses: ItemDefenseMap,
+    weapon_magic_bonuses: HashMap<i64, i64>,
+    spell_bonuses: HashMap<i64, (i64, i64)>,
+    inventory_def_ids: HashSet<i64>,
+}
+
 fn extract_item_grants(
     data: &Map<String, Value>,
     handled_mods: &mut HashSet<(String, String)>,
-) -> (ItemDefenseMap, HashMap<i64, i64>) {
+) -> ItemGrants {
     let mut defenses: ItemDefenseMap = HashMap::new();
-    let mut magic_bonuses: HashMap<i64, i64> = HashMap::new();
+    let mut weapon_magic_bonuses: HashMap<i64, i64> = HashMap::new();
+    let mut spell_bonuses: HashMap<i64, (i64, i64)> = HashMap::new();
+    let mut inventory_def_ids: HashSet<i64> = HashSet::new();
+
+    if let Some(items) = data.get("inventory").and_then(Value::as_array) {
+        for item in items {
+            if let Some(def_id) = item
+                .pointer("/definition/id")
+                .and_then(Value::as_i64)
+                .or_else(|| item.get("definitionEntityId").and_then(Value::as_i64))
+            {
+                inventory_def_ids.insert(def_id);
+            }
+        }
+    }
 
     let mut apply_mod = |comp_id: i64, mod_obj: &Map<String, Value>| {
         let mod_type = mod_obj
@@ -3625,8 +3656,28 @@ fn extract_item_grants(
                 .and_then(Value::as_i64)
                 .or_else(|| mod_obj.get("fixedValue").and_then(Value::as_i64))
             {
-                let entry = magic_bonuses.entry(comp_id).or_insert(0);
+                let entry = weapon_magic_bonuses.entry(comp_id).or_insert(0);
                 *entry = (*entry).max(v);
+                handled_mods.insert((mod_type, sub_type));
+            }
+            return;
+        }
+        if mod_type == "bonus"
+            && (sub_type == "spell-attacks"
+                || sub_type == "spell-attack"
+                || sub_type == "spell-save-dc")
+        {
+            if let Some(v) = mod_obj
+                .get("value")
+                .and_then(Value::as_i64)
+                .or_else(|| mod_obj.get("fixedValue").and_then(Value::as_i64))
+            {
+                let entry = spell_bonuses.entry(comp_id).or_insert((0, 0));
+                if sub_type == "spell-save-dc" {
+                    entry.1 = entry.1.max(v);
+                } else {
+                    entry.0 = entry.0.max(v);
+                }
                 handled_mods.insert((mod_type, sub_type));
             }
             return;
@@ -3677,7 +3728,12 @@ fn extract_item_grants(
         }
     }
 
-    (defenses, magic_bonuses)
+    ItemGrants {
+        defenses,
+        weapon_magic_bonuses,
+        spell_bonuses,
+        inventory_def_ids,
+    }
 }
 
 fn extract_character_defenses(
@@ -3850,8 +3906,7 @@ fn item_is_weapon_proficient(
 fn extract_inventory_and_weapons(
     data: &Map<String, Value>,
     active_mods: &[RawModifier],
-    item_def_defenses: &ItemDefenseMap,
-    item_magic_bonuses: &HashMap<i64, i64>,
+    grants: &ItemGrants,
     ability_mods: &[i64; 6],
     prof_bonus: i64,
     cv_overrides: &CharacterValueOverrides,
@@ -3941,10 +3996,25 @@ fn extract_inventory_and_weapons(
             .unwrap_or(false);
         let attuned = item.get("isAttuned").and_then(Value::as_bool).unwrap_or(false);
         let (damage_resistances, damage_immunities) = def_id
-            .and_then(|id| item_def_defenses.get(&id))
+            .and_then(|id| grants.defenses.get(&id))
             .cloned()
             .unwrap_or_default();
         let description = extract_clean_description(def);
+
+        let filter_is_weapon = category.eq_ignore_ascii_case("weapon");
+        let dmg_obj = def.get("damage").and_then(Value::as_object);
+        let base_formula = dmg_obj.and_then(format_dndbeyond_dice);
+        let is_weapon_attack = filter_is_weapon || base_formula.is_some();
+        let magic_bonus = if is_weapon_attack {
+            def_id
+                .and_then(|id| grants.weapon_magic_bonuses.get(&id).copied())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (item_spell_atk, item_spell_dc) = def_id
+            .and_then(|id| grants.spell_bonuses.get(&id).copied())
+            .unwrap_or((0, 0));
 
         inv_items.push(InventoryItem {
             id: item_id.clone(),
@@ -3959,6 +4029,13 @@ fn extract_inventory_and_weapons(
             requires_attunement,
             damage_resistances,
             damage_immunities,
+            bonuses: ItemStatBonuses {
+                attack: magic_bonus,
+                damage: magic_bonus,
+                spell_attack: item_spell_atk,
+                spell_save_dc: item_spell_dc,
+                ..Default::default()
+            },
             description: description.clone(),
             compendium_ref: None,
         });
@@ -3969,10 +4046,7 @@ fn extract_inventory_and_weapons(
             .unwrap_or((None, None, None));
         let item_ext_ref = item.as_object().and_then(extract_external_ref);
 
-        let filter_is_weapon = category.eq_ignore_ascii_case("weapon");
-        let dmg_obj = def.get("damage").and_then(Value::as_object);
-        let base_formula = dmg_obj.and_then(format_dndbeyond_dice);
-        if filter_is_weapon || base_formula.is_some() {
+        if is_weapon_attack {
             let props: Vec<String> = def
                 .get("properties")
                 .and_then(Value::as_array)
@@ -4003,9 +4077,6 @@ fn extract_inventory_and_weapons(
             } else {
                 str_mod
             };
-            let magic_bonus = def_id
-                .and_then(|id| item_magic_bonuses.get(&id).copied())
-                .unwrap_or(0);
             let cv_hit = item_entity_id
                 .and_then(|id| cv_overrides.weapon_hit_bonus.get(&id).copied())
                 .or_else(|| def_id.and_then(|id| cv_overrides.weapon_hit_bonus.get(&id).copied()))
@@ -4019,7 +4090,7 @@ fn extract_inventory_and_weapons(
             } else {
                 0
             };
-            let attack_bonus = (ab_mod + prof + magic_bonus + cv_hit) as i32;
+            let attack_bonus = (ab_mod + prof + cv_hit) as i32;
             let attack_type = if is_ranged {
                 String::from("ranged_weapon")
             } else {
@@ -4034,7 +4105,7 @@ fn extract_inventory_and_weapons(
 
             let mut damage_parts = Vec::new();
             if let Some(formula) = base_formula {
-                let total_dmg_bonus = ab_mod + magic_bonus + cv_dmg;
+                let total_dmg_bonus = ab_mod + cv_dmg;
                 let dtype = def
                     .get("damageType")
                     .and_then(Value::as_str)
@@ -4081,7 +4152,9 @@ fn extract_inventory_and_weapons(
                 upcast_scaling: Vec::new(),
                 upcast_note: None,
                 attack_ability: None,
-                attack_bonus_misc: None,
+                attack_bonus_misc: (magic_bonus != 0).then_some(magic_bonus as i32),
+                damage_bonus_misc: (magic_bonus != 0).then_some(magic_bonus as i32),
+                source_item_id: Some(item_id.clone()),
             };
             action.normalize_resolution();
             weapon_attacks.push(action);
@@ -4118,6 +4191,8 @@ fn extract_inventory_and_weapons(
                 upcast_note: None,
                 attack_ability: None,
                 attack_bonus_misc: None,
+                damage_bonus_misc: None,
+                source_item_id: Some(item_id.clone()),
             });
         }
     }
@@ -4247,6 +4322,8 @@ fn extract_custom_actions(
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         action.normalize_resolution();
         if is_attack {
@@ -4669,6 +4746,8 @@ fn parse_spell_entry(
         upcast_note,
         attack_ability: None,
         attack_bonus_misc: None,
+        damage_bonus_misc: None,
+        source_item_id: None,
     };
     action.normalize_resolution();
     Some((level, action))
@@ -4920,6 +4999,8 @@ fn extract_actions_and_traits(
                     upcast_note: None,
                     attack_ability: None,
                     attack_bonus_misc: None,
+                    damage_bonus_misc: None,
+                    source_item_id: None,
                 };
                 push_or_enrich_feature(features, &mut seen_index, candidate);
             }
@@ -4983,6 +5064,8 @@ fn extract_actions_and_traits(
                         upcast_note: None,
                         attack_ability: None,
                         attack_bonus_misc: None,
+                        damage_bonus_misc: None,
+                        source_item_id: None,
                     };
                     push_or_enrich_feature(features, &mut seen_index, candidate);
                 }
@@ -5037,6 +5120,8 @@ fn extract_actions_and_traits(
                 upcast_note: None,
                 attack_ability: None,
                 attack_bonus_misc: None,
+                damage_bonus_misc: None,
+                source_item_id: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -5093,6 +5178,8 @@ fn extract_actions_and_traits(
                 upcast_note: None,
                 attack_ability: None,
                 attack_bonus_misc: None,
+                damage_bonus_misc: None,
+                source_item_id: None,
             };
             push_or_enrich_feature(features, &mut seen_index, candidate);
         }
@@ -6018,6 +6105,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         });
         sheet.insert(
             String::from("sheet_attacks"),
@@ -6038,6 +6127,7 @@ mod tests {
             requires_attunement: false,
             damage_resistances: Vec::new(),
             damage_immunities: Vec::new(),
+            bonuses: ItemStatBonuses::default(),
             description: String::from("Local keepsake."),
             compendium_ref: None,
         });
@@ -7565,6 +7655,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         });
         sheet.insert(
             String::from("sheet_spells"),
@@ -7627,6 +7719,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         assert!(is_ddb_managed_action(&ddb_act));
 
@@ -7719,5 +7813,146 @@ mod tests {
         let frost = spells.iter().find(|s| s.name == "Frost Burst").unwrap();
         assert_eq!(spark.attack_bonus, Some(7)); // prof +2, int +3, misc +2
         assert_eq!(frost.save_dc, Some(15)); // 8 + prof +2 + int +3 + misc +2
+    }
+
+    #[test]
+    fn ddb_item_weapon_and_wand_bonuses_toggle_dynamically_on_equip() {
+        let payload = json!({
+            "data": {
+                "name": "Kestrel",
+                "stats": [
+                    { "id": 1, "value": 16 },
+                    { "id": 2, "value": 10 },
+                    { "id": 3, "value": 10 },
+                    { "id": 4, "value": 16 },
+                    { "id": 5, "value": 10 },
+                    { "id": 6, "value": 10 }
+                ],
+                "classes": [{ "id": 1, "level": 5, "definition": { "name": "Mage", "spellCastingAbilityId": 4 } }],
+                "inventory": [
+                    {
+                        "id": 5001,
+                        "quantity": 1,
+                        "equipped": true,
+                        "isAttuned": false,
+                        "definition": {
+                            "id": 7001,
+                            "name": "Frost Blade",
+                            "filterType": "Weapon",
+                            "type": "Longsword",
+                            "attackType": 1,
+                            "range": 5,
+                            "damage": { "diceCount": 1, "diceValue": 8 },
+                            "damageType": "Slashing",
+                            "canAttune": false,
+                            "properties": []
+                        }
+                    },
+                    {
+                        "id": 5002,
+                        "quantity": 1,
+                        "equipped": true,
+                        "isAttuned": true,
+                        "definition": {
+                            "id": 7002,
+                            "name": "Ember Wand",
+                            "filterType": "Wand",
+                            "type": "Wand",
+                            "canAttune": true
+                        }
+                    }
+                ],
+                "modifiers": {
+                    "item": [
+                        {
+                            "type": "bonus",
+                            "subType": "magic",
+                            "value": 2,
+                            "componentId": 7001,
+                            "isGranted": true
+                        },
+                        {
+                            "type": "bonus",
+                            "subType": "spell-attacks",
+                            "value": 1,
+                            "componentId": 7002,
+                            "isGranted": true
+                        },
+                        {
+                            "type": "bonus",
+                            "subType": "spell-save-dc",
+                            "value": 1,
+                            "componentId": 7002,
+                            "isGranted": true
+                        }
+                    ]
+                },
+                "classSpells": [{
+                    "characterClassId": 1,
+                    "spells": [
+                        {
+                            "id": 201,
+                            "definition": {
+                                "id": 201,
+                                "name": "Spark Bolt",
+                                "level": 1,
+                                "requiresAttackRoll": true,
+                                "attackType": 2
+                            }
+                        },
+                        {
+                            "id": 202,
+                            "definition": {
+                                "id": 202,
+                                "name": "Frost Burst",
+                                "level": 1,
+                                "requiresSavingThrow": true,
+                                "saveDcAbilityId": 2
+                            }
+                        }
+                    ]
+                }]
+            }
+        });
+        let parsed = parse_dndbeyond_json(payload.to_string().as_bytes()).unwrap();
+        let pack = parsed.character.compile_pack().unwrap();
+        let mut sheet = pack.parse_sheet(&parsed.character.sheet_json);
+        assert_eq!(sheet.get("spell_misc_bonus").and_then(Value::as_i64).unwrap_or(0), 0);
+
+        let inv = crate::inventory::extract_inventory(&parsed.character.sheet_json);
+        let blade_item = inv.iter().find(|i| i.name == "Frost Blade").unwrap();
+        assert_eq!(blade_item.bonuses.attack, 2);
+        assert_eq!(blade_item.bonuses.damage, 2);
+        let wand_item = inv.iter().find(|i| i.name == "Ember Wand").unwrap();
+        assert_eq!(wand_item.bonuses.spell_attack, 1);
+        assert_eq!(wand_item.bonuses.spell_save_dc, 1);
+
+        let derived_on = pack.evaluate_derived(&sheet).unwrap();
+        assert_eq!(derived_on.get("spell_attack_bonus"), Some(&7)); // INT +3 + PB +3 + Wand +1
+        assert_eq!(derived_on.get("spell_save_dc"), Some(&15)); // 8 + INT +3 + PB +3 + Wand +1
+        let acts_on = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let blade_on = acts_on.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(blade_on.attack_bonus, Some(8)); // STR +3 + PB +3 + Blade +2
+        assert_eq!(blade_on.damage_parts[0].formula, "1d8+5"); // STR +3 + Blade +2
+        let spark_on = acts_on.iter().find(|a| a.name == "Spark Bolt").unwrap();
+        assert_eq!(spark_on.attack_bonus, Some(7)); // baked 6 + Wand +1
+        let frost_on = acts_on.iter().find(|a| a.name == "Frost Burst").unwrap();
+        assert_eq!(frost_on.save_dc, Some(15)); // baked 14 + Wand +1
+
+        // Unequip both items: weapon +2/+2 and wand +1/+1 revert cleanly.
+        for item in sheet.get_mut("sheet_inventory").and_then(Value::as_array_mut).unwrap() {
+            item["equipped"] = json!(false);
+        }
+        let derived_off = pack.evaluate_derived(&sheet).unwrap();
+        assert_eq!(derived_off.get("spell_attack_bonus"), Some(&6));
+        assert_eq!(derived_off.get("spell_save_dc"), Some(&14));
+        let acts_off = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let blade_off = acts_off.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(blade_off.attack_bonus, Some(6));
+        assert_eq!(blade_off.damage_parts[0].formula, "1d8+3");
+        let spark_off = acts_off.iter().find(|a| a.name == "Spark Bolt").unwrap();
+        assert_eq!(spark_off.attack_bonus, Some(6));
+        let frost_off = acts_off.iter().find(|a| a.name == "Frost Burst").unwrap();
+        assert_eq!(frost_off.save_dc, Some(14));
     }
 }
