@@ -27,7 +27,7 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-011 Open-Source License]] — `MIT OR Apache-2.0` dual license (`decided`)
 - [[DEC-012 UI Design Language and Visual Polish]] — Modern Dark Atelier palette, Launcher + Floating HUD, bundled `Inter` + `JetBrains Mono` + `egui-phosphor` (`decided`)
 - [[DEC-013 External Compendium Packs and Offline Character Import]] — External JSON content packs (`rpg-atelier-source`), standalone offline character vault with persistent campaign link, and D&D Beyond JSON/URL import; opt-in sign-in added by [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] (`decided`)
-- [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] — Opt-in D&D Beyond sign-in via short-lived native WebView subprocess, OS keychain storage, Bearer sync, and Game Log; keep `MIT OR Apache-2.0` (`decided`; crates `proposed`)
+- [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] — Opt-in D&D Beyond sign-in via short-lived native WebView subprocess, OS keychain storage, Bearer sync, and Game Log; keep `MIT OR Apache-2.0` (`decided`)
 - [[DEC-015 Multi-Map Scenes]] — Replace single-map scenes with multi-map scenes, double-click GM map moving, and dedicated `Scenes` HUD button (`decided`)
 - [[DEC-016 Character-Derived Campaign Compendium Snapshots]] — Auto-populate campaign `compendium_snapshots` from every player character in the campaign (`decided`)
 - [[DEC-017 Co-GM Delegation in GM-Hosted Lobbies]] — Host-granted, campaign-persisted Co-GM role with full GM gameplay/actor/conflict parity, Co-GM map/token asset uploads, and strict Host-only admin boundaries (`decided`)
