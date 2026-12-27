@@ -1698,4 +1698,176 @@ mod tests {
         let err = pack.evaluate_derived(&pack.default_sheet()).unwrap_err();
         assert!(matches!(err, PackError::ScriptRuntime(_)));
     }
+
+    #[test]
+    fn dnd5e_passive_item_stat_bonuses_gate_stack_override_and_refresh() {
+        use serde_json::json;
+        let sel = default_pack_selection("dnd5e").unwrap();
+        let (pack, _, latest_script) = assemble_pack("dnd5e", &sel).unwrap();
+
+        let base_sheet = |str_score: i64, con_score: i64, inv: Value| {
+            let mut s = pack.default_sheet();
+            s.insert(String::from("level"), json!(5)); // prof = 3
+            s.insert(String::from("ac"), json!(12));
+            s.insert(String::from("str"), json!(str_score));
+            s.insert(String::from("dex"), json!(12));
+            s.insert(String::from("con"), json!(con_score));
+            s.insert(String::from("int"), json!(14));
+            s.insert(String::from("wis"), json!(10));
+            s.insert(String::from("cha"), json!(10));
+            s.insert(String::from("spellcasting_ability"), json!("int"));
+            s.insert(String::from("prof_athletics"), json!(true));
+            s.insert(String::from("prof_save_str"), json!(true));
+            s.insert(String::from("sheet_inventory"), inv);
+            s
+        };
+
+        // 1. Gating on equipped + attuned + quantity > 0.
+        let cloak = |eq: bool, att: bool, qty: i64| {
+            json!({
+                "id": "sunspire_cloak",
+                "name": "Sunspire Cloak",
+                "quantity": qty,
+                "equipped": eq,
+                "attuned": att,
+                "requires_attunement": true,
+                "bonuses": { "ac": 1, "saving_throws": 1 }
+            })
+        };
+        let focus = |eq: bool, att: bool| {
+            json!({
+                "id": "starlight_focus",
+                "name": "Starlight Focus",
+                "quantity": 1,
+                "equipped": eq,
+                "attuned": att,
+                "requires_attunement": true,
+                "bonuses": { "spell_attack": 2, "spell_save_dc": 2 }
+            })
+        };
+
+        let unequipped = pack
+            .evaluate_derived_values(&base_sheet(10, 12, json!([cloak(false, false, 1), focus(false, false)])))
+            .unwrap();
+        assert_eq!(unequipped.get("effective_ac"), Some(&DerivedValue::Int(12)));
+        assert_eq!(unequipped.get("death_save_bonus"), Some(&DerivedValue::Int(0)));
+        assert_eq!(unequipped.get("spell_attack_bonus"), Some(&DerivedValue::Int(5))); // +2 INT + 3 PB
+        assert_eq!(unequipped.get("spell_save_dc"), Some(&DerivedValue::Int(13))); // 8 + 3 PB + 2 INT
+
+        let eq_unatt = pack
+            .evaluate_derived_values(&base_sheet(10, 12, json!([cloak(true, false, 1), focus(true, false)])))
+            .unwrap();
+        assert_eq!(eq_unatt.get("effective_ac"), Some(&DerivedValue::Int(12)));
+        assert_eq!(eq_unatt.get("spell_save_dc"), Some(&DerivedValue::Int(13)));
+
+        let active = pack
+            .evaluate_derived_values(&base_sheet(10, 12, json!([cloak(true, true, 3), focus(true, true)])))
+            .unwrap();
+        // Stack-once: quantity=3 adds +1 AC, not +3.
+        assert_eq!(active.get("effective_ac"), Some(&DerivedValue::Int(13)));
+        assert_eq!(active.get("save_str_bonus"), Some(&DerivedValue::Int(4))); // +0 STR + 3 PB + 1 cloak
+        assert_eq!(active.get("save_dex_bonus"), Some(&DerivedValue::Int(2))); // +1 DEX + 1 cloak
+        assert_eq!(active.get("death_save_bonus"), Some(&DerivedValue::Int(1)));
+        assert_eq!(active.get("spell_attack_bonus"), Some(&DerivedValue::Int(7)));
+        assert_eq!(active.get("spell_save_dc"), Some(&DerivedValue::Int(15)));
+
+        let zero_qty = pack
+            .evaluate_derived_values(&base_sheet(10, 12, json!([cloak(true, true, 0)])))
+            .unwrap();
+        assert_eq!(zero_qty.get("effective_ac"), Some(&DerivedValue::Int(12)));
+        assert_eq!(zero_qty.get("death_save_bonus"), Some(&DerivedValue::Int(0)));
+
+        // 2. Ability-set floor raises STR 10 -> 19 (+4 mod) without lowering STR 20 (+5 mod).
+        let gauntlets = json!({
+            "id": "iron_gauntlets",
+            "name": "Iron Gauntlets",
+            "quantity": 1,
+            "equipped": true,
+            "attuned": true,
+            "requires_attunement": true,
+            "bonuses": { "str_set": 19 }
+        });
+        let low_str = pack
+            .evaluate_derived_values(&base_sheet(10, 12, json!([gauntlets.clone()])))
+            .unwrap();
+        assert_eq!(low_str.get("str_mod"), Some(&DerivedValue::Int(4)));
+        assert_eq!(low_str.get("check_str_bonus"), Some(&DerivedValue::Int(4)));
+        assert_eq!(low_str.get("athletics_bonus"), Some(&DerivedValue::Int(7))); // 4 + 3 PB
+        assert_eq!(low_str.get("save_str_bonus"), Some(&DerivedValue::Int(7))); // 4 + 3 PB
+        assert_eq!(low_str.get("melee_attack_bonus"), Some(&DerivedValue::Int(7))); // 4 + 3 PB
+        assert_eq!(low_str.get("weapon_mastery_dc"), Some(&DerivedValue::Int(15))); // 8 + 3 + 4
+        assert_eq!(
+            low_str.get("melee_damage_summary"),
+            Some(&DerivedValue::Text(String::from("1d8+4")))
+        );
+
+        let high_str = pack
+            .evaluate_derived_values(&base_sheet(20, 12, json!([gauntlets])))
+            .unwrap();
+        assert_eq!(high_str.get("str_mod"), Some(&DerivedValue::Int(5)));
+
+        // 3. Additive + set floor: max(base + add, set) propagates to hit_die_recovery.
+        let con_items = json!([
+            {
+                "id": "con_belt",
+                "name": "Stone Belt",
+                "quantity": 1,
+                "equipped": true,
+                "attuned": false,
+                "requires_attunement": false,
+                "bonuses": { "con": 2, "con_set": 19 }
+            }
+        ]);
+        let con14 = base_sheet(10, 14, con_items.clone()); // max(16, 19) = 19 (+4)
+        assert_eq!(pack.evaluate_derived(&con14).unwrap().get("con_mod"), Some(&4));
+        assert_eq!(
+            pack.build_roll_expression(&con14, "hit_die_recovery", "normal").unwrap(),
+            "1d8+4"
+        );
+        let con18 = base_sheet(10, 18, con_items); // max(20, 19) = 20 (+5)
+        assert_eq!(pack.evaluate_derived(&con18).unwrap().get("con_mod"), Some(&5));
+        assert_eq!(
+            pack.build_roll_expression(&con18, "hit_die_recovery", "normal").unwrap(),
+            "1d8+5"
+        );
+
+        // 4. Existing campaign and vault character auto-refresh older script_src on reopen.
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_item_bonus_refresh_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        {
+            let store = crate::campaign::CampaignStore::create(&db_path, "Bonus Camp", "dnd5e").unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE system_config SET script_src = 'fn compute_derived(s) { #{} } fn build_roll(s, a, m) { \"1d20\" }' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            drop(store);
+        }
+        let reopened = crate::campaign::CampaignStore::open(&db_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert_eq!(snap.system_config.unwrap().script_src, latest_script);
+
+        let vault_path = dir.join("vault.json");
+        let mut vault = crate::character_vault::CharacterVaultStore::open(&vault_path).unwrap();
+        let cid = vault
+            .create("p1", "Kestrel", "dnd5e", sel, 10)
+            .unwrap()
+            .id
+            .clone();
+        drop(vault);
+        let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&vault_path).unwrap()).unwrap();
+        raw["characters"][0]["script_src"] = json!("fn compute_derived(s) { #{} }");
+        std::fs::write(&vault_path, serde_json::to_string(&raw).unwrap()).unwrap();
+        let reopened_vault = crate::character_vault::CharacterVaultStore::open(&vault_path).unwrap();
+        assert_eq!(reopened_vault.get(&cid).unwrap().script_src, latest_script);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
