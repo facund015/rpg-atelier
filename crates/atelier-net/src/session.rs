@@ -1,12 +1,15 @@
 use crate::cache::{LruDiskCache, DEFAULT_CACHE_MAX_BYTES};
 use crate::protocol::{
-    parse_lobby_target, read_frame, validate_nickname, write_frame, AssetRef, ClientRequest,
-    InviteTarget, PeerInfo, ServerBroadcast, WireMessage,
+    parse_lobby_target, read_frame, read_json_prefixed, validate_nickname, write_frame,
+    write_json_prefixed, AssetRef, AssetUploadAck, AssetUploadHeader, AssetUploadTarget,
+    ClientRequest, GmActionRequest, InviteTarget, PeerInfo, ServerBroadcast, WireMessage,
+    MAX_MAP_UPLOAD_BYTES, MAX_TOKEN_UPLOAD_BYTES, MAX_UPLOAD_HEADER_BYTES,
 };
 use crate::ALPN_PROTOCOL;
+use atelier_core::assets::{prepare_map_image, prepare_token_image, PreparedImage};
 use atelier_core::campaign::{
     ActorRecord, CampaignSnapshot, CompendiumSnapshot, MapRecord, OppositionChallenge,
-    PublicTarget, SceneRecord,
+    PendingDraftConflict, PublicTarget, SceneRecord,
 };
 use atelier_core::combat::SheetAction;
 use iroh::endpoint::{presets, Connection};
@@ -14,10 +17,10 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::{BlobsProtocol, Hash as BlobHash};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc as std_mpsc, Arc};
-use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum HostCommand {
@@ -34,6 +37,20 @@ pub enum HostCommand {
         map: MapRecord,
         data: Option<Vec<u8>>,
     },
+    SetCoGm {
+        peer_id: String,
+        is_co_gm: bool,
+    },
+    UpdateDraftConflicts(Vec<PendingDraftConflict>),
+    RejectPeer {
+        peer_id: String,
+        reason: String,
+    },
+    SendAssetAvailable {
+        peer_id: String,
+        asset_hash: String,
+        data: Vec<u8>,
+    },
     Broadcast(ServerBroadcast),
     Stop,
 }
@@ -42,7 +59,18 @@ pub enum HostCommand {
 pub enum ClientCommand {
     SendRequest(ClientRequest),
     FetchAsset(AssetRef),
+    UploadAsset {
+        header: AssetUploadHeader,
+        bytes: Vec<u8>,
+    },
     Disconnect,
+}
+
+pub type UploadAckSender = oneshot::Sender<AssetUploadAck>;
+pub type UploadAckReceiver = oneshot::Receiver<AssetUploadAck>;
+
+pub fn upload_ack_channel() -> (UploadAckSender, UploadAckReceiver) {
+    oneshot::channel()
 }
 
 #[derive(Debug)]
@@ -139,6 +167,22 @@ pub enum NetEvent {
     RemoteUpsertCompendiumSnapshot {
         peer_id: String,
         snapshot: CompendiumSnapshot,
+    },
+    RemoteGmAction {
+        peer_id: String,
+        nickname: String,
+        action: Box<GmActionRequest>,
+    },
+    RemoteAssetUpload {
+        peer_id: String,
+        target: AssetUploadTarget,
+        prepared: PreparedImage,
+        reply: oneshot::Sender<AssetUploadAck>,
+    },
+    AssetUploadCompleted {
+        ok: bool,
+        message: String,
+        asset_hash: Option<String>,
     },
     ClientConnected {
         snapshot: Box<CampaignSnapshot>,
@@ -240,6 +284,7 @@ impl NetBridge {
         host_secret_key: [u8; 32],
         initial_snapshot: CampaignSnapshot,
         initial_assets: Vec<(String, Vec<u8>)>,
+        initial_co_gm_ids: HashSet<String>,
     ) {
         self.stop_all();
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
@@ -255,6 +300,7 @@ impl NetBridge {
                 host_secret_key,
                 initial_snapshot,
                 initial_assets,
+                initial_co_gm_ids,
                 cmd_rx,
                 events_tx.clone(),
                 repaint.clone(),
@@ -403,6 +449,8 @@ struct HostShared {
     snapshot: RwLock<CampaignSnapshot>,
     active_assets: RwLock<Vec<AssetRef>>,
     published_assets: RwLock<HashMap<String, AssetRef>>,
+    co_gm_ids: RwLock<HashSet<String>>,
+    draft_conflicts: RwLock<Vec<PendingDraftConflict>>,
     blobs: MemStore,
     peers: Mutex<HashMap<String, ConnectedPeer>>,
     events_tx: EventSink,
@@ -443,16 +491,40 @@ impl HostShared {
         assets
     }
 
+    async fn is_co_gm(&self, peer_id: &str) -> bool {
+        self.co_gm_ids.read().await.contains(peer_id)
+    }
+
+    async fn token_assets_for_snapshot(&self, snapshot: &CampaignSnapshot) -> Vec<AssetRef> {
+        let published = self.published_assets.read().await;
+        let mut seen = HashSet::new();
+        let mut assets = Vec::new();
+        for tok in &snapshot.tokens {
+            if let Some(hash) = tok.image_asset_hash.as_deref() {
+                if seen.insert(hash.to_string()) {
+                    if let Some(asset_ref) = published.get(hash) {
+                        assets.push(asset_ref.clone());
+                    }
+                }
+            }
+        }
+        assets
+    }
+
     async fn peer_list(&self) -> Vec<PeerInfo> {
         let mut list = vec![PeerInfo {
             id: String::from("gm"),
             nickname: String::from("GM (Host)"),
             is_gm: true,
+            is_co_gm: false,
             accent_color: String::from("#d4a359"),
         }];
+        let co_gms = self.co_gm_ids.read().await;
         let peers = self.peers.lock().await;
         for peer in peers.values() {
-            list.push(peer.info.clone());
+            let mut info = peer.info.clone();
+            info.is_co_gm = co_gms.contains(&info.id);
+            list.push(info);
         }
         list
     }
@@ -468,6 +540,7 @@ impl HostShared {
         match broadcast {
             ServerBroadcast::ActorUpserted { actor } => {
                 let snap = self.snapshot.read().await;
+                let co_gms = self.co_gm_ids.read().await;
                 let peers = self.peers.lock().await;
                 let deleted_id = actor.id;
                 let mut merged_actors = snap.actors.clone();
@@ -483,7 +556,10 @@ impl HostShared {
                     .cloned()
                     .collect();
                 for (peer_id, peer) in peers.iter() {
-                    let msg = if atelier_core::campaign::actor_accessible_to(&actor, peer_id) {
+                    let is_co_gm = co_gms.contains(peer_id);
+                    let msg = if is_co_gm
+                        || atelier_core::campaign::actor_accessible_to(&actor, peer_id)
+                    {
                         ServerBroadcast::ActorUpserted {
                             actor: actor.clone(),
                         }
@@ -495,14 +571,15 @@ impl HostShared {
                     };
                     let _ = peer.tx.send(WireMessage::Broadcast(msg));
                     for tok in &linked_tokens {
-                        if !tok.visible_to_players {
+                        if !is_co_gm && !tok.visible_to_players {
                             continue;
                         }
                         let mut peer_tok = tok.clone();
+                        let viewer = if is_co_gm { None } else { Some(peer_id.as_str()) };
                         peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
                             &peer_tok,
                             &merged_actors,
-                            Some(peer_id),
+                            viewer,
                         );
                         let _ = peer.tx.send(WireMessage::Broadcast(
                             ServerBroadcast::TokenUpdated { token: peer_tok },
@@ -511,16 +588,18 @@ impl HostShared {
                 }
             }
             ServerBroadcast::TokenCreated { token } => {
-                if !token.visible_to_players {
-                    return;
-                }
                 let snap = self.snapshot.read().await;
+                let co_gms = self.co_gm_ids.read().await;
                 let asset = match token.image_asset_hash.as_deref() {
                     Some(hash) => self.published_assets.read().await.get(hash).cloned(),
                     None => None,
                 };
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
+                    let is_co_gm = co_gms.contains(peer_id);
+                    if !is_co_gm && !token.visible_to_players {
+                        continue;
+                    }
                     if let Some(asset_ref) = &asset {
                         let _ = peer.tx.send(WireMessage::Broadcast(
                             ServerBroadcast::AssetAvailable {
@@ -529,10 +608,11 @@ impl HostShared {
                         ));
                     }
                     let mut peer_tok = token.clone();
+                    let viewer = if is_co_gm { None } else { Some(peer_id.as_str()) };
                     peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
                         &peer_tok,
                         &snap.actors,
-                        Some(peer_id),
+                        viewer,
                     );
                     let _ = peer.tx.send(WireMessage::Broadcast(
                         ServerBroadcast::TokenCreated { token: peer_tok },
@@ -540,20 +620,21 @@ impl HostShared {
                 }
             }
             ServerBroadcast::TokenUpdated { token } => {
-                if !token.visible_to_players {
-                    self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::TokenDeleted {
-                        token_id: token.id,
-                    }))
-                    .await;
-                    return;
-                }
                 let snap = self.snapshot.read().await;
+                let co_gms = self.co_gm_ids.read().await;
                 let asset = match token.image_asset_hash.as_deref() {
                     Some(hash) => self.published_assets.read().await.get(hash).cloned(),
                     None => None,
                 };
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
+                    let is_co_gm = co_gms.contains(peer_id);
+                    if !is_co_gm && !token.visible_to_players {
+                        let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenDeleted {
+                            token_id: token.id,
+                        }));
+                        continue;
+                    }
                     if let Some(asset_ref) = &asset {
                         let _ = peer.tx.send(WireMessage::Broadcast(
                             ServerBroadcast::AssetAvailable {
@@ -562,10 +643,11 @@ impl HostShared {
                         ));
                     }
                     let mut peer_tok = token.clone();
+                    let viewer = if is_co_gm { None } else { Some(peer_id.as_str()) };
                     peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
                         &peer_tok,
                         &snap.actors,
-                        Some(peer_id),
+                        viewer,
                     );
                     let _ = peer.tx.send(WireMessage::Broadcast(
                         ServerBroadcast::TokenUpdated { token: peer_tok },
@@ -581,24 +663,32 @@ impl HostShared {
                     .iter()
                     .find(|t| t.id == token_id)
                     .is_some_and(|t| t.visible_to_players);
-                if is_visible {
-                    self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::TokenMoved {
-                        token_id,
-                        x,
-                        y,
-                    }))
-                    .await;
+                let co_gms = self.co_gm_ids.read().await;
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    if is_visible || co_gms.contains(peer_id) {
+                        let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenMoved {
+                            token_id,
+                            x,
+                            y,
+                        }));
+                    }
                 }
             }
             ServerBroadcast::ChallengeQueueUpdated { queue } => {
                 let snap = self.snapshot.read().await;
+                let co_gms = self.co_gm_ids.read().await;
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
-                    let visible: Vec<OppositionChallenge> = queue
-                        .iter()
-                        .filter(|c| challenge_visible_to(c, &snap.actors, peer_id))
-                        .cloned()
-                        .collect();
+                    let visible: Vec<OppositionChallenge> = if co_gms.contains(peer_id) {
+                        queue.clone()
+                    } else {
+                        queue
+                            .iter()
+                            .filter(|c| challenge_visible_to(c, &snap.actors, peer_id))
+                            .cloned()
+                            .collect()
+                    };
                     let _ = peer.tx.send(WireMessage::Broadcast(
                         ServerBroadcast::ChallengeQueueUpdated { queue: visible },
                     ));
@@ -660,16 +750,28 @@ impl HostShared {
                 .await;
             }
             ServerBroadcast::InitiativeUpdated { initiative } => {
-                let player_init = {
+                let (full_init, player_init) = {
                     let mut snap = self.snapshot.write().await;
-                    snap.initiative = initiative;
-                    snap.initiative
-                        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id))
+                    snap.initiative = initiative.clone();
+                    let sanitized = snap
+                        .initiative
+                        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id));
+                    (initiative, sanitized)
                 };
-                self.broadcast_all(WireMessage::Broadcast(ServerBroadcast::InitiativeUpdated {
-                    initiative: player_init,
-                }))
-                .await;
+                let co_gms = self.co_gm_ids.read().await;
+                let peers = self.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    let payload = if co_gms.contains(peer_id) {
+                        full_init.clone()
+                    } else {
+                        player_init.clone()
+                    };
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::InitiativeUpdated {
+                            initiative: payload,
+                        },
+                    ));
+                }
             }
             ServerBroadcast::Notification {
                 target_peer_id,
@@ -764,9 +866,16 @@ fn challenge_visible_to(
     }
 }
 
-fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str) -> CampaignSnapshot {
+fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str, is_co_gm: bool) -> CampaignSnapshot {
     let mut filtered = snap.clone();
     filtered.public_targets = atelier_core::campaign::compute_public_targets(snap);
+    if is_co_gm {
+        for token in &mut filtered.tokens {
+            token.health_bar =
+                atelier_core::campaign::compute_token_health_bar(token, &snap.actors, None);
+        }
+        return filtered;
+    }
     filtered.tokens.retain(|t| t.visible_to_players);
     for token in &mut filtered.tokens {
         token.health_bar =
@@ -819,10 +928,12 @@ impl ProtocolHandler for AtelierProtocol {
         };
 
         let (peer_tx, mut peer_rx) = tokio_mpsc::unbounded_channel::<WireMessage>();
+        let is_co_gm = self.shared.is_co_gm(&peer_id).await;
         let info = PeerInfo {
             id: peer_id.clone(),
             nickname: clean_nick.clone(),
             is_gm: false,
+            is_co_gm,
             accent_color,
         };
 
@@ -837,23 +948,9 @@ impl ProtocolHandler for AtelierProtocol {
             );
         }
 
-        let snapshot = snapshot_for_peer(&*self.shared.snapshot.read().await, &peer_id);
+        let snapshot = snapshot_for_peer(&*self.shared.snapshot.read().await, &peer_id, is_co_gm);
         let active_assets = self.shared.active_assets.read().await.clone();
-        let token_assets = {
-            let published = self.shared.published_assets.read().await;
-            let mut seen = std::collections::HashSet::new();
-            let mut assets = Vec::new();
-            for tok in &snapshot.tokens {
-                if let Some(hash) = tok.image_asset_hash.as_deref() {
-                    if seen.insert(hash.to_string()) {
-                        if let Some(asset_ref) = published.get(hash) {
-                            assets.push(asset_ref.clone());
-                        }
-                    }
-                }
-            }
-            assets
-        };
+        let token_assets = self.shared.token_assets_for_snapshot(&snapshot).await;
         let peers_snapshot = self.shared.peer_list().await;
 
         let _ = peer_tx.send(WireMessage::Welcome {
@@ -862,6 +959,14 @@ impl ProtocolHandler for AtelierProtocol {
             active_assets,
             token_assets,
         });
+        if is_co_gm {
+            let conflicts = self.shared.draft_conflicts.read().await.clone();
+            if !conflicts.is_empty() {
+                let _ = peer_tx.send(WireMessage::Broadcast(
+                    ServerBroadcast::DraftConflictsUpdated { conflicts },
+                ));
+            }
+        }
 
         self.shared
             .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PeerListUpdated {
@@ -878,19 +983,48 @@ impl ProtocolHandler for AtelierProtocol {
                     break;
                 }
             }
-            let _ = send.finish();
+    let _ = send.finish();
+        });
+
+        let upload_conn = connection.clone();
+        let upload_shared = self.shared.clone();
+        let upload_peer_id = peer_id.clone();
+        let upload_task = tokio::spawn(async move {
+            while let Ok((u_send, u_recv)) = upload_conn.accept_bi().await {
+                let shared = upload_shared.clone();
+                let pid = upload_peer_id.clone();
+                tokio::spawn(async move {
+                    handle_peer_asset_upload_stream(shared, pid, u_send, u_recv).await;
+                });
+            }
         });
 
         loop {
             match read_frame(&mut recv).await {
                 Ok(Some(WireMessage::Request(req))) => match req {
                     ClientRequest::MoveToken { token_id, x, y } => {
-                        self.shared.emit(NetEvent::RemoteMoveToken {
-                            peer_id: peer_id.clone(),
-                            token_id,
-                            x,
-                            y,
-                        });
+                        let is_co_gm = self.shared.is_co_gm(&peer_id).await;
+                        let visible = self
+                            .shared
+                            .snapshot
+                            .read()
+                            .await
+                            .tokens
+                            .iter()
+                            .find(|t| t.id == token_id)
+                            .is_some_and(|t| t.visible_to_players);
+                        if visible || is_co_gm {
+                            self.shared.emit(NetEvent::RemoteMoveToken {
+                                peer_id: peer_id.clone(),
+                                token_id,
+                                x,
+                                y,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("token is not visible"),
+                            }));
+                        }
                     }
                     ClientRequest::RollDice { expression } => {
                         self.shared.emit(NetEvent::RemoteRollDice {
@@ -995,7 +1129,9 @@ impl ProtocolHandler for AtelierProtocol {
                         name,
                         sheet_json,
                     } => {
-                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                        if self.shared.is_co_gm(&peer_id).await
+                            || self.shared.is_actor_owner(actor_id, &peer_id).await
+                        {
                             self.shared.emit(NetEvent::RemoteUpdateActorSheet {
                                 peer_id: peer_id.clone(),
                                 actor_id,
@@ -1055,7 +1191,9 @@ impl ProtocolHandler for AtelierProtocol {
                         push_as_contest,
                         contest_target_actor_id,
                     } => {
-                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                        if self.shared.is_co_gm(&peer_id).await
+                            || self.shared.is_actor_owner(actor_id, &peer_id).await
+                        {
                             self.shared.emit(NetEvent::RemoteRollActorCheck {
                                 peer_id: peer_id.clone(),
                                 actor_id,
@@ -1079,7 +1217,9 @@ impl ProtocolHandler for AtelierProtocol {
                         preferred_slot_level,
                         preferred_slot_is_pact,
                     } => {
-                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                        if self.shared.is_co_gm(&peer_id).await
+                            || self.shared.is_actor_owner(actor_id, &peer_id).await
+                        {
                             self.shared.emit(NetEvent::RemoteExecuteActorAction {
                                 peer_id: peer_id.clone(),
                                 actor_id,
@@ -1099,7 +1239,9 @@ impl ProtocolHandler for AtelierProtocol {
                         actor_id,
                         roll_mode_id,
                     } => {
-                        if self.shared.is_actor_owner(actor_id, &peer_id).await {
+                        if self.shared.is_co_gm(&peer_id).await
+                            || self.shared.is_actor_owner(actor_id, &peer_id).await
+                        {
                             self.shared.emit(NetEvent::RemoteRollActorInitiative {
                                 peer_id: peer_id.clone(),
                                 actor_id,
@@ -1112,19 +1254,21 @@ impl ProtocolHandler for AtelierProtocol {
                         }
                     }
                     ClientRequest::EndActorTurn { actor_id } => {
-                        if !self.shared.is_actor_owner(actor_id, &peer_id).await {
+                        let is_co_gm = self.shared.is_co_gm(&peer_id).await;
+                        if !is_co_gm && !self.shared.is_actor_owner(actor_id, &peer_id).await {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
                                 reason: String::from("you do not own this character"),
                             }));
                         } else {
-                            let is_active_turn = self
-                                .shared
-                                .snapshot
-                                .read()
-                                .await
-                                .initiative
-                                .active_entry()
-                                .is_some_and(|e| e.actor_id == Some(actor_id));
+                            let is_active_turn = is_co_gm
+                                || self
+                                    .shared
+                                    .snapshot
+                                    .read()
+                                    .await
+                                    .initiative
+                                    .active_entry()
+                                    .is_some_and(|e| e.actor_id == Some(actor_id));
                             if is_active_turn {
                                 self.shared.emit(NetEvent::RemoteEndActorTurn {
                                     peer_id: peer_id.clone(),
@@ -1146,7 +1290,9 @@ impl ProtocolHandler for AtelierProtocol {
                         quantity,
                         currency,
                     } => {
-                        if !self.shared.is_actor_owner(from_actor_id, &peer_id).await {
+                        if !self.shared.is_co_gm(&peer_id).await
+                            && !self.shared.is_actor_owner(from_actor_id, &peer_id).await
+                        {
                             let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
                                 reason: String::from("you do not own the source character"),
                             }));
@@ -1179,6 +1325,19 @@ impl ProtocolHandler for AtelierProtocol {
                             });
                         }
                     }
+                    ClientRequest::GmAction(action) => {
+                        if self.shared.is_co_gm(&peer_id).await {
+                            self.shared.emit(NetEvent::RemoteGmAction {
+                                peer_id: peer_id.clone(),
+                                nickname: clean_nick.clone(),
+                                action,
+                            });
+                        } else {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("Co-GM permission required"),
+                            }));
+                        }
+                    }
                 },
                 Ok(Some(_)) => {
                     let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
@@ -1189,6 +1348,7 @@ impl ProtocolHandler for AtelierProtocol {
             }
         }
 
+        upload_task.abort();
         writer_task.abort();
         {
             let mut peers = self.shared.peers.lock().await;
@@ -1208,16 +1368,217 @@ impl ProtocolHandler for AtelierProtocol {
     }
 }
 
+async fn handle_peer_asset_upload_stream(
+    shared: Arc<HostShared>,
+    peer_id: String,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) {
+    let header: AssetUploadHeader =
+        match read_json_prefixed(&mut recv, MAX_UPLOAD_HEADER_BYTES).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            Err(err) => {
+                let _ = write_json_prefixed(
+                    &mut send,
+                    &AssetUploadAck {
+                        ok: false,
+                        message: format!("invalid upload header: {err}"),
+                        asset_hash: None,
+                    },
+                    MAX_UPLOAD_HEADER_BYTES,
+                )
+                .await;
+    let _ = send.finish();
+                return;
+            }
+        };
+
+    // Gate unauthorized uploads before reading payload bytes.
+    if !shared.is_co_gm(&peer_id).await {
+        let _ = write_json_prefixed(
+            &mut send,
+            &AssetUploadAck {
+                ok: false,
+                message: String::from("Co-GM permission required"),
+                asset_hash: None,
+            },
+            MAX_UPLOAD_HEADER_BYTES,
+        )
+        .await;
+    let _ = send.finish();
+        return;
+    }
+
+    let max_bytes = match &header.target {
+        AssetUploadTarget::MapLibrary { .. } => MAX_MAP_UPLOAD_BYTES,
+        AssetUploadTarget::TokenPortrait { .. } => MAX_TOKEN_UPLOAD_BYTES,
+    };
+    if header.byte_len == 0 || header.byte_len > max_bytes as u64 {
+        let _ = write_json_prefixed(
+            &mut send,
+            &AssetUploadAck {
+                ok: false,
+                message: format!(
+                    "upload size {} bytes exceeds limit ({} bytes)",
+                    header.byte_len, max_bytes
+                ),
+                asset_hash: None,
+            },
+            MAX_UPLOAD_HEADER_BYTES,
+        )
+        .await;
+    let _ = send.finish();
+        return;
+    }
+
+    let mut bytes = vec![0u8; header.byte_len as usize];
+    if let Err(err) = recv.read_exact(&mut bytes).await {
+        let _ = write_json_prefixed(
+            &mut send,
+            &AssetUploadAck {
+                ok: false,
+                message: format!("failed to read upload payload: {err}"),
+                asset_hash: None,
+            },
+            MAX_UPLOAD_HEADER_BYTES,
+        )
+        .await;
+    let _ = send.finish();
+        return;
+    }
+
+    // Re-check authorization in case the peer was revoked mid-transfer.
+    if !shared.is_co_gm(&peer_id).await {
+        let _ = write_json_prefixed(
+            &mut send,
+            &AssetUploadAck {
+                ok: false,
+                message: String::from("Co-GM permission required"),
+                asset_hash: None,
+            },
+            MAX_UPLOAD_HEADER_BYTES,
+        )
+        .await;
+    let _ = send.finish();
+        return;
+    }
+
+    let actual_blake3 = blake3::hash(&bytes).to_hex().to_string();
+    if actual_blake3 != header.expected_blake3.trim().to_ascii_lowercase() {
+        let _ = write_json_prefixed(
+            &mut send,
+            &AssetUploadAck {
+                ok: false,
+                message: String::from("upload integrity check failed (BLAKE3 mismatch)"),
+                asset_hash: None,
+            },
+            MAX_UPLOAD_HEADER_BYTES,
+        )
+        .await;
+    let _ = send.finish();
+        return;
+    }
+
+    let is_map = matches!(header.target, AssetUploadTarget::MapLibrary { .. });
+    let prepared_res = tokio::task::spawn_blocking(move || {
+        if is_map {
+            prepare_map_image(&bytes)
+        } else {
+            prepare_token_image(&bytes)
+        }
+    })
+    .await;
+
+    let prepared = match prepared_res {
+        Ok(Ok(img)) => img,
+        Ok(Err(err)) => {
+            let _ = write_json_prefixed(
+                &mut send,
+                &AssetUploadAck {
+                    ok: false,
+                    message: format!("invalid image upload: {err}"),
+                    asset_hash: None,
+                },
+                MAX_UPLOAD_HEADER_BYTES,
+            )
+            .await;
+    let _ = send.finish();
+            return;
+        }
+        Err(err) => {
+            let _ = write_json_prefixed(
+                &mut send,
+                &AssetUploadAck {
+                    ok: false,
+                    message: format!("image processing task failed: {err}"),
+                    asset_hash: None,
+                },
+                MAX_UPLOAD_HEADER_BYTES,
+            )
+            .await;
+    let _ = send.finish();
+            return;
+        }
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    shared.emit(NetEvent::RemoteAssetUpload {
+        peer_id,
+        target: header.target,
+        prepared,
+        reply: reply_tx,
+    });
+
+    let ack = match tokio::time::timeout(std::time::Duration::from_secs(30), reply_rx).await {
+        Ok(Ok(ack)) => ack,
+        Ok(Err(_)) => AssetUploadAck {
+            ok: false,
+            message: String::from("host closed before acknowledging upload"),
+            asset_hash: None,
+        },
+        Err(_) => AssetUploadAck {
+            ok: false,
+            message: String::from("upload acknowledgement timed out"),
+            asset_hash: None,
+        },
+    };
+    let _ = write_json_prefixed(&mut send, &ack, MAX_UPLOAD_HEADER_BYTES).await;
+    let _ = send.finish();
+}
+
 pub struct HostSessionHandle {
     pub ticket: String,
     router: Router,
     shared: Arc<HostShared>,
 }
 
+#[cfg(test)]
 async fn bind_host_with_preset(
     host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
     initial_assets: Vec<(String, Vec<u8>)>,
+    events_tx: impl Into<EventSink>,
+    repaint: RepaintFn,
+    use_n0: bool,
+) -> Result<(HostSessionHandle, EndpointAddr), String> {
+    bind_host_with_preset_and_co_gms(
+        host_secret_key,
+        initial_snapshot,
+        initial_assets,
+        HashSet::new(),
+        events_tx,
+        repaint,
+        use_n0,
+    )
+    .await
+}
+
+async fn bind_host_with_preset_and_co_gms(
+    host_secret_key: [u8; 32],
+    initial_snapshot: CampaignSnapshot,
+    initial_assets: Vec<(String, Vec<u8>)>,
+    initial_co_gm_ids: HashSet<String>,
     events_tx: impl Into<EventSink>,
     repaint: RepaintFn,
     use_n0: bool,
@@ -1247,6 +1608,8 @@ async fn bind_host_with_preset(
         snapshot: RwLock::new(initial_snapshot),
         active_assets: RwLock::new(Vec::new()),
         published_assets: RwLock::new(HashMap::new()),
+        co_gm_ids: RwLock::new(initial_co_gm_ids),
+        draft_conflicts: RwLock::new(Vec::new()),
         blobs: blobs.clone(),
         peers: Mutex::new(HashMap::new()),
         events_tx,
@@ -1281,18 +1644,68 @@ async fn bind_host_with_preset(
     ))
 }
 
+async fn apply_set_co_gm(shared: &Arc<HostShared>, peer_id: String, is_co_gm: bool) {
+    {
+        let mut co_gms = shared.co_gm_ids.write().await;
+        if is_co_gm {
+            co_gms.insert(peer_id.clone());
+        } else {
+            co_gms.remove(&peer_id);
+        }
+    }
+    let peer_tx_opt = {
+        let mut peers = shared.peers.lock().await;
+        if let Some(peer) = peers.get_mut(&peer_id) {
+            peer.info.is_co_gm = is_co_gm;
+            Some(peer.tx.clone())
+        } else {
+            None
+        }
+    };
+    let peers_snapshot = shared.peer_list().await;
+    shared
+        .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PeerListUpdated {
+            peers: peers_snapshot.clone(),
+        }))
+        .await;
+    shared.emit(NetEvent::PeerListUpdated {
+        peers: peers_snapshot,
+    });
+    if let Some(peer_tx) = peer_tx_opt {
+        let snapshot = snapshot_for_peer(&*shared.snapshot.read().await, &peer_id, is_co_gm);
+        let active_assets = shared.active_assets.read().await.clone();
+        let token_assets = shared.token_assets_for_snapshot(&snapshot).await;
+        let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::SnapshotReplaced {
+            snapshot: Box::new(snapshot),
+            active_assets,
+            token_assets,
+            role_is_co_gm: is_co_gm,
+        }));
+        let conflicts = if is_co_gm {
+            shared.draft_conflicts.read().await.clone()
+        } else {
+            Vec::new()
+        };
+        let _ = peer_tx.send(WireMessage::Broadcast(
+            ServerBroadcast::DraftConflictsUpdated { conflicts },
+        ));
+    }
+}
+
 async fn run_host(
     host_secret_key: [u8; 32],
     initial_snapshot: CampaignSnapshot,
     initial_assets: Vec<(String, Vec<u8>)>,
+    initial_co_gm_ids: HashSet<String>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<HostCommand>,
     events_tx: EventSink,
     repaint: RepaintFn,
 ) -> Result<(), String> {
-    let (handle, _) = bind_host_with_preset(
+    let (handle, _) = bind_host_with_preset_and_co_gms(
         host_secret_key,
         initial_snapshot,
         initial_assets,
+        initial_co_gm_ids,
         events_tx.clone(),
         repaint.clone(),
         true,
@@ -1407,6 +1820,59 @@ async fn run_host(
                         asset,
                     }))
                     .await;
+            }
+            HostCommand::SetCoGm { peer_id, is_co_gm } => {
+                apply_set_co_gm(&handle.shared, peer_id, is_co_gm).await;
+            }
+            HostCommand::UpdateDraftConflicts(conflicts) => {
+                *handle.shared.draft_conflicts.write().await = conflicts.clone();
+                let co_gms = handle.shared.co_gm_ids.read().await;
+                let peers = handle.shared.peers.lock().await;
+                for (peer_id, peer) in peers.iter() {
+                    if co_gms.contains(peer_id) {
+                        let _ = peer.tx.send(WireMessage::Broadcast(
+                            ServerBroadcast::DraftConflictsUpdated {
+                                conflicts: conflicts.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            HostCommand::RejectPeer { peer_id, reason } => {
+                let peers = handle.shared.peers.lock().await;
+                if let Some(peer) = peers.get(&peer_id) {
+                    let _ = peer
+                        .tx
+                        .send(WireMessage::Broadcast(ServerBroadcast::Rejected { reason }));
+                }
+            }
+            HostCommand::SendAssetAvailable {
+                peer_id,
+                asset_hash,
+                data,
+            } => {
+                let existing = handle
+                    .shared
+                    .published_assets
+                    .read()
+                    .await
+                    .get(&asset_hash)
+                    .cloned();
+                let asset_res = match existing {
+                    Some(asset_ref) => Ok(asset_ref),
+                    None => handle.shared.publish_asset_blob(asset_hash, data).await,
+                };
+                match asset_res {
+                    Ok(asset) => {
+                        let peers = handle.shared.peers.lock().await;
+                        if let Some(peer) = peers.get(&peer_id) {
+                            let _ = peer.tx.send(WireMessage::Broadcast(
+                                ServerBroadcast::AssetAvailable { asset },
+                            ));
+                        }
+                    }
+                    Err(err) => handle.shared.emit(NetEvent::Error(err)),
+                }
             }
             HostCommand::Broadcast(mut broadcast) => {
                 let mut targets_update: Option<Vec<PublicTarget>> = None;
@@ -1683,6 +2149,17 @@ async fn run_client_with_preset(
     }
 
     let disconnect_reason;
+    let (server_tx, mut server_rx) =
+        tokio_mpsc::unbounded_channel::<Result<Option<WireMessage>, crate::protocol::ProtocolError>>();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame(&mut recv).await;
+            let stop = matches!(&res, Ok(None) | Err(_));
+            if server_tx.send(res).is_err() || stop {
+                break;
+            }
+        }
+    });
 
     loop {
         tokio::select! {
@@ -1705,13 +2182,42 @@ async fn run_client_with_preset(
                             repaint.clone(),
                         );
                     }
+                    Some(ClientCommand::UploadAsset { header, bytes }) => {
+                        let conn = conn.clone();
+                        let events_tx = events_tx.clone();
+                        let repaint = repaint.clone();
+                        tokio::spawn(async move {
+                            let outcome = send_client_asset_upload(conn, header, bytes).await;
+                            match outcome {
+                                Ok(ack) => {
+                                    events_tx.send(NetEvent::AssetUploadCompleted {
+                                        ok: ack.ok,
+                                        message: ack.message,
+                                        asset_hash: ack.asset_hash,
+                                    });
+                                }
+                                Err(err) => {
+                                    events_tx.send(NetEvent::AssetUploadCompleted {
+                                        ok: false,
+                                        message: err,
+                                        asset_hash: None,
+                                    });
+                                }
+                            }
+                            repaint();
+                        });
+                    }
                     Some(ClientCommand::Disconnect) | None => {
                         disconnect_reason = String::from("Left lobby");
                         break;
                     }
                 }
             }
-            frame = read_frame(&mut recv) => {
+            maybe_frame = server_rx.recv() => {
+                let frame = match maybe_frame {
+                    Some(res) => res,
+                    None => Ok(None),
+                };
                 match frame {
                     Ok(Some(WireMessage::Broadcast(broadcast))) => {
                         if let ServerBroadcast::HostClosed = &broadcast {
@@ -1776,6 +2282,58 @@ async fn run_client_with_preset(
                                     repaint.clone(),
                                 );
                             }
+                            ServerBroadcast::SnapshotReplaced {
+                                snapshot,
+                                active_assets,
+                                token_assets,
+                                ..
+                            } => {
+                                active_scene_map_ids = snapshot
+                                    .active_scene()
+                                    .map(|s| s.placements.iter().map(|p| p.map_id).collect())
+                                    .unwrap_or_default();
+                                let endpoint = endpoint.clone();
+                                let client_blobs = client_blobs.clone();
+                                let cache = cache.clone();
+                                let events_tx = events_tx.clone();
+                                let repaint = repaint.clone();
+                                let active_assets = active_assets.clone();
+                                let token_assets = token_assets.clone();
+                                tokio::spawn(async move {
+                                    let mut active_jobs = tokio::task::JoinSet::new();
+                                    for asset_ref in active_assets {
+                                        let endpoint = endpoint.clone();
+                                        let client_blobs = client_blobs.clone();
+                                        let cache = cache.clone();
+                                        let events_tx = events_tx.clone();
+                                        let repaint = repaint.clone();
+                                        active_jobs.spawn(async move {
+                                            fetch_asset_blob(
+                                                endpoint,
+                                                host_id,
+                                                client_blobs,
+                                                cache,
+                                                asset_ref,
+                                                events_tx,
+                                                repaint,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    while active_jobs.join_next().await.is_some() {}
+                                    for asset_ref in token_assets {
+                                        spawn_asset_fetch(
+                                            endpoint.clone(),
+                                            host_id,
+                                            client_blobs.clone(),
+                                            cache.clone(),
+                                            asset_ref,
+                                            events_tx.clone(),
+                                            repaint.clone(),
+                                        );
+                                    }
+                                });
+                            }
                             _ => {}
                         }
                         events_tx.send(NetEvent::ClientBroadcast(broadcast));
@@ -1795,6 +2353,7 @@ async fn run_client_with_preset(
         }
     }
 
+    reader_task.abort();
     let _ = send.finish();
     conn.close(0u32.into(), b"left");
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), endpoint.close()).await;
@@ -1803,6 +2362,30 @@ async fn run_client_with_preset(
     });
     repaint();
     Ok(())
+}
+
+async fn send_client_asset_upload(
+    conn: Connection,
+    header: AssetUploadHeader,
+    bytes: Vec<u8>,
+) -> Result<AssetUploadAck, String> {
+    use tokio::io::AsyncWriteExt;
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open upload stream: {e}"))?;
+    write_json_prefixed(&mut send, &header, MAX_UPLOAD_HEADER_BYTES)
+        .await
+        .map_err(|e| format!("send upload header: {e}"))?;
+    // Attempt writing payload, ignoring early close if host rejected before reading body.
+    let _ = send.write_all(&bytes).await;
+    let _ = send.flush().await;
+    let _ = send.finish();
+    match read_json_prefixed::<_, AssetUploadAck>(&mut recv, MAX_UPLOAD_HEADER_BYTES).await {
+        Ok(Some(ack)) => Ok(ack),
+        Ok(None) => Err(String::from("upload rejected without response")),
+        Err(err) => Err(format!("read upload ack: {err}")),
+    }
 }
 
 fn spawn_asset_fetch(
@@ -5367,5 +5950,747 @@ mod tests {
         let _ = client_task.await;
         let _ = host.router.shutdown().await;
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        // Valid 1x1 RGBA PNG.
+        vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    fn sample_scene(id: i64, name: &str) -> SceneRecord {
+        SceneRecord {
+            id,
+            name: String::from(name),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn co_gm_live_promote_revoke_resyncs_visibility_and_blocks_revoked_actions() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_cogm_live_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let peer_key = [44u8; 32];
+        let peer_id = crate::protocol::peer_id_for_secret_key(&peer_key);
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Co-GM Live"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(1),
+            maps: vec![],
+            scenes: vec![sample_scene(1, "Keep")],
+            tokens: vec![
+                TokenRecord {
+                    id: 1,
+                    scene_id: 1,
+                    label: String::from("Hero"),
+                    x: 0.0,
+                    y: 0.0,
+                    size: 1.0,
+                    color: String::from("#3b82f6"),
+                    actor_id: Some(1),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                TokenRecord {
+                    id: 2,
+                    scene_id: 1,
+                    label: String::from("Hidden Stalker"),
+                    x: 10.0,
+                    y: 10.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(2),
+                    image_asset_hash: None,
+                    visible_to_players: false,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![
+                ActorRecord {
+                    id: 1,
+                    name: String::from("Kestrel"),
+                    owner_peer_id: Some(peer_id.clone()),
+                    owner_name: Some(String::from("Kestrel")),
+                    sheet_json: r#"{"hp":18,"max_hp":24,"actor_kind":"pc"}"#.into(),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                ActorRecord {
+                    id: 2,
+                    name: String::from("Shadow Scout"),
+                    owner_peer_id: None,
+                    owner_name: None,
+                    sheet_json: r#"{"hp":12,"max_hp":30,"actor_kind":"monster"}"#.into(),
+                    rev: 1,
+                    vault_linked: false,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            ],
+            system_config: None,
+            opposition_queue: vec![atelier_core::campaign::OppositionChallenge {
+                id: 9,
+                target_actor_id: None,
+                source_actor_id: Some(1),
+                target_is_gm: true,
+                label: String::from("GM Contest"),
+                target: 14,
+                summary: String::from("14"),
+                pending_save: None,
+            }],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState {
+                active: true,
+                round: 2,
+                active_entry_id: Some(20),
+                entries: vec![atelier_core::campaign::InitiativeEntry {
+                    id: 20,
+                    actor_id: Some(2),
+                    token_id: Some(2),
+                    name: String::from("Shadow Scout"),
+                    initiative: 17,
+                    tiebreaker: 2,
+                    actor_kind: String::from("monster"),
+                    hidden_from_players: true,
+                    sort_order: 0,
+                }],
+            },
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (client_ev_tx, client_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset(
+            [12u8; 32],
+            snapshot,
+            vec![],
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        *host.shared.draft_conflicts.write().await = vec![PendingDraftConflict {
+            actor_id: 1,
+            peer_id: peer_id.clone(),
+            peer_nickname: String::from("Kestrel"),
+            base_rev: 1,
+            base_name: String::from("Kestrel"),
+            base_sheet_json: String::from("{}"),
+            draft_name: String::from("Kestrel"),
+            draft_sheet_json: String::from(r#"{"hp":20}"#),
+            server_rev: 2,
+        }];
+
+        let (client_cmd_tx, mut client_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let client_cache = cache_dir.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Kestrel"),
+                String::from("#22c55e"),
+                peer_key,
+                InviteTarget::Addr(host_addr),
+                client_cache,
+                1024 * 1024,
+                &mut client_cmd_rx,
+                client_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        // Initial connection joins as standard Player (hidden items stripped).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_welcome = false;
+        while !saw_welcome && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientConnected { snapshot, peers, .. }) =
+                client_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(snapshot.tokens.len(), 1);
+                assert_eq!(snapshot.actors.len(), 1);
+                assert!(snapshot.opposition_queue.is_empty());
+                assert!(snapshot.initiative.entries.is_empty());
+                assert!(peers.iter().find(|p| p.id == peer_id).is_some_and(|p| !p.is_co_gm));
+                saw_welcome = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_welcome);
+
+        // Unauthorized GmAction before promotion must be rejected.
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::GmAction(
+            Box::new(GmActionRequest::CreateScene {
+                name: String::from("Blocked"),
+            }),
+        )));
+        let mut saw_reject = false;
+        let mut seen_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_reject && tokio::time::Instant::now() < deadline {
+            if let Ok(ev) = client_ev_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                if matches!(ev, NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) {
+                    saw_reject = true;
+                } else {
+                    seen_events.push(format!("{ev:?}"));
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_reject, "never saw Rejected; saw: {seen_events:?}");
+
+        // Promote live -> receives unsanitized SnapshotReplaced + DraftConflictsUpdated.
+        apply_set_co_gm(&host.shared, peer_id.clone(), true).await;
+        let (mut saw_promoted_snap, mut saw_conflicts) = (false, false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(saw_promoted_snap && saw_conflicts) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(msg)) =
+                client_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                match msg {
+                    ServerBroadcast::SnapshotReplaced {
+                        snapshot,
+                        role_is_co_gm,
+                        ..
+                    } if role_is_co_gm => {
+                        assert_eq!(snapshot.tokens.len(), 2);
+                        assert_eq!(snapshot.actors.len(), 2);
+                        assert_eq!(snapshot.opposition_queue.len(), 1);
+                        assert_eq!(snapshot.initiative.entries.len(), 1);
+                        let hidden_hp = snapshot
+                            .tokens
+                            .iter()
+                            .find(|t| t.id == 2)
+                            .unwrap()
+                            .health_bar
+                            .as_ref()
+                            .unwrap();
+                        assert_eq!(hidden_hp.current, Some(12));
+                        assert_eq!(hidden_hp.max, Some(30));
+                        saw_promoted_snap = true;
+                    }
+                    ServerBroadcast::DraftConflictsUpdated { conflicts } => {
+                        assert_eq!(conflicts.len(), 1);
+                        saw_conflicts = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_promoted_snap && saw_conflicts);
+
+        // Promoted Co-GM GmAction succeeds and reaches host.
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::GmAction(
+            Box::new(GmActionRequest::CreateScene {
+                name: String::from("Allowed Hall"),
+            }),
+        )));
+        let mut saw_gm_action = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_gm_action && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteGmAction {
+                peer_id: got_pid,
+                action,
+                ..
+            }) = host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(got_pid, peer_id);
+                assert!(matches!(*action, GmActionRequest::CreateScene { ref name } if name == "Allowed Hall"));
+                saw_gm_action = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_gm_action);
+
+        // Revoke live -> receives sanitized SnapshotReplaced, empty conflicts, and blocks new GmAction.
+        apply_set_co_gm(&host.shared, peer_id.clone(), false).await;
+        let (mut saw_revoked_snap, mut saw_empty_conflicts) = (false, false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(saw_revoked_snap && saw_empty_conflicts) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(msg)) =
+                client_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                match msg {
+                    ServerBroadcast::SnapshotReplaced {
+                        snapshot,
+                        role_is_co_gm,
+                        ..
+                    } if !role_is_co_gm => {
+                        assert_eq!(snapshot.tokens.len(), 1);
+                        assert_eq!(snapshot.actors.len(), 1);
+                        assert!(snapshot.opposition_queue.is_empty());
+                        assert!(snapshot.initiative.entries.is_empty());
+                        saw_revoked_snap = true;
+                    }
+                    ServerBroadcast::DraftConflictsUpdated { conflicts } => {
+                        assert!(conflicts.is_empty());
+                        saw_empty_conflicts = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_revoked_snap && saw_empty_conflicts);
+
+        let _ = client_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::GmAction(
+            Box::new(GmActionRequest::CreateScene {
+                name: String::from("Revoked Hall"),
+            }),
+        )));
+        let mut saw_reject_after_revoke = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_reject_after_revoke && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) =
+                client_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                saw_reject_after_revoke = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_reject_after_revoke);
+
+        let _ = client_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_co_gm_reconnects_with_gm_visibility_while_player_stays_restricted() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_a = std::env::temp_dir().join(format!(
+            "rpg_atelier_cogm_reconn_a_{}_{n}",
+            std::process::id()
+        ));
+        let cache_b = std::env::temp_dir().join(format!(
+            "rpg_atelier_cogm_reconn_b_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
+        let co_gm_key = [61u8; 32];
+        let co_gm_id = crate::protocol::peer_id_for_secret_key(&co_gm_key);
+        let player_key = [62u8; 32];
+        let player_id = crate::protocol::peer_id_for_secret_key(&player_key);
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Persisted Co-GM"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(1),
+            maps: vec![],
+            scenes: vec![sample_scene(1, "Keep")],
+            tokens: vec![TokenRecord {
+                id: 5,
+                scene_id: 1,
+                label: String::from("Secret Trap"),
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                color: String::from("#ef4444"),
+                actor_id: None,
+                image_asset_hash: None,
+                visible_to_players: false,
+                health_bar: None,
+            }],
+            log_entries: vec![],
+            actors: vec![ActorRecord {
+                id: 3,
+                name: String::from("Secret Boss"),
+                owner_peer_id: None,
+                owner_name: None,
+                sheet_json: r#"{"hp":50,"max_hp":50,"actor_kind":"monster"}"#.into(),
+                rev: 1,
+                vault_linked: false,
+                created_at: 1,
+                updated_at: 1,
+            }],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+
+        let mut initial_co_gms = HashSet::new();
+        initial_co_gms.insert(co_gm_id.clone());
+        let (host_ev_tx, _host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset_and_co_gms(
+            [13u8; 32],
+            snapshot,
+            vec![],
+            initial_co_gms,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (cogm_ev_tx, cogm_ev_rx) = std_mpsc::channel();
+        let (cogm_cmd_tx, mut cogm_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let addr_a = host_addr.clone();
+        let rp_a = repaint.clone();
+        let task_a = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("HelperGM"),
+                String::from("#eab308"),
+                co_gm_key,
+                InviteTarget::Addr(addr_a),
+                cache_a,
+                1024 * 1024,
+                &mut cogm_cmd_rx,
+                cogm_ev_tx,
+                rp_a,
+                false,
+            )
+            .await
+        });
+
+        let (pl_ev_tx, pl_ev_rx) = std_mpsc::channel();
+        let (pl_cmd_tx, mut pl_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let task_b = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("RegularPlayer"),
+                String::from("#3b82f6"),
+                player_key,
+                InviteTarget::Addr(host_addr),
+                cache_b,
+                1024 * 1024,
+                &mut pl_cmd_rx,
+                pl_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (mut cogm_ok, mut pl_ok) = (false, false);
+        while !(cogm_ok && pl_ok) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientConnected { snapshot, peers, .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(snapshot.tokens.len(), 1);
+                assert_eq!(snapshot.actors.len(), 1);
+                assert!(peers
+                    .iter()
+                    .find(|p| p.id == co_gm_id)
+                    .is_some_and(|p| p.is_co_gm));
+                cogm_ok = true;
+            }
+            if let Ok(NetEvent::ClientConnected { snapshot, peers, .. }) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(snapshot.tokens.is_empty());
+                assert!(snapshot.actors.is_empty());
+                assert!(peers
+                    .iter()
+                    .find(|p| p.id == player_id)
+                    .is_some_and(|p| !p.is_co_gm));
+                pl_ok = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(cogm_ok && pl_ok);
+
+        let _ = cogm_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = pl_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = host.router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn co_gm_asset_upload_succeeds_and_rejects_unauthorized_oversized_and_bad_hash() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_a = std::env::temp_dir().join(format!(
+            "rpg_atelier_cogm_up_a_{}_{n}",
+            std::process::id()
+        ));
+        let cache_b = std::env::temp_dir().join(format!(
+            "rpg_atelier_cogm_up_b_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_a);
+        let _ = fs::remove_dir_all(&cache_b);
+        let co_gm_key = [71u8; 32];
+        let co_gm_id = crate::protocol::peer_id_for_secret_key(&co_gm_key);
+        let player_key = [72u8; 32];
+
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Upload Test"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(1),
+            maps: vec![],
+            scenes: vec![sample_scene(1, "Arena")],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+        let mut initial_co_gms = HashSet::new();
+        initial_co_gms.insert(co_gm_id.clone());
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let repaint: RepaintFn = Arc::new(|| {});
+        let (host, host_addr) = bind_host_with_preset_and_co_gms(
+            [14u8; 32],
+            snapshot,
+            vec![],
+            initial_co_gms,
+            host_ev_tx,
+            repaint.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (cogm_ev_tx, cogm_ev_rx) = std_mpsc::channel();
+        let (cogm_cmd_tx, mut cogm_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let addr_a = host_addr.clone();
+        let rp_a = repaint.clone();
+        let task_a = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("HelperGM"),
+                String::from("#eab308"),
+                co_gm_key,
+                InviteTarget::Addr(addr_a),
+                cache_a,
+                1024 * 1024,
+                &mut cogm_cmd_rx,
+                cogm_ev_tx,
+                rp_a,
+                false,
+            )
+            .await
+        });
+
+        let (pl_ev_tx, pl_ev_rx) = std_mpsc::channel();
+        let (pl_cmd_tx, mut pl_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let task_b = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Player"),
+                String::from("#3b82f6"),
+                player_key,
+                InviteTarget::Addr(host_addr),
+                cache_b,
+                1024 * 1024,
+                &mut pl_cmd_rx,
+                pl_ev_tx,
+                repaint,
+                false,
+            )
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (mut cogm_ok, mut pl_ok) = (false, false);
+        while !(cogm_ok && pl_ok) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientConnected { .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                cogm_ok = true;
+            }
+            if let Ok(NetEvent::ClientConnected { .. }) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                pl_ok = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(cogm_ok && pl_ok);
+
+        let map_png = tiny_png_bytes();
+        let map_hash = blake3::hash(&map_png).to_hex().to_string();
+
+        // 1. Unauthorized player upload rejected before reading payload.
+        let _ = pl_cmd_tx.send(ClientCommand::UploadAsset {
+            header: AssetUploadHeader {
+                target: AssetUploadTarget::TokenPortrait { token_id: 1 },
+                expected_blake3: map_hash.clone(),
+                byte_len: map_png.len() as u64,
+            },
+            bytes: map_png.clone(),
+        });
+        let mut saw_unauth = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_unauth && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::AssetUploadCompleted { ok, message, .. }) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(!ok);
+                assert!(message.contains("Co-GM"), "unexpected unauth msg: {message}");
+                saw_unauth = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_unauth);
+
+        // 2. Oversized portrait upload rejected.
+        let _ = cogm_cmd_tx.send(ClientCommand::UploadAsset {
+            header: AssetUploadHeader {
+                target: AssetUploadTarget::TokenPortrait { token_id: 1 },
+                expected_blake3: map_hash.clone(),
+                byte_len: (MAX_TOKEN_UPLOAD_BYTES as u64) + 1,
+            },
+            bytes: vec![0u8; 8],
+        });
+        let mut saw_oversize = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_oversize && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::AssetUploadCompleted { ok, message, .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(!ok);
+                assert!(message.contains("limit"));
+                saw_oversize = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_oversize);
+
+        // 3. BLAKE3 mismatch rejected.
+        let _ = cogm_cmd_tx.send(ClientCommand::UploadAsset {
+            header: AssetUploadHeader {
+                target: AssetUploadTarget::MapLibrary {
+                    name: String::from("Corrupt Map"),
+                    map_kind: MapKind::Zone,
+                    place_on_scene_id: Some(1),
+                },
+                expected_blake3: String::from("0000"),
+                byte_len: map_png.len() as u64,
+            },
+            bytes: map_png.clone(),
+        });
+        let mut saw_bad_hash = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_bad_hash && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::AssetUploadCompleted { ok, message, .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(!ok);
+                assert!(message.contains("BLAKE3"));
+                saw_bad_hash = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_bad_hash);
+
+        // 4. Valid Co-GM map upload succeeds and delivers PreparedImage + ack.
+        let _ = cogm_cmd_tx.send(ClientCommand::UploadAsset {
+            header: AssetUploadHeader {
+                target: AssetUploadTarget::MapLibrary {
+                    name: String::from("Keep Map"),
+                    map_kind: MapKind::Zone,
+                    place_on_scene_id: Some(1),
+                },
+                expected_blake3: map_hash.clone(),
+                byte_len: map_png.len() as u64,
+            },
+            bytes: map_png.clone(),
+        });
+        let mut host_got_map = false;
+        let mut client_got_ok = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(host_got_map && client_got_ok) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteAssetUpload {
+                peer_id,
+                target,
+                prepared,
+                reply,
+            }) = host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(peer_id, co_gm_id);
+                assert!(matches!(target, AssetUploadTarget::MapLibrary { ref name, .. } if name == "Keep Map"));
+                assert_eq!(prepared.width, 1);
+                let _ = reply.send(AssetUploadAck {
+                    ok: true,
+                    message: String::from("Stored Keep Map"),
+                    asset_hash: Some(prepared.hash),
+                });
+                host_got_map = true;
+            }
+            if let Ok(NetEvent::AssetUploadCompleted { ok, asset_hash, .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(ok);
+                assert_eq!(asset_hash.as_deref(), Some(map_hash.as_str()));
+                client_got_ok = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(host_got_map && client_got_ok);
+
+        // 5. Revoked Co-GM upload rejected.
+        apply_set_co_gm(&host.shared, co_gm_id, false).await;
+        let _ = cogm_cmd_tx.send(ClientCommand::UploadAsset {
+            header: AssetUploadHeader {
+                target: AssetUploadTarget::TokenPortrait { token_id: 1 },
+                expected_blake3: map_hash,
+                byte_len: map_png.len() as u64,
+            },
+            bytes: map_png,
+        });
+        let mut saw_revoked = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_revoked && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::AssetUploadCompleted { ok, message, .. }) =
+                cogm_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!(!ok);
+                assert!(message.contains("Co-GM"));
+                saw_revoked = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_revoked);
+
+        let _ = cogm_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = pl_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = host.router.shutdown().await;
     }
 }
