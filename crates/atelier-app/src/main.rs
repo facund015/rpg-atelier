@@ -8,9 +8,10 @@ use atelier_core::assets::{
 use atelier_core::campaign::{
     actor_accessible_to, apply_hp_delta, compute_public_targets, compute_token_health_bar,
     creature_size_to_token_cells, extract_actor_hp, extract_actor_kind, set_actor_temp_hp,
-    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CompendiumSnapshot, InitiativeEntry,
-    InitiativeState, MapRecord, OppositionChallenge, SceneRecord, SystemConfigRecord, TokenRecord,
-    EVERYONE_OWNER_ID, MAX_MAP_SCALE, MIN_MAP_SCALE,
+    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CoGmRecord, CompendiumSnapshot,
+    DraftResolution, InitiativeEntry, InitiativeState, MapRecord, OppositionChallenge,
+    PendingDraftConflict, SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
+    MAX_MAP_SCALE, MIN_MAP_SCALE,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
@@ -91,9 +92,13 @@ use atelier_net::dndbeyond::{
 };
 use atelier_net::lobbies::{SavedLobbiesStore, SavedLobby};
 use atelier_net::protocol::{
-    parse_lobby_target, peer_id_for_secret_key, ClientRequest, PeerInfo, ServerBroadcast,
+    parse_lobby_target, peer_id_for_secret_key, AssetUploadAck, AssetUploadHeader,
+    AssetUploadTarget, ClientRequest, GmActionRequest, PeerInfo, ServerBroadcast,
+    MAX_MAP_UPLOAD_BYTES, MAX_TOKEN_UPLOAD_BYTES,
 };
-use atelier_net::session::{ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn};
+use atelier_net::session::{
+    ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn, UploadAckSender,
+};
 use canvas::{
     CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, RulerSnapMode,
 };
@@ -208,26 +213,6 @@ enum CustomActionResolution {
     Attack,
     Save,
     None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingDraftConflict {
-    actor_id: i64,
-    peer_id: String,
-    peer_nickname: String,
-    base_rev: i64,
-    base_name: String,
-    base_sheet_json: String,
-    draft_name: String,
-    draft_sheet_json: String,
-    server_rev: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftResolution {
-    AcceptDraft,
-    MergeThreeWay,
-    RejectDraft,
 }
 
 struct LoadedCampaignBundle {
@@ -863,6 +848,8 @@ struct AtelierApp {
     offline_selected_actor_id: Option<i64>,
     host_ticket: Option<String>,
     peers: Vec<PeerInfo>,
+    persisted_co_gms: Vec<CoGmRecord>,
+    requested_remote_asset_hashes: HashSet<String>,
     is_remote_player: bool,
     status_message: String,
     store: Option<CampaignStore>,
@@ -1196,6 +1183,8 @@ impl AtelierApp {
             offline_selected_actor_id: None,
             host_ticket: None,
             peers: Vec::new(),
+            persisted_co_gms: Vec::new(),
+            requested_remote_asset_hashes: HashSet::new(),
             is_remote_player: false,
             status_message: format!("Ready ({protocol}) — create/open a campaign or join a lobby."),
             store: None,
@@ -1460,6 +1449,8 @@ impl AtelierApp {
         self.pending_draft_conflicts.clear();
         self.host_ticket = None;
         self.peers.clear();
+        self.persisted_co_gms.clear();
+        self.requested_remote_asset_hashes.clear();
         self.remote_assets.clear();
 
         let target_path = if self.campaign_path_input.trim().is_empty() {
@@ -1496,6 +1487,7 @@ impl AtelierApp {
                     self.launcher_role = Some(LauncherRole::Gm);
                     self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
+                    self.persisted_co_gms = store.list_co_gms().unwrap_or_default();
                     self.snapshot = Some(snap);
                     self.store = Some(store);
                     self.sync_character_compendium_snapshots();
@@ -1595,6 +1587,8 @@ impl AtelierApp {
         self.pending_draft_conflicts.clear();
         self.host_ticket = None;
         self.peers.clear();
+        self.persisted_co_gms.clear();
+        self.requested_remote_asset_hashes.clear();
         self.remote_assets.clear();
 
         let path_buf = path.to_path_buf();
@@ -1651,6 +1645,7 @@ impl AtelierApp {
                 self.launcher_role = Some(LauncherRole::Gm);
                 self.load_pack_for_snapshot(&snap);
                 self.selected_actor_id = snap.actors.first().map(|a| a.id);
+                self.persisted_co_gms = bundle.store.list_co_gms().unwrap_or_default();
                 self.snapshot = Some(snap);
                 self.store = Some(bundle.store);
                 self.canvas = CanvasState::default();
@@ -4055,12 +4050,23 @@ impl AtelierApp {
             }
         }
 
+        let initial_co_gm_ids: HashSet<String> = self
+            .persisted_co_gms
+            .iter()
+            .map(|c| c.peer_id.clone())
+            .collect();
         self.pending_join_id = None;
         self.status_message = String::from("Starting P2P lobby...");
-        self.net.start_host(host_key, snap.clone(), initial_assets);
+        self.net
+            .start_host(host_key, snap.clone(), initial_assets, initial_co_gm_ids);
         for (asset_hash, data) in token_assets {
             self.net
                 .send_host(HostCommand::PublishAsset { asset_hash, data });
+        }
+        if !self.pending_draft_conflicts.is_empty() {
+            self.net.send_host(HostCommand::UpdateDraftConflicts(
+                self.pending_draft_conflicts.clone(),
+            ));
         }
     }
 
@@ -4236,6 +4242,7 @@ impl AtelierApp {
         self.push_roll_as_contest = false;
         self.contest_target_actor_id = None;
         self.peers.clear();
+        self.requested_remote_asset_hashes.clear();
         self.remote_assets.clear();
         self.canvas = CanvasState::default();
         self.reset_session_map_state();
@@ -4265,6 +4272,8 @@ impl AtelierApp {
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
+        self.persisted_co_gms.clear();
+        self.requested_remote_asset_hashes.clear();
         self.pending_delete = None;
         self.hud_two_row = false;
         self.hud_show_status = true;
@@ -4520,6 +4529,19 @@ impl AtelierApp {
     }
 
     fn resolve_draft_conflict(&mut self, actor_id: i64, resolution: DraftResolution) {
+        if self.is_remote_co_gm() {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::GmAction(Box::new(GmActionRequest::ResolveDraftConflict {
+                    actor_id,
+                    resolution,
+                })),
+            ));
+            self.status_message = String::from("Sent draft conflict resolution to Host...");
+            return;
+        }
+        if self.is_remote_player {
+            return;
+        }
         let Some(pos) = self
             .pending_draft_conflicts
             .iter()
@@ -4528,6 +4550,7 @@ impl AtelierApp {
             return;
         };
         let conflict = self.pending_draft_conflicts.remove(pos);
+        self.sync_draft_conflicts_to_net();
         let Some(existing) = self
             .snapshot
             .as_ref()
@@ -4575,8 +4598,151 @@ impl AtelierApp {
         peer_id_for_secret_key(&self.user_profiles.active().secret_key)
     }
 
+    fn is_host(&self) -> bool {
+        !self.is_remote_player
+    }
+
+    fn local_peer_is_co_gm(&self) -> bool {
+        if !self.is_remote_player {
+            return false;
+        }
+        let local_id = self.local_peer_id();
+        self.peers
+            .iter()
+            .any(|p| p.id == local_id && p.is_co_gm)
+    }
+
+    fn is_remote_co_gm(&self) -> bool {
+        self.is_remote_player && self.local_peer_is_co_gm()
+    }
+
+    fn has_gm_access(&self) -> bool {
+        self.is_host() || self.is_remote_co_gm()
+    }
+
+    fn is_co_gm_peer(&self, peer_id: &str) -> bool {
+        self.persisted_co_gms.iter().any(|c| c.peer_id == peer_id)
+    }
+
+    fn grant_co_gm(&mut self, peer_id: &str, nickname: &str) {
+        if !self.is_host() {
+            return;
+        }
+        let Some(store) = &self.store else {
+            return;
+        };
+        match store.grant_co_gm(peer_id, nickname) {
+            Ok(record) => {
+                if let Some(existing) = self
+                    .persisted_co_gms
+                    .iter_mut()
+                    .find(|c| c.peer_id == record.peer_id)
+                {
+                    *existing = record.clone();
+                } else {
+                    self.persisted_co_gms.push(record.clone());
+                }
+                if let Some(peer) = self.peers.iter_mut().find(|p| p.id == record.peer_id) {
+                    peer.is_co_gm = true;
+                }
+                if self.net.is_hosting() {
+                    self.net.send_host(HostCommand::SetCoGm {
+                        peer_id: record.peer_id.clone(),
+                        is_co_gm: true,
+                    });
+                }
+                self.status_message = format!("Promoted '{}' to Co-GM.", record.nickname);
+            }
+            Err(err) => {
+                self.status_message = format!("Promote Co-GM error: {err}");
+            }
+        }
+    }
+
+    fn revoke_co_gm(&mut self, peer_id: &str) {
+        if !self.is_host() {
+            return;
+        }
+        let Some(store) = &self.store else {
+            return;
+        };
+        let label = self
+            .persisted_co_gms
+            .iter()
+            .find(|c| c.peer_id == peer_id)
+            .map(|c| c.nickname.clone())
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|p| p.id == peer_id)
+                    .map(|p| p.nickname.clone())
+            })
+            .unwrap_or_else(|| String::from("peer"));
+        match store.revoke_co_gm(peer_id) {
+            Ok(_) => {
+                self.persisted_co_gms.retain(|c| c.peer_id != peer_id);
+                if let Some(peer) = self.peers.iter_mut().find(|p| p.id == peer_id) {
+                    peer.is_co_gm = false;
+                }
+                if self.net.is_hosting() {
+                    self.net.send_host(HostCommand::SetCoGm {
+                        peer_id: peer_id.to_string(),
+                        is_co_gm: false,
+                    });
+                }
+                self.status_message = format!("Revoked Co-GM from '{label}'.");
+            }
+            Err(err) => {
+                self.status_message = format!("Revoke Co-GM error: {err}");
+            }
+        }
+    }
+
+    fn sync_draft_conflicts_to_net(&self) {
+        if self.is_host() && self.net.is_hosting() {
+            self.net.send_host(HostCommand::UpdateDraftConflicts(
+                self.pending_draft_conflicts.clone(),
+            ));
+        }
+    }
+
+    fn send_gm_action(&self, action: GmActionRequest) {
+        self.net.send_client(ClientCommand::SendRequest(
+            ClientRequest::GmAction(Box::new(action)),
+        ));
+    }
+
+    fn clear_remote_gm_ui_on_revoke(&mut self) {
+        self.maps_popup_open = false;
+        self.scenes_popup_open = false;
+        self.editing_map_defaults = None;
+        self.canvas.clear_placement_selection();
+        self.cancel_map_import();
+        self.pending_draft_conflicts.clear();
+        self.requested_remote_asset_hashes.clear();
+        if self.drawer_tab == DrawerTab::Play {
+            self.drawer_tab = DrawerTab::Characters;
+        }
+        if let Some(snap) = &self.snapshot {
+            let valid_actor_ids: HashSet<i64> = snap.actors.iter().map(|a| a.id).collect();
+            if self
+                .selected_actor_id
+                .is_some_and(|aid| !valid_actor_ids.contains(&aid))
+            {
+                self.selected_actor_id = snap.actors.first().map(|a| a.id);
+            }
+            let retained_tokens: Vec<i64> = self
+                .canvas
+                .effective_selected_token_ids()
+                .into_iter()
+                .filter(|tid| snap.tokens.iter().any(|t| t.id == *tid))
+                .collect();
+            self.canvas.set_selected_tokens(retained_tokens);
+        }
+    }
+
     fn can_edit_actor(&self, actor: &ActorRecord) -> bool {
-        !self.is_remote_player || actor_accessible_to(actor, &self.local_peer_id())
+        self.has_gm_access() || actor_accessible_to(actor, &self.local_peer_id())
     }
 
     fn create_actor(&mut self) {
@@ -4594,15 +4760,26 @@ impl AtelierApp {
 
         if self.is_remote_player {
             self.new_actor_name.clear();
-            self.net.send_client(ClientCommand::SendRequest(
-                ClientRequest::CreateActor {
+            if self.is_remote_co_gm() {
+                self.send_gm_action(GmActionRequest::CreateGmActor {
                     name,
                     sheet_json: default_sheet_json,
-                    system_id: None,
-                    edition: None,
-                    from_vault: false,
-                },
-            ));
+                    owner_peer_id: None,
+                    owner_name: None,
+                    spawn_token_size: None,
+                    spawn_token_color: None,
+                });
+            } else {
+                self.net.send_client(ClientCommand::SendRequest(
+                    ClientRequest::CreateActor {
+                        name,
+                        sheet_json: default_sheet_json,
+                        system_id: None,
+                        edition: None,
+                        from_vault: false,
+                    },
+                ));
+            }
             self.status_message = String::from("Creating character...");
             return;
         }
@@ -4632,6 +4809,11 @@ impl AtelierApp {
     fn apply_actor_update(&mut self, actor: ActorRecord) {
         if self.is_remote_player {
             if self.can_edit_actor(&actor) {
+                let prev_owner = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.actors.iter().find(|a| a.id == actor.id))
+                    .map(|a| (a.owner_peer_id.clone(), a.owner_name.clone()));
                 #[cfg(feature = "ddb-auth")]
                 let prev_sheet_json = self
                     .snapshot
@@ -4644,6 +4826,16 @@ impl AtelierApp {
                     }
                     sync_linked_token_labels(snap, &actor);
                 }
+                if self.is_remote_co_gm()
+                    && prev_owner
+                        .is_some_and(|(oid, oname)| oid != actor.owner_peer_id || oname != actor.owner_name)
+                {
+                    self.send_gm_action(GmActionRequest::SetActorOwner {
+                        actor_id: actor.id,
+                        owner_peer_id: actor.owner_peer_id.clone(),
+                        owner_name: actor.owner_name.clone(),
+                    });
+                }
                 self.net.send_client(ClientCommand::SendRequest(
                     ClientRequest::UpdateActorSheet {
                         actor_id: actor.id,
@@ -4652,18 +4844,20 @@ impl AtelierApp {
                     },
                 ));
                 #[cfg(feature = "ddb-auth")]
-                if let Some(lobby_id) = self.connected_lobby_id.clone() {
-                    let profile_id = self.active_vault_profile_id();
-                    if let Some(local_id) = self
-                        .character_vault
-                        .find_by_link(&profile_id, &lobby_id, actor.id)
-                        .map(|c| c.id.clone())
-                    {
-                        self.notify_ddb_outbound_if_owned(
-                            &local_id,
-                            prev_sheet_json.as_deref(),
-                            &actor.sheet_json,
-                        );
+                if actor.owner_peer_id.as_deref() == Some(self.local_peer_id().as_str()) {
+                    if let Some(lobby_id) = self.connected_lobby_id.clone() {
+                        let profile_id = self.active_vault_profile_id();
+                        if let Some(local_id) = self
+                            .character_vault
+                            .find_by_link(&profile_id, &lobby_id, actor.id)
+                            .map(|c| c.id.clone())
+                        {
+                            self.notify_ddb_outbound_if_owned(
+                                &local_id,
+                                prev_sheet_json.as_deref(),
+                                &actor.sheet_json,
+                            );
+                        }
                     }
                 }
             }
@@ -4674,6 +4868,11 @@ impl AtelierApp {
     }
 
     fn delete_actor(&mut self, actor_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::DeleteActor { actor_id });
+            self.status_message = String::from("Deleting character...");
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -4685,7 +4884,11 @@ impl AtelierApp {
             return;
         }
         snap.actors.retain(|a| a.id != actor_id);
-        self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
+        let conflicts_changed = {
+            let prev_len = self.pending_draft_conflicts.len();
+            self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
+            self.pending_draft_conflicts.len() != prev_len
+        };
         for token in &mut snap.tokens {
             if token.actor_id == Some(actor_id) {
                 token.actor_id = None;
@@ -4713,10 +4916,18 @@ impl AtelierApp {
                 ));
             }
         }
+        if conflicts_changed {
+            self.sync_draft_conflicts_to_net();
+        }
         self.sync_character_compendium_snapshots();
     }
 
     fn delete_token(&mut self, token_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::DeleteToken { token_id });
+            self.status_message = String::from("Deleting token...");
+            return;
+        }
         let Some(store) = &self.store else {
             return;
         };
@@ -5270,14 +5481,21 @@ impl AtelierApp {
     }
 
     fn remove_compendium_snapshot_from_campaign(&mut self, snapshot_id: &str) {
-        if self.is_remote_player {
-            return;
-        }
         if self.snapshot.as_ref().is_some_and(|s| {
             s.compendium_snapshots
                 .iter()
                 .any(|c| c.id == snapshot_id && is_character_derived_snapshot(c))
         }) {
+            return;
+        }
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::RemoveCompendiumSnapshot {
+                snapshot_id: snapshot_id.to_string(),
+            });
+            self.status_message = String::from("Removing campaign compendium snapshot...");
+            return;
+        }
+        if self.is_remote_player {
             return;
         }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
@@ -6105,6 +6323,10 @@ impl AtelierApp {
     }
 
     fn remove_challenge(&mut self, challenge_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::RemoveOpposition { challenge_id });
+            return;
+        }
         if let Some(snap) = &mut self.snapshot {
             snap.opposition_queue.retain(|c| c.id != challenge_id);
         }
@@ -6112,6 +6334,10 @@ impl AtelierApp {
     }
 
     fn clear_challenges(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::ClearOpposition);
+            return;
+        }
         if let Some(snap) = &mut self.snapshot {
             snap.opposition_queue.clear();
         }
@@ -6197,6 +6423,16 @@ impl AtelierApp {
         } else {
             label_raw.to_string()
         };
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::RaiseOpposition {
+                label: label.clone(),
+                target: target_val,
+                summary,
+                target_actor_id: self.opposition_target_actor_id,
+            });
+            self.status_message = format!("Raised {label} (Target {target_val})");
+            return;
+        }
         let challenge = OppositionChallenge {
             id: self.next_challenge_id,
             target_actor_id: self.opposition_target_actor_id,
@@ -6445,6 +6681,14 @@ impl AtelierApp {
     }
 
     fn save_and_broadcast_initiative(&mut self) {
+        if self.is_remote_co_gm() {
+            if let Some(snap) = &self.snapshot {
+                self.send_gm_action(GmActionRequest::SetInitiativeState {
+                    initiative: snap.initiative.clone(),
+                });
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6547,6 +6791,13 @@ impl AtelierApp {
         log_roll: bool,
         initiator_peer_id: Option<&str>,
     ) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::EnrollActor {
+                actor_id,
+                roll_mode_id: roll_mode_id.to_string(),
+            });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6576,6 +6827,12 @@ impl AtelierApp {
     }
 
     fn enroll_scene_tokens_in_initiative(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::EnrollSceneTokens {
+                roll_mode_id: self.actor_roll_mode_id.clone(),
+            });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6650,6 +6907,12 @@ impl AtelierApp {
     }
 
     fn enroll_all_pcs_in_initiative(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::EnrollAllPcs {
+                roll_mode_id: self.actor_roll_mode_id.clone(),
+            });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6699,6 +6962,12 @@ impl AtelierApp {
     }
 
     fn roll_all_initiative(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::RollAllInitiative {
+                roll_mode_id: self.actor_roll_mode_id.clone(),
+            });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6741,6 +7010,10 @@ impl AtelierApp {
     }
 
     fn start_initiative_encounter(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::StartEncounter);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6778,6 +7051,10 @@ impl AtelierApp {
     }
 
     fn step_initiative_turn(&mut self, forward: bool) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::StepInitiative { forward });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6800,6 +7077,10 @@ impl AtelierApp {
     }
 
     fn end_initiative_encounter(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::EndEncounter);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6811,6 +7092,10 @@ impl AtelierApp {
     }
 
     fn clear_initiative_encounter(&mut self) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::ClearInitiative);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -6853,6 +7138,13 @@ impl AtelierApp {
     }
 
     fn gm_grant_currency_to_actor(&mut self, to_actor_id: i64, amount: CurrencyWallet) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::GrantCurrency {
+                to_actor_id,
+                amount,
+            });
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8062,6 +8354,16 @@ impl AtelierApp {
         challenge: &OppositionChallenge,
         responder_actor_id: Option<i64>,
     ) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::AnswerOpposition {
+                challenge_id: challenge.id,
+                responder_actor_id,
+                action_label: challenge.label.clone(),
+                expression: String::new(),
+                push_as_contest: true,
+            });
+            return;
+        }
         if let Some(save) = &challenge.pending_save {
             if let Some(rid) = responder_actor_id {
                 let responder = self
@@ -8269,11 +8571,11 @@ impl AtelierApp {
         source_label: String,
         target: MapImportTarget,
     ) {
-        if self.is_remote_player {
-            self.status_message = String::from("Only the GM can modify campaign maps.");
+        if !self.has_gm_access() {
+            self.status_message = String::from("Only the GM or Co-GM can modify campaign maps.");
             return;
         }
-        if self.store.is_none() || self.snapshot.is_none() {
+        if self.is_host() && self.store.is_none() || self.snapshot.is_none() {
             self.status_message =
                 String::from("Create or open a campaign before importing a map.");
             return;
@@ -8364,7 +8666,7 @@ impl AtelierApp {
     }
 
     fn apply_map_import_message(&mut self, msg: MapImportMessage) {
-        if msg.gen != self.map_import_gen || self.is_remote_player {
+        if msg.gen != self.map_import_gen || !self.has_gm_access() {
             return;
         }
         let ready = match msg.outcome {
@@ -8375,6 +8677,53 @@ impl AtelierApp {
                 return;
             }
         };
+        if self.is_remote_co_gm() {
+            match msg.target {
+                MapImportTarget::AddToLibrary {
+                    map_kind,
+                    custom_name,
+                    place_on_scene_id,
+                } => {
+                    let fallback_idx = self
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.maps.len() + 1)
+                        .unwrap_or(1);
+                    let map_name = Self::resolve_map_import_name(
+                        custom_name.as_deref(),
+                        &msg.source_label,
+                        map_kind,
+                        fallback_idx,
+                    );
+                    if ready.prepared.data.len() > MAX_MAP_UPLOAD_BYTES {
+                        let err = format!(
+                            "Map upload exceeds {} MiB limit.",
+                            MAX_MAP_UPLOAD_BYTES / (1024 * 1024)
+                        );
+                        self.map_import_error = Some(err.clone());
+                        self.status_message = err;
+                        return;
+                    }
+                    let header = AssetUploadHeader::from_bytes(
+                        AssetUploadTarget::MapLibrary {
+                            name: map_name.clone(),
+                            map_kind,
+                            place_on_scene_id,
+                        },
+                        &ready.prepared.data,
+                    );
+                    self.net.send_client(ClientCommand::UploadAsset {
+                        header,
+                        bytes: ready.prepared.data,
+                    });
+                    self.new_map_name_input.clear();
+                    self.map_path_input.clear();
+                    self.map_import_error = None;
+                    self.status_message = format!("Uploading map '{map_name}' to Host...");
+                }
+            }
+            return;
+        }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
             return;
         };
@@ -8612,6 +8961,18 @@ impl AtelierApp {
     }
 
     fn create_named_scene(&mut self, name: &str) {
+        if self.is_remote_co_gm() {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                self.status_message = String::from("Scene name must not be blank.");
+                return;
+            }
+            self.send_gm_action(GmActionRequest::CreateScene {
+                name: trimmed.to_string(),
+            });
+            self.new_scene_name_input.clear();
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8646,6 +9007,12 @@ impl AtelierApp {
     }
 
     fn add_map_to_active_scene(&mut self, map_id: i64) {
+        if self.is_remote_co_gm() {
+            if let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) {
+                self.send_gm_action(GmActionRequest::AddMapToScene { scene_id, map_id });
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8674,6 +9041,18 @@ impl AtelierApp {
     }
 
     fn remove_placement_from_active_scene(&mut self, placement_id: i64) {
+        if self.is_remote_co_gm() {
+            if let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) {
+                self.send_gm_action(GmActionRequest::RemovePlacement {
+                    scene_id,
+                    placement_id,
+                });
+                if self.canvas.selected_placement_id == Some(placement_id) {
+                    self.canvas.clear_placement_selection();
+                }
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8698,6 +9077,16 @@ impl AtelierApp {
     }
 
     fn reorder_active_placement(&mut self, placement_id: i64, delta: i32) {
+        if self.is_remote_co_gm() {
+            if let Some(scene_id) = self.snapshot.as_ref().and_then(|s| s.active_scene_id) {
+                self.send_gm_action(GmActionRequest::ReorderPlacement {
+                    scene_id,
+                    placement_id,
+                    delta,
+                });
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8718,6 +9107,19 @@ impl AtelierApp {
     }
 
     fn rename_map(&mut self, map_id: i64, new_name: &str) {
+        if self.is_remote_co_gm() {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                self.status_message = String::from("Map name must not be blank.");
+                return;
+            }
+            self.send_gm_action(GmActionRequest::RenameMap {
+                map_id,
+                name: trimmed.to_string(),
+            });
+            self.map_rename_drafts.remove(&map_id);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8757,6 +9159,13 @@ impl AtelierApp {
     }
 
     fn update_map_defaults(&mut self, mut updated: MapRecord) {
+        if self.is_remote_co_gm() {
+            updated.grid_size = updated.grid_size.max(8.0);
+            updated.unit_per_cell = updated.unit_per_cell.max(0.1);
+            self.send_gm_action(GmActionRequest::UpdateMapDefaults { map: updated });
+            self.editing_map_defaults = None;
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8810,6 +9219,18 @@ impl AtelierApp {
     }
 
     fn delete_map(&mut self, map_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::DeleteMap { map_id });
+            self.map_rename_drafts.remove(&map_id);
+            if self
+                .editing_map_defaults
+                .as_ref()
+                .is_some_and(|d| d.id == map_id)
+            {
+                self.editing_map_defaults = None;
+            }
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8859,6 +9280,12 @@ impl AtelierApp {
     }
 
     fn select_active_scene(&mut self, scene_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::SelectActiveScene { scene_id });
+            self.canvas.clear_placement_selection();
+            self.canvas.clear_ruler();
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8903,6 +9330,19 @@ impl AtelierApp {
     }
 
     fn rename_scene(&mut self, scene_id: i64, new_name: &str) {
+        if self.is_remote_co_gm() {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                self.status_message = String::from("Scene name must not be blank.");
+                return;
+            }
+            self.send_gm_action(GmActionRequest::RenameScene {
+                scene_id,
+                name: trimmed.to_string(),
+            });
+            self.scene_rename_drafts.remove(&scene_id);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -8937,6 +9377,11 @@ impl AtelierApp {
     }
 
     fn delete_scene(&mut self, scene_id: i64) {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::DeleteScene { scene_id });
+            self.scene_rename_drafts.remove(&scene_id);
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -9006,6 +9451,53 @@ impl AtelierApp {
 
     fn queue_missing_map_thumbnails(&mut self, hashes: Vec<String>) {
         if self.is_remote_player {
+            if !self.is_remote_co_gm() {
+                return;
+            }
+            let mut to_decode = Vec::new();
+            for hash in hashes {
+                if self.canvas.map_thumbnails.contains_key(&hash)
+                    || self.failed_thumbnail_hashes.contains(&hash)
+                    || self
+                        .ready_decoded_thumbnails
+                        .iter()
+                        .any(|t| t.hash == hash)
+                    || self.pending_map_decodes.contains_key(&hash)
+                {
+                    continue;
+                }
+                if let Some(asset) = self.remote_assets.get(&hash) {
+                    to_decode.push((hash, asset.data.clone()));
+                } else if self.requested_remote_asset_hashes.insert(hash.clone()) {
+                    self.send_gm_action(GmActionRequest::RequestAsset { asset_hash: hash });
+                }
+            }
+            if !to_decode.is_empty() {
+                let mut pending_set = HashSet::new();
+                for (h, _) in &to_decode {
+                    pending_set.insert(h.clone());
+                }
+                self.thumbnail_decode_gen += 1;
+                let gen = self.thumbnail_decode_gen;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = Arc::clone(&self.repaint);
+                std::thread::spawn(move || {
+                    for (hash, data) in to_decode {
+                        let outcome = canvas::decode_map_thumbnail(&hash, &data);
+                        if tx
+                            .send(ThumbnailDecodeMessage { gen, hash, outcome })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        (repaint)();
+                    }
+                });
+                self.pending_thumbnail_decode = Some(PendingThumbnailDecode {
+                    pending_hashes: pending_set,
+                    rx,
+                });
+            }
             return;
         }
         let Some(store_path) = self.store.as_ref().map(|s| s.path().to_path_buf()) else {
@@ -9136,6 +9628,53 @@ impl AtelierApp {
     }
 
     fn spawn_token(&mut self) {
+        if self.is_remote_co_gm() {
+            let Some(snap) = &self.snapshot else {
+                return;
+            };
+            let Some(scene) = snap.active_scene() else {
+                return;
+            };
+            let raw_x = self.canvas.camera.center.x;
+            let raw_y = self.canvas.camera.center.y;
+            let (x, y) = if self.canvas.snap_to_grid {
+                if let Some((placement, _)) = scene.topmost_placement_at(&snap.maps, raw_x, raw_y) {
+                    if !placement.is_gridless() {
+                        let eff_scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+                        snap_to_cell_center(
+                            raw_x,
+                            raw_y,
+                            placement.grid_kind,
+                            (placement.grid_size * eff_scale).max(8.0),
+                            placement.x + placement.grid_offset_x * eff_scale,
+                            placement.y + placement.grid_offset_y * eff_scale,
+                        )
+                    } else {
+                        (raw_x, raw_y)
+                    }
+                } else {
+                    (raw_x, raw_y)
+                }
+            } else {
+                (raw_x, raw_y)
+            };
+            let label = if self.new_token_label.trim().is_empty() {
+                "Token"
+            } else {
+                self.new_token_label.trim()
+            }
+            .to_string();
+            self.send_gm_action(GmActionRequest::SpawnToken {
+                scene_id: scene.id,
+                label: label.clone(),
+                x,
+                y,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+            });
+            self.status_message = format!("Spawning token '{label}'...");
+            return;
+        }
         if self.is_remote_player {
             return;
         }
@@ -9290,6 +9829,15 @@ impl AtelierApp {
     }
 
     fn spawn_actor_token(&mut self, actor_id: i64, size: f32, color: &str) -> Option<TokenRecord> {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::SpawnActorToken {
+                actor_id,
+                size,
+                color: color.to_string(),
+            });
+            self.status_message = String::from("Spawning actor token...");
+            return None;
+        }
         if self.is_remote_player {
             return None;
         }
@@ -9365,7 +9913,7 @@ impl AtelierApp {
     }
 
     fn open_token_image_picker(&mut self, token_id: i64) {
-        if self.is_remote_player || self.pending_token_image_pick.is_some() {
+        if !self.has_gm_access() || self.pending_token_image_pick.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -9389,6 +9937,29 @@ impl AtelierApp {
     }
 
     fn set_token_image_from_bytes(&mut self, token_id: i64, raw_bytes: &[u8]) -> bool {
+        if self.is_remote_co_gm() {
+            let prepared = match atelier_core::assets::prepare_token_image(raw_bytes) {
+                Ok(img) => img,
+                Err(err) => {
+                    self.status_message = format!("Invalid token image: {err}");
+                    return false;
+                }
+            };
+            if prepared.data.len() > MAX_TOKEN_UPLOAD_BYTES {
+                self.status_message = String::from("Token portrait exceeds 5 MiB limit.");
+                return false;
+            }
+            let header = AssetUploadHeader::from_bytes(
+                AssetUploadTarget::TokenPortrait { token_id },
+                &prepared.data,
+            );
+            self.net.send_client(ClientCommand::UploadAsset {
+                header,
+                bytes: prepared.data,
+            });
+            self.status_message = String::from("Uploading token portrait to Host...");
+            return true;
+        }
         if self.is_remote_player {
             return false;
         }
@@ -9435,6 +10006,11 @@ impl AtelierApp {
     }
 
     fn clear_token_image(&mut self, token_id: i64) -> bool {
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::ClearTokenImage { token_id });
+            self.status_message = String::from("Clearing token image...");
+            return true;
+        }
         if self.is_remote_player {
             return false;
         }
@@ -9466,7 +10042,17 @@ impl AtelierApp {
     }
 
     fn set_tokens_visibility(&mut self, token_ids: &[i64], visible: bool) -> usize {
-        if self.is_remote_player || token_ids.is_empty() {
+        if token_ids.is_empty() {
+            return 0;
+        }
+        if self.is_remote_co_gm() {
+            self.send_gm_action(GmActionRequest::SetTokensVisibility {
+                token_ids: token_ids.to_vec(),
+                visible,
+            });
+            return token_ids.len();
+        }
+        if self.is_remote_player {
             return 0;
         }
         let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
@@ -9523,7 +10109,41 @@ impl AtelierApp {
         pack_id: &str,
         entry: &CompendiumEntry,
     ) -> Option<(ActorRecord, TokenRecord)> {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
+            return None;
+        }
+        if self.is_remote_co_gm() {
+            if self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.active_scene())
+                .is_none()
+            {
+                self.status_message = String::from("Create a scene before spawning creatures.");
+                return None;
+            }
+            let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
+            let mut sheet = build_creature_sheet_from_compendium(pack_id, entry);
+            enrich_creature_spells_from_compendium(
+                &mut sheet,
+                self.current_campaign_edition().as_deref(),
+                &self.compendium_registry,
+            );
+            let token_size = sheet
+                .get("size")
+                .and_then(serde_json::Value::as_str)
+                .map(creature_size_to_token_cells)
+                .unwrap_or(1.0);
+            let sheet_json = serde_json::to_string(&sheet).ok()?;
+            self.send_gm_action(GmActionRequest::CreateGmActor {
+                name: entry.name.clone(),
+                sheet_json,
+                owner_peer_id: None,
+                owner_name: None,
+                spawn_token_size: Some(token_size),
+                spawn_token_color: Some(String::from("#ef4444")),
+            });
+            self.status_message = format!("Spawning '{}' onto scene...", entry.name);
             return None;
         }
         if self.store.is_none() || self.snapshot.is_none() {
@@ -9709,6 +10329,517 @@ impl AtelierApp {
         }
     }
 
+    fn handle_remote_gm_action(
+        &mut self,
+        peer_id: &str,
+        nickname: &str,
+        action: GmActionRequest,
+    ) {
+        if !self.is_host() || !self.is_co_gm_peer(peer_id) {
+            if self.is_host() && self.net.is_hosting() {
+                self.net.send_host(HostCommand::RejectPeer {
+                    peer_id: peer_id.to_string(),
+                    reason: String::from("Co-GM permission required"),
+                });
+            }
+            return;
+        }
+
+        match action {
+            GmActionRequest::CreateScene { name } => self.create_named_scene(&name),
+            GmActionRequest::SelectActiveScene { scene_id } => self.select_active_scene(scene_id),
+            GmActionRequest::RenameScene { scene_id, name } => self.rename_scene(scene_id, &name),
+            GmActionRequest::DeleteScene { scene_id } => self.delete_scene(scene_id),
+            GmActionRequest::AddMapToScene { scene_id, map_id } => {
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(scene_idx) = snap.scenes.iter().position(|s| s.id == scene_id) {
+                        if snap.map_by_id(map_id).is_some() {
+                            let (x, y) = snap.scenes[scene_idx].next_placement_origin(&snap.maps);
+                            if let Ok(placement) = store.add_map_to_scene(scene_id, map_id, x, y, 1.0)
+                            {
+                                let is_active = snap.active_scene_id == Some(scene_id);
+                                snap.scenes[scene_idx].placements.push(placement);
+                                if is_active {
+                                    self.sync_active_scene_to_net();
+                                } else if self.net.is_hosting() {
+                                    self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                        snap.clone(),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GmActionRequest::RemovePlacement {
+                scene_id,
+                placement_id,
+            } => {
+                let is_active = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.active_scene_id == Some(scene_id));
+                if is_active {
+                    self.remove_placement_from_active_scene(placement_id);
+                } else if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if store.remove_map_from_scene(placement_id).is_ok() {
+                        if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                            sc.placements.retain(|p| p.id != placement_id);
+                        }
+                        if self.net.is_hosting() {
+                            self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                snap.clone(),
+                            )));
+                        }
+                    }
+                }
+            }
+            GmActionRequest::ReorderPlacement {
+                scene_id,
+                placement_id,
+                delta,
+            } => {
+                let is_active = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.active_scene_id == Some(scene_id));
+                if is_active {
+                    self.reorder_active_placement(placement_id, delta);
+                }
+            }
+            GmActionRequest::UpdatePlacement {
+                scene_id,
+                mut placement,
+            } => {
+                placement.scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+                placement.grid_size = placement.grid_size.max(8.0);
+                if placement.map_kind == MapKind::World {
+                    placement.grid_kind = GridKind::None;
+                }
+                let mut sync_active = false;
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if store.update_scene_map_placement(&placement).is_ok() {
+                        if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                            if let Some(ex) = sc.placements.iter_mut().find(|p| p.id == placement.id)
+                            {
+                                *ex = placement;
+                            }
+                        }
+                        sync_active = snap.active_scene_id == Some(scene_id);
+                    }
+                }
+                if sync_active {
+                    self.sync_active_scene_to_net();
+                }
+            }
+            GmActionRequest::RenameMap { map_id, name } => self.rename_map(map_id, &name),
+            GmActionRequest::UpdateMapDefaults { map } => self.update_map_defaults(map),
+            GmActionRequest::DeleteMap { map_id } => self.delete_map(map_id),
+            GmActionRequest::RequestAsset { asset_hash } => {
+                if let Some(store) = &self.store {
+                    if let Ok(Some(asset)) = store.load_asset(&asset_hash) {
+                        if self.net.is_hosting() {
+                            self.net.send_host(HostCommand::SendAssetAvailable {
+                                peer_id: peer_id.to_string(),
+                                asset_hash: asset.hash,
+                                data: asset.data,
+                            });
+                        }
+                    }
+                }
+            }
+            GmActionRequest::SpawnToken {
+                scene_id,
+                label,
+                x,
+                y,
+                size,
+                color,
+            } => {
+                let clean_label = if label.trim().is_empty() {
+                    "Token"
+                } else {
+                    label.trim()
+                };
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if snap.scenes.iter().any(|s| s.id == scene_id) {
+                        if let Ok(token) = store.create_token(
+                            scene_id,
+                            clean_label,
+                            x,
+                            y,
+                            size.max(atelier_core::campaign::MIN_TOKEN_SIZE),
+                            &color,
+                        ) {
+                            snap.tokens.push(token.clone());
+                            if self.net.is_hosting() {
+                                self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                    snap.clone(),
+                                )));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenCreated { token },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            GmActionRequest::SpawnActorToken {
+                actor_id,
+                size,
+                color,
+            } => {
+                let _ = self.spawn_actor_token(actor_id, size, &color);
+            }
+            GmActionRequest::UpdateToken { token } => {
+                let local_peer = self.local_peer_id();
+                let mut init_sync_needed = false;
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(existing) = snap.tokens.iter_mut().find(|t| t.id == token.id) {
+                        let mut next = token;
+                        next.scene_id = existing.scene_id;
+                        next.size = next.size.max(atelier_core::campaign::MIN_TOKEN_SIZE);
+                        if store.update_token(&next).is_ok() {
+                            *existing = next.clone();
+                            sync_local_token_health_bars(snap, false, &local_peer);
+                            let active_scene_id = snap.active_scene().map(|s| s.id);
+                            for entry in &mut snap.initiative.entries {
+                                let matches_tok = entry.token_id == Some(next.id)
+                                    || (active_scene_id == Some(next.scene_id)
+                                        && next.actor_id.is_some()
+                                        && entry.actor_id == next.actor_id);
+                                if matches_tok
+                                    && entry.hidden_from_players != !next.visible_to_players
+                                {
+                                    entry.hidden_from_players = !next.visible_to_players;
+                                    init_sync_needed = true;
+                                }
+                            }
+                            if self.net.is_hosting() {
+                                self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                    snap.clone(),
+                                )));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenUpdated { token: next },
+                                ));
+                            }
+                        }
+                    }
+                }
+                if init_sync_needed {
+                    self.save_and_broadcast_initiative();
+                }
+            }
+            GmActionRequest::ClearTokenImage { token_id } => {
+                let _ = self.clear_token_image(token_id);
+            }
+            GmActionRequest::SetTokensVisibility { token_ids, visible } => {
+                let _ = self.set_tokens_visibility(&token_ids, visible);
+            }
+            GmActionRequest::DeleteToken { token_id } => self.delete_token(token_id),
+            GmActionRequest::CreateGmActor {
+                name,
+                sheet_json,
+                owner_peer_id,
+                owner_name,
+                spawn_token_size,
+                spawn_token_color,
+            } => {
+                let clean_name = if name.trim().is_empty() {
+                    "New Character"
+                } else {
+                    name.trim()
+                };
+                if serde_json::from_str::<serde_json::Value>(&sheet_json)
+                    .is_err_and(|_| true)
+                {
+                    return;
+                }
+                let created_id = if let (Some(store), Some(snap)) =
+                    (&self.store, &mut self.snapshot)
+                {
+                    let final_name = if spawn_token_size.is_some() {
+                        next_numbered_actor_name(&snap.actors, clean_name)
+                    } else {
+                        clean_name.to_string()
+                    };
+                    match store.create_actor_with_owner(
+                        &final_name,
+                        owner_peer_id.as_deref(),
+                        owner_name.as_deref(),
+                        &sheet_json,
+                    ) {
+                        Ok(actor) => {
+                            let aid = actor.id;
+                            snap.actors.push(actor.clone());
+                            if self.net.is_hosting() {
+                                self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                    snap.clone(),
+                                )));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::ActorUpserted { actor },
+                                ));
+                            }
+                            Some(aid)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(aid) = created_id {
+                    if let Some(size) = spawn_token_size {
+                        let color = spawn_token_color.as_deref().unwrap_or("#ef4444");
+                        let _ = self.spawn_actor_token(aid, size, color);
+                    }
+                    self.sync_character_compendium_snapshots();
+                }
+            }
+            GmActionRequest::SetActorOwner {
+                actor_id,
+                owner_peer_id,
+                owner_name,
+            } => {
+                if let Some(mut actor) = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+                {
+                    actor.owner_peer_id = owner_peer_id;
+                    actor.owner_name = owner_name;
+                    actor.vault_linked = false;
+                    let _ = self.save_and_broadcast_actor_update(&actor);
+                }
+            }
+            GmActionRequest::DeleteActor { actor_id } => self.delete_actor(actor_id),
+            GmActionRequest::ResolveDraftConflict {
+                actor_id,
+                resolution,
+            } => self.resolve_draft_conflict(actor_id, resolution),
+            GmActionRequest::GrantCurrency {
+                to_actor_id,
+                amount,
+            } => self.gm_grant_currency_to_actor(to_actor_id, amount),
+            GmActionRequest::StartEncounter => self.start_initiative_encounter(),
+            GmActionRequest::EndEncounter => self.end_initiative_encounter(),
+            GmActionRequest::StepInitiative { forward } => self.step_initiative_turn(forward),
+            GmActionRequest::EnrollSceneTokens { roll_mode_id } => {
+                let prev = std::mem::replace(&mut self.actor_roll_mode_id, roll_mode_id);
+                self.enroll_scene_tokens_in_initiative();
+                self.actor_roll_mode_id = prev;
+            }
+            GmActionRequest::EnrollAllPcs { roll_mode_id } => {
+                let prev = std::mem::replace(&mut self.actor_roll_mode_id, roll_mode_id);
+                self.enroll_all_pcs_in_initiative();
+                self.actor_roll_mode_id = prev;
+            }
+            GmActionRequest::EnrollActor {
+                actor_id,
+                roll_mode_id,
+            } => {
+                self.enroll_actor_in_initiative(actor_id, &roll_mode_id, true, Some(peer_id));
+            }
+            GmActionRequest::RollAllInitiative { roll_mode_id } => {
+                let prev = std::mem::replace(&mut self.actor_roll_mode_id, roll_mode_id);
+                self.roll_all_initiative();
+                self.actor_roll_mode_id = prev;
+            }
+            GmActionRequest::ClearInitiative => self.clear_initiative_encounter(),
+            GmActionRequest::SetInitiativeState { initiative } => {
+                if let Some(snap) = &mut self.snapshot {
+                    snap.initiative = initiative;
+                }
+                self.save_and_broadcast_initiative();
+            }
+            GmActionRequest::RaiseOpposition {
+                label,
+                target,
+                summary,
+                target_actor_id,
+            } => {
+                let challenge = OppositionChallenge {
+                    id: self.next_challenge_id,
+                    target_actor_id,
+                    source_actor_id: None,
+                    target_is_gm: false,
+                    label: label.clone(),
+                    target,
+                    summary: summary.clone(),
+                    pending_save: None,
+                };
+                self.next_challenge_id += 1;
+                let target_name = target_actor_id
+                    .and_then(|tid| {
+                        self.snapshot
+                            .as_ref()
+                            .and_then(|s| s.actors.iter().find(|a| a.id == tid))
+                            .map(|a| a.name.clone())
+                    })
+                    .unwrap_or_else(|| String::from("All"));
+                let content = format!("[Opposition -> {target_name}: {label}] {summary}");
+                self.append_combat_log("roll", nickname, &content);
+                self.push_challenge(challenge);
+            }
+            GmActionRequest::AnswerOpposition {
+                challenge_id,
+                responder_actor_id,
+                action_label: _,
+                expression: _,
+                push_as_contest: _,
+            } => {
+                let ch_opt = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.opposition_queue.iter().find(|c| c.id == challenge_id))
+                    .cloned();
+                if let Some(ch) = ch_opt {
+                    self.answer_gm_opposition_challenge(&ch, responder_actor_id);
+                }
+            }
+            GmActionRequest::RemoveOpposition { challenge_id } => {
+                self.remove_challenge(challenge_id);
+            }
+            GmActionRequest::ClearOpposition => self.clear_challenges(),
+            GmActionRequest::RemoveCompendiumSnapshot { snapshot_id } => {
+                self.remove_compendium_snapshot_from_campaign(&snapshot_id);
+            }
+        }
+    }
+
+    fn handle_remote_asset_upload(
+        &mut self,
+        peer_id: &str,
+        target: AssetUploadTarget,
+        prepared: PreparedImage,
+        reply: UploadAckSender,
+    ) {
+        if !self.is_host() || !self.is_co_gm_peer(peer_id) {
+            let _ = reply.send(AssetUploadAck {
+                ok: false,
+                message: String::from("Co-GM permission required"),
+                asset_hash: None,
+            });
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            let _ = reply.send(AssetUploadAck {
+                ok: false,
+                message: String::from("No open campaign on Host"),
+                asset_hash: None,
+            });
+            return;
+        };
+        if let Err(err) = store.store_asset(&prepared) {
+            let _ = reply.send(AssetUploadAck {
+                ok: false,
+                message: format!("Asset storage error: {err}"),
+                asset_hash: None,
+            });
+            return;
+        }
+        let asset_hash = prepared.hash.clone();
+        match target {
+            AssetUploadTarget::MapLibrary {
+                name,
+                map_kind,
+                place_on_scene_id,
+            } => {
+                let map_name = Self::resolve_map_import_name(
+                    Some(&name),
+                    &name,
+                    map_kind,
+                    snap.maps.len() + 1,
+                );
+                let map = match store.create_map(
+                    &map_name,
+                    map_kind,
+                    &prepared.hash,
+                    prepared.width,
+                    prepared.height,
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        let _ = reply.send(AssetUploadAck {
+                            ok: false,
+                            message: format!("Add map error: {err}"),
+                            asset_hash: None,
+                        });
+                        return;
+                    }
+                };
+                let map_id = map.id;
+                let saved_name = map.name.clone();
+                snap.maps.push(map.clone());
+                let mut placed_active = false;
+                if let Some(scene_id) = place_on_scene_id {
+                    if let Some(scene_idx) = snap.scenes.iter().position(|s| s.id == scene_id) {
+                        let (px, py) = snap.scenes[scene_idx].next_placement_origin(&snap.maps);
+                        if let Ok(placement) =
+                            store.add_map_to_scene(scene_id, map_id, px, py, 1.0)
+                        {
+                            snap.scenes[scene_idx].placements.push(placement);
+                            placed_active = snap.active_scene_id == Some(scene_id);
+                        }
+                    }
+                }
+                if self.net.is_hosting() {
+                    self.net.send_host(HostCommand::PublishMap {
+                        map,
+                        data: Some(prepared.data),
+                    });
+                    if placed_active {
+                        self.sync_active_scene_to_net();
+                    }
+                }
+                self.status_message = format!("Co-GM uploaded map '{saved_name}'.");
+                let _ = reply.send(AssetUploadAck {
+                    ok: true,
+                    message: format!("Uploaded map '{saved_name}'."),
+                    asset_hash: Some(asset_hash),
+                });
+            }
+            AssetUploadTarget::TokenPortrait { token_id } => {
+                let Some(token) = snap.tokens.iter_mut().find(|t| t.id == token_id) else {
+                    let _ = reply.send(AssetUploadAck {
+                        ok: false,
+                        message: String::from("Token not found"),
+                        asset_hash: None,
+                    });
+                    return;
+                };
+                token.image_asset_hash = Some(prepared.hash.clone());
+                let updated = token.clone();
+                if let Err(err) = store.update_token(&updated) {
+                    let _ = reply.send(AssetUploadAck {
+                        ok: false,
+                        message: format!("Token update error: {err}"),
+                        asset_hash: None,
+                    });
+                    return;
+                }
+                self.failed_token_image_hashes.remove(&asset_hash);
+                if self.net.is_hosting() {
+                    self.net.send_host(HostCommand::PublishAsset {
+                        asset_hash: prepared.hash,
+                        data: prepared.data,
+                    });
+                    self.net
+                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::TokenUpdated {
+                            token: updated,
+                        }));
+                }
+                self.status_message = String::from("Co-GM updated token portrait.");
+                let _ = reply.send(AssetUploadAck {
+                    ok: true,
+                    message: String::from("Updated token portrait."),
+                    asset_hash: Some(asset_hash),
+                });
+            }
+        }
+    }
+
     fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
             NetEvent::HostStarted { ticket } => {
@@ -9722,13 +10853,21 @@ impl AtelierApp {
             }
             NetEvent::PeerListUpdated { peers } => {
                 self.peers = peers;
-                if !self.is_remote_player {
+                if self.is_host() {
                     if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                         let mut changed = false;
                         for peer in self.peers.iter().filter(|p| !p.is_gm) {
                             let nick = peer.nickname.trim();
                             if nick.is_empty() {
                                 continue;
+                            }
+                            if let Some(co_gm) = self
+                                .persisted_co_gms
+                                .iter_mut()
+                                .find(|c| c.peer_id == peer.id && c.nickname != nick)
+                            {
+                                let _ = store.update_co_gm_nickname(&peer.id, nick);
+                                co_gm.nickname = nick.to_string();
                             }
                             let needs_sync = snap.actors.iter().any(|a| {
                                 a.owner_peer_id.as_deref() == Some(peer.id.as_str())
@@ -9753,18 +10892,22 @@ impl AtelierApp {
                 }
             }
             NetEvent::RemoteMoveToken {
-                token_id, x, y, ..
+                peer_id,
+                token_id,
+                x,
+                y,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     let active_scene_id = snap.active_scene().map(|s| s.id);
-                    if let Some(token) = snap
-                        .tokens
-                        .iter_mut()
-                        .find(|t| t.id == token_id && Some(t.scene_id) == active_scene_id)
-                    {
+                    if let Some(token) = snap.tokens.iter_mut().find(|t| {
+                        t.id == token_id
+                            && Some(t.scene_id) == active_scene_id
+                            && (t.visible_to_players || is_co_gm)
+                    }) {
                         if store.move_token(token_id, x, y).is_ok() {
                             token.x = x;
                             token.y = y;
@@ -9937,19 +11080,29 @@ impl AtelierApp {
                 name,
                 sheet_json,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let updated_req = self.snapshot.as_ref().and_then(|snap| {
                     snap.actors
                         .iter()
-                        .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                        .find(|a| {
+                            a.id == actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
+                        })
                         .and_then(|existing| {
-                            let clean_sheet = sanitize_player_sheet_json(
-                                self.active_pack.as_ref(),
-                                &existing.sheet_json,
-                                &sheet_json,
-                            )?;
+                            let clean_sheet = if is_co_gm {
+                                serde_json::from_str::<serde_json::Value>(&sheet_json)
+                                    .ok()
+                                    .filter(|v| v.is_object())?;
+                                sheet_json.clone()
+                            } else {
+                                sanitize_player_sheet_json(
+                                    self.active_pack.as_ref(),
+                                    &existing.sheet_json,
+                                    &sheet_json,
+                                )?
+                            };
                             let added_items =
                                 diff_inventory_additions(&existing.sheet_json, &clean_sheet);
                             let mut next = existing.clone();
@@ -9961,7 +11114,11 @@ impl AtelierApp {
                         })
                 });
                 if let Some((req, added_items)) = updated_req {
+                    let prev_len = self.pending_draft_conflicts.len();
                     self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
+                    if self.pending_draft_conflicts.len() != prev_len {
+                        self.sync_draft_conflicts_to_net();
+                    }
                     if self.save_and_broadcast_actor_update(&req).is_some() {
                         for (item_name, qty) in added_items {
                             let body = format!("{} added {} (x{}).", req.name, item_name, qty);
@@ -10023,7 +11180,11 @@ impl AtelierApp {
                         req.owner_name = Some(nickname.trim().to_string());
                     }
                     req.sheet_json = clean_draft_sheet;
+                    let prev_len = self.pending_draft_conflicts.len();
                     self.pending_draft_conflicts.retain(|c| c.actor_id != actor_id);
+                    if self.pending_draft_conflicts.len() != prev_len {
+                        self.sync_draft_conflicts_to_net();
+                    }
                     if let Some(saved) = self.save_and_broadcast_actor_update(&req) {
                         self.status_message =
                             format!("Synced offline draft for '{}' from {nickname}.", saved.name);
@@ -10042,6 +11203,7 @@ impl AtelierApp {
                         draft_sheet_json: clean_draft_sheet,
                         server_rev: existing.rev,
                     });
+                    self.sync_draft_conflicts_to_net();
                     self.status_message = format!(
                         "Draft conflict on '{}' from {nickname} — review in Characters tab.",
                         existing_name
@@ -10057,9 +11219,10 @@ impl AtelierApp {
                 push_as_contest,
                 contest_target_actor_id,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let mut queue_changed = false;
                 let mut contest_payload = None;
                 let mut save_payload = None;
@@ -10068,7 +11231,9 @@ impl AtelierApp {
                     if let Some(actor) = snap
                         .actors
                         .iter()
-                        .find(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                        .find(|a| {
+                            a.id == actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
+                        })
                     {
                         let actor_name = actor.name.clone();
                         let matched_challenge = challenge_id.and_then(|cid| {
@@ -10174,14 +11339,17 @@ impl AtelierApp {
                 preferred_slot_level,
                 preferred_slot_is_pact,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let filtered_targets: Option<Vec<i64>> = self.snapshot.as_ref().and_then(|snap| {
                     let actor_ok = snap
                         .actors
                         .iter()
-                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id));
+                        .any(|a| {
+                            a.id == actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
+                        });
                     if !actor_ok {
                         return None;
                     }
@@ -10190,7 +11358,9 @@ impl AtelierApp {
                         target_actor_ids
                             .into_iter()
                             .filter(|&tid| {
-                                tid == actor_id || public_targets.iter().any(|t| t.actor_id == tid)
+                                is_co_gm
+                                    || tid == actor_id
+                                    || public_targets.iter().any(|t| t.actor_id == tid)
                             })
                             .collect(),
                     )
@@ -10212,31 +11382,35 @@ impl AtelierApp {
                 actor_id,
                 roll_mode_id,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let allowed = self.snapshot.as_ref().is_some_and(|snap| {
-                    snap.actors
-                        .iter()
-                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id))
+                    snap.actors.iter().any(|a| {
+                        a.id == actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
+                    })
                 });
                 if allowed {
                     self.enroll_actor_in_initiative(actor_id, &roll_mode_id, true, Some(&peer_id));
                 }
             }
             NetEvent::RemoteEndActorTurn { peer_id, actor_id } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let can_end = self.snapshot.as_ref().is_some_and(|snap| {
-                    let owner_ok = snap
-                        .actors
-                        .iter()
-                        .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id));
-                    let is_active_turn = snap
-                        .initiative
-                        .active_entry()
-                        .is_some_and(|e| e.actor_id == Some(actor_id));
+                    let owner_ok = is_co_gm
+                        || snap
+                            .actors
+                            .iter()
+                            .any(|a| a.id == actor_id && actor_accessible_to(a, &peer_id));
+                    let is_active_turn = is_co_gm
+                        || snap
+                            .initiative
+                            .active_entry()
+                            .is_some_and(|e| e.actor_id == Some(actor_id));
                     owner_ok && is_active_turn
                 });
                 if can_end {
@@ -10251,13 +11425,14 @@ impl AtelierApp {
                 quantity,
                 currency,
             } => {
-                if self.is_remote_player {
+                if !self.is_host() {
                     return;
                 }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
                 let allowed = self.snapshot.as_ref().is_some_and(|snap| {
-                    snap.actors
-                        .iter()
-                        .any(|a| a.id == from_actor_id && actor_accessible_to(a, &peer_id))
+                    snap.actors.iter().any(|a| {
+                        a.id == from_actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
+                    })
                 });
                 if allowed {
                     self.execute_inventory_transfer_authoritative(
@@ -10271,8 +11446,35 @@ impl AtelierApp {
                 }
             }
             NetEvent::RemoteUpsertCompendiumSnapshot { snapshot, .. } => {
-                if !self.is_remote_player && !is_character_derived_snapshot(&snapshot) {
+                if self.is_host() && !is_character_derived_snapshot(&snapshot) {
                     let _ = self.save_and_broadcast_compendium_snapshot(snapshot);
+                }
+            }
+            NetEvent::RemoteGmAction {
+                peer_id,
+                nickname,
+                action,
+            } => {
+                self.handle_remote_gm_action(&peer_id, &nickname, *action);
+            }
+            NetEvent::RemoteAssetUpload {
+                peer_id,
+                target,
+                prepared,
+                reply,
+            } => {
+                self.handle_remote_asset_upload(&peer_id, target, prepared, reply);
+            }
+            NetEvent::AssetUploadCompleted {
+                ok,
+                message,
+                asset_hash: _,
+            } => {
+                self.status_message = message.clone();
+                if !ok {
+                    self.map_import_error = Some(message);
+                } else {
+                    self.map_import_error = None;
                 }
             }
             NetEvent::ClientConnected {
@@ -10686,11 +11888,46 @@ impl AtelierApp {
                     ServerBroadcast::Rejected { reason } => {
                         self.status_message = format!("Rejected by GM: {reason}");
                     }
+                    ServerBroadcast::SnapshotReplaced {
+                        snapshot,
+                        role_is_co_gm,
+                        ..
+                    } => {
+                        let local_id = self.local_peer_id();
+                        if let Some(me) = self.peers.iter_mut().find(|p| p.id == local_id) {
+                            me.is_co_gm = role_is_co_gm;
+                        }
+                        self.snapshot = Some(*snapshot);
+                        self.restore_active_scene_camera();
+                        if role_is_co_gm {
+                            self.push_local_notification(
+                                "Promoted to Co-GM",
+                                "You now have delegated GM access for this campaign.",
+                            );
+                            self.status_message =
+                                String::from("Promoted to Co-GM by the Host.");
+                        } else {
+                            self.clear_remote_gm_ui_on_revoke();
+                            self.push_local_notification(
+                                "Co-GM Revoked",
+                                "Your role returned to Player.",
+                            );
+                            self.status_message =
+                                String::from("Co-GM permissions revoked by the Host.");
+                        }
+                    }
+                    ServerBroadcast::DraftConflictsUpdated { conflicts } => {
+                        if self.is_remote_co_gm() || conflicts.is_empty() {
+                            self.pending_draft_conflicts = conflicts;
+                        }
+                    }
                     ServerBroadcast::HostClosed => {
                         self.is_remote_player = false;
                         self.connected_lobby_id = None;
                         self.pending_vault_create_link = None;
                         self.pending_vault_pushes.clear();
+                        self.pending_draft_conflicts.clear();
+                        self.requested_remote_asset_hashes.clear();
                         self.reset_ddb_campaign_ui_state();
                         self.snapshot = None;
                         self.set_active_pack(None);
@@ -10705,16 +11942,25 @@ impl AtelierApp {
             }
             NetEvent::AssetReady { hash, bytes } => {
                 self.failed_map_hashes.remove(&hash);
+                let should_decode_thumb = self.is_remote_co_gm()
+                    && !self.canvas.map_thumbnails.contains_key(&hash)
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.maps.iter().any(|m| m.asset_hash == hash));
                 self.remote_assets.insert(
                     hash.clone(),
                     AssetRecord {
-                        hash,
+                        hash: hash.clone(),
                         mime: String::from("application/octet-stream"),
                         width: 0,
                         height: 0,
                         data: bytes,
                     },
                 );
+                if should_decode_thumb {
+                    self.queue_missing_map_thumbnails(vec![hash]);
+                }
             }
             NetEvent::Disconnected { reason } => {
                 self.pending_join_id = None;
@@ -10724,6 +11970,8 @@ impl AtelierApp {
                 if self.is_remote_player {
                     self.is_remote_player = false;
                     self.connected_lobby_id = None;
+                    self.pending_draft_conflicts.clear();
+                    self.requested_remote_asset_hashes.clear();
                     self.reset_ddb_campaign_ui_state();
                     self.snapshot = None;
                     self.peers.clear();
@@ -11032,15 +12280,19 @@ impl AtelierApp {
                 });
         }
 
+        let has_gm = self.has_gm_access();
+        let is_co_gm = self.is_remote_co_gm();
         let is_remote = self.is_remote_player;
         let local_peer = self.local_peer_id();
+        let mut pending_remote_placement: Option<(i64, atelier_core::campaign::SceneMapPlacement)> =
+            None;
         let canvas_rect = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
             .show_inside(ui, |ui| {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
                 };
-                sync_local_token_health_bars(snap, is_remote, &local_peer);
+                sync_local_token_health_bars(snap, !has_gm, &local_peer);
                 let Some(active_idx) = snap.active_scene_index() else {
                     return ui.max_rect();
                 };
@@ -11054,13 +12306,13 @@ impl AtelierApp {
                     &mut snap.scenes[active_idx],
                     &snap.maps,
                     &mut snap.tokens,
-                    !is_remote,
+                    has_gm,
                 );
                 let mut placement_dirty = false;
                 for action in actions {
                     match action {
                         CanvasAction::TokenMoved { token_id, x, y } => {
-                            if self.is_remote_player {
+                            if is_remote {
                                 self.net.send_client(ClientCommand::SendRequest(
                                     ClientRequest::MoveToken { token_id, x, y },
                                 ));
@@ -11077,7 +12329,7 @@ impl AtelierApp {
                             }
                         }
                         CanvasAction::PlacementMoved { placement_id, x, y } => {
-                            if !self.is_remote_player {
+                            if has_gm {
                                 if let Some(p) = snap.scenes[active_idx]
                                     .placements
                                     .iter_mut()
@@ -11085,7 +12337,9 @@ impl AtelierApp {
                                 {
                                     p.x = x;
                                     p.y = y;
-                                    if let Some(store) = &self.store {
+                                    if is_co_gm {
+                                        pending_remote_placement = Some((scene_id, p.clone()));
+                                    } else if let Some(store) = &self.store {
                                         if let Err(err) = store.update_scene_map_placement(p) {
                                             self.status_message =
                                                 format!("Map move save error: {err}");
@@ -11105,12 +12359,18 @@ impl AtelierApp {
             })
             .inner;
 
+        if let Some((scene_id, placement)) = pending_remote_placement {
+            self.send_gm_action(GmActionRequest::UpdatePlacement {
+                scene_id,
+                placement,
+            });
+        }
         self.render_hud_overlays(&ctx, canvas_rect);
         self.sync_active_camera_persistence(&ctx);
-        if self.maps_popup_open && !self.is_remote_player {
+        if self.maps_popup_open && self.has_gm_access() {
             self.render_maps_popup(&ctx);
         }
-        if self.scenes_popup_open && !self.is_remote_player {
+        if self.scenes_popup_open && self.has_gm_access() {
             self.render_scenes_popup(&ctx);
         }
         self.render_compendium_modals(&ctx);
@@ -11228,7 +12488,7 @@ impl AtelierApp {
                                             self.render_role_header(
                                                 ui,
                                                 "Player / Co-GM",
-                                                Some("Co-GM permissions and shared prep are planned for a future release."),
+                                                Some("Join as a Player by default; unlock Co-GM controls when promoted by the campaign Host."),
                                             );
                                             ui.add_space(14.0);
                                             self.render_player_launcher(ui);
@@ -11297,7 +12557,7 @@ impl AtelierApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(theme::muted(
-                        "Co-GM delegation and shared prep permissions are coming in a future update.",
+                        "Join as a Player by default; unlock Co-GM controls when promoted by the campaign Host.",
                     ))
                     .wrap(),
                 );
@@ -16133,6 +17393,7 @@ impl AtelierApp {
                                         }
                                     });
                             };
+                            let has_gm_access = self.has_gm_access();
                             let draw_snapshot_preview = |ui: &mut egui::Ui,
                                                          selected_actor: &mut Option<i64>,
                                                          actor_changed: &mut bool,
@@ -16156,7 +17417,7 @@ impl AtelierApp {
                                     );
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        if !self.is_remote_player
+                                        if has_gm_access
                                             && entry.category.eq_ignore_ascii_case("monsters")
                                             && ui
                                                 .add(theme::primary_button(
@@ -16192,7 +17453,7 @@ impl AtelierApp {
                                             ui.label(theme::muted(
                                                 "Auto-synced from campaign PCs",
                                             ));
-                                        } else if !self.is_remote_player
+                                        } else if has_gm_access
                                             && ui
                                                 .add(theme::danger_button(
                                                     icons::TRASH,
@@ -16301,6 +17562,7 @@ impl AtelierApp {
                                         }
                                     });
                             };
+                            let has_gm_access = self.has_gm_access();
                             let draw_entry_preview = |ui: &mut egui::Ui,
                                                       selected_actor: &mut Option<i64>,
                                                       actor_changed: &mut bool,
@@ -16321,7 +17583,7 @@ impl AtelierApp {
                                     if has_campaign || !vault_targets.is_empty() {
                                         ui.add_space(8.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            if !self.is_remote_player
+                                            if has_gm_access
                                                 && has_campaign
                                                 && active.entry.category.eq_ignore_ascii_case("monsters")
                                                 && ui
@@ -16619,7 +17881,14 @@ impl AtelierApp {
                             ui.add(egui::Label::new(theme::section_title(name)).truncate())
                                 .on_hover_text(&self.status_message);
                         });
-                        if self.is_remote_player {
+                        if self.is_remote_co_gm() {
+                            ui.label(
+                                egui::RichText::new("CO-GM")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_BRASS)
+                                    .strong(),
+                            );
+                        } else if self.is_remote_player {
                             ui.label(
                                 egui::RichText::new("PLAYER")
                                     .size(11.0)
@@ -16823,7 +18092,7 @@ impl AtelierApp {
         dice_rect: egui::Rect,
         bottom_tools_rect: egui::Rect,
     ) {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             return;
         }
         let Some(selected_pid) = self.canvas.selected_placement_id else {
@@ -17056,7 +18325,22 @@ impl AtelierApp {
             if placement.map_kind == MapKind::World {
                 placement.grid_kind = GridKind::None;
             }
-            if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            if self.is_remote_co_gm() {
+                if let Some(snap) = &mut self.snapshot {
+                    if let Some(sc) = snap.active_scene_mut() {
+                        let scene_id = sc.id;
+                        if let Some(existing) =
+                            sc.placements.iter_mut().find(|p| p.id == selected_pid)
+                        {
+                            *existing = placement.clone();
+                        }
+                        self.send_gm_action(GmActionRequest::UpdatePlacement {
+                            scene_id,
+                            placement,
+                        });
+                    }
+                }
+            } else if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                 if let Err(err) = store.update_scene_map_placement(&placement) {
                     self.status_message = format!("Placement save error: {err}");
                 } else if let Some(sc) = snap.active_scene_mut() {
@@ -17287,7 +18571,7 @@ impl AtelierApp {
     }
 
     fn render_scene_controls(&mut self, ui: &mut egui::Ui) {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             return;
         }
         let mut spawn_clicked = false;
@@ -17385,7 +18669,7 @@ impl AtelierApp {
     }
 
     fn render_maps_popup(&mut self, ctx: &egui::Context) {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             self.maps_popup_open = false;
             return;
         }
@@ -18053,7 +19337,7 @@ impl AtelierApp {
     }
 
     fn render_scenes_popup(&mut self, ctx: &egui::Context) {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             self.scenes_popup_open = false;
             return;
         }
@@ -18526,7 +19810,19 @@ impl AtelierApp {
     }
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
-        if !self.peers.is_empty() {
+        let offline_co_gms: Vec<CoGmRecord> = if self.is_host() {
+            self.persisted_co_gms
+                .iter()
+                .filter(|c| !self.peers.iter().any(|p| p.id == c.peer_id))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !self.peers.is_empty() || !offline_co_gms.is_empty() {
+            let mut promote_peer: Option<(String, String)> = None;
+            let mut revoke_peer_id: Option<String> = None;
+            let is_host = self.is_host();
             theme::show_full_width_subcard(ui, |ui| {
                 ui.label(theme::section_icon_title(
                     icons::USERS,
@@ -18537,6 +19833,8 @@ impl AtelierApp {
                     ui.horizontal(|ui| {
                         let (badge, color) = if peer.is_gm {
                             ("GM", theme::ACCENT_BRASS)
+                        } else if peer.is_co_gm {
+                            ("Co-GM", theme::ACCENT_BRASS)
                         } else {
                             ("Player", canvas::parse_hex_color(&peer.accent_color))
                         };
@@ -18544,10 +19842,69 @@ impl AtelierApp {
                         ui.label(&peer.nickname)
                             .on_hover_text(format!("Peer ID: {}", peer.id));
                         ui.label(egui::RichText::new(badge).size(11.0).color(color));
+                        if is_host && !peer.is_gm {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if peer.is_co_gm {
+                                        if ui
+                                            .add(theme::small_button("Revoke"))
+                                            .on_hover_text("Revoke Co-GM permissions immediately")
+                                            .clicked()
+                                        {
+                                            revoke_peer_id = Some(peer.id.clone());
+                                        }
+                                    } else if ui
+                                        .add(theme::small_button("Promote"))
+                                        .on_hover_text("Grant campaign-persisted Co-GM permissions")
+                                        .clicked()
+                                    {
+                                        promote_peer =
+                                            Some((peer.id.clone(), peer.nickname.clone()));
+                                    }
+                                },
+                            );
+                        }
                     });
+                }
+                if !offline_co_gms.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("Saved Co-GMs (offline)"));
+                    for co_gm in &offline_co_gms {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").size(10.0).color(theme::TEXT_MUTED));
+                            ui.label(&co_gm.nickname)
+                                .on_hover_text(format!("Peer ID: {}", co_gm.peer_id));
+                            ui.label(
+                                egui::RichText::new("Co-GM")
+                                    .size(11.0)
+                                    .color(theme::ACCENT_BRASS),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(theme::small_button("Revoke"))
+                                        .on_hover_text("Remove saved Co-GM grant")
+                                        .clicked()
+                                    {
+                                        revoke_peer_id = Some(co_gm.peer_id.clone());
+                                    }
+                                },
+                            );
+                        });
+                    }
                 }
             });
             ui.add_space(8.0);
+            if let Some((pid, nick)) = promote_peer {
+                self.grant_co_gm(&pid, &nick);
+            }
+            if let Some(pid) = revoke_peer_id {
+                self.revoke_co_gm(&pid);
+            }
         }
 
         if let Some((round, active_name, active_owned_actor_id)) =
@@ -18587,7 +19944,7 @@ impl AtelierApp {
                     {
                         open_init_tab = true;
                     }
-                    if !self.is_remote_player {
+                    if self.has_gm_access() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(theme::small_button(">"))
@@ -18646,7 +20003,7 @@ impl AtelierApp {
             format!("Init ({init_count})")
         };
 
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             theme::show_full_width_subcard(ui, |ui| {
                 ui.columns(2, |cols| {
                     if cols[0]
@@ -18744,7 +20101,7 @@ impl AtelierApp {
     }
 
     fn render_initiative_tab(&mut self, ui: &mut egui::Ui) {
-        let is_gm = !self.is_remote_player;
+        let is_gm = self.has_gm_access();
         let local_peer = self.local_peer_id();
         let Some(snap_ro) = self.snapshot.as_ref() else {
             ui.label(theme::muted("Open or join a campaign to track initiative."));
@@ -19528,14 +20885,14 @@ impl AtelierApp {
     }
 
     fn render_play_tab(&mut self, ui: &mut egui::Ui) {
-        if !self.is_remote_player && ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH {
+        if self.has_gm_access() && ui.available_width() >= TWO_COL_DRAWER_MIN_WIDTH {
             ui.columns(2, |cols| {
                 self.render_play_tab_left_cards(&mut cols[0]);
                 self.render_play_tab_right_cards(&mut cols[1]);
             });
         } else {
             self.render_play_tab_left_cards(ui);
-            if !self.is_remote_player {
+            if self.has_gm_access() {
                 ui.add_space(8.0);
             }
             self.render_play_tab_right_cards(ui);
@@ -19544,7 +20901,7 @@ impl AtelierApp {
 
     fn render_play_tab_left_cards(&mut self, ui: &mut egui::Ui) {
         self.render_scene_controls(ui);
-        if !self.is_remote_player {
+        if self.has_gm_access() {
             ui.add_space(8.0);
             let snap_count = self
                 .snapshot
@@ -19575,15 +20932,17 @@ impl AtelierApp {
                     }
                 });
             });
-            ui.add_space(8.0);
-            self.render_ddb_campaign_link_card(ui);
+            if self.is_host() {
+                ui.add_space(8.0);
+                self.render_ddb_campaign_link_card(ui);
+            }
             ui.add_space(8.0);
             self.render_gm_add_monster_subcard(ui);
         }
     }
 
     fn render_play_tab_right_cards(&mut self, ui: &mut egui::Ui) {
-        if !self.is_remote_player {
+        if self.has_gm_access() {
             let selected_scene_token_ids: Vec<i64> = {
                 let raw = self.canvas.effective_selected_token_ids();
                 if let Some(snap) = &self.snapshot {
@@ -19911,36 +21270,50 @@ impl AtelierApp {
                 }
                 if token_updated {
                     let local_peer = self.local_peer_id();
-                    let mut init_sync_needed = false;
-                    if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                        sync_local_token_health_bars(snap, false, &local_peer);
-                        if let Some(token) = snap.tokens.iter().find(|t| t.id == selected_id).cloned()
-                        {
-                            let active_scene_id = snap.active_scene().map(|s| s.id);
-                            for entry in &mut snap.initiative.entries {
-                                let matches_tok = entry.token_id == Some(token.id)
-                                    || (active_scene_id == Some(token.scene_id)
-                                        && token.actor_id.is_some()
-                                        && entry.actor_id == token.actor_id);
-                                if matches_tok && entry.hidden_from_players != !token.visible_to_players
-                                {
-                                    entry.hidden_from_players = !token.visible_to_players;
-                                    init_sync_needed = true;
-                                }
-                            }
-                            if let Err(err) = store.update_token(&token) {
-                                self.status_message = format!("Token update error: {err}");
-                            } else if self.net.is_hosting() {
-                                self.net
-                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
-                                self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::TokenUpdated { token },
-                                ));
+                    if self.is_remote_co_gm() {
+                        if let Some(snap) = &mut self.snapshot {
+                            sync_local_token_health_bars(snap, false, &local_peer);
+                            if let Some(token) =
+                                snap.tokens.iter().find(|t| t.id == selected_id).cloned()
+                            {
+                                self.send_gm_action(GmActionRequest::UpdateToken { token });
                             }
                         }
-                    }
-                    if init_sync_needed {
-                        self.save_and_broadcast_initiative();
+                    } else {
+                        let mut init_sync_needed = false;
+                        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                            sync_local_token_health_bars(snap, false, &local_peer);
+                            if let Some(token) =
+                                snap.tokens.iter().find(|t| t.id == selected_id).cloned()
+                            {
+                                let active_scene_id = snap.active_scene().map(|s| s.id);
+                                for entry in &mut snap.initiative.entries {
+                                    let matches_tok = entry.token_id == Some(token.id)
+                                        || (active_scene_id == Some(token.scene_id)
+                                            && token.actor_id.is_some()
+                                            && entry.actor_id == token.actor_id);
+                                    if matches_tok
+                                        && entry.hidden_from_players != !token.visible_to_players
+                                    {
+                                        entry.hidden_from_players = !token.visible_to_players;
+                                        init_sync_needed = true;
+                                    }
+                                }
+                                if let Err(err) = store.update_token(&token) {
+                                    self.status_message = format!("Token update error: {err}");
+                                } else if self.net.is_hosting() {
+                                    self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                        snap.clone(),
+                                    )));
+                                    self.net.send_host(HostCommand::Broadcast(
+                                        ServerBroadcast::TokenUpdated { token },
+                                    ));
+                                }
+                            }
+                        }
+                        if init_sync_needed {
+                            self.save_and_broadcast_initiative();
+                        }
                     }
                 }
                 if let Some((aid, delta)) = hp_delta_action {
@@ -19974,14 +21347,14 @@ impl AtelierApp {
             }
         }
         self.render_gm_opposition_card(ui);
-        if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
+        if self.has_gm_access() && !self.pending_draft_conflicts.is_empty() {
             ui.add_space(8.0);
             self.render_draft_conflicts_card(ui);
         }
     }
 
     fn render_draft_conflicts_card(&mut self, ui: &mut egui::Ui) {
-        if self.is_remote_player || self.pending_draft_conflicts.is_empty() {
+        if !self.has_gm_access() || self.pending_draft_conflicts.is_empty() {
             return;
         }
         let conflicts = self.pending_draft_conflicts.clone();
@@ -20051,7 +21424,7 @@ impl AtelierApp {
     }
 
     fn render_gm_opposition_card(&mut self, ui: &mut egui::Ui) {
-        if self.is_remote_player {
+        if !self.has_gm_access() {
             return;
         }
         let actors: Vec<ActorRecord> = self
@@ -20456,7 +21829,7 @@ impl AtelierApp {
         self.snapshot
             .as_ref()
             .map(|s| {
-                if self.is_remote_player {
+                if !self.has_gm_access() {
                     s.actors
                         .iter()
                         .filter(|a| actor_accessible_to(a, &local_peer))
@@ -20474,7 +21847,7 @@ impl AtelierApp {
         if !self.is_remote_player {
             self.render_ddb_campaign_auto_prompt(ui, "chars_tab");
         }
-        if !self.is_remote_player && !self.pending_draft_conflicts.is_empty() {
+        if self.has_gm_access() && !self.pending_draft_conflicts.is_empty() {
             self.render_draft_conflicts_card(ui);
             ui.add_space(8.0);
         }
@@ -20605,7 +21978,7 @@ impl AtelierApp {
             ui.add_space(6.0);
 
             if actors.is_empty() {
-                ui.label(theme::muted(if self.is_remote_player {
+                ui.label(theme::muted(if !self.has_gm_access() {
                     "Create your character above or wait for the GM to assign one."
                 } else {
                     "Create a character sheet above to assign and roll checks."
@@ -20621,7 +21994,7 @@ impl AtelierApp {
                         _ => pc_count += 1,
                     }
                 }
-                if !self.is_remote_player {
+                if self.has_gm_access() {
                     ui.horizontal(|ui| {
                         ui.label(theme::muted("Filter"));
                         let filter_label = match self.actor_kind_filter {
@@ -20688,7 +22061,7 @@ impl AtelierApp {
                 });
                 ui.add_space(4.0);
 
-                let active_filter = if self.is_remote_player {
+                let active_filter = if !self.has_gm_access() {
                     ActorKindFilter::All
                 } else {
                     self.actor_kind_filter
@@ -20781,7 +22154,7 @@ impl AtelierApp {
             return;
         }
 
-        let active_filter = if self.is_remote_player {
+        let active_filter = if !self.has_gm_access() {
             ActorKindFilter::All
         } else {
             self.actor_kind_filter
@@ -20811,7 +22184,7 @@ impl AtelierApp {
             .snapshot
             .as_ref()
             .map(|s| {
-                if self.is_remote_player {
+                if !self.has_gm_access() {
                     s.public_targets
                         .iter()
                         .filter(|t| t.actor_id != updated_actor.id)
@@ -20884,8 +22257,8 @@ impl AtelierApp {
         let header_meta = CharacterHeaderMeta {
             portrait_tex: campaign_portrait_tex,
             meta_badge: &campaign_meta_badge,
-            show_gm_controls: !self.is_remote_player,
-            show_read_only_hint: self.is_remote_player && !can_edit,
+            show_gm_controls: self.has_gm_access(),
+            show_read_only_hint: !self.has_gm_access() && !can_edit,
             edition: campaign_edition.as_deref(),
         };
 
@@ -22029,7 +23402,7 @@ impl AtelierApp {
                             "Reply escalates back to challenger if you beat target",
                         ));
                     } else {
-                        let contest_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                        let contest_candidates: Vec<(i64, String)> = if !self.has_gm_access() {
                             self.snapshot
                                 .as_ref()
                                 .map(|s| {
@@ -23449,7 +24822,7 @@ impl AtelierApp {
 
                         // Target selector row (campaign view only)
                         if !ctx.is_standalone_vault {
-                            let target_candidates: Vec<(i64, String)> = if self.is_remote_player {
+                            let target_candidates: Vec<(i64, String)> = if !self.has_gm_access() {
                                 self.snapshot
                                     .as_ref()
                                     .map(|s| {
@@ -23936,7 +25309,7 @@ impl AtelierApp {
                                                     !self.inventory_transfer_open;
                                             }
                                             if !ctx.is_standalone_vault
-                                                && !self.is_remote_player
+                                                && self.has_gm_access()
                                                 && ui
                                                     .add(theme::small_button(
                                                         if self.inventory_grant_coins_open {
@@ -23981,7 +25354,7 @@ impl AtelierApp {
                                     }
                                 });
 
-                                if !self.is_remote_player && self.inventory_grant_coins_open {
+                                if self.has_gm_access() && self.inventory_grant_coins_open {
                                     ui.add_space(4.0);
                                     theme::show_field_group_block(ui, |ui| {
                                         ui.label(theme::muted("GM Coin Grant"));
@@ -30391,6 +31764,7 @@ mod tests {
                 id: String::from("gm"),
                 nickname: String::from("GM"),
                 is_gm: true,
+                is_co_gm: false,
                 accent_color: String::from("#d4a359"),
             }],
             active_assets: vec![],
@@ -36803,6 +38177,7 @@ mod tests {
                 id: alice_peer_id.clone(),
                 nickname: String::from("Alice"),
                 is_gm: false,
+                is_co_gm: false,
                 accent_color: String::from("#3b82f6"),
             }],
         });
@@ -36875,6 +38250,7 @@ mod tests {
                 id: bob_peer_id.clone(),
                 nickname: String::from("Bob"),
                 is_gm: false,
+                is_co_gm: false,
                 accent_color: String::from("#22c55e"),
             }],
         });
@@ -45947,6 +47323,463 @@ mod tests {
         let aria_parsed = aria_pack.parse_sheet(&aria_after.sheet_json);
         let aria_acts = extract_actor_actions(&aria_parsed, &serde_json::Map::new());
         assert_eq!(aria_acts[0].damage_parts[0].formula, "2d8");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn co_gm_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_{label}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn co_gm_test_png_bytes() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    #[test]
+    fn co_gm_host_handlers_execute_delegated_actions_uploads_and_reject_unauthorized() {
+        let dir = co_gm_temp_dir("co_gm_host_handlers");
+        let db_path = dir.join("campaign.sqlite");
+        let mut app = AtelierApp {
+            campaigns_dir: dir.clone(),
+            campaign_name_input: String::from("Co-GM Host Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        assert!(app.persisted_co_gms.is_empty());
+
+        let co_gm_id = String::from("peer-kestrel");
+        let player_id = String::from("peer-aria");
+        app.handle_net_event(NetEvent::PeerListUpdated {
+            peers: vec![
+                PeerInfo {
+                    id: co_gm_id.clone(),
+                    nickname: String::from("Kestrel"),
+                    is_gm: false,
+                    is_co_gm: false,
+                    accent_color: String::from("#eab308"),
+                },
+                PeerInfo {
+                    id: player_id.clone(),
+                    nickname: String::from("Aria"),
+                    is_gm: false,
+                    is_co_gm: false,
+                    accent_color: String::from("#3b82f6"),
+                },
+            ],
+        });
+
+        // Unauthorized peer action is ignored by Host.
+        let initial_scenes = app.snapshot.as_ref().unwrap().scenes.len();
+        app.handle_remote_gm_action(
+            &player_id,
+            "Aria",
+            GmActionRequest::CreateScene {
+                name: String::from("Forbidden Hall"),
+            },
+        );
+        assert_eq!(app.snapshot.as_ref().unwrap().scenes.len(), initial_scenes);
+
+        // Unauthorized upload replies error ack.
+        let map_bytes = co_gm_test_png_bytes();
+        let prepared = atelier_core::assets::prepare_map_image(&map_bytes).unwrap();
+        let (tx, mut rx) = atelier_net::session::upload_ack_channel();
+        app.handle_remote_asset_upload(
+            &player_id,
+            AssetUploadTarget::MapLibrary {
+                name: String::from("No Map"),
+                map_kind: MapKind::Zone,
+                place_on_scene_id: None,
+            },
+            prepared.clone(),
+            tx,
+        );
+        let unauth_ack = rx.try_recv().unwrap();
+        assert!(!unauth_ack.ok);
+
+        // Host grants Co-GM -> persists across reopen and refreshes nickname on reconnect.
+        app.grant_co_gm(&co_gm_id, "Kestrel");
+        assert!(app.is_co_gm_peer(&co_gm_id));
+        app.handle_net_event(NetEvent::PeerListUpdated {
+            peers: vec![PeerInfo {
+                id: co_gm_id.clone(),
+                nickname: String::from("Kestrel II"),
+                is_gm: false,
+                is_co_gm: true,
+                accent_color: String::from("#eab308"),
+            }],
+        });
+        assert_eq!(app.persisted_co_gms[0].nickname, "Kestrel II");
+
+        // Co-GM creates scene, uploads map + places it, spawns monster, toggles token visibility.
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::CreateScene {
+                name: String::from("Cinder Keep"),
+            },
+        );
+        let keep_id = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .scenes
+            .iter()
+            .find(|s| s.name == "Cinder Keep")
+            .unwrap()
+            .id;
+
+        let (tx2, mut rx2) = atelier_net::session::upload_ack_channel();
+        app.handle_remote_asset_upload(
+            &co_gm_id,
+            AssetUploadTarget::MapLibrary {
+                name: String::from("Keep Floor"),
+                map_kind: MapKind::Zone,
+                place_on_scene_id: Some(keep_id),
+            },
+            prepared.clone(),
+            tx2,
+        );
+        let ok_ack = rx2.try_recv().unwrap();
+        assert!(ok_ack.ok);
+        assert_eq!(app.snapshot.as_ref().unwrap().maps.len(), 1);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().active_scene().unwrap().placements.len(),
+            1
+        );
+
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::CreateGmActor {
+                name: String::from("Ash Brute"),
+                sheet_json: r#"{"actor_kind":"monster","hp":22,"max_hp":22}"#.into(),
+                owner_peer_id: None,
+                owner_name: None,
+                spawn_token_size: Some(2.0),
+                spawn_token_color: Some(String::from("#ef4444")),
+            },
+        );
+        let brute_id = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.name == "Ash Brute")
+            .unwrap()
+            .id;
+        let tok_id = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tokens
+            .iter()
+            .find(|t| t.actor_id == Some(brute_id))
+            .unwrap()
+            .id;
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::SetTokensVisibility {
+                token_ids: vec![tok_id],
+                visible: false,
+            },
+        );
+        assert!(!app.snapshot.as_ref().unwrap().tokens[0].visible_to_players);
+
+        // Co-GM uploads token portrait.
+        let tok_prep = atelier_core::assets::prepare_token_image(&map_bytes).unwrap();
+        let (tx3, mut rx3) = atelier_net::session::upload_ack_channel();
+        app.handle_remote_asset_upload(
+            &co_gm_id,
+            AssetUploadTarget::TokenPortrait { token_id: tok_id },
+            tok_prep.clone(),
+            tx3,
+        );
+        assert!(rx3.try_recv().unwrap().ok);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().tokens[0]
+                .image_asset_hash
+                .as_deref(),
+            Some(tok_prep.hash.as_str())
+        );
+
+        // Co-GM raises opposition, starts initiative, and resolves a draft conflict.
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::RaiseOpposition {
+                label: String::from("Trap Check"),
+                target: 14,
+                summary: String::from("Static 14"),
+                target_actor_id: None,
+            },
+        );
+        assert_eq!(app.snapshot.as_ref().unwrap().opposition_queue.len(), 1);
+        app.pending_draft_conflicts.push(PendingDraftConflict {
+            actor_id: brute_id,
+            peer_id: player_id.clone(),
+            peer_nickname: String::from("Aria"),
+            base_rev: 1,
+            base_name: String::from("Ash Brute"),
+            base_sheet_json: r#"{"actor_kind":"monster","hp":22,"max_hp":22}"#.into(),
+            draft_name: String::from("Ash Brute"),
+            draft_sheet_json: r#"{"actor_kind":"monster","hp":18,"max_hp":22}"#.into(),
+            server_rev: 1,
+        });
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::ResolveDraftConflict {
+                actor_id: brute_id,
+                resolution: DraftResolution::AcceptDraft,
+            },
+        );
+        assert!(app.pending_draft_conflicts.is_empty());
+
+        // Derived snapshot deletion stays blocked even for Co-GM.
+        let pc_id = app
+            .store
+            .as_ref()
+            .unwrap()
+            .create_actor(
+                "Kestrel",
+                None,
+                r#"{"actor_kind":"pc","sheet_spells":[{"id":"s1","name":"Spark Flick"}]}"#,
+            )
+            .unwrap();
+        app.snapshot.as_mut().unwrap().actors.push(pc_id);
+        app.sync_character_compendium_snapshots();
+        let derived_id = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .compendium_snapshots
+            .iter()
+            .find(|s| is_character_derived_snapshot(s))
+            .unwrap()
+            .id
+            .clone();
+        app.handle_remote_gm_action(
+            &co_gm_id,
+            "Kestrel II",
+            GmActionRequest::RemoveCompendiumSnapshot {
+                snapshot_id: derived_id.clone(),
+            },
+        );
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .compendium_snapshots
+            .iter()
+            .any(|s| s.id == derived_id));
+
+        // Revoke removes persisted grant cleanly.
+        app.revoke_co_gm(&co_gm_id);
+        assert!(!app.is_co_gm_peer(&co_gm_id));
+        let reopened = CampaignStore::open(&db_path).unwrap();
+        assert!(reopened.list_co_gms().unwrap().is_empty());
+        drop(reopened);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn co_gm_ui_launcher_copy_promote_revoke_live_cleanup_and_host_only_hiding() {
+        let dir = co_gm_temp_dir("co_gm_ui");
+        let db_path = dir.join("campaign.sqlite");
+        let collect_texts = |out: egui::FullOutput| -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                out.shapes.iter().map(|c| &c.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Vec(inner) => stack.extend(inner.iter()),
+                    egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                    _ => {}
+                }
+            }
+            texts
+        };
+
+        // 1. Launcher copy reflects live Host-granted Co-GM delegation.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut launcher_app = AtelierApp::default();
+        let role_texts =
+            collect_texts(ctx.run_ui(input.clone(), |ui| launcher_app.render_ui(ui)));
+        assert!(role_texts
+            .iter()
+            .any(|t| t.contains("unlock Co-GM controls when promoted by the campaign Host")));
+        assert!(!role_texts.iter().any(|t| t.contains("future update")));
+        launcher_app.select_launcher_role(LauncherRole::Player);
+        let player_launcher_texts =
+            collect_texts(ctx.run_ui(input.clone(), |ui| launcher_app.render_ui(ui)));
+        assert!(player_launcher_texts
+            .iter()
+            .any(|t| t.contains("unlock Co-GM controls when promoted by the campaign Host")));
+        assert!(!player_launcher_texts
+            .iter()
+            .any(|t| t.contains("planned for a future release")));
+
+        // 2. Host Lobby Peers shows Promote/Revoke and offline Saved Co-GMs.
+        let mut host = AtelierApp {
+            campaigns_dir: dir.clone(),
+            campaign_name_input: String::from("UI Campaign"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            drawer_open: true,
+            drawer_tab: DrawerTab::Play,
+            ..Default::default()
+        };
+        host.create_campaign();
+        host.grant_co_gm("peer-offline", "OldHelper");
+        host.peers = vec![
+            PeerInfo {
+                id: String::from("gm"),
+                nickname: String::from("GM (Host)"),
+                is_gm: true,
+                is_co_gm: false,
+                accent_color: String::from("#d4a359"),
+            },
+            PeerInfo {
+                id: String::from("peer-live"),
+                nickname: String::from("LivePlayer"),
+                is_gm: false,
+                is_co_gm: false,
+                accent_color: String::from("#3b82f6"),
+            },
+        ];
+        let host_texts = collect_texts(ctx.run_ui(input.clone(), |ui| host.render_ui(ui)));
+        assert!(host_texts.iter().any(|t| t == "Promote"));
+        assert!(host_texts.iter().any(|t| t.contains("Saved Co-GMs")));
+        assert!(host_texts.iter().any(|t| t == "OldHelper"));
+        assert!(host_texts.iter().any(|t| t == "Revoke"));
+
+        // 3. Remote Co-GM sees CO-GM badge, Play tab, all actors, and delegated GM controls, while Host-only UI stays hidden.
+        let mut cogm = AtelierApp::default();
+        let cogm_peer_id = cogm.local_peer_id();
+        let mut snap = host.snapshot.as_ref().unwrap().clone();
+        snap.actors.push(ActorRecord {
+            id: 77,
+            name: String::from("Hidden Wyrm"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: r#"{"actor_kind":"monster","hp":40,"max_hp":40}"#.into(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        });
+        snap.actors.push(ActorRecord {
+            id: 88,
+            name: String::from("Other Player PC"),
+            owner_peer_id: Some(String::from("peer-other")),
+            owner_name: Some(String::from("Other")),
+            sheet_json: r#"{"actor_kind":"pc","hp":12,"max_hp":12}"#.into(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        });
+        cogm.handle_net_event(NetEvent::ClientConnected {
+            snapshot: Box::new(snap.clone()),
+            peers: vec![
+                PeerInfo {
+                    id: String::from("gm"),
+                    nickname: String::from("GM (Host)"),
+                    is_gm: true,
+                    is_co_gm: false,
+                    accent_color: String::from("#d4a359"),
+                },
+                PeerInfo {
+                    id: cogm_peer_id.clone(),
+                    nickname: String::from("Helper"),
+                    is_gm: false,
+                    is_co_gm: true,
+                    accent_color: String::from("#eab308"),
+                },
+            ],
+            active_assets: vec![],
+        });
+        cogm.drawer_open = true;
+        cogm.drawer_tab = DrawerTab::Play;
+        assert!(cogm.is_remote_co_gm());
+        assert!(cogm.has_gm_access());
+        assert!(cogm.visible_actors().iter().any(|a| a.name == "Hidden Wyrm"));
+        assert!(cogm.visible_actors().iter().any(|a| a.name == "Other Player PC"));
+        let cogm_texts = collect_texts(ctx.run_ui(input.clone(), |ui| cogm.render_ui(ui)));
+        assert!(cogm_texts.iter().any(|t| t == "CO-GM"));
+        assert!(cogm_texts.iter().any(|t| t == "Co-GM"));
+        assert!(cogm_texts.iter().any(|t| t.ends_with(" Play")));
+        assert!(!cogm_texts.iter().any(|t| t == "Host Lobby"));
+        assert!(!cogm_texts.iter().any(|t| t == "Main Menu"));
+        assert!(!cogm_texts.iter().any(|t| t == "Promote"));
+        assert!(!cogm_texts.iter().any(|t| t == "Revoke"));
+        assert!(!cogm_texts.iter().any(|t| t.contains("D&D Beyond Campaign")));
+
+        // Editing another player's PC as Co-GM never triggers DDB outbound sync for Co-GM.
+        let mut other_pc = snap.actors.iter().find(|a| a.id == 88).unwrap().clone();
+        other_pc.sheet_json = r#"{"actor_kind":"pc","hp":9,"max_hp":12}"#.into();
+        cogm.apply_actor_update(other_pc);
+        #[cfg(feature = "ddb-auth")]
+        assert!(cogm.ddb_sync_statuses.is_empty());
+
+        // 4. Live revocation closes GM popups, resets Play tab to Chars, clears placement/conflicts, and switches pill back to PLAYER.
+        cogm.maps_popup_open = true;
+        cogm.scenes_popup_open = true;
+        cogm.canvas.selected_placement_id = Some(99);
+        cogm.pending_draft_conflicts.push(PendingDraftConflict {
+            actor_id: 1,
+            peer_id: String::from("other"),
+            peer_nickname: String::from("Other"),
+            base_rev: 1,
+            base_name: String::from("A"),
+            base_sheet_json: String::from("{}"),
+            draft_name: String::from("A"),
+            draft_sheet_json: String::from("{}"),
+            server_rev: 2,
+        });
+        cogm.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::SnapshotReplaced {
+            snapshot: Box::new(snap),
+            active_assets: vec![],
+            token_assets: vec![],
+            role_is_co_gm: false,
+        }));
+        assert!(!cogm.is_remote_co_gm());
+        assert!(!cogm.has_gm_access());
+        assert_eq!(cogm.drawer_tab, DrawerTab::Characters);
+        assert!(!cogm.maps_popup_open);
+        assert!(!cogm.scenes_popup_open);
+        assert!(cogm.canvas.selected_placement_id.is_none());
+        assert!(cogm.pending_draft_conflicts.is_empty());
+        assert!(!cogm.visible_actors().iter().any(|a| a.name == "Hidden Wyrm"));
+        let revoked_texts = collect_texts(ctx.run_ui(input, |ui| cogm.render_ui(ui)));
+        assert!(revoked_texts.iter().any(|t| t == "PLAYER"));
+        assert!(!revoked_texts.iter().any(|t| t == "CO-GM"));
+        assert!(!revoked_texts.iter().any(|t| t.ends_with(" Play")));
 
         let _ = fs::remove_dir_all(&dir);
     }

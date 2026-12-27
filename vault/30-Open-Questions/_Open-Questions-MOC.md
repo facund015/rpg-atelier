@@ -21,3 +21,4 @@ Work through one point at a time in order.
 6. [[OPEN-006 UI Design Language and Visual Polish]] — `resolved` -> [[DEC-012 UI Design Language and Visual Polish]]
 7. [[OPEN-007 Multi-Map Scene Data Model and Canvas Semantics]] — `resolved` -> [[DEC-015 Multi-Map Scenes]]
 8. [[OPEN-008 Character-Derived Compendium Snapshot Lifecycle]] — `resolved` -> [[DEC-016 Character-Derived Campaign Compendium Snapshots]]
+9. [[OPEN-009 Co-GM Delegation Model]] — `resolved` -> [[DEC-017 Co-GM Delegation in GM-Hosted Lobbies]]

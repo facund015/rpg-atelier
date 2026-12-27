@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 pub const MIN_MAP_SCALE: f32 = 0.1;
 pub const MAX_MAP_SCALE: f32 = 8.0;
@@ -34,6 +34,8 @@ pub enum StorageError {
     BlankTokenLabel,
     #[error("character name must not be blank")]
     BlankActorName,
+    #[error("{0}")]
+    Validation(String),
     #[error("campaign file does not exist: {0}")]
     FileNotFound(String),
     #[error("invalid or incompatible campaign database: {0}")]
@@ -48,6 +50,33 @@ pub enum StorageError {
 
 fn default_system_id() -> String {
     DEFAULT_SYSTEM_ID.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoGmRecord {
+    pub peer_id: String,
+    pub nickname: String,
+    pub granted_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDraftConflict {
+    pub actor_id: i64,
+    pub peer_id: String,
+    pub peer_nickname: String,
+    pub base_rev: i64,
+    pub base_name: String,
+    pub base_sheet_json: String,
+    pub draft_name: String,
+    pub draft_sheet_json: String,
+    pub server_rev: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftResolution {
+    AcceptDraft,
+    MergeThreeWay,
+    RejectDraft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -979,6 +1008,11 @@ impl CampaignStore {
                 hidden_from_players INTEGER NOT NULL DEFAULT 0,
                 sort_order INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS co_gms (
+                peer_id TEXT PRIMARY KEY,
+                nickname TEXT NOT NULL,
+                granted_at INTEGER NOT NULL
+            );
             INSERT OR IGNORE INTO initiative_state (id, active, round, active_entry_id) VALUES (1, 0, 1, NULL);
             ",
         )?;
@@ -1112,6 +1146,9 @@ impl CampaignStore {
         }
         if version < 15 {
             migrate_v14_to_v15(&mut conn)?;
+        }
+        if version < 16 {
+            migrate_v15_to_v16(&mut conn)?;
         }
         ensure_scene_maps_grid_columns(&mut conn)?;
         refresh_builtin_dnd5e_pack(&mut conn)?;
@@ -2415,6 +2452,83 @@ impl CampaignStore {
             deleted_ids,
         })
     }
+
+    /// Lists all persisted Co-GM peer grants for this campaign.
+    pub fn list_co_gms(&self) -> Result<Vec<CoGmRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, nickname, granted_at
+             FROM co_gms
+             ORDER BY granted_at ASC, peer_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CoGmRecord {
+                    peer_id: r.get(0)?,
+                    nickname: r.get(1)?,
+                    granted_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persists a Host-granted Co-GM peer ID, preserving `granted_at` on repeat grants.
+    pub fn grant_co_gm(&self, peer_id: &str, nickname: &str) -> Result<CoGmRecord, StorageError> {
+        let clean_id = peer_id.trim();
+        if clean_id.is_empty() || clean_id.eq_ignore_ascii_case("gm") {
+            return Err(StorageError::Validation(String::from(
+                "invalid Co-GM peer ID",
+            )));
+        }
+        let clean_nick = nickname.trim();
+        let stored_nick = if clean_nick.is_empty() {
+            "Co-GM"
+        } else {
+            clean_nick
+        };
+        let now = unix_timestamp();
+        self.conn.execute(
+            "INSERT INTO co_gms (peer_id, nickname, granted_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(peer_id) DO UPDATE SET nickname = excluded.nickname",
+            params![clean_id, stored_nick, now],
+        )?;
+        let record = self.conn.query_row(
+            "SELECT peer_id, nickname, granted_at FROM co_gms WHERE peer_id = ?1",
+            params![clean_id],
+            |r| {
+                Ok(CoGmRecord {
+                    peer_id: r.get(0)?,
+                    nickname: r.get(1)?,
+                    granted_at: r.get(2)?,
+                })
+            },
+        )?;
+        Ok(record)
+    }
+
+    /// Refreshes a persisted Co-GM's display nickname without changing grant status.
+    pub fn update_co_gm_nickname(&self, peer_id: &str, nickname: &str) -> Result<(), StorageError> {
+        let clean_id = peer_id.trim();
+        let clean_nick = nickname.trim();
+        if clean_id.is_empty() || clean_nick.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE co_gms SET nickname = ?1 WHERE peer_id = ?2",
+            params![clean_nick, clean_id],
+        )?;
+        Ok(())
+    }
+
+    /// Revokes a persisted Co-GM peer grant, returning true when a row was removed.
+    pub fn revoke_co_gm(&self, peer_id: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM co_gms WHERE peer_id = ?1",
+            params![peer_id.trim()],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3002,6 +3116,23 @@ fn migrate_v14_to_v15(conn: &mut Connection) -> Result<(), StorageError> {
     })();
     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
     res
+}
+
+fn migrate_v15_to_v16(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS co_gms (
+            peer_id TEXT PRIMARY KEY,
+            nickname TEXT NOT NULL,
+            granted_at INTEGER NOT NULL
+        );
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (16);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn ensure_scene_maps_grid_columns(conn: &mut Connection) -> Result<(), StorageError> {
@@ -5366,7 +5497,7 @@ mod tests {
             .conn
             .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 15);
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let snap = store.load_snapshot().unwrap();
         assert_eq!(snap.active_scene_id, Some(10));
@@ -5943,5 +6074,111 @@ mod tests {
         assert!(snaps1
             .iter()
             .all(|s| s.id.starts_with("campaign-characters:spells:")));
+    }
+
+    #[test]
+    fn co_gm_grant_list_update_revoke_and_reject_invalid_ids() {
+        let path = temp_db_path("co_gm_crud");
+        let store = CampaignStore::create(&path, "Co-GM Test", DEFAULT_SYSTEM_ID).unwrap();
+        assert!(store.list_co_gms().unwrap().is_empty());
+
+        assert!(matches!(
+            store.grant_co_gm("", "Aria"),
+            Err(StorageError::Validation(_))
+        ));
+        assert!(matches!(
+            store.grant_co_gm("   ", "Aria"),
+            Err(StorageError::Validation(_))
+        ));
+        assert!(matches!(
+            store.grant_co_gm("gm", "Host"),
+            Err(StorageError::Validation(_))
+        ));
+        assert!(matches!(
+            store.grant_co_gm("GM", "Host"),
+            Err(StorageError::Validation(_))
+        ));
+        assert!(store.list_co_gms().unwrap().is_empty());
+
+        let granted = store.grant_co_gm(" peer-kestrel ", "Kestrel").unwrap();
+        assert_eq!(granted.peer_id, "peer-kestrel");
+        assert_eq!(granted.nickname, "Kestrel");
+        let fallback = store.grant_co_gm("peer-aria", "   ").unwrap();
+        assert_eq!(fallback.nickname, "Co-GM");
+
+        store
+            .update_co_gm_nickname("peer-kestrel", "Kestrel Renamed")
+            .unwrap();
+        store.update_co_gm_nickname("peer-kestrel", "   ").unwrap();
+        let re_granted = store
+            .grant_co_gm("peer-kestrel", "Kestrel Updated")
+            .unwrap();
+        assert_eq!(re_granted.granted_at, granted.granted_at);
+        assert_eq!(re_granted.nickname, "Kestrel Updated");
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let list = reopened.list_co_gms().unwrap();
+        assert_eq!(list.len(), 2);
+        let kestrel = list.iter().find(|r| r.peer_id == "peer-kestrel").unwrap();
+        assert_eq!(kestrel.nickname, "Kestrel Updated");
+        let aria = list.iter().find(|r| r.peer_id == "peer-aria").unwrap();
+        assert_eq!(aria.nickname, "Co-GM");
+
+        assert!(reopened.revoke_co_gm("peer-kestrel").unwrap());
+        assert!(!reopened.revoke_co_gm("peer-kestrel").unwrap());
+        drop(reopened);
+
+        let reopened2 = CampaignStore::open(&path).unwrap();
+        let list2 = reopened2.list_co_gms().unwrap();
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].peer_id, "peer-aria");
+
+        drop(reopened2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v15_to_v16_preserving_rows_with_empty_co_gms() {
+        let path = temp_db_path("migrate_v15_v16");
+        let store = CampaignStore::create(&path, "V15 Campaign", DEFAULT_SYSTEM_ID).unwrap();
+        let scene_id = store.load_snapshot().unwrap().active_scene_id.unwrap();
+        let tok = store
+            .create_token(scene_id, "Scout", 10.0, 20.0, 1.0, "#3b82f6")
+            .unwrap();
+        let _ = store.append_log("chat", "GM", "Ready").unwrap();
+        let _ = store
+            .create_actor("Kestrel", None, r#"{"actor_kind":"pc"}"#)
+            .unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "
+            DROP TABLE IF EXISTS co_gms;
+            DELETE FROM schema_meta;
+            INSERT INTO schema_meta (version) VALUES (15);
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let ver: i64 = reopened
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert!(reopened.list_co_gms().unwrap().is_empty());
+        let snap = reopened.load_snapshot().unwrap();
+        assert_eq!(snap.metadata.name, "V15 Campaign");
+        assert_eq!(snap.tokens.len(), 1);
+        assert_eq!(snap.tokens[0].id, tok.id);
+        assert_eq!(snap.actors.len(), 1);
+        assert_eq!(snap.actors[0].name, "Kestrel");
+        assert_eq!(snap.log_entries.len(), 1);
+
+        drop(reopened);
+        let _ = fs::remove_file(&path);
     }
 }
