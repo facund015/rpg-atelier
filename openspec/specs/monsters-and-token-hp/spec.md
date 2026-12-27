@@ -33,7 +33,7 @@ The system SHALL persist optional portrait image hashes and player-visibility fl
 
 #### Scenario: Assigning a portrait image and toggling visibility on single and multi-selected tokens
 - **WHEN** the GM assigns a PNG/JPEG/WebP portrait to a token, hides tokens from players via the single-token `Visibility` toggle or the `Area` marquee multi-selection inspector, or drags multiple selected tokens together across the scene
-- **THEN** the circular portrait renders cleanly for authorized viewers and replicates over P2P, hidden tokens show an `EYE_SLASH` indicator to the GM while being omitted or removed from non-GM peers, multi-token dragging moves all selected tokens together, and selecting more than one token exposes only visibility toggle controls in the sidepanel inspector
+- **THEN** the circular portrait renders cleanly for authorized viewers and replicates over P2P, hidden tokens show an `EYE_SLASH` indicator to the GM while being omitted or removed from non-GM peers, multi-token dragging moves all selected tokens together, and selecting more than one token exposes only visibility toggle controls in the floating selected-token canvas overlay
 
 ### Requirement: Extract executable monster spellcasting and lair actions from v2 creature entries
 `build_creature_sheet_from_compendium` and `extract_actor_actions` SHALL map v2 monster `spellcasting` (including nested `innate`), slot tables, `cantrips`/`at_will`/`<N>_per_day` lists, and `lair_actions` into executable `SheetAction` entries with accurate bonuses, DCs, damage, and use counters, enriching monster spells from loaded same-edition spell packs when available.
