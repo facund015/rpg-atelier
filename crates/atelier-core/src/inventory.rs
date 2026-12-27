@@ -98,6 +98,115 @@ fn default_quantity() -> u32 {
     1
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemStatBonuses {
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ac: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub saving_throws: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub spell_attack: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub spell_save_dc: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub attack: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub damage: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub str: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub dex: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub con: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub int: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub wis: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub cha: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub str_set: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub dex_set: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub con_set: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub int_set: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub wis_set: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub cha_set: i64,
+}
+
+impl ItemStatBonuses {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Reads passive item bonuses strictly from `data.bonuses` (never `data.ac_bonus`).
+    pub fn from_compendium_data(obj: Option<&Map<String, Value>>) -> Self {
+        let Some(bonuses) = obj.and_then(|m| m.get("bonuses")).and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let int_of = |key: &str| bonuses.get(key).and_then(Value::as_i64).unwrap_or(0);
+        Self {
+            ac: int_of("ac"),
+            saving_throws: int_of("saving_throws"),
+            spell_attack: int_of("spell_attack"),
+            spell_save_dc: int_of("spell_save_dc"),
+            attack: int_of("attack"),
+            damage: int_of("damage"),
+            str: int_of("str"),
+            dex: int_of("dex"),
+            con: int_of("con"),
+            int: int_of("int"),
+            wis: int_of("wis"),
+            cha: int_of("cha"),
+            str_set: int_of("str_set").max(0),
+            dex_set: int_of("dex_set").max(0),
+            con_set: int_of("con_set").max(0),
+            int_set: int_of("int_set").max(0),
+            wis_set: int_of("wis_set").max(0),
+            cha_set: int_of("cha_set").max(0),
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        let mut parts = Vec::new();
+        let push_signed = |parts: &mut Vec<String>, label: &str, v: i64| {
+            if v > 0 {
+                parts.push(format!("{label} +{v}"));
+            } else if v < 0 {
+                parts.push(format!("{label} {v}"));
+            }
+        };
+        push_signed(&mut parts, "AC", self.ac);
+        push_signed(&mut parts, "Saves", self.saving_throws);
+        push_signed(&mut parts, "Spell Atk", self.spell_attack);
+        push_signed(&mut parts, "Spell DC", self.spell_save_dc);
+        push_signed(&mut parts, "Atk", self.attack);
+        push_signed(&mut parts, "Dmg", self.damage);
+        for (label, set_v, add_v) in [
+            ("STR", self.str_set, self.str),
+            ("DEX", self.dex_set, self.dex),
+            ("CON", self.con_set, self.con),
+            ("INT", self.int_set, self.int),
+            ("WIS", self.wis_set, self.wis),
+            ("CHA", self.cha_set, self.cha),
+        ] {
+            if set_v > 0 {
+                parts.push(format!("{label} = {set_v}"));
+            }
+            push_signed(&mut parts, label, add_v);
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InventoryItem {
     pub id: String,
@@ -122,6 +231,8 @@ pub struct InventoryItem {
     pub damage_resistances: Vec<String>,
     #[serde(default)]
     pub damage_immunities: Vec<String>,
+    #[serde(default, skip_serializing_if = "ItemStatBonuses::is_empty")]
+    pub bonuses: ItemStatBonuses,
     #[serde(default)]
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +408,7 @@ pub fn inventory_item_from_compendium(snapshot_id: &str, entry: &CompendiumEntry
         requires_attunement,
         damage_resistances,
         damage_immunities,
+        bonuses: ItemStatBonuses::from_compendium_data(obj),
         description,
         compendium_ref: Some(snapshot_id.to_string()),
     }
@@ -357,6 +469,9 @@ pub fn upsert_inventory_in_map(sheet: &mut Map<String, Value>, mut item: Invento
 
     if let Some(idx) = match_idx {
         items[idx].quantity = items[idx].quantity.saturating_add(item.quantity);
+        if items[idx].bonuses.is_empty() && !item.bonuses.is_empty() {
+            items[idx].bonuses = item.bonuses;
+        }
     } else {
         let base_id = item.id.clone();
         let mut suffix = 2usize;
@@ -599,6 +714,7 @@ mod tests {
             requires_attunement: true,
             damage_resistances: vec![String::from("cold")],
             damage_immunities: vec![],
+            bonuses: ItemStatBonuses::default(),
             description: String::new(),
             compendium_ref: None,
         };
@@ -607,5 +723,76 @@ mod tests {
         assert!(!item.is_active_effect());
         item.attuned = true;
         assert!(item.is_active_effect());
+    }
+
+    #[test]
+    fn item_stat_bonuses_parse_ignore_ac_bonus_and_legacy_json_loads() {
+        let entry = CompendiumEntry {
+            id: String::from("lantern_shield"),
+            name: String::from("Lantern Shield"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "shield",
+                "ac_bonus": 2,
+                "requires_attunement": true,
+                "bonuses": {
+                    "ac": 1,
+                    "saving_throws": 1,
+                    "spell_attack": 2,
+                    "spell_save_dc": 2,
+                    "str_set": 19,
+                    "con": 2,
+                    "dex_set": -3
+                }
+            }),
+            sheet_patch: None,
+        };
+        let item = inventory_item_from_compendium("syn:lantern_shield", &entry);
+        assert_eq!(item.bonuses.ac, 1);
+        assert_eq!(item.bonuses.saving_throws, 1);
+        assert_eq!(item.bonuses.spell_attack, 2);
+        assert_eq!(item.bonuses.spell_save_dc, 2);
+        assert_eq!(item.bonuses.str_set, 19);
+        assert_eq!(item.bonuses.con, 2);
+        assert_eq!(item.bonuses.dex_set, 0);
+        assert!(!item.equipped);
+        assert!(!item.attuned);
+        assert_eq!(
+            item.bonuses.format_summary(),
+            "AC +1, Saves +1, Spell Atk +2, Spell DC +2, STR = 19, CON +2"
+        );
+
+        let legacy_json = serde_json::json!({
+            "id": "old_cloak",
+            "name": "Old Cloak",
+            "quantity": 1,
+            "equipped": true
+        });
+        let legacy: InventoryItem = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.bonuses.is_empty());
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("bonuses").is_none());
+
+        let weapon_entry = CompendiumEntry {
+            id: String::from("frost_blade"),
+            name: String::from("Frost Blade"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "weapon",
+                "bonuses": {
+                    "attack": 2,
+                    "damage": 2
+                }
+            }),
+            sheet_patch: None,
+        };
+        let weapon = inventory_item_from_compendium("syn:frost_blade", &weapon_entry);
+        assert_eq!(weapon.bonuses.attack, 2);
+        assert_eq!(weapon.bonuses.damage, 2);
+        assert_eq!(weapon.bonuses.format_summary(), "Atk +2, Dmg +2");
     }
 }

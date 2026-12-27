@@ -55,7 +55,7 @@ use atelier_core::inventory::{
     attuned_count, diff_inventory_additions, extract_currency, extract_inventory,
     remove_inventory_item, set_currency, set_inventory, total_carried_weight,
     transfer_currency, transfer_inventory_item, upsert_inventory_item, CurrencyWallet,
-    InventoryItem,
+    InventoryItem, ItemStatBonuses,
 };
 use atelier_core::profiles::{
     UserProfile, UserProfilesStore, DEFAULT_PROFILE_COLOR, PROFILE_COLOR_SWATCHES,
@@ -21886,6 +21886,7 @@ impl AtelierApp {
             if let Ok(json) = serde_json::to_string(runtime.sheet) {
                 updated_actor.sheet_json = json;
             }
+            ui.ctx().request_repaint();
         }
     }
 
@@ -22481,6 +22482,8 @@ impl AtelierApp {
                     upcast_note: None,
                     attack_ability: None,
                     attack_bonus_misc: None,
+                    damage_bonus_misc: None,
+                    source_item_id: None,
                 };
                 if let Some(patched) =
                     upsert_custom_sheet_action(&updated_actor.sheet_json, array_key, &action)
@@ -24066,6 +24069,7 @@ impl AtelierApp {
                                                 requires_attunement: self.inventory_new_attune,
                                                 damage_resistances: Vec::new(),
                                                 damage_immunities: Vec::new(),
+                                                bonuses: ItemStatBonuses::default(),
                                                 description: self.inventory_new_desc.trim().to_string(),
                                                 compendium_ref: None,
                                             };
@@ -24314,6 +24318,17 @@ impl AtelierApp {
                                                 "{prefix}: {}",
                                                 item.damage_immunities.join(", ")
                                             ));
+                                        }
+                                        if !item.bonuses.is_empty() {
+                                            let summary = item.bonuses.format_summary();
+                                            if !summary.is_empty() {
+                                                let prefix = if active_fx {
+                                                    "Bonuses (Active)"
+                                                } else {
+                                                    "Bonuses (Inactive)"
+                                                };
+                                                meta_parts.push(format!("{prefix}: {summary}"));
+                                            }
                                         }
                                         if !meta_parts.is_empty() {
                                             ui.label(theme::muted(meta_parts.join(" · ")));
@@ -38896,6 +38911,7 @@ mod tests {
                 requires_attunement: false,
                 damage_resistances: Vec::new(),
                 damage_immunities: Vec::new(),
+                bonuses: ItemStatBonuses::default(),
                 description: String::from("Bright light."),
                 compendium_ref: None,
             },
@@ -40679,6 +40695,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         app.execute_actor_action_authoritative(actor.id, &action, &[], "normal", None, None, false);
         assert_eq!(app.recorded_ddb_gamelog_events.len(), 4);
@@ -45268,6 +45286,345 @@ mod tests {
         .unwrap();
         assert_eq!(bram_sheet["sheet_inventory"][0]["name"], "Iron Slash");
         assert!(aria_sheet.get("sheet_inventory").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inventory_passive_item_bonuses_display_and_update_live_in_campaign_and_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_inv_bonus_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cloak = CompendiumEntry {
+            id: String::from("sunspire_cloak"),
+            name: String::from("Sunspire Cloak"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "wondrous_item",
+                "requires_attunement": true,
+                "bonuses": { "ac": 1, "saving_throws": 1 }
+            }),
+            sheet_patch: None,
+        };
+        let focus = CompendiumEntry {
+            id: String::from("starlight_focus"),
+            name: String::from("Starlight Focus"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "rod",
+                "requires_attunement": true,
+                "bonuses": { "spell_attack": 2, "spell_save_dc": 2 }
+            }),
+            sheet_patch: None,
+        };
+        let gauntlets = CompendiumEntry {
+            id: String::from("iron_gauntlets"),
+            name: String::from("Iron Gauntlets"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "wondrous_item",
+                "requires_attunement": true,
+                "bonuses": { "str_set": 19 }
+            }),
+            sheet_patch: None,
+        };
+        let frost_blade = CompendiumEntry {
+            id: String::from("frost_blade"),
+            name: String::from("Frost Blade"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "weapon",
+                "damage_parts": [{ "formula": "1d8", "damage_type": "slashing" }],
+                "bonuses": { "attack": 2, "damage": 2 }
+            }),
+            sheet_patch: None,
+        };
+        let ember_bolt = CompendiumEntry {
+            id: String::from("ember_bolt"),
+            name: String::from("Ember Bolt"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "spell_level": 1,
+                "activation": "Action",
+                "attack_type": "ranged_spell",
+                "damage_parts": [{ "formula": "2d6", "damage_type": "fire" }]
+            }),
+            sheet_patch: None,
+        };
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(dir.join("character_vault.json")).unwrap(),
+            campaign_name_input: String::from("Bonus UI Test"),
+            campaign_path_input: dir.join("campaign.atelier").display().to_string(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_actor_name = String::from("Kestrel");
+        app.create_actor();
+        let mut kestrel = app.snapshot.as_ref().unwrap().actors[0].clone();
+        kestrel.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "level": 5,
+            "ac": 12,
+            "str": 10,
+            "int": 14,
+            "spellcasting_ability": "int"
+        })
+        .to_string();
+        app.apply_actor_update(kestrel);
+        assert!(app.add_compendium_entry_to_selected_character("syn", &cloak));
+        assert!(app.add_compendium_entry_to_selected_character("syn", &focus));
+        assert!(app.add_compendium_entry_to_selected_character("syn", &gauntlets));
+        assert!(app.add_compendium_entry_to_selected_character("syn", &frost_blade));
+        assert!(app.add_compendium_entry_to_selected_character("syn", &ember_bolt));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let eval_campaign = |app: &AtelierApp| -> (HashMap<String, DerivedValue>, Vec<SheetAction>) {
+            let pack = app.active_pack.as_ref().unwrap();
+            let sheet = pack.parse_sheet(&app.snapshot.as_ref().unwrap().actors[0].sheet_json);
+            let derived = pack.evaluate_derived_values(&sheet).unwrap();
+            let derived_json = derived_values_to_json_map(&derived);
+            let actions = extract_actor_actions(&sheet, &derived_json);
+            (derived, actions)
+        };
+
+        // Initially unequipped/unattuned: inactive badges and base derived stats/actions.
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Characters;
+        let (base_derived, base_actions) = eval_campaign(&app);
+        assert_eq!(base_derived.get("effective_ac"), Some(&DerivedValue::Int(12)));
+        assert_eq!(base_derived.get("str_mod"), Some(&DerivedValue::Int(0)));
+        assert_eq!(base_derived.get("spell_attack_bonus"), Some(&DerivedValue::Int(5)));
+        assert_eq!(base_derived.get("spell_save_dc"), Some(&DerivedValue::Int(13)));
+        let base_blade = base_actions.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(base_blade.attack_bonus, Some(3)); // STR +0 + PB +3
+        assert_eq!(base_blade.damage_parts[0].formula, "1d8");
+        let base_bolt = base_actions.iter().find(|a| a.name == "Ember Bolt").unwrap();
+        assert_eq!(base_bolt.attack_bonus, Some(5)); // INT +2 + PB +3
+        let inactive_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| app.render_characters_tab(ui));
+            },
+        );
+        let inactive_texts = collect_texts(&inactive_out);
+        assert!(
+            inactive_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Inactive): AC +1, Saves +1")),
+            "expected inactive cloak bonus text, got: {inactive_texts:?}"
+        );
+        assert!(
+            inactive_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Inactive): Atk +2, Dmg +2")),
+            "expected inactive Frost Blade bonus text, got: {inactive_texts:?}"
+        );
+
+        // Equip and attune all items: active badges + updated derived stats and actions.
+        let mut updated = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut inv = extract_inventory(&updated.sheet_json);
+        for item in &mut inv {
+            item.equipped = true;
+            item.attuned = true;
+        }
+        updated.sheet_json = set_inventory(&updated.sheet_json, &inv).unwrap();
+        app.apply_actor_update(updated);
+        let (active_derived, active_actions) = eval_campaign(&app);
+        assert_eq!(active_derived.get("effective_ac"), Some(&DerivedValue::Int(13)));
+        assert_eq!(active_derived.get("str_mod"), Some(&DerivedValue::Int(4)));
+        assert_eq!(active_derived.get("save_str_bonus"), Some(&DerivedValue::Int(5))); // +4 STR + 1 cloak
+        assert_eq!(active_derived.get("spell_attack_bonus"), Some(&DerivedValue::Int(7)));
+        assert_eq!(active_derived.get("spell_save_dc"), Some(&DerivedValue::Int(15)));
+        let active_blade = active_actions.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(active_blade.attack_bonus, Some(9)); // STR +4 (gauntlets) + PB +3 + weapon +2
+        assert_eq!(active_blade.damage_parts[0].formula, "1d8+6");
+        let active_bolt = active_actions.iter().find(|a| a.name == "Ember Bolt").unwrap();
+        assert_eq!(active_bolt.attack_bonus, Some(7));
+        let active_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| app.render_characters_tab(ui));
+            },
+        );
+        let active_texts = collect_texts(&active_out);
+        assert!(
+            active_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): AC +1, Saves +1")),
+            "expected active cloak bonus text, got: {active_texts:?}"
+        );
+        assert!(
+            active_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): Spell Atk +2, Spell DC +2")),
+            "expected active focus bonus text, got: {active_texts:?}"
+        );
+        assert!(
+            active_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): STR = 19")),
+            "expected active gauntlets bonus text, got: {active_texts:?}"
+        );
+        assert!(
+            active_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): Atk +2, Dmg +2")),
+            "expected active Frost Blade bonus text, got: {active_texts:?}"
+        );
+
+        // Uncheck Eq on Frost Blade and Starlight Focus (keep Att = true on Starlight Focus):
+        // weapon +2/+2 and wand +2/+2 revert while Iron Gauntlets STR 19 stays active.
+        let mut uneq = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut uneq_inv = extract_inventory(&uneq.sheet_json);
+        for item in &mut uneq_inv {
+            if item.name == "Frost Blade" || item.name == "Starlight Focus" {
+                item.equipped = false;
+            }
+        }
+        uneq.sheet_json = set_inventory(&uneq.sheet_json, &uneq_inv).unwrap();
+        app.apply_actor_update(uneq);
+        let (uneq_derived, uneq_actions) = eval_campaign(&app);
+        assert_eq!(uneq_derived.get("spell_attack_bonus"), Some(&DerivedValue::Int(5)));
+        assert_eq!(uneq_derived.get("spell_save_dc"), Some(&DerivedValue::Int(13)));
+        let uneq_blade = uneq_actions.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(uneq_blade.attack_bonus, Some(7)); // STR +4 (gauntlets) + PB +3, no weapon +2
+        assert_eq!(uneq_blade.damage_parts[0].formula, "1d8+4");
+        let uneq_bolt = uneq_actions.iter().find(|a| a.name == "Ember Bolt").unwrap();
+        assert_eq!(uneq_bolt.attack_bonus, Some(5));
+        let uneq_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| app.render_characters_tab(ui));
+            },
+        );
+        let uneq_texts = collect_texts(&uneq_out);
+        assert!(
+            uneq_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Inactive): Atk +2, Dmg +2")),
+            "expected inactive Frost Blade bonus text after unequip, got: {uneq_texts:?}"
+        );
+        assert!(
+            uneq_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Inactive): Spell Atk +2, Spell DC +2")),
+            "expected inactive focus bonus text after unequip, got: {uneq_texts:?}"
+        );
+
+        // Standalone Character Vault view parity.
+        app.close_campaign();
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        let profile_id = app.active_vault_profile_id();
+        let aria_id = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Aria",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                100,
+            )
+            .unwrap()
+            .id
+            .clone();
+        app.local_vault_selected_id = Some(aria_id.clone());
+        app.local_vault_editing = true;
+        assert!(app.add_compendium_entry_to_selected_vault_character("syn", &cloak));
+        assert!(app.add_compendium_entry_to_selected_vault_character("syn", &gauntlets));
+
+        let eval_vault = |app: &AtelierApp| -> HashMap<String, DerivedValue> {
+            let ch = app.character_vault.get(&aria_id).unwrap();
+            let pack = ch.compile_pack().unwrap();
+            let sheet = pack.parse_sheet(&ch.sheet_json);
+            pack.evaluate_derived_values(&sheet).unwrap()
+        };
+        assert_eq!(eval_vault(&app).get("effective_ac"), Some(&DerivedValue::Int(10)));
+        assert_eq!(eval_vault(&app).get("str_mod"), Some(&DerivedValue::Int(0)));
+
+        let ch = app.character_vault.get(&aria_id).unwrap().clone();
+        let mut v_inv = extract_inventory(&ch.sheet_json);
+        for item in &mut v_inv {
+            item.equipped = true;
+            item.attuned = true;
+        }
+        let v_sheet = set_inventory(&ch.sheet_json, &v_inv).unwrap();
+        app.character_vault
+            .update_sheet(&aria_id, &ch.name, &v_sheet, 101)
+            .unwrap();
+        assert_eq!(eval_vault(&app).get("effective_ac"), Some(&DerivedValue::Int(11)));
+        assert_eq!(eval_vault(&app).get("str_mod"), Some(&DerivedValue::Int(4)));
+
+        let vault_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| app.render_launcher(ui));
+            },
+        );
+        let vault_texts = collect_texts(&vault_out);
+        assert!(
+            vault_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): AC +1, Saves +1")),
+            "expected active vault cloak bonus text, got: {vault_texts:?}"
+        );
+        assert!(
+            vault_texts
+                .iter()
+                .any(|t| t.contains("Bonuses (Active): STR = 19")),
+            "expected active vault gauntlets bonus text, got: {vault_texts:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

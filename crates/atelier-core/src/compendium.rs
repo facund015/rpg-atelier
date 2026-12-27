@@ -345,6 +345,11 @@ pub fn derive_campaign_compendium_snapshots(
                     data.insert(String::from("damage_immunities"), val);
                 }
             }
+            if !item.bonuses.is_empty() {
+                if let Ok(val) = serde_json::to_value(&item.bonuses) {
+                    data.insert(String::from("bonuses"), val);
+                }
+            }
             insert_derived_draft(
                 &mut buckets,
                 "items",
@@ -2675,6 +2680,8 @@ fn action_value_from_obj(
         "attack_type",
         "attack_ability",
         "attack_bonus_misc",
+        "damage_bonus_misc",
+        "source_item_id",
         "save_dc",
         "save_half_on_success",
         "damage_parts",
@@ -2784,7 +2791,7 @@ fn action_value_from_obj(
     Value::Object(out)
 }
 
-fn append_symbolic_mod_to_formula(base: &str, mod_token: &str, magic_bonus: i64) -> String {
+fn append_symbolic_mod_to_formula(base: &str, mod_token: &str) -> String {
     let trimmed = base.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -2799,16 +2806,11 @@ fn append_symbolic_mod_to_formula(base: &str, mod_token: &str, magic_bonus: i64)
     ]
     .iter()
     .any(|t| lower.contains(t));
-    let mut out = trimmed.to_string();
-    if !has_mod_tok {
-        out.push_str(&format!(" + {mod_token}"));
+    if has_mod_tok {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} + {mod_token}")
     }
-    if magic_bonus > 0 {
-        out.push_str(&format!(" + {magic_bonus}"));
-    } else if magic_bonus < 0 {
-        out.push_str(&format!(" - {}", magic_bonus.abs()));
-    }
-    out
 }
 
 fn populate_structured_sheet_actions_from_entry(
@@ -2863,6 +2865,7 @@ fn populate_structured_sheet_actions_from_entry(
         "items" => {
             // Item defenses live strictly on InventoryItem so they gate on equipped/attuned state.
             let inv_item = crate::inventory::inventory_item_from_compendium(snapshot_id, entry);
+            let inv_item_id = inv_item.id.clone();
             crate::inventory::upsert_inventory_in_map(sheet, inv_item);
             if let Some(obj) = data {
                 let item_type_lower = obj
@@ -2961,10 +2964,22 @@ fn populate_structured_sheet_actions_from_entry(
                             .and_then(|b| b.get("damage"))
                             .and_then(Value::as_i64)
                             .unwrap_or(0);
+                        if !map.contains_key("source_item_id") {
+                            map.insert(
+                                String::from("source_item_id"),
+                                Value::String(inv_item_id.clone()),
+                            );
+                        }
                         if magic_atk != 0 && !map.contains_key("attack_bonus_misc") {
                             map.insert(
                                 String::from("attack_bonus_misc"),
                                 Value::from(magic_atk),
+                            );
+                        }
+                        if magic_dmg != 0 && !map.contains_key("damage_bonus_misc") {
+                            map.insert(
+                                String::from("damage_bonus_misc"),
+                                Value::from(magic_dmg),
                             );
                         }
                         if !map.contains_key("attack_bonus") {
@@ -2987,7 +3002,6 @@ fn populate_structured_sheet_actions_from_entry(
                                         let updated = append_symbolic_mod_to_formula(
                                             &raw_formula,
                                             mod_tok,
-                                            magic_dmg,
                                         );
                                         first_obj.insert(
                                             String::from("formula"),
@@ -3035,6 +3049,12 @@ fn populate_structured_sheet_actions_from_entry(
                                 eobj,
                             );
                             if let Some(map) = val.as_object_mut() {
+                                if !map.contains_key("source_item_id") {
+                                    map.insert(
+                                        String::from("source_item_id"),
+                                        Value::String(inv_item_id.clone()),
+                                    );
+                                }
                                 if is_spell_item {
                                     if let Some(t) = map
                                         .get("attack_type")
@@ -3076,6 +3096,10 @@ fn populate_structured_sheet_actions_from_entry(
                         tracker.insert(
                             String::from("id"),
                             Value::String(format!("{snapshot_id}:charges")),
+                        );
+                        tracker.insert(
+                            String::from("source_item_id"),
+                            Value::String(inv_item_id.clone()),
                         );
                         tracker.insert(String::from("name"), Value::String(entry.name.clone()));
                         tracker.insert(
@@ -4792,8 +4816,30 @@ mod tests {
         assert_eq!(jav_act.attack_type.as_deref(), Some("melee_weapon"));
         assert_eq!(jav_act.attack_ability.as_deref(), Some("str"));
         assert_eq!(jav_act.attack_bonus_misc, Some(1));
-        assert_eq!(jav_act.attack_bonus, Some(7)); // str +3, prof +3, misc +1
-        assert_eq!(jav_act.damage_parts[0].formula, "1d6+3+1");
+        assert_eq!(jav_act.damage_bonus_misc, Some(1));
+        assert_eq!(jav_act.attack_bonus, Some(6)); // unequipped: str +3, prof +3
+        assert_eq!(jav_act.damage_parts[0].formula, "1d6+3");
+
+        // Equipping Arc Javelin without attuning keeps bonuses inactive (attunement_requirement set).
+        sheet["sheet_inventory"][0]["equipped"] = Value::Bool(true);
+        let actions_eq_only = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let jav_eq_only = actions_eq_only.iter().find(|a| a.name == "Arc Javelin").unwrap();
+        assert_eq!(jav_eq_only.attack_bonus, Some(6));
+        assert_eq!(jav_eq_only.damage_parts[0].formula, "1d6+3");
+
+        // Equipping and attuning Arc Javelin activates its +1 attack and +1 damage bonuses.
+        sheet["sheet_inventory"][0]["attuned"] = Value::Bool(true);
+        let actions_eq = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let jav_eq = actions_eq.iter().find(|a| a.name == "Arc Javelin").unwrap();
+        assert_eq!(jav_eq.attack_bonus, Some(7)); // str +3, prof +3, misc +1
+        assert_eq!(jav_eq.damage_parts[0].formula, "1d6+4");
+
+        // Unequipping reverts both attack and damage bonuses.
+        sheet["sheet_inventory"][0]["equipped"] = Value::Bool(false);
+        let actions_uneq = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let jav_uneq = actions_uneq.iter().find(|a| a.name == "Arc Javelin").unwrap();
+        assert_eq!(jav_uneq.attack_bonus, Some(6));
+        assert_eq!(jav_uneq.damage_parts[0].formula, "1d6+3");
 
         let sunbeam = actions.iter().find(|a| a.name.contains("Sunbeam")).unwrap();
         assert_eq!(sunbeam.attack_type.as_deref(), Some("ranged_spell"));
@@ -4935,5 +4981,100 @@ mod tests {
         assert!(features
             .iter()
             .any(|f| f.get("name").and_then(Value::as_str) == Some("Lantern Sigil")));
+    }
+
+    #[test]
+    fn derived_item_snapshots_preserve_non_empty_bonuses_and_ddb_stays_empty() {
+        let shield_entry = CompendiumEntry {
+            id: String::from("lantern_shield"),
+            name: String::from("Lantern Shield"),
+            category: String::from("items"),
+            tags: vec![],
+            summary: String::new(),
+            data: serde_json::json!({
+                "item_type": "shield",
+                "ac_bonus": 2,
+                "requires_attunement": true,
+                "bonuses": { "ac": 1, "saving_throws": 1 }
+            }),
+            sheet_patch: None,
+        };
+        let mut sheet = Map::new();
+        apply_entry_to_sheet(&mut sheet, "syn-pack", &shield_entry);
+        let actors = vec![crate::campaign::ActorRecord {
+            id: 1,
+            name: String::from("Kestrel"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: Value::Object(sheet).to_string(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let derived = derive_campaign_compendium_snapshots(&actors, 100);
+        let snap = derived
+            .iter()
+            .find(|s| s.name == "Lantern Shield")
+            .expect("derived shield snapshot");
+        let parsed: CompendiumEntry = serde_json::from_str(&snap.payload_json).unwrap();
+        assert_eq!(parsed.data["bonuses"]["ac"], 1);
+        assert_eq!(parsed.data["bonuses"]["saving_throws"], 1);
+        assert!(parsed.data.get("ac_bonus").is_none());
+
+        // D&D Beyond import leaves InventoryItem.bonuses empty so baked stats never double-count.
+        let ddb_payload = serde_json::json!({
+            "success": true,
+            "data": {
+                "name": "Rowan",
+                "classes": [{ "level": 3, "definition": { "name": "Fighter", "hitDice": 10 } }],
+                "stats": [
+                    {"id": 1, "value": 14}, {"id": 2, "value": 12}, {"id": 3, "value": 12},
+                    {"id": 4, "value": 10}, {"id": 5, "value": 10}, {"id": 6, "value": 10}
+                ],
+                "inventory": [{
+                    "id": 9001,
+                    "quantity": 1,
+                    "equipped": true,
+                    "isAttuned": true,
+                    "definition": {
+                        "id": 7001,
+                        "name": "Lantern Shield",
+                        "type": "Shield",
+                        "canAttune": true,
+                        "description": ""
+                    }
+                }]
+            }
+        });
+        let mut imported =
+            crate::importers::dndbeyond::parse_dndbeyond_json(ddb_payload.to_string().as_bytes())
+                .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "rpg_atelier_bonus_ddb_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pdir = tmp.join("syn-bonus");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("pack.json"),
+            r#"{"schema_version":2,"id":"syn-bonus","name":"Syn Bonus","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("items.json"),
+            serde_json::to_string(&vec![shield_entry]).unwrap(),
+        )
+        .unwrap();
+        let reg = CompendiumRegistry::reload_from_dir(&tmp);
+        let _ = crate::importers::dndbeyond::enrich_character_from_compendium(
+            &mut imported.character,
+            &reg,
+        );
+        let ddb_inv = crate::inventory::extract_inventory(&imported.character.sheet_json);
+        assert_eq!(ddb_inv.len(), 1);
+        assert!(ddb_inv[0].bonuses.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
