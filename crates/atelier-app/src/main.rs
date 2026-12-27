@@ -9047,6 +9047,7 @@ impl AtelierApp {
                 let pid = placement.id;
                 snap.scenes[scene_idx].placements.push(placement);
                 self.canvas.selected_placement_id = Some(pid);
+                self.canvas.clear_token_selection();
                 self.status_message = format!("Added '{map_name}' to '{scene_name}'.");
                 self.sync_active_scene_to_net();
             }
@@ -18086,15 +18087,131 @@ impl AtelierApp {
                 });
             });
 
+        let top_hud_bottom = left_area.response.rect.bottom().max(right_rect.bottom());
         self.render_selected_map_menu(
             ctx,
             canvas_rect,
             left_x,
-            left_area.response.rect.bottom().max(right_rect.bottom()),
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_area.response.rect,
+        );
+        self.render_selected_token_menu(
+            ctx,
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
             dice_rect,
             bottom_tools_area.response.rect,
         );
         self.render_notifications_overlay(ctx, canvas_rect);
+    }
+
+    fn selected_canvas_menu_layout(
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+        frame: egui::Frame,
+    ) -> (egui::Pos2, f32, f32, f32) {
+        let side_by_side_budget = (dice_rect.left() - left_x - 8.0).floor();
+        let (pos, menu_w) = if side_by_side_budget >= 240.0 {
+            (
+                egui::pos2(left_x, (top_hud_bottom + 8.0).floor()),
+                side_by_side_budget.min(250.0).floor(),
+            )
+        } else {
+            (
+                egui::pos2(left_x, (dice_rect.bottom() + 8.0).floor()),
+                (canvas_rect.width() - 28.0).clamp(220.0, 250.0).floor(),
+            )
+        };
+        let frame_margin = frame.total_margin().sum();
+        let inner_w = (menu_w - frame_margin.x).max(188.0);
+        let max_scroll_h = (bottom_tools_rect.top() - pos.y - 8.0 - frame_margin.y).max(24.0);
+        (pos, menu_w, inner_w, max_scroll_h)
+    }
+
+    fn show_selected_canvas_menu_area(
+        ctx: &egui::Context,
+        area_id: &str,
+        scroll_id: &str,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+        add_contents: impl FnOnce(&mut egui::Ui),
+    ) {
+        let frame = theme::hud_pill_frame().inner_margin(egui::Margin::symmetric(9, 7));
+        let (pos, menu_w, inner_w, max_scroll_h) = Self::selected_canvas_menu_layout(
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            frame,
+        );
+        let fit_id = egui::Id::new((scroll_id, "fit_state"));
+        let (measured_h, was_scrolling) = ctx
+            .data(|d| d.get_temp::<(f32, bool)>(fit_id))
+            .unwrap_or((0.0, false));
+        let needs_scroll = if was_scrolling {
+            measured_h > max_scroll_h - 4.0
+        } else {
+            measured_h > max_scroll_h
+        };
+        let mut new_measured_h = measured_h;
+
+        egui::Area::new(egui::Id::new(area_id))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_max_width(menu_w);
+                frame.show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    ui.spacing_mut().interact_size = egui::vec2(38.0, 22.0);
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    if needs_scroll {
+                        let mut scroll = egui::style::ScrollStyle::solid();
+                        scroll.bar_width = 6.0;
+                        scroll.bar_inner_margin = 4.0;
+                        scroll.bar_outer_margin = 2.0;
+                        ui.spacing_mut().scroll = scroll;
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt(scroll_id)
+                            .min_scrolled_height(max_scroll_h)
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let content_w = ui.available_width();
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                add_contents(ui);
+                            });
+                        new_measured_h = scroll_out.content_size.y;
+                    } else {
+                        let content_resp = ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            add_contents(ui);
+                        });
+                        new_measured_h = content_resp.response.rect.height();
+                    }
+                });
+            });
+
+        let next_needs_scroll = if needs_scroll {
+            new_measured_h > max_scroll_h - 4.0
+        } else {
+            new_measured_h > max_scroll_h
+        };
+        ctx.data_mut(|d| d.insert_temp(fit_id, (new_measured_h, next_needs_scroll)));
+        if next_needs_scroll != needs_scroll {
+            ctx.request_repaint();
+        }
     }
 
     fn render_selected_map_menu(
@@ -18124,204 +18241,181 @@ impl AtelierApp {
             return;
         };
 
-        let side_by_side_budget = (dice_rect.left() - left_x - 8.0).floor();
-        let (pos, menu_w) = if side_by_side_budget >= 240.0 {
-            (
-                egui::pos2(left_x, (top_hud_bottom + 8.0).floor()),
-                side_by_side_budget.min(250.0).floor(),
-            )
-        } else {
-            (
-                egui::pos2(left_x, (dice_rect.bottom() + 8.0).floor()),
-                (canvas_rect.width() - 28.0).clamp(220.0, 250.0).floor(),
-            )
-        };
-        let frame = theme::hud_pill_frame().inner_margin(egui::Margin::symmetric(9, 7));
-        let frame_margin = frame.total_margin().sum();
-        let inner_w = (menu_w - frame_margin.x).max(188.0);
-        let max_scroll_h = (bottom_tools_rect.top() - pos.y - 8.0 - frame_margin.y).max(60.0);
         let mut close_selection = false;
         let mut placement_changed = false;
         let mut reorder_delta: Option<i32> = None;
         let mut remove_requested = false;
 
-        egui::Area::new(egui::Id::new("hud_selected_map_menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                ui.set_max_width(menu_w);
-                frame.show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    egui::ScrollArea::vertical()
-                        .id_salt("hud_selected_map_menu_scroll")
-                        .max_height(max_scroll_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                            ui.spacing_mut().interact_size = egui::vec2(38.0, 22.0);
-                            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                            theme::action_row(ui, |ui| {
-                                if ui.add(theme::small_button("Done")).clicked() {
-                                    close_selection = true;
-                                }
-                                ui.label(theme::muted(format!(
-                                    "L{}/{}",
-                                    layer_idx + 1,
-                                    layer_total
-                                )));
-                                let name_w = ui.available_width().max(40.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(name_w, ui.spacing().interact_size.y),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(name_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&map_name)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(theme::ACCENT_BRASS),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&map_name);
-                                    },
-                                );
-                            });
-                            ui.checkbox(
-                                &mut self.canvas.move_tokens_with_map,
-                                "Move tokens with map",
-                            );
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        layer_idx + 1 < layer_total,
-                                        theme::small_button("Bring Forward"),
-                                    )
-                                    .clicked()
-                                {
-                                    reorder_delta = Some(1);
-                                }
-                                if ui
-                                    .add_enabled(layer_idx > 0, theme::small_button("Send Back"))
-                                    .clicked()
-                                {
-                                    reorder_delta = Some(-1);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Scale"));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut placement.scale)
-                                            .range(MIN_MAP_SCALE..=MAX_MAP_SCALE)
-                                            .speed(0.02)
-                                            .suffix("x"),
-                                    )
-                                    .changed()
-                                {
-                                    placement_changed = true;
-                                }
-                                if ui
-                                    .add(theme::small_button("Reset"))
-                                    .on_hover_text("Reset scale to 1.0x")
-                                    .clicked()
-                                {
-                                    placement.scale = 1.0;
-                                    placement_changed = true;
-                                }
-                            });
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("Grid")
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                            )
-                            .on_hover_text("Applies only to this placed copy");
-                            ui.horizontal(|ui| {
-                                let is_gridless = placement.is_gridless();
-                                if ui
-                                    .selectable_label(is_gridless, "Gridless")
-                                    .on_hover_text("World map (gridless)")
-                                    .clicked()
-                                    && !is_gridless
-                                {
-                                    placement.map_kind = MapKind::World;
-                                    placement.grid_kind = GridKind::None;
-                                    placement_changed = true;
-                                }
-                                let is_square = placement.map_kind == MapKind::Zone
-                                    && placement.grid_kind == GridKind::Square;
-                                if ui
-                                    .selectable_label(is_square, "Square")
-                                    .on_hover_text("Zone map (square grid)")
-                                    .clicked()
-                                    && !is_square
-                                {
-                                    placement.map_kind = MapKind::Zone;
-                                    placement.grid_kind = GridKind::Square;
-                                    placement_changed = true;
-                                }
-                                let is_hex = placement.map_kind == MapKind::Zone
-                                    && placement.grid_kind == GridKind::Hex;
-                                if ui
-                                    .selectable_label(is_hex, "Hex")
-                                    .on_hover_text("Zone map (hex grid)")
-                                    .clicked()
-                                    && !is_hex
-                                {
-                                    placement.map_kind = MapKind::Zone;
-                                    placement.grid_kind = GridKind::Hex;
-                                    placement_changed = true;
-                                }
-                            });
-                            if placement.map_kind == MapKind::Zone {
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::muted("Cell"));
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut placement.grid_size)
-                                                .range(16.0..=256.0),
-                                        )
-                                        .changed()
-                                    {
-                                        placement_changed = true;
-                                    }
-                                    ui.label(theme::muted("Offset"));
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut placement.grid_offset_x)
-                                                .speed(1.0),
-                                        )
-                                        .changed()
-                                    {
-                                        placement_changed = true;
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut placement.grid_offset_y)
-                                                .speed(1.0),
-                                        )
-                                        .changed()
-                                    {
-                                        placement_changed = true;
-                                    }
-                                });
-                            }
-                            ui.separator();
-                            if ui
-                                .add(theme::danger_button(icons::TRASH, "Remove from Scene"))
-                                .on_hover_text(
-                                    "Remove this placement while keeping the map in the library",
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_selected_map_menu",
+            "hud_selected_map_menu_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                theme::action_row(ui, |ui| {
+                    if ui.add(theme::small_button("Done")).clicked() {
+                        close_selection = true;
+                    }
+                    ui.label(theme::muted(format!(
+                        "L{}/{}",
+                        layer_idx + 1,
+                        layer_total
+                    )));
+                    let name_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(name_w, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(name_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&map_name)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::ACCENT_BRASS),
                                 )
-                                .clicked()
-                            {
-                                remove_requested = true;
-                            }
-                        });
+                                .truncate(),
+                            )
+                            .on_hover_text(&map_name);
+                        },
+                    );
                 });
-            });
+                ui.checkbox(
+                    &mut self.canvas.move_tokens_with_map,
+                    "Move tokens with map",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            layer_idx + 1 < layer_total,
+                            theme::small_button("Bring Forward"),
+                        )
+                        .clicked()
+                    {
+                        reorder_delta = Some(1);
+                    }
+                    if ui
+                        .add_enabled(layer_idx > 0, theme::small_button("Send Back"))
+                        .clicked()
+                    {
+                        reorder_delta = Some(-1);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Scale"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut placement.scale)
+                                .range(MIN_MAP_SCALE..=MAX_MAP_SCALE)
+                                .speed(0.02)
+                                .suffix("x"),
+                        )
+                        .changed()
+                    {
+                        placement_changed = true;
+                    }
+                    if ui
+                        .add(theme::small_button("Reset"))
+                        .on_hover_text("Reset scale to 1.0x")
+                        .clicked()
+                    {
+                        placement.scale = 1.0;
+                        placement_changed = true;
+                    }
+                });
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Grid")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                )
+                .on_hover_text("Applies only to this placed copy");
+                ui.horizontal(|ui| {
+                    let is_gridless = placement.is_gridless();
+                    if ui
+                        .selectable_label(is_gridless, "Gridless")
+                        .on_hover_text("World map (gridless)")
+                        .clicked()
+                        && !is_gridless
+                    {
+                        placement.map_kind = MapKind::World;
+                        placement.grid_kind = GridKind::None;
+                        placement_changed = true;
+                    }
+                    let is_square = placement.map_kind == MapKind::Zone
+                        && placement.grid_kind == GridKind::Square;
+                    if ui
+                        .selectable_label(is_square, "Square")
+                        .on_hover_text("Zone map (square grid)")
+                        .clicked()
+                        && !is_square
+                    {
+                        placement.map_kind = MapKind::Zone;
+                        placement.grid_kind = GridKind::Square;
+                        placement_changed = true;
+                    }
+                    let is_hex = placement.map_kind == MapKind::Zone
+                        && placement.grid_kind == GridKind::Hex;
+                    if ui
+                        .selectable_label(is_hex, "Hex")
+                        .on_hover_text("Zone map (hex grid)")
+                        .clicked()
+                        && !is_hex
+                    {
+                        placement.map_kind = MapKind::Zone;
+                        placement.grid_kind = GridKind::Hex;
+                        placement_changed = true;
+                    }
+                });
+                if placement.map_kind == MapKind::Zone {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted("Cell"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut placement.grid_size)
+                                    .range(16.0..=256.0),
+                            )
+                            .changed()
+                        {
+                            placement_changed = true;
+                        }
+                        ui.label(theme::muted("Offset"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut placement.grid_offset_x)
+                                    .speed(1.0),
+                            )
+                            .changed()
+                        {
+                            placement_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut placement.grid_offset_y)
+                                    .speed(1.0),
+                            )
+                            .changed()
+                        {
+                            placement_changed = true;
+                        }
+                    });
+                }
+                ui.separator();
+                if ui
+                    .add(theme::danger_button(icons::TRASH, "Remove from Scene"))
+                    .on_hover_text(
+                        "Remove this placement while keeping the map in the library",
+                    )
+                    .clicked()
+                {
+                    remove_requested = true;
+                }
+            },
+        );
 
         if close_selection {
             self.canvas.clear_placement_selection();
@@ -18365,6 +18459,526 @@ impl AtelierApp {
                     self.sync_active_scene_to_net();
                 }
             }
+        }
+    }
+
+    fn render_selected_token_menu(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+    ) {
+        if !self.has_gm_access() || self.canvas.selected_placement_id.is_some() {
+            return;
+        }
+        let selected_scene_token_ids: Vec<i64> = {
+            let raw = self.canvas.effective_selected_token_ids();
+            if let Some(snap) = &self.snapshot {
+                if let Some(scene_id) = snap.active_scene_id {
+                    raw.into_iter()
+                        .filter(|tid| {
+                            snap.tokens
+                                .iter()
+                                .any(|t| t.id == *tid && t.scene_id == scene_id)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if selected_scene_token_ids.is_empty() {
+            return;
+        }
+
+        if selected_scene_token_ids.len() > 1 {
+            let (vis_count, hid_count) = self
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    let mut vis = 0usize;
+                    let mut hid = 0usize;
+                    for tok in snap
+                        .tokens
+                        .iter()
+                        .filter(|t| selected_scene_token_ids.contains(&t.id))
+                    {
+                        if tok.visible_to_players {
+                            vis += 1;
+                        } else {
+                            hid += 1;
+                        }
+                    }
+                    (vis, hid)
+                })
+                .unwrap_or((0, 0));
+            let mut batch_visible: Option<bool> = None;
+            let mut close_selection = false;
+            let title = format!("Selected Tokens ({})", selected_scene_token_ids.len());
+
+            Self::show_selected_canvas_menu_area(
+                ctx,
+                "hud_selected_token_menu",
+                "hud_selected_token_menu_scroll",
+                canvas_rect,
+                left_x,
+                top_hud_bottom,
+                dice_rect,
+                bottom_tools_rect,
+                |ui| {
+                    theme::action_row(ui, |ui| {
+                        if ui.add(theme::small_button("Done")).clicked() {
+                            close_selection = true;
+                        }
+                        let name_w = ui.available_width().max(40.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(name_w, ui.spacing().interact_size.y),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(name_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&title)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(theme::ACCENT_BRASS),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&title);
+                            },
+                        );
+                    });
+                    let status_text = match (vis_count, hid_count) {
+                        (v, 0) => format!("All {v} visible to players"),
+                        (0, h) => format!("All {h} hidden from players"),
+                        (v, h) => format!("{v} visible · {h} hidden"),
+                    };
+                    ui.label(theme::muted(status_text));
+                    ui.horizontal_wrapped(|ui| {
+                        if hid_count > 0
+                            && ui
+                                .button(theme::icon_text(icons::EYE, "Show to Players"))
+                                .clicked()
+                        {
+                            batch_visible = Some(true);
+                        }
+                        if vis_count > 0
+                            && ui
+                                .button(theme::icon_text(icons::EYE_SLASH, "Hide from Players"))
+                                .clicked()
+                        {
+                            batch_visible = Some(false);
+                        }
+                    });
+                },
+            );
+
+            if close_selection {
+                self.canvas.clear_token_selection();
+            }
+            if let Some(vis) = batch_visible {
+                self.set_tokens_visibility(&selected_scene_token_ids, vis);
+            }
+            return;
+        }
+
+        let Some(&selected_id) = selected_scene_token_ids.first() else {
+            return;
+        };
+        let mut close_selection = false;
+        let mut token_updated = false;
+        let mut delete_requested = false;
+        let mut set_image_requested = false;
+        let mut clear_image_requested = false;
+        let mut hp_delta_action: Option<(i64, i64)> = None;
+        let mut set_temp_hp_action: Option<(i64, i64)> = None;
+        let mut open_sheet_actor_id: Option<i64> = None;
+        let mut delta_amount = self.token_hp_delta_input.max(1);
+        let actors: Vec<ActorRecord> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.actors.clone())
+            .unwrap_or_default();
+
+        let is_world_map = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                let tok = s.tokens.iter().find(|t| t.id == selected_id)?;
+                let scene = s.active_scene()?;
+                let (placement, _) = scene.topmost_placement_at(&s.maps, tok.x, tok.y)?;
+                Some(placement.is_gridless())
+            })
+            .unwrap_or(false);
+        let linked_other_actor_ids: std::collections::HashSet<i64> = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                let scene_id = s.tokens.iter().find(|t| t.id == selected_id)?.scene_id;
+                Some(
+                    s.tokens
+                        .iter()
+                        .filter(|t| t.scene_id == scene_id && t.id != selected_id)
+                        .filter_map(|t| t.actor_id)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        let picking_token_image = self.pending_token_image_pick.is_some();
+
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_selected_token_menu",
+            "hud_selected_token_menu_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                if let Some(token) = self
+                    .snapshot
+                    .as_mut()
+                    .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
+                {
+                                let title = if token.label.trim().is_empty() {
+                                    String::from("Selected Token")
+                                } else {
+                                    token.label.clone()
+                                };
+                                theme::action_row(ui, |ui| {
+                                    if ui.add(theme::small_button("Done")).clicked() {
+                                        close_selection = true;
+                                    }
+                                    let name_w = ui.available_width().max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, ui.spacing().interact_size.y),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(name_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&title)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(theme::ACCENT_BRASS),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&title);
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Label"));
+                                    let label_resp = ui
+                                        .add_enabled(
+                                            token.actor_id.is_none(),
+                                            egui::TextEdit::singleline(&mut token.label)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .on_disabled_hover_text("Synced to linked character");
+                                    if label_resp.changed() {
+                                        token_updated = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Size"));
+                                    let (min_size, drag_speed) = if is_world_map {
+                                        (atelier_core::campaign::MIN_TOKEN_SIZE, 0.02)
+                                    } else {
+                                        (0.5, 0.1)
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut token.size)
+                                                .speed(drag_speed)
+                                                .range(min_size..=4.0),
+                                        )
+                                        .changed()
+                                    {
+                                        token_updated = true;
+                                    }
+                                });
+                                if !actors.is_empty() {
+                                    let current_actor = token
+                                        .actor_id
+                                        .and_then(|aid| actors.iter().find(|a| a.id == aid))
+                                        .map(|a| a.name.as_str())
+                                        .unwrap_or("Unlinked");
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::muted("Actor"));
+                                        egui::ComboBox::from_id_salt("token_actor_link")
+                                            .selected_text(current_actor)
+                                            .width(ui.available_width())
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut token.actor_id,
+                                                        None,
+                                                        "Unlinked",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    token_updated = true;
+                                                }
+                                                for actor in &actors {
+                                                    if linked_other_actor_ids.contains(&actor.id)
+                                                        && token.actor_id != Some(actor.id)
+                                                    {
+                                                        ui.add_enabled_ui(false, |ui| {
+                                                            let _ = ui
+                                                                .selectable_label(
+                                                                    false,
+                                                                    format!(
+                                                                        "{} (on scene)",
+                                                                        actor.name
+                                                                    ),
+                                                                )
+                                                                .on_disabled_hover_text(
+                                                                    "Already linked to another token on this scene",
+                                                                );
+                                                        });
+                                                    } else if ui
+                                                        .selectable_value(
+                                                            &mut token.actor_id,
+                                                            Some(actor.id),
+                                                            &actor.name,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        token.label = actor.name.clone();
+                                                        token_updated = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                }
+                                if let Some(aid) = token.actor_id {
+                                    if let Some(linked_actor) =
+                                        actors.iter().find(|a| a.id == aid)
+                                    {
+                                        ui.separator();
+                                        if let Some((cur_hp, max_hp, mut temp_hp)) =
+                                            extract_actor_hp(&linked_actor.sheet_json)
+                                        {
+                                            theme::action_row(ui, |ui| {
+                                                if ui
+                                                    .add(theme::small_button("Open Sheet"))
+                                                    .clicked()
+                                                {
+                                                    open_sheet_actor_id = Some(aid);
+                                                }
+                                                let hp_text = if temp_hp > 0 {
+                                                    format!(
+                                                        "HP: {cur_hp} / {max_hp} (+{temp_hp} temp)"
+                                                    )
+                                                } else {
+                                                    format!("HP: {cur_hp} / {max_hp}")
+                                                };
+                                                let hp_w = ui.available_width().max(40.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(hp_w, ui.spacing().interact_size.y),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_max_width(hp_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&hp_text)
+                                                                    .strong(),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&hp_text);
+                                                    },
+                                                );
+                                            });
+                                            let (hp_delta, temp_changed) = render_quick_hp_controls(
+                                                ui,
+                                                &mut delta_amount,
+                                                &mut temp_hp,
+                                            );
+                                            if let Some(d) = hp_delta {
+                                                hp_delta_action = Some((aid, d));
+                                            }
+                                            if temp_changed {
+                                                set_temp_hp_action = Some((aid, temp_hp));
+                                            }
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(theme::small_button("Open Sheet"))
+                                                    .clicked()
+                                                {
+                                                    open_sheet_actor_id = Some(aid);
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Color"));
+                                    for (hex, name) in [
+                                        ("#3b82f6", "Blue"),
+                                        ("#22c55e", "Green"),
+                                        ("#ef4444", "Red"),
+                                        ("#eab308", "Gold"),
+                                        ("#a855f7", "Purple"),
+                                    ] {
+                                        let swatch = canvas::parse_hex_color(hex);
+                                        let selected = token.color == hex;
+                                        if ui
+                                            .add(theme::color_swatch_button(swatch, selected))
+                                            .on_hover_text(name)
+                                            .clicked()
+                                        {
+                                            token.color = hex.to_string();
+                                            token_updated = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Image"));
+                                    let img_btn_label = if picking_token_image {
+                                        "Choosing..."
+                                    } else {
+                                        "Set Image"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !picking_token_image,
+                                            egui::Button::new(theme::icon_text(
+                                                icons::IMAGE,
+                                                img_btn_label,
+                                            )),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Finish or cancel the open file picker dialog",
+                                        )
+                                        .clicked()
+                                    {
+                                        set_image_requested = true;
+                                    }
+                                    if token.image_asset_hash.is_some()
+                                        && ui.add(theme::small_button("Clear")).clicked()
+                                    {
+                                        clear_image_requested = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::muted("Visibility"));
+                                    let vis_label = if token.visible_to_players {
+                                        theme::icon_text(icons::EYE, "Visible to players")
+                                    } else {
+                                        theme::icon_text(icons::EYE_SLASH, "Hidden from players")
+                                    };
+                                    if ui.button(vis_label).clicked() {
+                                        token.visible_to_players = !token.visible_to_players;
+                                        token_updated = true;
+                                    }
+                                });
+                                ui.separator();
+                                if ui
+                                    .add(theme::danger_button(icons::TRASH, "Delete Token"))
+                                    .clicked()
+                                {
+                                    delete_requested = true;
+                                }
+                            }
+            },
+        );
+
+        self.token_hp_delta_input = delta_amount;
+        if close_selection {
+            self.canvas.clear_token_selection();
+        }
+        if set_image_requested {
+            self.open_token_image_picker(selected_id);
+        }
+        if clear_image_requested {
+            self.clear_token_image(selected_id);
+        }
+        if token_updated {
+            let local_peer = self.local_peer_id();
+            if self.is_remote_co_gm() {
+                if let Some(snap) = &mut self.snapshot {
+                    sync_local_token_health_bars(snap, false, &local_peer);
+                    if let Some(token) =
+                        snap.tokens.iter().find(|t| t.id == selected_id).cloned()
+                    {
+                        self.send_gm_action(GmActionRequest::UpdateToken { token });
+                    }
+                }
+            } else {
+                let mut init_sync_needed = false;
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    sync_local_token_health_bars(snap, false, &local_peer);
+                    if let Some(token) =
+                        snap.tokens.iter().find(|t| t.id == selected_id).cloned()
+                    {
+                        let active_scene_id = snap.active_scene().map(|s| s.id);
+                        for entry in &mut snap.initiative.entries {
+                            let matches_tok = entry.token_id == Some(token.id)
+                                || (active_scene_id == Some(token.scene_id)
+                                    && token.actor_id.is_some()
+                                    && entry.actor_id == token.actor_id);
+                            if matches_tok
+                                && entry.hidden_from_players != !token.visible_to_players
+                            {
+                                entry.hidden_from_players = !token.visible_to_players;
+                                init_sync_needed = true;
+                            }
+                        }
+                        if let Err(err) = store.update_token(&token) {
+                            self.status_message = format!("Token update error: {err}");
+                        } else if self.net.is_hosting() {
+                            self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
+                                snap.clone(),
+                            )));
+                            self.net.send_host(HostCommand::Broadcast(
+                                ServerBroadcast::TokenUpdated { token },
+                            ));
+                        }
+                    }
+                }
+                if init_sync_needed {
+                    self.save_and_broadcast_initiative();
+                }
+            }
+        }
+        if let Some((aid, delta)) = hp_delta_action {
+            self.adjust_actor_hp(aid, delta);
+        }
+        if let Some((aid, tmp)) = set_temp_hp_action {
+            self.update_actor_temp_hp(aid, tmp);
+        }
+        if let Some(aid) = open_sheet_actor_id {
+            self.actor_kind_filter = ActorKindFilter::All;
+            self.actor_search_input.clear();
+            self.selected_actor_id = Some(aid);
+            self.drawer_tab = DrawerTab::Characters;
+            self.drawer_open = true;
+        }
+        if delete_requested {
+            let label = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.tokens.iter().find(|t| t.id == selected_id))
+                .map(|t| t.label.clone())
+                .unwrap_or_else(|| format!("Token #{selected_id}"));
+            self.pending_delete = Some(PendingDeleteAction::CampaignToken {
+                token_id: selected_id,
+                label,
+            });
         }
     }
 
@@ -19811,6 +20425,7 @@ impl AtelierApp {
         }
         if let Some(pid) = select_pid {
             self.canvas.selected_placement_id = Some(pid);
+            self.canvas.clear_token_selection();
             self.canvas.move_tokens_with_map = false;
             self.scenes_popup_open = false;
         }
@@ -20956,410 +21571,6 @@ impl AtelierApp {
     }
 
     fn render_play_tab_right_cards(&mut self, ui: &mut egui::Ui) {
-        if self.has_gm_access() {
-            let selected_scene_token_ids: Vec<i64> = {
-                let raw = self.canvas.effective_selected_token_ids();
-                if let Some(snap) = &self.snapshot {
-                    if let Some(scene_id) = snap.active_scene_id {
-                        raw.into_iter()
-                            .filter(|tid| {
-                                snap.tokens
-                                    .iter()
-                                    .any(|t| t.id == *tid && t.scene_id == scene_id)
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-            };
-
-            if selected_scene_token_ids.len() > 1 {
-                let (vis_count, hid_count) = self
-                    .snapshot
-                    .as_ref()
-                    .map(|snap| {
-                        let mut vis = 0usize;
-                        let mut hid = 0usize;
-                        for tok in snap
-                            .tokens
-                            .iter()
-                            .filter(|t| selected_scene_token_ids.contains(&t.id))
-                        {
-                            if tok.visible_to_players {
-                                vis += 1;
-                            } else {
-                                hid += 1;
-                            }
-                        }
-                        (vis, hid)
-                    })
-                    .unwrap_or((0, 0));
-                let mut batch_visible: Option<bool> = None;
-                theme::show_full_width_subcard(ui, |ui| {
-                    ui.label(theme::section_icon_title(
-                        icons::SELECTION,
-                        &format!("Selected Tokens ({})", selected_scene_token_ids.len()),
-                    ));
-                    ui.add_space(4.0);
-                    let status_text = match (vis_count, hid_count) {
-                        (v, 0) => format!("All {v} visible to players"),
-                        (0, h) => format!("All {h} hidden from players"),
-                        (v, h) => format!("{v} visible · {h} hidden"),
-                    };
-                    ui.label(theme::muted(status_text));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if hid_count > 0
-                            && ui
-                                .button(theme::icon_text(icons::EYE, "Show to Players"))
-                                .clicked()
-                        {
-                            batch_visible = Some(true);
-                        }
-                        if vis_count > 0
-                            && ui
-                                .button(theme::icon_text(icons::EYE_SLASH, "Hide from Players"))
-                                .clicked()
-                        {
-                            batch_visible = Some(false);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                if let Some(vis) = batch_visible {
-                    self.set_tokens_visibility(&selected_scene_token_ids, vis);
-                }
-            } else if let Some(&selected_id) = selected_scene_token_ids.first() {
-                let mut token_updated = false;
-                let mut delete_requested = false;
-                let mut set_image_requested = false;
-                let mut clear_image_requested = false;
-                let mut hp_delta_action: Option<(i64, i64)> = None;
-                let mut set_temp_hp_action: Option<(i64, i64)> = None;
-                let mut open_sheet_actor_id: Option<i64> = None;
-                let mut delta_amount = self.token_hp_delta_input.max(1);
-                let actors: Vec<ActorRecord> = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.actors.clone())
-                    .unwrap_or_default();
-
-                let is_world_map = self
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| {
-                        let tok = s.tokens.iter().find(|t| t.id == selected_id)?;
-                        let scene = s.active_scene()?;
-                        let (placement, _) = scene.topmost_placement_at(&s.maps, tok.x, tok.y)?;
-                        Some(placement.is_gridless())
-                    })
-                    .unwrap_or(false);
-                let linked_other_actor_ids: std::collections::HashSet<i64> = self
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| {
-                        let scene_id = s.tokens.iter().find(|t| t.id == selected_id)?.scene_id;
-                        Some(
-                            s.tokens
-                                .iter()
-                                .filter(|t| t.scene_id == scene_id && t.id != selected_id)
-                                .filter_map(|t| t.actor_id)
-                                .collect(),
-                        )
-                    })
-                    .unwrap_or_default();
-                let picking_token_image = self.pending_token_image_pick.is_some();
-                theme::show_full_width_subcard(ui, |ui| {
-                    if let Some(token) = self
-                        .snapshot
-                        .as_mut()
-                        .and_then(|s| s.tokens.iter_mut().find(|t| t.id == selected_id))
-                    {
-                        ui.label(theme::section_icon_title(
-                            icons::SLIDERS,
-                            "Selected Token",
-                        ));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted("Label"));
-                            let label_resp = ui
-                                .add_enabled(
-                                    token.actor_id.is_none(),
-                                    egui::TextEdit::singleline(&mut token.label)
-                                        .desired_width(ui.available_width()),
-                                )
-                                .on_disabled_hover_text("Synced to linked character");
-                            if label_resp.changed() {
-                                token_updated = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted("Size"));
-                            let (min_size, drag_speed) = if is_world_map {
-                                (atelier_core::campaign::MIN_TOKEN_SIZE, 0.02)
-                            } else {
-                                (0.5, 0.1)
-                            };
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut token.size)
-                                        .speed(drag_speed)
-                                        .range(min_size..=4.0),
-                                )
-                                .changed()
-                            {
-                                token_updated = true;
-                            }
-                        });
-                        if !actors.is_empty() {
-                            let current_actor = token
-                                .actor_id
-                                .and_then(|aid| actors.iter().find(|a| a.id == aid))
-                                .map(|a| a.name.as_str())
-                                .unwrap_or("Unlinked");
-                            ui.horizontal(|ui| {
-                                ui.label(theme::muted("Actor"));
-                                egui::ComboBox::from_id_salt("token_actor_link")
-                                    .selected_text(current_actor)
-                                    .width(ui.available_width())
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_value(&mut token.actor_id, None, "Unlinked")
-                                            .changed()
-                                        {
-                                            token_updated = true;
-                                        }
-                                        for actor in &actors {
-                                            if linked_other_actor_ids.contains(&actor.id)
-                                                && token.actor_id != Some(actor.id)
-                                            {
-                                                ui.add_enabled_ui(false, |ui| {
-                                                    let _ = ui
-                                                        .selectable_label(
-                                                            false,
-                                                            format!("{} (on scene)", actor.name),
-                                                        )
-                                                        .on_disabled_hover_text(
-                                                            "Already linked to another token on this scene",
-                                                        );
-                                                });
-                                            } else if ui
-                                                .selectable_value(
-                                                    &mut token.actor_id,
-                                                    Some(actor.id),
-                                                    &actor.name,
-                                                )
-                                                .changed()
-                                            {
-                                                token.label = actor.name.clone();
-                                                token_updated = true;
-                                            }
-                                        }
-                                    });
-                            });
-                        }
-                        if let Some(aid) = token.actor_id {
-                            if let Some(linked_actor) = actors.iter().find(|a| a.id == aid) {
-                                if let Some((cur_hp, max_hp, mut temp_hp)) =
-                                    extract_actor_hp(&linked_actor.sheet_json)
-                                {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let hp_text = if temp_hp > 0 {
-                                            format!("HP: {cur_hp} / {max_hp} (+{temp_hp} temp)")
-                                        } else {
-                                            format!("HP: {cur_hp} / {max_hp}")
-                                        };
-                                        ui.strong(hp_text);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(theme::small_button("Open Sheet"))
-                                                    .clicked()
-                                                {
-                                                    open_sheet_actor_id = Some(aid);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    let (hp_delta, temp_changed) = render_quick_hp_controls(
-                                        ui,
-                                        &mut delta_amount,
-                                        &mut temp_hp,
-                                    );
-                                    if let Some(d) = hp_delta {
-                                        hp_delta_action = Some((aid, d));
-                                    }
-                                    if temp_changed {
-                                        set_temp_hp_action = Some((aid, temp_hp));
-                                    }
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        if ui.add(theme::small_button("Open Sheet")).clicked() {
-                                            open_sheet_actor_id = Some(aid);
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted("Color"));
-                            for (hex, name) in [
-                                ("#3b82f6", "Blue"),
-                                ("#22c55e", "Green"),
-                                ("#ef4444", "Red"),
-                                ("#eab308", "Gold"),
-                                ("#a855f7", "Purple"),
-                            ] {
-                                let swatch = canvas::parse_hex_color(hex);
-                                let selected = token.color == hex;
-                                if ui
-                                    .add(theme::color_swatch_button(swatch, selected))
-                                    .on_hover_text(name)
-                                    .clicked()
-                                {
-                                    token.color = hex.to_string();
-                                    token_updated = true;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted("Image"));
-                            let img_btn_label = if picking_token_image {
-                                "Choosing..."
-                            } else {
-                                "Set Image"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !picking_token_image,
-                                    egui::Button::new(theme::icon_text(icons::IMAGE, img_btn_label)),
-                                )
-                                .on_disabled_hover_text(
-                                    "Finish or cancel the open file picker dialog",
-                                )
-                                .clicked()
-                            {
-                                set_image_requested = true;
-                            }
-                            if token.image_asset_hash.is_some()
-                                && ui.add(theme::small_button("Clear")).clicked()
-                            {
-                                clear_image_requested = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(theme::muted("Visibility"));
-                            let vis_label = if token.visible_to_players {
-                                theme::icon_text(icons::EYE, "Visible to players")
-                            } else {
-                                theme::icon_text(icons::EYE_SLASH, "Hidden from players")
-                            };
-                            if ui.button(vis_label).clicked() {
-                                token.visible_to_players = !token.visible_to_players;
-                                token_updated = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if ui
-                            .add(theme::danger_button(icons::TRASH, "Delete Token"))
-                            .clicked()
-                        {
-                            delete_requested = true;
-                        }
-                    }
-                });
-                self.token_hp_delta_input = delta_amount;
-                ui.add_space(8.0);
-
-                if set_image_requested {
-                    self.open_token_image_picker(selected_id);
-                }
-                if clear_image_requested {
-                    self.clear_token_image(selected_id);
-                }
-                if token_updated {
-                    let local_peer = self.local_peer_id();
-                    if self.is_remote_co_gm() {
-                        if let Some(snap) = &mut self.snapshot {
-                            sync_local_token_health_bars(snap, false, &local_peer);
-                            if let Some(token) =
-                                snap.tokens.iter().find(|t| t.id == selected_id).cloned()
-                            {
-                                self.send_gm_action(GmActionRequest::UpdateToken { token });
-                            }
-                        }
-                    } else {
-                        let mut init_sync_needed = false;
-                        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                            sync_local_token_health_bars(snap, false, &local_peer);
-                            if let Some(token) =
-                                snap.tokens.iter().find(|t| t.id == selected_id).cloned()
-                            {
-                                let active_scene_id = snap.active_scene().map(|s| s.id);
-                                for entry in &mut snap.initiative.entries {
-                                    let matches_tok = entry.token_id == Some(token.id)
-                                        || (active_scene_id == Some(token.scene_id)
-                                            && token.actor_id.is_some()
-                                            && entry.actor_id == token.actor_id);
-                                    if matches_tok
-                                        && entry.hidden_from_players != !token.visible_to_players
-                                    {
-                                        entry.hidden_from_players = !token.visible_to_players;
-                                        init_sync_needed = true;
-                                    }
-                                }
-                                if let Err(err) = store.update_token(&token) {
-                                    self.status_message = format!("Token update error: {err}");
-                                } else if self.net.is_hosting() {
-                                    self.net.send_host(HostCommand::UpdateSnapshot(Box::new(
-                                        snap.clone(),
-                                    )));
-                                    self.net.send_host(HostCommand::Broadcast(
-                                        ServerBroadcast::TokenUpdated { token },
-                                    ));
-                                }
-                            }
-                        }
-                        if init_sync_needed {
-                            self.save_and_broadcast_initiative();
-                        }
-                    }
-                }
-                if let Some((aid, delta)) = hp_delta_action {
-                    self.adjust_actor_hp(aid, delta);
-                }
-                if let Some((aid, tmp)) = set_temp_hp_action {
-                    self.update_actor_temp_hp(aid, tmp);
-                }
-                if let Some(aid) = open_sheet_actor_id {
-                    self.actor_kind_filter = ActorKindFilter::All;
-                    self.actor_search_input.clear();
-                    self.selected_actor_id = Some(aid);
-                    self.drawer_tab = DrawerTab::Characters;
-                }
-
-                if delete_requested {
-                    let label = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.tokens.iter().find(|t| t.id == selected_id))
-                        .map(|t| t.label.clone())
-                        .unwrap_or_else(|| format!("Token #{selected_id}"));
-                    self.pending_delete = Some(PendingDeleteAction::CampaignToken {
-                        token_id: selected_id,
-                        label,
-                    });
-                }
-            }
-            if !selected_scene_token_ids.is_empty() {
-                ui.add_space(8.0);
-            }
-        }
         self.render_gm_opposition_card(ui);
         if self.has_gm_access() && !self.pending_draft_conflicts.is_empty() {
             ui.add_space(8.0);
@@ -39104,45 +39315,58 @@ mod tests {
         let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let single_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         assert!(app.canvas.token_textures.contains_key(&hash));
-        let single_texts = collect_rendered_texts(&single_out);
-        assert!(single_texts.iter().any(|t| t.contains("Area")));
-        assert!(single_texts.iter().any(|t| t.contains("Set Image")));
-        assert!(single_texts.iter().any(|t| t == "Clear"));
-        assert!(single_texts.iter().any(|t| t.contains("Visible to players")));
+        let single_menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("hud_selected_token_menu rect for single token");
+        let single_rects = collect_shape_text_rects(&single_out.shapes);
+        let single_menu_has = |needle: &str| {
+            single_rects
+                .iter()
+                .any(|(t, r)| single_menu_rect.intersects(*r) && t.contains(needle))
+        };
+        let drawer_has = |rects: &[(String, egui::Rect)], needle: &str| {
+            rects
+                .iter()
+                .any(|(t, r)| r.min.x >= 940.0 && t.contains(needle))
+        };
+        assert!(single_rects.iter().any(|(t, _)| t.contains("Area")));
+        assert!(single_menu_has("Done"));
+        assert!(single_menu_has("Set Image"));
+        assert!(single_menu_has("Clear"));
+        assert!(single_menu_has("Visible to players"));
+        assert!(single_menu_has("Delete Token"));
+        assert!(!drawer_has(&single_rects, "Set Image"));
+        assert!(!drawer_has(&single_rects, "Visible to players"));
+        assert!(!drawer_has(&single_rects, "Selected Token"));
 
-        // Multi-selecting 2 tokens replaces single-token inspector with visibility-only controls.
+        // Multi-selecting 2 tokens replaces single-token overlay with visibility-only controls.
         app.canvas.set_selected_tokens(vec![t1_id, t2_id]);
         let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
         let multi_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let multi_menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("hud_selected_token_menu rect for multi-select");
         let multi_rects = collect_shape_text_rects(&multi_out.shapes);
-        let multi_y = multi_rects
-            .iter()
-            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Selected Tokens (2)"))
-            .map(|(_, r)| r.min.y)
-            .expect("Selected Tokens (2) heading");
-        let below_y = multi_rects
-            .iter()
-            .find(|(t, r)| r.min.x >= 900.0 && r.min.y > multi_y && t.contains("Opposition"))
-            .map(|(_, r)| r.min.y)
-            .unwrap_or(f32::INFINITY);
-        let panel_has = |needle: &str| {
-            multi_rects.iter().any(|(t, r)| {
-                r.min.x >= 900.0 && r.min.y >= multi_y && r.max.y <= below_y && t.contains(needle)
-            })
+        let menu_has = |needle: &str| {
+            multi_rects
+                .iter()
+                .any(|(t, r)| multi_menu_rect.intersects(*r) && t.contains(needle))
         };
-        assert!(panel_has("Selected Tokens (2)"));
-        assert!(panel_has("Hide from Players"));
-        assert!(!panel_has("Label"));
-        assert!(!panel_has("Size"));
-        assert!(!panel_has("Set Image"));
-        assert!(!panel_has("Actor"));
-        assert!(!panel_has("Damage"));
-        assert!(!panel_has("Heal"));
-        assert!(!panel_has("Delete Token"));
+        assert!(menu_has("Selected Tokens (2)"));
+        assert!(menu_has("Done"));
+        assert!(menu_has("Hide from Players"));
+        assert!(!menu_has("Label"));
+        assert!(!menu_has("Size"));
+        assert!(!menu_has("Set Image"));
+        assert!(!menu_has("Actor"));
+        assert!(!menu_has("Damage"));
+        assert!(!menu_has("Heal"));
+        assert!(!menu_has("Delete Token"));
+        assert!(!drawer_has(&multi_rects, "Selected Tokens (2)"));
 
         let hide_pos = multi_rects
             .iter()
-            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Hide from Players"))
+            .find(|(t, r)| multi_menu_rect.intersects(*r) && t.contains("Hide from Players"))
             .map(|(_, r)| r.center())
             .expect("expected Hide from Players button");
         let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
@@ -39172,10 +39396,13 @@ mod tests {
             .all(|t| !t.visible_to_players));
 
         let hidden_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let hidden_menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("hud_selected_token_menu rect after hide");
         let hidden_rects = collect_shape_text_rects(&hidden_out.shapes);
         let show_pos = hidden_rects
             .iter()
-            .find(|(t, r)| r.min.x >= 900.0 && t.contains("Show to Players"))
+            .find(|(t, r)| hidden_menu_rect.intersects(*r) && t.contains("Show to Players"))
             .map(|(_, r)| r.center())
             .expect("expected Show to Players button");
         let _ = ctx.run_ui(click_at(show_pos, true), |ui| app.render_ui(ui));
@@ -39187,6 +39414,372 @@ mod tests {
             .tokens
             .iter()
             .all(|t| t.visible_to_players));
+
+        // Done dismisses the selection and hides the floating overlay.
+        let done_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let done_menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("hud_selected_token_menu rect before Done");
+        let done_rects = collect_shape_text_rects(&done_out.shapes);
+        let done_pos = done_rects
+            .iter()
+            .find(|(t, r)| done_menu_rect.intersects(*r) && t == "Done")
+            .map(|(_, r)| r.center())
+            .expect("expected Done button");
+        let _ = ctx.run_ui(click_at(done_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(done_pos, false), |ui| app.render_ui(ui));
+        assert!(app.canvas.effective_selected_token_ids().is_empty());
+        let after_done_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let after_done_texts = collect_rendered_texts(&after_done_out);
+        assert!(!after_done_texts.iter().any(|t| t.contains("Selected Tokens (2)")));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_token_overlay_layout_open_sheet_and_role_gating() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_tok_overlay_layout_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Token Overlay Test"),
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+
+        // Create PC actor Aria and link a token to her.
+        app.new_actor_name = String::from("Aria");
+        app.create_actor();
+        let mut aria = app.snapshot.as_ref().unwrap().actors[0].clone();
+        aria.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "hp": 18,
+            "max_hp": 24,
+            "temp_hp": 2,
+            "ac": 14
+        })
+        .to_string();
+        let aria = app.save_and_broadcast_actor_update(&aria).unwrap();
+        app.new_token_label = String::from("Aria");
+        app.spawn_token();
+        let aria_tok_id = app.snapshot.as_ref().unwrap().tokens[0].id;
+        {
+            let store = app.store.as_ref().unwrap();
+            let tok = app
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .tokens
+                .iter_mut()
+                .find(|t| t.id == aria_tok_id)
+                .unwrap();
+            tok.actor_id = Some(aria.id);
+            store.update_token(tok).unwrap();
+        }
+
+        // Also add a placed map so we can verify coexistence overlap avoidance.
+        let img = image::RgbaImage::from_pixel(128, 96, image::Rgba([48, 92, 128, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        app.add_map_bytes(&png_bytes, "arena.png", MapKind::Zone, Some("Arena"), true);
+        app.wait_for_map_import();
+        let map_pid = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .active_scene()
+            .unwrap()
+            .placements[0]
+            .id;
+
+        // Adding a map to the scene clears token selection (mutual exclusion).
+        app.canvas.set_single_selected_token(Some(aria_tok_id));
+        app.add_map_to_active_scene(app.snapshot.as_ref().unwrap().maps[0].id);
+        assert!(app.canvas.effective_selected_token_ids().is_empty());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = |w: f32, h: f32| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+        let click_at = |w: f32, h: f32, pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Open Sheet opens a closed drawer directly to Characters.
+        app.drawer_open = false;
+        app.drawer_tab = DrawerTab::Play;
+        app.canvas.clear_placement_selection();
+        app.canvas.set_single_selected_token(Some(aria_tok_id));
+        let _ = ctx.run_ui(input(1280.0, 900.0), |ui| app.render_ui(ui));
+        let open_out = ctx.run_ui(input(1280.0, 900.0), |ui| app.render_ui(ui));
+        let menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("hud_selected_token_menu rect");
+        let open_rects = collect_shape_text_rects(&open_out.shapes);
+        assert!(open_rects
+            .iter()
+            .any(|(t, r)| menu_rect.intersects(*r) && t.contains("HP: 18 / 24")));
+        let open_sheet_rect = open_rects
+            .iter()
+            .find(|(t, r)| menu_rect.intersects(*r) && t == "Open Sheet")
+            .map(|(_, r)| *r)
+            .expect("Open Sheet button");
+        assert!(
+            open_sheet_rect.max.x <= menu_rect.max.x - 6.0,
+            "Open Sheet exceeded right frame padding: {open_sheet_rect:?} vs {menu_rect:?}"
+        );
+        let tok_fit = ctx
+            .data(|d| {
+                d.get_temp::<(f32, bool)>(egui::Id::new(("hud_selected_token_menu_scroll", "fit_state")))
+            })
+            .expect("token menu fit_state");
+        assert!(!tok_fit.1, "unexpected scrollbar on full-height canvas: {tok_fit:?}");
+        let open_sheet_pos = open_sheet_rect.center();
+        let _ = ctx.run_ui(click_at(1280.0, 900.0, open_sheet_pos, true), |ui| {
+            app.render_ui(ui)
+        });
+        let _ = ctx.run_ui(click_at(1280.0, 900.0, open_sheet_pos, false), |ui| {
+            app.render_ui(ui)
+        });
+        assert!(app.drawer_open);
+        assert_eq!(app.drawer_tab, DrawerTab::Characters);
+        assert_eq!(app.selected_actor_id, Some(aria.id));
+
+        // 2. Long unlinked token label truncates cleanly before Done.
+        app.new_token_label = String::from("Sunspire Vanguard Captain of the Third Obsidian Garrison");
+        app.spawn_token();
+        let long_tok_id = app.snapshot.as_ref().unwrap().tokens[1].id;
+        app.canvas.set_single_selected_token(Some(long_tok_id));
+        let canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 760.0));
+        for _ in 0..2 {
+            let _ = ctx.run_ui(input(1280.0, 760.0), |ui| {
+                app.render_hud_overlays(ui.ctx(), canvas_rect);
+            });
+        }
+        let long_out = ctx.run_ui(input(1280.0, 760.0), |ui| {
+            app.render_hud_overlays(ui.ctx(), canvas_rect);
+        });
+        let long_menu_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+            .expect("long token overlay rect");
+        assert!(
+            long_menu_rect.width() <= 255.0,
+            "selected token menu too wide: {long_menu_rect:?}"
+        );
+        let long_rects: Vec<(String, egui::Rect)> = collect_shape_text_rects(&long_out.shapes)
+            .into_iter()
+            .filter(|(_, r)| long_menu_rect.intersects(*r))
+            .collect();
+        let header_name_rect = long_rects
+            .iter()
+            .find(|(t, _)| t.starts_with("Sunspire Vanguard"))
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("missing long token header: {long_rects:?}"));
+        let done_rect = long_rects
+            .iter()
+            .find(|(t, _)| t == "Done")
+            .map(|(_, r)| *r)
+            .expect("missing Done button");
+        assert!(!header_name_rect.intersects(done_rect));
+        assert!(header_name_rect.max.x <= done_rect.min.x);
+
+        // 3. Role gating: Host GM and promoted Co-GM see the overlay; regular remote player does not.
+        let local_id = app.local_peer_id();
+        app.is_remote_player = true;
+        app.peers = vec![PeerInfo {
+            id: local_id.clone(),
+            nickname: String::from("Player"),
+            is_gm: false,
+            is_co_gm: false,
+            accent_color: String::from("#3b82f6"),
+        }];
+        let player_out = ctx.run_ui(input(1280.0, 760.0), |ui| {
+            app.render_hud_overlays(ui.ctx(), canvas_rect);
+        });
+        let player_texts = collect_rendered_texts(&player_out);
+        assert!(!player_texts.iter().any(|t| t.contains("Delete Token")));
+        assert!(!player_texts.iter().any(|t| t.contains("Visible to players")));
+
+        app.peers[0].is_co_gm = true;
+        let cogm_out = ctx.run_ui(input(1280.0, 760.0), |ui| {
+            app.render_hud_overlays(ui.ctx(), canvas_rect);
+        });
+        let cogm_texts = collect_rendered_texts(&cogm_out);
+        assert!(cogm_texts.iter().any(|t| t.contains("Delete Token")));
+        assert!(cogm_texts.iter().any(|t| t.contains("Visible to players")));
+        app.is_remote_player = false;
+        app.peers.clear();
+
+        // 4. Resize sweep across 900..=1360 with collapsed and expanded dice log.
+        for i in 0..8 {
+            app.append_combat_log("roll", "Aria", &format!("Synthetic roll #{i}: 1d20+4 = {}", 10 + i));
+        }
+        app.canvas.set_single_selected_token(Some(aria_tok_id));
+        for expanded in [false, true] {
+            app.dice_log_expanded = expanded;
+            for w in (900..=1360).step_by(20) {
+                let c_rect = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2((w as f32) - 340.0, 760.0),
+                );
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(input(w as f32, 760.0), |ui| {
+                        app.render_hud_overlays(ui.ctx(), c_rect);
+                    });
+                }
+                let tok_rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+                    .unwrap_or_else(|| panic!("missing token overlay at w={w} expanded={expanded}"));
+                assert!(
+                    tok_rect.left() >= c_rect.left() && tok_rect.right() <= c_rect.right() + 1.0,
+                    "token overlay out of canvas bounds at w={w} expanded={expanded}: {tok_rect:?} vs {c_rect:?}"
+                );
+                for other_id in [
+                    "hud_top_left",
+                    "hud_top_right",
+                    "hud_dice_log_bar",
+                    "hud_bottom_tools",
+                ] {
+                    let other_rect = ctx
+                        .memory(|m| m.area_rect(egui::Id::new(other_id)))
+                        .unwrap_or_else(|| panic!("missing {other_id} at w={w}"));
+                    assert!(
+                        !tok_rect.intersects(other_rect),
+                        "hud_selected_token_menu overlapped {other_id} at w={w} expanded={expanded}: {tok_rect:?} vs {other_rect:?}"
+                    );
+                }
+            }
+        }
+
+        // Shared slot matches hud_selected_map_menu at narrow and wide widths, and map suppresses token overlay.
+        app.dice_log_expanded = false;
+        for w in [900.0_f32, 1280.0_f32] {
+            let c_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w - 340.0, 760.0));
+            app.canvas.clear_token_selection();
+            app.canvas.selected_placement_id = Some(map_pid);
+            for _ in 0..2 {
+                let _ = ctx.run_ui(input(w, 760.0), |ui| {
+                    app.render_hud_overlays(ui.ctx(), c_rect);
+                });
+            }
+            let map_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_selected_map_menu")))
+                .expect("map overlay rect");
+            let map_fit = ctx
+                .data(|d| {
+                    d.get_temp::<(f32, bool)>(egui::Id::new(("hud_selected_map_menu_scroll", "fit_state")))
+                })
+                .expect("map menu fit_state");
+            assert!(!map_fit.1, "unexpected scrollbar on full-height map menu at w={w}: {map_fit:?}");
+
+            app.canvas.clear_placement_selection();
+            app.canvas.set_single_selected_token(Some(aria_tok_id));
+            for _ in 0..2 {
+                let _ = ctx.run_ui(input(w, 760.0), |ui| {
+                    app.render_hud_overlays(ui.ctx(), c_rect);
+                });
+            }
+            let tok_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_selected_token_menu")))
+                .expect("token overlay rect");
+            assert!(
+                (tok_rect.min.x - map_rect.min.x).abs() < 1.0,
+                "token overlay x mismatch at w={w}: {tok_rect:?} vs {map_rect:?}"
+            );
+            assert!(
+                (tok_rect.min.y - map_rect.min.y).abs() < 1.0,
+                "token overlay y mismatch at w={w}: {tok_rect:?} vs {map_rect:?}"
+            );
+            assert!(
+                (tok_rect.width() - map_rect.width()).abs() < 2.0,
+                "token overlay width mismatch at w={w}: {tok_rect:?} vs {map_rect:?}"
+            );
+
+            // Defensive mutual-exclusion: if both IDs are set, only the map menu renders.
+            app.canvas.selected_placement_id = Some(map_pid);
+            let both_out = ctx.run_ui(input(w, 760.0), |ui| {
+                app.render_hud_overlays(ui.ctx(), c_rect);
+            });
+            let both_texts = collect_rendered_texts(&both_out);
+            assert!(both_texts.iter().any(|t| t.contains("Remove from Scene")));
+            assert!(!both_texts.iter().any(|t| t.contains("Delete Token")));
+        }
+
+        // Tight canvas height forces vertical scrollbars; confirm solid scrollbar lane never overlaps Done.
+        let short_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 220.0));
+        for is_map in [true, false] {
+            if is_map {
+                app.canvas.clear_token_selection();
+                app.canvas.selected_placement_id = Some(map_pid);
+            } else {
+                app.canvas.clear_placement_selection();
+                app.canvas.set_single_selected_token(Some(aria_tok_id));
+            }
+            for _ in 0..3 {
+                let _ = ctx.run_ui(input(1280.0, 220.0), |ui| {
+                    app.render_hud_overlays(ui.ctx(), short_rect);
+                });
+            }
+            let out = ctx.run_ui(input(1280.0, 220.0), |ui| {
+                app.render_hud_overlays(ui.ctx(), short_rect);
+            });
+            let (area_id, scroll_id) = if is_map {
+                ("hud_selected_map_menu", "hud_selected_map_menu_scroll")
+            } else {
+                ("hud_selected_token_menu", "hud_selected_token_menu_scroll")
+            };
+            let fit = ctx
+                .data(|d| d.get_temp::<(f32, bool)>(egui::Id::new((scroll_id, "fit_state"))))
+                .unwrap_or_else(|| panic!("missing fit_state for {scroll_id}"));
+            assert!(fit.1, "expected scrollbar on short canvas for {area_id}: {fit:?}");
+            let menu_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new(area_id)))
+                .unwrap_or_else(|| panic!("missing {area_id} on short canvas"));
+            assert!(
+                menu_rect.width() <= 255.0,
+                "{area_id} exceeded width budget with solid scrollbar: {menu_rect:?}"
+            );
+            assert!(
+                menu_rect.bottom() <= short_rect.bottom(),
+                "{area_id} overflowed short canvas bottom: {menu_rect:?} vs {short_rect:?}"
+            );
+            let done_rect = collect_shape_text_rects(&out.shapes)
+                .into_iter()
+                .find(|(t, r)| menu_rect.intersects(*r) && t == "Done")
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| panic!("missing Done in {area_id} on short canvas"));
+            assert!(
+                done_rect.max.x <= menu_rect.max.x - 16.0,
+                "{area_id} Done button overlapped scrollbar lane: {done_rect:?} vs {menu_rect:?}"
+            );
+        }
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
