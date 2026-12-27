@@ -2758,15 +2758,30 @@ fn action_value_from_obj(
                 out.insert(String::from("upcast_note"), Value::String(note));
             }
         } else if let Some(note_raw) = existing_note {
-            let (parsed_scaling, parsed_note) =
-                crate::combat::parse_higher_levels_text(&note_raw, has_damage, has_healing);
-            if !parsed_scaling.is_empty() {
-                if let Ok(val) = serde_json::to_value(parsed_scaling) {
-                    out.insert(String::from("upcast_scaling"), val);
+            if out.get("spell_level").and_then(Value::as_i64) == Some(0) {
+                let dmg_parts: Vec<crate::combat::DamagePartSpec> = out
+                    .get("damage_parts")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let parsed_scaling =
+                    crate::combat::parse_cantrip_scaling_text(&note_raw, &dmg_parts);
+                if !parsed_scaling.is_empty() {
+                    if let Ok(val) = serde_json::to_value(parsed_scaling) {
+                        out.insert(String::from("upcast_scaling"), val);
+                    }
                 }
-            }
-            if let Some(note) = parsed_note {
-                out.insert(String::from("upcast_note"), Value::String(note));
+                out.insert(String::from("upcast_note"), Value::String(note_raw));
+            } else {
+                let (parsed_scaling, parsed_note) =
+                    crate::combat::parse_higher_levels_text(&note_raw, has_damage, has_healing);
+                if !parsed_scaling.is_empty() {
+                    if let Ok(val) = serde_json::to_value(parsed_scaling) {
+                        out.insert(String::from("upcast_scaling"), val);
+                    }
+                }
+                if let Some(note) = parsed_note {
+                    out.insert(String::from("upcast_note"), Value::String(note));
+                }
             }
         }
     }
@@ -3236,6 +3251,451 @@ fn populate_structured_sheet_actions_from_entry(
     }
 }
 
+fn parse_monster_spell_name(raw: &str) -> (String, String, Option<u8>) {
+    let cleaned = raw.trim().trim_matches('*').trim();
+    let (base_raw, qualifier) = match (cleaned.find('('), cleaned.rfind(')')) {
+        (Some(open), Some(close)) if close > open => {
+            (cleaned[..open].trim(), Some(cleaned[open + 1..close].trim()))
+        }
+        _ => (cleaned, None),
+    };
+    let mut cast_level_override: Option<u8> = None;
+    if let Some(q) = qualifier {
+        let ql = q.to_ascii_lowercase();
+        if let Some(idx) = ql.find("level ") {
+            let rest = ql[idx + 6..].trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if end > 0 {
+                if let Ok(lvl) = rest[..end].parse::<u8>() {
+                    if (1..=9).contains(&lvl) {
+                        cast_level_override = Some(lvl);
+                    }
+                }
+            }
+        }
+        if cast_level_override.is_none() {
+            for token in ql.split(|c: char| !c.is_ascii_alphanumeric()) {
+                for suf in ["th", "st", "nd", "rd"] {
+                    if let Some(num) = token.strip_suffix(suf) {
+                        if let Ok(lvl) = num.parse::<u8>() {
+                            if (1..=9).contains(&lvl) {
+                                cast_level_override = Some(lvl);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if cast_level_override.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let display_base = if base_raw == base_raw.to_ascii_lowercase() {
+        base_raw
+            .split_whitespace()
+            .map(|w| {
+                if matches!(w, "of" | "the" | "and" | "in" | "to" | "on" | "at" | "with" | "or") {
+                    w.to_string()
+                } else {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        base_raw.to_string()
+    };
+    let display_name = match qualifier {
+        Some(q) if !q.is_empty() => format!("{display_base} ({q})"),
+        _ => display_base,
+    };
+    (display_name, base_raw.to_string(), cast_level_override)
+}
+
+fn scan_monster_sc_int(text: &str, needle: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find(needle)?;
+    let rest = text[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix('+').unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<i64>().ok()
+}
+
+fn scan_monster_sc_attack(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let to_hit = lower.find("to hit")?;
+    let prefix = text[..to_hit].trim_end();
+    let start = prefix
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if start == prefix.len() {
+        return None;
+    }
+    let val = prefix[start..].parse::<i64>().ok()?;
+    let neg = start > 0 && prefix.as_bytes()[start - 1] == b'-';
+    Some(if neg { -val } else { val })
+}
+
+fn spell_lookup_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn extract_monster_spellcasting_block(
+    sc: &Map<String, Value>,
+    id_prefix: &str,
+    is_primary: bool,
+    sheet: &mut Map<String, Value>,
+    used_ids: &mut std::collections::HashSet<String>,
+) {
+    if is_primary {
+        if let Some(ab) = sc
+            .get("ability")
+            .and_then(Value::as_str)
+            .and_then(crate::combat::normalize_save_ability)
+        {
+            sheet.insert(
+                String::from("spellcasting_ability"),
+                Value::String(ab.to_string()),
+            );
+        }
+    }
+    let desc = sc.get("description").and_then(Value::as_str).unwrap_or("");
+    let save_dc = sc
+        .get("save_dc")
+        .and_then(Value::as_i64)
+        .or_else(|| scan_monster_sc_int(desc, "spell save dc "))
+        .or_else(|| scan_monster_sc_int(desc, "save dc "));
+    let attack_bonus = sc
+        .get("attack_bonus")
+        .and_then(Value::as_i64)
+        .or_else(|| scan_monster_sc_attack(desc));
+
+    if let Some(lists) = sc.get("lists").and_then(Value::as_object) {
+        let mut push_spell =
+            |raw_name: &str,
+             spell_level: Option<i64>,
+             uses_max: Option<i64>,
+             recharge: Option<&str>,
+             cadence_note: &str| {
+                let (display_name, lookup_name, cast_override) = parse_monster_spell_name(raw_name);
+                if lookup_name.is_empty() {
+                    return;
+                }
+                let base_id = format!("{id_prefix}:{}", spell_lookup_slug(&lookup_name));
+                let mut id = base_id.clone();
+                let mut suffix = 2usize;
+                while !used_ids.insert(id.clone()) {
+                    id = format!("{base_id}_{suffix}");
+                    suffix += 1;
+                }
+                let mut sp = Map::new();
+                sp.insert(String::from("id"), Value::String(id));
+                sp.insert(String::from("name"), Value::String(display_name));
+                sp.insert(String::from("category"), Value::String(String::from("spell")));
+                sp.insert(
+                    String::from("activation"),
+                    Value::String(String::from("Action")),
+                );
+                sp.insert(String::from("prepared"), Value::Bool(true));
+                if let Some(lvl) = spell_level {
+                    sp.insert(String::from("spell_level"), Value::from(lvl));
+                }
+                if let Some(u) = uses_max.filter(|&n| n > 0) {
+                    sp.insert(String::from("uses_max"), Value::from(u));
+                    sp.insert(String::from("uses_remaining"), Value::from(u));
+                }
+                if let Some(rec) = recharge {
+                    sp.insert(String::from("recharge"), Value::String(rec.to_string()));
+                }
+                let mut note_parts = vec![cadence_note.to_string()];
+                if let Some(dc) = save_dc {
+                    note_parts.push(format!("Save DC {dc}"));
+                }
+                if let Some(atk) = attack_bonus {
+                    note_parts.push(format!("Atk {atk:+}"));
+                }
+                sp.insert(
+                    String::from("description"),
+                    Value::String(note_parts.join(" · ")),
+                );
+                sp.insert(
+                    String::from("_monster_spell_lookup"),
+                    Value::String(lookup_name),
+                );
+                if let Some(dc) = save_dc {
+                    sp.insert(String::from("_monster_save_dc"), Value::from(dc));
+                }
+                if let Some(atk) = attack_bonus {
+                    sp.insert(String::from("_monster_attack_bonus"), Value::from(atk));
+                }
+                if let Some(co) = cast_override {
+                    sp.insert(String::from("_monster_cast_level"), Value::from(co));
+                }
+                let arr = sheet
+                    .entry(String::from("sheet_spells"))
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !arr.is_array() {
+                    *arr = Value::Array(Vec::new());
+                }
+                if let Some(items) = arr.as_array_mut() {
+                    items.push(Value::Object(sp));
+                }
+            };
+
+        if let Some(cantrips) = lists.get("cantrips").and_then(Value::as_array) {
+            for item in cantrips {
+                if let Some(s) = item.as_str() {
+                    push_spell(s, Some(0), None, None, "Cantrip (at will)");
+                }
+            }
+        }
+        if let Some(at_will) = lists.get("at_will").and_then(Value::as_array) {
+            for item in at_will {
+                if let Some(s) = item.as_str() {
+                    push_spell(s, None, None, None, "At will");
+                }
+            }
+        }
+        let mut per_day_keys: Vec<(i64, &String, &Vec<Value>)> = lists
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = k.strip_suffix("_per_day")?.parse::<i64>().ok()?;
+                let arr = v.as_array()?;
+                Some((n, k, arr))
+            })
+            .collect();
+        per_day_keys.sort_by_key(|(n, _, _)| std::cmp::Reverse(*n));
+        for (n, _, arr) in per_day_keys {
+            let cadence = format!("{n}/day");
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_spell(s, None, Some(n), Some("Daily"), &cadence);
+                }
+            }
+        }
+        let mut slot_maxes: Vec<(i64, i64)> = Vec::new();
+        if let Some(slots) = lists.get("slots").and_then(Value::as_object) {
+            let mut slot_levels: Vec<(i64, &Map<String, Value>)> = slots
+                .iter()
+                .filter_map(|(k, v)| Some((k.parse::<i64>().ok()?, v.as_object()?)))
+                .filter(|(lvl, _)| (1..=9).contains(lvl))
+                .collect();
+            slot_levels.sort_by_key(|(lvl, _)| *lvl);
+            for (lvl, slot_obj) in slot_levels {
+                if let Some(slot_count) = slot_obj.get("slots").and_then(Value::as_i64) {
+                    if slot_count > 0 {
+                        slot_maxes.push((lvl, slot_count));
+                    }
+                }
+                if let Some(sp_arr) = slot_obj.get("spells").and_then(Value::as_array) {
+                    let cadence = format!("Level {lvl} slot");
+                    for item in sp_arr {
+                        if let Some(s) = item.as_str() {
+                            push_spell(s, Some(lvl), None, None, &cadence);
+                        }
+                    }
+                }
+            }
+        }
+        drop(push_spell);
+        for (lvl, slot_count) in slot_maxes {
+            let max_key = format!("spell_slot_{lvl}_max");
+            if !sheet.contains_key(&max_key) {
+                sheet.insert(max_key, Value::from(slot_count));
+                sheet.insert(format!("spell_slot_{lvl}_used"), Value::from(0));
+            }
+        }
+    }
+
+    if let Some(innate) = sc.get("innate").and_then(Value::as_object) {
+        extract_monster_spellcasting_block(innate, "monster_innate", false, sheet, used_ids);
+    }
+}
+
+/// Enriches monster `sheet_spells` entries from loaded same-edition `"spells"` packs,
+/// pre-applying `(level N version)` upcast scaling and stamping monster attack/DC values.
+pub fn enrich_creature_spells_from_compendium(
+    sheet: &mut Map<String, Value>,
+    edition: Option<&str>,
+    registry: &CompendiumRegistry,
+) -> usize {
+    if registry.total_entries() == 0 {
+        return 0;
+    }
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in registry.entries().iter().enumerate() {
+        if !item.matches_context(Some("dnd5e"), edition) {
+            continue;
+        }
+        if !item.entry.category.trim().eq_ignore_ascii_case("spells") {
+            continue;
+        }
+        let name_slug = spell_lookup_slug(&item.entry.name);
+        if !name_slug.is_empty() {
+            index.entry(name_slug).or_insert(idx);
+        }
+        let id_slug = spell_lookup_slug(&item.entry.id);
+        if !id_slug.is_empty() {
+            index.entry(id_slug).or_insert(idx);
+        }
+    }
+    if index.is_empty() {
+        return 0;
+    }
+
+    let Some(spells_arr) = sheet.get_mut("sheet_spells").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut resolved_cache: HashMap<usize, CompendiumEntry> = HashMap::new();
+    let mut enriched = 0usize;
+    for sp_val in spells_arr.iter_mut() {
+        let Some(obj) = sp_val.as_object_mut() else {
+            continue;
+        };
+        let lookup_raw = obj
+            .get("_monster_spell_lookup")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                obj.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| parse_monster_spell_name(n).1)
+            })
+            .unwrap_or_default();
+        let slug = spell_lookup_slug(&lookup_raw);
+        let Some(&entry_idx) = index.get(&slug) else {
+            continue;
+        };
+        if !resolved_cache.contains_key(&entry_idx) {
+            if let Ok(resolved) = registry.resolve_entry_at(entry_idx) {
+                resolved_cache.insert(entry_idx, resolved);
+            }
+        }
+        let Some(entry) = resolved_cache.get(&entry_idx) else {
+            continue;
+        };
+        let empty = Map::new();
+        let src_obj = entry.data.as_object().unwrap_or(&empty);
+        let normalized = action_value_from_obj(
+            obj.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+            &entry.name,
+            "spell",
+            &entry.summary,
+            src_obj,
+        );
+        let Some(norm_obj) = normalized.as_object() else {
+            continue;
+        };
+
+        let monster_dc = obj.get("_monster_save_dc").and_then(Value::as_i64);
+        let monster_atk = obj.get("_monster_attack_bonus").and_then(Value::as_i64);
+        let cast_override = obj
+            .get("_monster_cast_level")
+            .and_then(Value::as_u64)
+            .map(|n| n as u8);
+        let base_comp_level = norm_obj.get("spell_level").and_then(Value::as_i64);
+
+        for key in [
+            "range",
+            "activation",
+            "attack_type",
+            "save_ability",
+            "save_half_on_success",
+            "damage_parts",
+            "healing_formula",
+            "ritual",
+            "concentration",
+            "upcast_scaling",
+            "upcast_note",
+        ] {
+            if !obj.contains_key(key) {
+                if let Some(val) = norm_obj.get(key) {
+                    obj.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+        if let Some(desc) = norm_obj
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert(String::from("description"), Value::String(desc.to_string()));
+        }
+        // Only copy spell_level onto per-day spells (never at-will) so at-will spells never spend slots.
+        if !obj.contains_key("spell_level") && obj.contains_key("uses_max") {
+            if let Some(lvl) = base_comp_level {
+                obj.insert(String::from("spell_level"), Value::from(lvl));
+            }
+        }
+
+        if let (Some(cast_lvl), Some(base_lvl)) = (cast_override, base_comp_level) {
+            if base_lvl > 0 && i64::from(cast_lvl) > base_lvl {
+                let mut temp_obj = obj.clone();
+                temp_obj.insert(String::from("spell_level"), Value::from(base_lvl));
+                if let Ok(temp_act) = serde_json::from_value::<crate::combat::SheetAction>(
+                    Value::Object(temp_obj),
+                ) {
+                    let scaled = crate::combat::resolve_action_for_cast_level(&temp_act, cast_lvl);
+                    if !scaled.damage_parts.is_empty() {
+                        if let Ok(dp) = serde_json::to_value(&scaled.damage_parts) {
+                            obj.insert(String::from("damage_parts"), dp);
+                        }
+                    }
+                    if let Some(hf) = scaled.healing_formula {
+                        obj.insert(String::from("healing_formula"), Value::String(hf));
+                    }
+                }
+            }
+        }
+
+        if obj.get("attack_type").is_some() {
+            if let Some(atk) = monster_atk {
+                obj.insert(String::from("attack_bonus"), Value::from(atk));
+                obj.remove("save_ability");
+                obj.remove("save_dc");
+            }
+        } else if obj.get("save_ability").is_some() {
+            if let Some(dc) = monster_dc {
+                obj.insert(String::from("save_dc"), Value::from(dc));
+                obj.remove("attack_bonus");
+                obj.remove("attack_type");
+            }
+        }
+
+        obj.remove("_monster_spell_lookup");
+        obj.remove("_monster_save_dc");
+        obj.remove("_monster_attack_bonus");
+        obj.remove("_monster_cast_level");
+        enriched += 1;
+    }
+    enriched
+}
+
 /// Converts a structured `"monsters"` compendium entry into an editable campaign creature `sheet_json` map.
 pub fn build_creature_sheet_from_compendium(
     pack_id: &str,
@@ -3365,6 +3825,37 @@ pub fn build_creature_sheet_from_compendium(
             String::from("description"),
             Value::String(entry.summary.clone()),
         );
+    }
+
+    if let Some(lair_arr) = sheet.get("lair_actions").and_then(Value::as_array).cloned() {
+        let converted: Vec<Value> = lair_arr
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| match item {
+                Value::String(raw) => Value::Object(crate::combat::parse_lair_action_text(&raw, idx)),
+                Value::Object(mut obj) => {
+                    obj.entry(String::from("id"))
+                        .or_insert_with(|| Value::String(format!("monster_lair:{idx}")));
+                    obj.entry(String::from("category"))
+                        .or_insert_with(|| Value::String(String::from("lair_action")));
+                    obj.entry(String::from("activation"))
+                        .or_insert_with(|| Value::String(String::from("Lair Action")));
+                    Value::Object(obj)
+                }
+                other => other,
+            })
+            .collect();
+        sheet.insert(String::from("lair_actions"), Value::Array(converted));
+    }
+
+    if let Some(sc) = entry
+        .data
+        .as_object()
+        .and_then(|d| d.get("spellcasting"))
+        .and_then(Value::as_object)
+    {
+        let mut used_ids = std::collections::HashSet::new();
+        extract_monster_spellcasting_block(sc, "monster_spell", true, &mut sheet, &mut used_ids);
     }
 
     apply_entry_to_sheet(&mut sheet, pack_id, entry);
@@ -5076,5 +5567,169 @@ mod tests {
         assert_eq!(ddb_inv.len(), 1);
         assert!(ddb_inv[0].bonuses.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v2_cantrip_note_populates_character_level_scaling_and_tracks_sheet_level() {
+        let cantrip = CompendiumEntry {
+            id: String::from("ember_bolt_cantrip"),
+            name: String::from("Ember Bolt"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("A bright mote."),
+            data: serde_json::json!({
+                "spell_level": 0,
+                "activation": "action",
+                "range": "60 ft",
+                "attack_type": "ranged_spell",
+                "damage_parts": [{ "formula": "1d8", "damage_type": "fire" }],
+                "upcast_note": "The damage increases by 1d8 when you reach levels 5 (2d8), 11 (3d8), and 17 (4d8)."
+            }),
+            sheet_patch: None,
+        };
+        let mut sheet = Map::new();
+        sheet.insert(String::from("level"), Value::from(1));
+        apply_entry_to_sheet(&mut sheet, "syn", &cantrip);
+        let stored_scaling: Vec<crate::combat::SpellUpcastScaling> =
+            serde_json::from_value(sheet["sheet_spells"][0]["upcast_scaling"].clone()).unwrap();
+        assert_eq!(stored_scaling.len(), 1);
+        assert_eq!(stored_scaling[0].mode, crate::combat::UpcastMode::CharacterLevel);
+
+        let acts_1 = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        assert_eq!(acts_1[0].damage_parts[0].formula, "1d8");
+        sheet.insert(String::from("level"), Value::from(11));
+        let acts_11 = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        assert_eq!(acts_11[0].damage_parts[0].formula, "3d8");
+    }
+
+    #[test]
+    fn builds_executable_monster_spellcasting_lair_actions_and_enriches_spells() {
+        let spell_entry = CompendiumEntry {
+            id: String::from("ember_wave"),
+            name: String::from("Ember Wave"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Wave of fire."),
+            data: serde_json::json!({
+                "spell_level": 3,
+                "activation": "Action",
+                "range": "150 ft",
+                "save_ability": "dex",
+                "save_half_on_success": true,
+                "damage_parts": [{ "formula": "8d6", "damage_type": "fire" }],
+                "upcast_note": "Damage increases by 1d6 for each slot level above 3rd."
+            }),
+            sheet_patch: None,
+        };
+        let ray_entry = CompendiumEntry {
+            id: String::from("frost_lance"),
+            name: String::from("Frost Lance"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Cold bolt."),
+            data: serde_json::json!({
+                "spell_level": 1,
+                "activation": "Action",
+                "range": "90 ft",
+                "attack_type": "ranged_spell",
+                "damage_parts": [{ "formula": "3d8", "damage_type": "cold" }]
+            }),
+            sheet_patch: None,
+        };
+        let archon = CompendiumEntry {
+            id: String::from("shadow_archon"),
+            name: String::from("Shadow Archon"),
+            category: String::from("monsters"),
+            tags: vec![],
+            summary: String::from("Arcane sovereign."),
+            data: serde_json::json!({
+                "size": "Large",
+                "ac": 17,
+                "hp": 140,
+                "spellcasting": {
+                    "ability": "Intelligence",
+                    "save_dc": 18,
+                    "attack_bonus": 10,
+                    "description": "Spell save DC 18, +10 to hit with spell attacks.",
+                    "lists": {
+                        "cantrips": ["spark flick"],
+                        "at_will": ["Ember Wave (level 5 version)"],
+                        "2_per_day": ["frost lance"],
+                        "slots": {
+                            "1": { "slots": 4, "spells": ["frost lance"] },
+                            "3": { "slots": 2, "spells": ["ember wave"] }
+                        }
+                    },
+                    "innate": {
+                        "ability": "Charisma",
+                        "save_dc": 14,
+                        "lists": {
+                            "1_per_day": ["gloom veil"]
+                        }
+                    }
+                },
+                "lair_actions": [
+                    "Cinder Rift: Each creature must make a DC 15 Dexterity saving throw, taking 21 (6d6) fire damage on a failed save, or half as much damage on a successful one."
+                ]
+            }),
+            sheet_patch: None,
+        };
+
+        let mut sheet = build_creature_sheet_from_compendium("syn-pack", &archon);
+        assert_eq!(sheet["spellcasting_ability"], "int");
+        assert_eq!(sheet["spell_slot_1_max"], 4);
+        assert_eq!(sheet["spell_slot_3_max"], 2);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rpg_atelier_monster_sc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pdir = tmp.join("syn-spells");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("pack.json"),
+            r#"{"schema_version":2,"id":"syn-spells","name":"Syn Spells","system_id":"dnd5e","edition":"2024","categories":{"spells":"spells.json"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("spells.json"),
+            serde_json::to_string(&vec![spell_entry, ray_entry]).unwrap(),
+        )
+        .unwrap();
+        let reg = CompendiumRegistry::reload_from_dir(&tmp);
+        let enriched = enrich_creature_spells_from_compendium(&mut sheet, Some("2024"), &reg);
+        assert!(enriched >= 3);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let acts = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        let wave_at_will = acts
+            .iter()
+            .find(|a| a.name == "Ember Wave (level 5 version)")
+            .unwrap();
+        assert_eq!(wave_at_will.save_dc, Some(18));
+        assert_eq!(wave_at_will.save_ability.as_deref(), Some("dex"));
+        assert!(wave_at_will.save_half_on_success);
+        assert_eq!(wave_at_will.damage_parts[0].formula, "10d6"); // 8d6 + 2d6 (level 5)
+        assert_eq!(crate::combat::action_requires_spell_slot(wave_at_will), None);
+
+        let lance_daily = acts
+            .iter()
+            .find(|a| a.name == "Frost Lance" && a.uses_max == Some(2))
+            .unwrap();
+        assert_eq!(lance_daily.attack_bonus, Some(10));
+        assert_eq!(lance_daily.recharge.as_deref(), Some("Daily"));
+        assert_eq!(crate::combat::action_requires_spell_slot(lance_daily), None);
+
+        let innate = acts.iter().find(|a| a.id.starts_with("monster_innate:")).unwrap();
+        assert_eq!(innate.uses_max, Some(1));
+        assert_eq!(innate.recharge.as_deref(), Some("Daily"));
+        assert!(innate.description.contains("Save DC 14"));
+
+        let lair = acts.iter().find(|a| a.category == "lair_action").unwrap();
+        assert_eq!(lair.name, "Cinder Rift");
+        assert_eq!(lair.save_dc, Some(15));
+        assert_eq!(lair.damage_parts[0].formula, "6d6");
+        assert!(lair.save_half_on_success);
     }
 }
