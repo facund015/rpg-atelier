@@ -1,15 +1,21 @@
 use atelier_core::campaign::{
-    ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, InitiativeState, LogEntry,
-    MapRecord, OppositionChallenge, SceneRecord, TokenRecord,
+    ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, DraftResolution,
+    InitiativeState, LogEntry, MapKind, MapRecord, OppositionChallenge, PendingDraftConflict,
+    SceneMapPlacement, SceneRecord, TokenRecord,
 };
 use atelier_core::importers::ddb_gamelog::DdbRollRequest;
+use atelier_core::inventory::CurrencyWallet;
 use iroh::{EndpointAddr, EndpointId, SecretKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const TICKET_PREFIX: &str = "atelier1:";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MAP_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TOKEN_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_UPLOAD_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -33,7 +39,47 @@ pub struct PeerInfo {
     pub nickname: String,
     pub is_gm: bool,
     #[serde(default)]
+    pub is_co_gm: bool,
+    #[serde(default)]
     pub accent_color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssetUploadTarget {
+    MapLibrary {
+        name: String,
+        map_kind: MapKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place_on_scene_id: Option<i64>,
+    },
+    TokenPortrait {
+        token_id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUploadHeader {
+    pub target: AssetUploadTarget,
+    pub expected_blake3: String,
+    pub byte_len: u64,
+}
+
+impl AssetUploadHeader {
+    pub fn from_bytes(target: AssetUploadTarget, bytes: &[u8]) -> Self {
+        Self {
+            target,
+            expected_blake3: blake3::hash(bytes).to_hex().to_string(),
+            byte_len: bytes.len() as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUploadAck {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_hash: Option<String>,
 }
 
 /// Derives the public P2P peer identifier (`EndpointId`) for a stored 32-byte secret key.
@@ -125,6 +171,154 @@ pub fn parse_lobby_target(raw: &str) -> Result<InviteTarget, ProtocolError> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GmActionRequest {
+    CreateScene {
+        name: String,
+    },
+    SelectActiveScene {
+        scene_id: i64,
+    },
+    RenameScene {
+        scene_id: i64,
+        name: String,
+    },
+    DeleteScene {
+        scene_id: i64,
+    },
+    AddMapToScene {
+        scene_id: i64,
+        map_id: i64,
+    },
+    RemovePlacement {
+        scene_id: i64,
+        placement_id: i64,
+    },
+    ReorderPlacement {
+        scene_id: i64,
+        placement_id: i64,
+        delta: i32,
+    },
+    UpdatePlacement {
+        scene_id: i64,
+        placement: SceneMapPlacement,
+    },
+    RenameMap {
+        map_id: i64,
+        name: String,
+    },
+    UpdateMapDefaults {
+        map: MapRecord,
+    },
+    DeleteMap {
+        map_id: i64,
+    },
+    RequestAsset {
+        asset_hash: String,
+    },
+    SpawnToken {
+        scene_id: i64,
+        label: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: String,
+    },
+    SpawnActorToken {
+        actor_id: i64,
+        size: f32,
+        color: String,
+    },
+    UpdateToken {
+        token: TokenRecord,
+    },
+    ClearTokenImage {
+        token_id: i64,
+    },
+    SetTokensVisibility {
+        token_ids: Vec<i64>,
+        visible: bool,
+    },
+    DeleteToken {
+        token_id: i64,
+    },
+    CreateGmActor {
+        name: String,
+        sheet_json: String,
+        #[serde(default)]
+        owner_peer_id: Option<String>,
+        #[serde(default)]
+        owner_name: Option<String>,
+        #[serde(default)]
+        spawn_token_size: Option<f32>,
+        #[serde(default)]
+        spawn_token_color: Option<String>,
+    },
+    SetActorOwner {
+        actor_id: i64,
+        #[serde(default)]
+        owner_peer_id: Option<String>,
+        #[serde(default)]
+        owner_name: Option<String>,
+    },
+    DeleteActor {
+        actor_id: i64,
+    },
+    ResolveDraftConflict {
+        actor_id: i64,
+        resolution: DraftResolution,
+    },
+    GrantCurrency {
+        to_actor_id: i64,
+        amount: CurrencyWallet,
+    },
+    StartEncounter,
+    EndEncounter,
+    StepInitiative {
+        forward: bool,
+    },
+    EnrollSceneTokens {
+        roll_mode_id: String,
+    },
+    EnrollAllPcs {
+        roll_mode_id: String,
+    },
+    EnrollActor {
+        actor_id: i64,
+        roll_mode_id: String,
+    },
+    RollAllInitiative {
+        roll_mode_id: String,
+    },
+    ClearInitiative,
+    SetInitiativeState {
+        initiative: InitiativeState,
+    },
+    RaiseOpposition {
+        label: String,
+        target: i32,
+        summary: String,
+        #[serde(default)]
+        target_actor_id: Option<i64>,
+    },
+    AnswerOpposition {
+        challenge_id: i64,
+        #[serde(default)]
+        responder_actor_id: Option<i64>,
+        action_label: String,
+        expression: String,
+        #[serde(default)]
+        push_as_contest: bool,
+    },
+    RemoveOpposition {
+        challenge_id: i64,
+    },
+    ClearOpposition,
+    RemoveCompendiumSnapshot {
+        snapshot_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientRequest {
     MoveToken { token_id: i64, x: f32, y: f32 },
     RollDice { expression: String },
@@ -211,6 +405,7 @@ pub enum ClientRequest {
     UpsertCompendiumSnapshot {
         snapshot: CompendiumSnapshot,
     },
+    GmAction(Box<GmActionRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +468,18 @@ pub enum ServerBroadcast {
     CompendiumSnapshotDeleted { snapshot_id: String },
     LogAppended { entry: LogEntry },
     PeerListUpdated { peers: Vec<PeerInfo> },
+    SnapshotReplaced {
+        snapshot: Box<CampaignSnapshot>,
+        #[serde(default)]
+        active_assets: Vec<AssetRef>,
+        #[serde(default)]
+        token_assets: Vec<AssetRef>,
+        #[serde(default)]
+        role_is_co_gm: bool,
+    },
+    DraftConflictsUpdated {
+        conflicts: Vec<PendingDraftConflict>,
+    },
     Rejected { reason: String },
     HostClosed,
 }
@@ -304,12 +511,13 @@ pub fn validate_nickname(raw: &str) -> Result<String, ProtocolError> {
     Ok(trimmed.to_string())
 }
 
-pub async fn write_frame<W: AsyncWrite + Unpin>(
+pub async fn write_json_prefixed<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
-    msg: &WireMessage,
+    value: &T,
+    max_bytes: usize,
 ) -> Result<(), ProtocolError> {
-    let payload = serde_json::to_vec(msg)?;
-    if payload.len() > MAX_FRAME_BYTES {
+    let payload = serde_json::to_vec(value)?;
+    if payload.len() > max_bytes {
         return Err(ProtocolError::FrameTooLarge(payload.len()));
     }
     let len = (payload.len() as u32).to_be_bytes();
@@ -319,9 +527,10 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(
+pub async fn read_json_prefixed<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
-) -> Result<Option<WireMessage>, ProtocolError> {
+    max_bytes: usize,
+) -> Result<Option<T>, ProtocolError> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -330,7 +539,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(ProtocolError::FrameTooLarge(len));
     }
 
@@ -342,8 +551,21 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Err(ProtocolError::Io(e));
     }
 
-    let msg: WireMessage = serde_json::from_slice(&payload)?;
-    Ok(Some(msg))
+    let value: T = serde_json::from_slice(&payload)?;
+    Ok(Some(value))
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &WireMessage,
+) -> Result<(), ProtocolError> {
+    write_json_prefixed(writer, msg, MAX_FRAME_BYTES).await
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<WireMessage>, ProtocolError> {
+    read_json_prefixed(reader, MAX_FRAME_BYTES).await
 }
 
 #[cfg(test)]
@@ -441,7 +663,73 @@ mod tests {
         let legacy_peer: PeerInfo =
             serde_json::from_str(r#"{"id":"p1","nickname":"Aria","is_gm":false}"#).unwrap();
         assert!(legacy_peer.accent_color.is_empty());
+        assert!(!legacy_peer.is_co_gm);
         assert!(!peer_id_for_secret_key(&[7u8; 32]).is_empty());
+    }
+
+    #[test]
+    fn co_gm_protocol_types_roundtrip_and_default_safely() {
+        let gm_req = WireMessage::Request(ClientRequest::GmAction(Box::new(
+            GmActionRequest::ResolveDraftConflict {
+                actor_id: 7,
+                resolution: DraftResolution::MergeThreeWay,
+            },
+        )));
+        let encoded = serde_json::to_string(&gm_req).unwrap();
+        let decoded: WireMessage = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            WireMessage::Request(ClientRequest::GmAction(req))
+                if matches!(*req, GmActionRequest::ResolveDraftConflict { actor_id: 7, resolution: DraftResolution::MergeThreeWay })
+        ));
+
+        let conflicts_msg = WireMessage::Broadcast(ServerBroadcast::DraftConflictsUpdated {
+            conflicts: vec![PendingDraftConflict {
+                actor_id: 4,
+                peer_id: String::from("peer-kestrel"),
+                peer_nickname: String::from("Kestrel"),
+                base_rev: 2,
+                base_name: String::from("Aria"),
+                base_sheet_json: String::from("{}"),
+                draft_name: String::from("Aria"),
+                draft_sheet_json: String::from(r#"{"hp":10}"#),
+                server_rev: 3,
+            }],
+        });
+        let conflicts_json = serde_json::to_string(&conflicts_msg).unwrap();
+        let conflicts_back: WireMessage = serde_json::from_str(&conflicts_json).unwrap();
+        assert!(matches!(
+            conflicts_back,
+            WireMessage::Broadcast(ServerBroadcast::DraftConflictsUpdated { conflicts })
+                if conflicts.len() == 1 && conflicts[0].actor_id == 4
+        ));
+
+        let header = AssetUploadHeader {
+            target: AssetUploadTarget::MapLibrary {
+                name: String::from("Vault Hall"),
+                map_kind: MapKind::Zone,
+                place_on_scene_id: Some(1),
+            },
+            expected_blake3: String::from("abc123"),
+            byte_len: 4096,
+        };
+        let header_back: AssetUploadHeader =
+            serde_json::from_str(&serde_json::to_string(&header).unwrap()).unwrap();
+        assert_eq!(header_back, header);
+
+        let ack = AssetUploadAck {
+            ok: true,
+            message: String::from("stored"),
+            asset_hash: Some(String::from("abc123")),
+        };
+        let ack_back: AssetUploadAck =
+            serde_json::from_str(&serde_json::to_string(&ack).unwrap()).unwrap();
+        assert_eq!(ack_back, ack);
+
+        let legacy_ack: AssetUploadAck =
+            serde_json::from_str(r#"{"ok":false,"message":"denied"}"#).unwrap();
+        assert!(!legacy_ack.ok);
+        assert!(legacy_ack.asset_hash.is_none());
     }
 
     #[tokio::test]

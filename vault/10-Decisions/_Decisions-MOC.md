@@ -30,3 +30,4 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] — Opt-in D&D Beyond sign-in via short-lived native WebView subprocess, OS keychain storage, Bearer sync, and Game Log; keep `MIT OR Apache-2.0` (`decided`; crates `proposed`)
 - [[DEC-015 Multi-Map Scenes]] — Replace single-map scenes with multi-map scenes, double-click GM map moving, and dedicated `Scenes` HUD button (`decided`)
 - [[DEC-016 Character-Derived Campaign Compendium Snapshots]] — Auto-populate campaign `compendium_snapshots` from every player character in the campaign (`decided`)
+- [[DEC-017 Co-GM Delegation in GM-Hosted Lobbies]] — Host-granted, campaign-persisted Co-GM role with full GM gameplay/actor/conflict parity, Co-GM map/token asset uploads, and strict Host-only admin boundaries (`decided`)
