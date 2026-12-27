@@ -166,6 +166,10 @@ pub struct SheetAction {
     pub attack_ability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_bonus_misc: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage_bonus_misc: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_item_id: Option<String>,
 }
 
 /// Normalizes a saving throw ability string (code or full name) to lowercase 3-letter form.
@@ -838,6 +842,134 @@ fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn apply_flat_bonus_to_formula(formula: &str, bonus: i64) -> String {
+    if bonus == 0 {
+        return formula.to_string();
+    }
+    if let Some(mut term) = parse_simple_dice_term(formula) {
+        term.flat = term.flat.saturating_add(bonus);
+        return format_simple_dice_term(term);
+    }
+    let appended = if bonus > 0 {
+        format!("{formula}+{bonus}")
+    } else {
+        format!("{formula}{bonus}")
+    };
+    cleanup_signed_arithmetic(&appended)
+}
+
+fn strip_legacy_magic_damage_suffix(raw_formula: &str, magic_bonus: i32) -> &str {
+    if magic_bonus > 0 {
+        let suffix = format!(" + {magic_bonus}");
+        if let Some(stripped) = raw_formula.strip_suffix(&suffix) {
+            return stripped;
+        }
+        let compact = format!("+{magic_bonus}");
+        if let Some(stripped) = raw_formula.strip_suffix(&compact) {
+            return stripped;
+        }
+    } else if magic_bonus < 0 {
+        let abs = magic_bonus.unsigned_abs();
+        let suffix = format!(" - {abs}");
+        if let Some(stripped) = raw_formula.strip_suffix(&suffix) {
+            return stripped;
+        }
+        let compact = format!("-{abs}");
+        if let Some(stripped) = raw_formula.strip_suffix(&compact) {
+            return stripped;
+        }
+    }
+    raw_formula
+}
+
+struct InventoryBonusState {
+    items: Vec<crate::inventory::InventoryItem>,
+    active_spell_attack: i32,
+    active_spell_save_dc: i32,
+}
+
+impl InventoryBonusState {
+    fn from_sheet(sheet: &Map<String, Value>) -> Self {
+        let items: Vec<crate::inventory::InventoryItem> = sheet
+            .get("sheet_inventory")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        serde_json::from_value::<crate::inventory::InventoryItem>(v.clone()).ok()
+                    })
+                    .filter(|i| !i.name.trim().is_empty() && i.quantity > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut active_spell_attack = 0i64;
+        let mut active_spell_save_dc = 0i64;
+        for item in &items {
+            if item.is_active_effect() {
+                active_spell_attack = active_spell_attack.saturating_add(item.bonuses.spell_attack);
+                active_spell_save_dc =
+                    active_spell_save_dc.saturating_add(item.bonuses.spell_save_dc);
+            }
+        }
+        Self {
+            items,
+            active_spell_attack: active_spell_attack as i32,
+            active_spell_save_dc: active_spell_save_dc as i32,
+        }
+    }
+
+    fn linked_item_active(&self, action_id: &str, source_item_id: Option<&str>) -> Option<bool> {
+        if let Some(sid) = source_item_id {
+            let mut matched = false;
+            let mut active = false;
+            for item in &self.items {
+                if item.id == sid {
+                    matched = true;
+                    if item.is_active_effect() {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return Some(active);
+            }
+        }
+        let mut matched_ref = false;
+        let mut ref_active = false;
+        for item in &self.items {
+            if item.compendium_ref.as_deref() == Some(action_id) {
+                matched_ref = true;
+                if item.is_active_effect() {
+                    ref_active = true;
+                    break;
+                }
+            }
+        }
+        if matched_ref {
+            return Some(ref_active);
+        }
+        if let Some(suffix) = action_id.strip_prefix("ddb_atk_") {
+            let ddb_item_id = format!("ddb_item_{suffix}");
+            let mut matched_ddb = false;
+            let mut ddb_active = false;
+            for item in &self.items {
+                if item.id == ddb_item_id {
+                    matched_ddb = true;
+                    if item.is_active_effect() {
+                        ddb_active = true;
+                        break;
+                    }
+                }
+            }
+            if matched_ddb {
+                return Some(ddb_active);
+            }
+        }
+        None
+    }
+}
+
 fn parse_action_entry(
     val: &Value,
     default_category: &str,
@@ -845,6 +977,7 @@ fn parse_action_entry(
     index: usize,
     derived: &Map<String, Value>,
     sheet: &Map<String, Value>,
+    inv_state: &InventoryBonusState,
 ) -> Option<SheetAction> {
     let obj = val.as_object()?;
     let name = str_field(obj, "name")?;
@@ -868,38 +1001,56 @@ fn parse_action_entry(
     let attack_type = str_field(obj, "attack_type");
     let attack_ability = str_field(obj, "attack_ability").map(|s| s.to_ascii_lowercase());
     let attack_bonus_misc = obj.get("attack_bonus_misc").and_then(value_as_i32);
-    let mut attack_bonus = obj.get("attack_bonus").and_then(value_as_i32);
-    if attack_bonus.is_none() {
-        if let Some(ab) = attack_ability.as_deref() {
-            let prof = sheet_prof_bonus(sheet, derived);
-            let misc = attack_bonus_misc.unwrap_or(0);
-            let mod_val = match ab {
-                "finesse" => sheet_ability_mod(sheet, derived, "str")
-                    .max(sheet_ability_mod(sheet, derived, "dex")),
-                "dex" => sheet_ability_mod(sheet, derived, "dex"),
-                "str" => sheet_ability_mod(sheet, derived, "str"),
-                "spell" => sheet_spell_mod(sheet, derived),
-                other => sheet_ability_mod(sheet, derived, other),
-            };
-            attack_bonus = Some(mod_val + prof + misc);
-        } else if let Some(atype) = attack_type.as_deref() {
-            let lower = atype.to_ascii_lowercase();
-            let key = if lower.contains("spell") {
-                Some("spell_attack_bonus")
-            } else if lower.contains("ranged") {
-                Some("ranged_attack_bonus")
-            } else if lower.contains("melee") {
-                Some("melee_attack_bonus")
-            } else {
-                None
-            };
-            if let Some(k) = key {
-                attack_bonus = derived
-                    .get(k)
-                    .or_else(|| sheet.get(k))
-                    .and_then(value_as_i32)
-                    .map(|b| b + attack_bonus_misc.unwrap_or(0));
-            }
+    let damage_bonus_misc = obj.get("damage_bonus_misc").and_then(value_as_i32);
+    let source_item_id = str_field(obj, "source_item_id");
+    let is_spell_entry = array_key == "sheet_spells" || category.eq_ignore_ascii_case("spell");
+    let item_link = inv_state.linked_item_active(&id, source_item_id.as_deref());
+    let item_bonuses_active = item_link.unwrap_or(true);
+    let effective_atk_misc = if item_bonuses_active {
+        attack_bonus_misc.unwrap_or(0)
+    } else {
+        0
+    };
+    let raw_attack_bonus = obj.get("attack_bonus").and_then(value_as_i32);
+    let mut attack_bonus = raw_attack_bonus;
+    if let Some(base) = raw_attack_bonus {
+        let mut total = base + effective_atk_misc;
+        if is_spell_entry
+            && attack_type
+                .as_deref()
+                .is_none_or(|t| t.to_ascii_lowercase().contains("spell"))
+        {
+            total += inv_state.active_spell_attack;
+        }
+        attack_bonus = Some(total);
+    } else if let Some(ab) = attack_ability.as_deref() {
+        let prof = sheet_prof_bonus(sheet, derived);
+        let mod_val = match ab {
+            "finesse" => sheet_ability_mod(sheet, derived, "str")
+                .max(sheet_ability_mod(sheet, derived, "dex")),
+            "dex" => sheet_ability_mod(sheet, derived, "dex"),
+            "str" => sheet_ability_mod(sheet, derived, "str"),
+            "spell" => sheet_spell_mod(sheet, derived),
+            other => sheet_ability_mod(sheet, derived, other),
+        };
+        attack_bonus = Some(mod_val + prof + effective_atk_misc);
+    } else if let Some(atype) = attack_type.as_deref() {
+        let lower = atype.to_ascii_lowercase();
+        let key = if lower.contains("spell") {
+            Some("spell_attack_bonus")
+        } else if lower.contains("ranged") {
+            Some("ranged_attack_bonus")
+        } else if lower.contains("melee") {
+            Some("melee_attack_bonus")
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            attack_bonus = derived
+                .get(k)
+                .or_else(|| sheet.get(k))
+                .and_then(value_as_i32)
+                .map(|b| b + effective_atk_misc);
         }
     }
     let save_ability = str_field(obj, "save_ability").map(|raw| {
@@ -907,8 +1058,13 @@ fn parse_action_entry(
             .map(str::to_string)
             .unwrap_or(raw)
     });
-    let mut save_dc = obj.get("save_dc").and_then(value_as_i32);
-    if save_dc.is_none() && save_ability.is_some() {
+    let raw_save_dc = obj.get("save_dc").and_then(value_as_i32);
+    let mut save_dc = raw_save_dc;
+    if let Some(base) = raw_save_dc {
+        if is_spell_entry && save_ability.is_some() {
+            save_dc = Some(base + inv_state.active_spell_save_dc);
+        }
+    } else if save_ability.is_some() {
         save_dc = derived
             .get("spell_save_dc")
             .or_else(|| derived.get("spell_dc"))
@@ -925,10 +1081,26 @@ fn parse_action_entry(
 
     let mut damage_parts = Vec::new();
     if let Some(parts) = obj.get("damage_parts").and_then(Value::as_array) {
-        for part in parts {
+        for (part_idx, part) in parts.iter().enumerate() {
             if let Some(pobj) = part.as_object() {
                 if let Some(raw_formula) = str_field(pobj, "formula") {
-                    let formula = resolve_formula_tokens(&raw_formula, sheet, derived);
+                    let mut formula = if part_idx == 0
+                        && damage_bonus_misc.is_none()
+                        && item_link == Some(false)
+                    {
+                        let stripped = attack_bonus_misc
+                            .filter(|&m| m != 0)
+                            .map(|m| strip_legacy_magic_damage_suffix(&raw_formula, m))
+                            .unwrap_or(raw_formula.as_str());
+                        resolve_formula_tokens(stripped, sheet, derived)
+                    } else {
+                        resolve_formula_tokens(&raw_formula, sheet, derived)
+                    };
+                    if part_idx == 0 && item_bonuses_active {
+                        if let Some(dmg_misc) = damage_bonus_misc.filter(|&m| m != 0) {
+                            formula = apply_flat_bonus_to_formula(&formula, dmg_misc as i64);
+                        }
+                    }
                     damage_parts.push(DamagePartSpec {
                         formula,
                         damage_type: str_field(pobj, "damage_type").unwrap_or_default(),
@@ -953,7 +1125,6 @@ fn parse_action_entry(
     let external_ref = obj
         .get("external_ref")
         .and_then(|v| serde_json::from_value::<ExternalActionRef>(v.clone()).ok());
-    let is_spell_entry = array_key == "sheet_spells" || category.eq_ignore_ascii_case("spell");
     let spell_level = if is_spell_entry {
         obj.get("spell_level")
             .or_else(|| obj.get("level"))
@@ -1003,6 +1174,8 @@ fn parse_action_entry(
         upcast_note,
         attack_ability,
         attack_bonus_misc,
+        damage_bonus_misc,
+        source_item_id,
     };
     action.normalize_resolution();
     Some(action)
@@ -1022,13 +1195,20 @@ pub fn extract_actor_actions(
         ("legendary_actions", "legendary_action"),
         ("traits", "trait"),
     ];
+    let inv_state = InventoryBonusState::from_sheet(sheet);
     let mut actions = Vec::new();
     for (array_key, default_cat) in SOURCES {
         if let Some(arr) = sheet.get(array_key).and_then(Value::as_array) {
             for (idx, item) in arr.iter().enumerate() {
-                if let Some(action) =
-                    parse_action_entry(item, default_cat, array_key, idx, derived, sheet)
-                {
+                if let Some(action) = parse_action_entry(
+                    item,
+                    default_cat,
+                    array_key,
+                    idx,
+                    derived,
+                    sheet,
+                    &inv_state,
+                ) {
                     actions.push(action);
                 }
             }
@@ -1916,6 +2096,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         let mut norm = save_only.clone();
         norm.normalize_resolution();
@@ -2038,6 +2220,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         let sheet_json = upsert_custom_sheet_action("{}", "sheet_spells", &action).unwrap();
         let parsed: Map<String, Value> = serde_json::from_str(&sheet_json).unwrap();
@@ -2159,6 +2343,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
 
         // Spells (including utility spells) and attacks are always active.
@@ -2261,6 +2447,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
 
         assert_eq!(action_requires_spell_slot(&make_spell(Some(0), None)), None);
@@ -2399,6 +2587,8 @@ mod tests {
             upcast_note: Some(String::from("+1 target at higher levels")),
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         assert_eq!(
             resolve_action_for_cast_level(&per_lvl_spell, 1).damage_parts[0].formula,
@@ -2578,5 +2768,207 @@ mod tests {
         .unwrap();
         let pf_actions = extract_actor_actions(&pf_sheet, &pf_derived);
         assert_eq!(pf_actions[0].save_dc, Some(21));
+    }
+
+    #[test]
+    fn item_linked_weapon_and_wand_bonuses_gate_on_equipped_and_attuned() {
+        let mut sheet: Map<String, Value> = serde_json::from_value(json!({
+            "level": 5,
+            "str": 16,
+            "int": 16,
+            "spellcasting_ability": "int",
+            "sheet_inventory": [
+                {
+                    "id": "inv_frost_blade",
+                    "name": "Frost Blade",
+                    "quantity": 1,
+                    "equipped": false,
+                    "attuned": false,
+                    "requires_attunement": true,
+                    "bonuses": { "attack": 2, "damage": 2 },
+                    "compendium_ref": "syn:frost_blade"
+                },
+                {
+                    "id": "inv_legacy_blade",
+                    "name": "Legacy Blade",
+                    "quantity": 1,
+                    "equipped": false,
+                    "compendium_ref": "syn:legacy_blade"
+                },
+                {
+                    "id": "inv_ember_wand",
+                    "name": "Ember Wand",
+                    "quantity": 1,
+                    "equipped": false,
+                    "attuned": false,
+                    "requires_attunement": true,
+                    "bonuses": { "spell_attack": 2, "spell_save_dc": 1 },
+                    "compendium_ref": "syn:ember_wand"
+                }
+            ],
+            "sheet_attacks": [
+                {
+                    "id": "syn:frost_blade",
+                    "name": "Frost Blade",
+                    "attack_type": "melee_weapon",
+                    "attack_ability": "str",
+                    "attack_bonus_misc": 2,
+                    "damage_bonus_misc": 2,
+                    "source_item_id": "inv_frost_blade",
+                    "damage_parts": [{ "formula": "1d8 + str_mod", "damage_type": "slashing" }]
+                },
+                {
+                    "id": "syn:legacy_blade",
+                    "name": "Legacy Blade",
+                    "attack_type": "melee_weapon",
+                    "attack_ability": "str",
+                    "attack_bonus_misc": 1,
+                    "damage_parts": [{ "formula": "1d8 + str_mod + 1", "damage_type": "slashing" }]
+                },
+                {
+                    "id": "custom_club",
+                    "name": "Custom Club",
+                    "attack_type": "melee_weapon",
+                    "attack_ability": "str",
+                    "attack_bonus_misc": 1,
+                    "damage_parts": [{ "formula": "1d6 + str_mod", "damage_type": "bludgeoning" }]
+                }
+            ],
+            "sheet_spells": [
+                {
+                    "id": "ddb_spell_1",
+                    "name": "Baked Bolt",
+                    "spell_level": 1,
+                    "attack_type": "ranged_spell",
+                    "attack_bonus": 6
+                },
+                {
+                    "id": "ddb_spell_2",
+                    "name": "Baked Burst",
+                    "spell_level": 1,
+                    "save_ability": "dex",
+                    "save_dc": 14
+                },
+                {
+                    "id": "syn:dyn_bolt",
+                    "name": "Dynamic Bolt",
+                    "spell_level": 1,
+                    "attack_type": "ranged_spell"
+                },
+                {
+                    "id": "syn:dyn_burst",
+                    "name": "Dynamic Burst",
+                    "spell_level": 1,
+                    "save_ability": "dex"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut derived = Map::new();
+        derived.insert(String::from("spell_attack_bonus"), json!(6));
+        derived.insert(String::from("spell_save_dc"), json!(14));
+
+        // Initially unequipped & unattuned.
+        let acts = extract_actor_actions(&sheet, &derived);
+        let frost = acts.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(frost.attack_bonus, Some(6)); // str +3, prof +3
+        assert_eq!(frost.damage_parts[0].formula, "1d8+3");
+        let legacy = acts.iter().find(|a| a.name == "Legacy Blade").unwrap();
+        assert_eq!(legacy.attack_bonus, Some(6));
+        assert_eq!(legacy.damage_parts[0].formula, "1d8+3");
+        let custom = acts.iter().find(|a| a.name == "Custom Club").unwrap();
+        assert_eq!(custom.attack_bonus, Some(7)); // unlinked custom keeps +1
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Bolt").unwrap().attack_bonus,
+            Some(6)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Burst").unwrap().save_dc,
+            Some(14)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Dynamic Bolt").unwrap().attack_bonus,
+            Some(6)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Dynamic Burst").unwrap().save_dc,
+            Some(14)
+        );
+
+        // Equipped only (attunement still missing on Frost Blade & Ember Wand).
+        sheet["sheet_inventory"][0]["equipped"] = json!(true);
+        sheet["sheet_inventory"][1]["equipped"] = json!(true);
+        sheet["sheet_inventory"][2]["equipped"] = json!(true);
+        let acts = extract_actor_actions(&sheet, &derived);
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Frost Blade").unwrap().attack_bonus,
+            Some(6)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Legacy Blade").unwrap().attack_bonus,
+            Some(7)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Legacy Blade").unwrap().damage_parts[0].formula,
+            "1d8+3+1"
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Bolt").unwrap().attack_bonus,
+            Some(6)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Burst").unwrap().save_dc,
+            Some(14)
+        );
+
+        // Equip + attune all: Frost Blade +2/+2 and Baked Bolt/Burst +2 atk / +1 DC activate.
+        // Derived already includes wand bonus for Dynamic Bolt/Burst, so they must NOT double-count.
+        sheet["sheet_inventory"][0]["attuned"] = json!(true);
+        sheet["sheet_inventory"][2]["attuned"] = json!(true);
+        derived.insert(String::from("spell_attack_bonus"), json!(8));
+        derived.insert(String::from("spell_save_dc"), json!(15));
+        let acts = extract_actor_actions(&sheet, &derived);
+        let frost = acts.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(frost.attack_bonus, Some(8));
+        assert_eq!(frost.damage_parts[0].formula, "1d8+5");
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Bolt").unwrap().attack_bonus,
+            Some(8)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Burst").unwrap().save_dc,
+            Some(15)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Dynamic Bolt").unwrap().attack_bonus,
+            Some(8)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Dynamic Burst").unwrap().save_dc,
+            Some(15)
+        );
+
+        // Unequip while keeping attuned: all magic bonuses revert.
+        sheet["sheet_inventory"][0]["equipped"] = json!(false);
+        sheet["sheet_inventory"][1]["equipped"] = json!(false);
+        sheet["sheet_inventory"][2]["equipped"] = json!(false);
+        derived.insert(String::from("spell_attack_bonus"), json!(6));
+        derived.insert(String::from("spell_save_dc"), json!(14));
+        let acts = extract_actor_actions(&sheet, &derived);
+        let frost = acts.iter().find(|a| a.name == "Frost Blade").unwrap();
+        assert_eq!(frost.attack_bonus, Some(6));
+        assert_eq!(frost.damage_parts[0].formula, "1d8+3");
+        let legacy = acts.iter().find(|a| a.name == "Legacy Blade").unwrap();
+        assert_eq!(legacy.attack_bonus, Some(6));
+        assert_eq!(legacy.damage_parts[0].formula, "1d8+3");
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Bolt").unwrap().attack_bonus,
+            Some(6)
+        );
+        assert_eq!(
+            acts.iter().find(|a| a.name == "Baked Burst").unwrap().save_dc,
+            Some(14)
+        );
     }
 }

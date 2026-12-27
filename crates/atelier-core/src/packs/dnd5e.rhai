@@ -60,8 +60,32 @@ fn prof_bonus(sheet) {
     2 + ((lv - 1) / 4)
 }
 
-fn skill_bonus(sheet, ability_key, prof_key, exp_key, prof, joat, d20_pen) {
-    let mod_val = ability_mod(get_int(sheet, ability_key, 10));
+fn item_is_active(item) {
+    if type_of(item) != "map" {
+        return false;
+    }
+    let qty = get_int(item, "quantity", 1);
+    if qty <= 0 {
+        return false;
+    }
+    if !get_bool(item, "equipped") {
+        return false;
+    }
+    if get_bool(item, "requires_attunement") && !get_bool(item, "attuned") {
+        return false;
+    }
+    true
+}
+
+fn eff_ability_score(base_score, add_bonus, set_floor) {
+    let total = base_score + add_bonus;
+    if set_floor > 0 {
+        return max2(total, set_floor);
+    }
+    total
+}
+
+fn skill_bonus(sheet, mod_val, prof_key, exp_key, prof, joat, d20_pen) {
     let prof_add = 0;
     if get_bool(sheet, exp_key) {
         prof_add = prof * 2;
@@ -73,14 +97,12 @@ fn skill_bonus(sheet, ability_key, prof_key, exp_key, prof, joat, d20_pen) {
     mod_val + prof_add + d20_pen
 }
 
-fn save_bonus(sheet, ability_key, prof_key, prof, misc, d20_pen) {
-    let mod_val = ability_mod(get_int(sheet, ability_key, 10));
+fn save_bonus(sheet, mod_val, prof_key, prof, misc, d20_pen) {
     let prof_add = if get_bool(sheet, prof_key) { prof } else { 0 };
     mod_val + prof_add + misc + d20_pen
 }
 
-fn check_bonus(sheet, ability_key, prof, joat, d20_pen) {
-    let mod_val = ability_mod(get_int(sheet, ability_key, 10));
+fn check_bonus(mod_val, prof, joat, d20_pen) {
     let joat_add = if joat { prof / 2 } else { 0 };
     mod_val + joat_add + d20_pen
 }
@@ -229,21 +251,67 @@ fn compute_derived(sheet) {
     let ex = clamp_int(get_int(sheet, "exhaustion", 0), 0, 6);
     let d20_pen = if ed == "2024" { -2 * ex } else { 0 };
     let joat = get_bool(sheet, "jack_of_all_trades");
-    let save_misc = get_int(sheet, "save_misc_bonus", 0);
 
-    let str_mod = ability_mod(get_int(sheet, "str", 10));
-    let dex_mod = ability_mod(get_int(sheet, "dex", 10));
-    let con_mod = ability_mod(get_int(sheet, "con", 10));
-    let int_mod = ability_mod(get_int(sheet, "int", 10));
-    let wis_mod = ability_mod(get_int(sheet, "wis", 10));
-    let cha_mod = ability_mod(get_int(sheet, "cha", 10));
+    let item_ac = 0;
+    let item_saves = 0;
+    let item_spell_atk = 0;
+    let item_spell_dc = 0;
+    let item_add_str = 0;
+    let item_add_dex = 0;
+    let item_add_con = 0;
+    let item_add_int = 0;
+    let item_add_wis = 0;
+    let item_add_cha = 0;
+    let item_set_str = 0;
+    let item_set_dex = 0;
+    let item_set_con = 0;
+    let item_set_int = 0;
+    let item_set_wis = 0;
+    let item_set_cha = 0;
+
+    if "sheet_inventory" in sheet && type_of(sheet["sheet_inventory"]) == "array" {
+        for item in sheet["sheet_inventory"] {
+            if !("bonuses" in item) || type_of(item["bonuses"]) != "map" {
+                continue;
+            }
+            if !item_is_active(item) {
+                continue;
+            }
+            let b = item["bonuses"];
+            item_ac += get_int(b, "ac", 0);
+            item_saves += get_int(b, "saving_throws", 0);
+            item_spell_atk += get_int(b, "spell_attack", 0);
+            item_spell_dc += get_int(b, "spell_save_dc", 0);
+            item_add_str += get_int(b, "str", 0);
+            item_add_dex += get_int(b, "dex", 0);
+            item_add_con += get_int(b, "con", 0);
+            item_add_int += get_int(b, "int", 0);
+            item_add_wis += get_int(b, "wis", 0);
+            item_add_cha += get_int(b, "cha", 0);
+            item_set_str = max2(item_set_str, get_int(b, "str_set", 0));
+            item_set_dex = max2(item_set_dex, get_int(b, "dex_set", 0));
+            item_set_con = max2(item_set_con, get_int(b, "con_set", 0));
+            item_set_int = max2(item_set_int, get_int(b, "int_set", 0));
+            item_set_wis = max2(item_set_wis, get_int(b, "wis_set", 0));
+            item_set_cha = max2(item_set_cha, get_int(b, "cha_set", 0));
+        }
+    }
+
+    let save_misc = get_int(sheet, "save_misc_bonus", 0) + item_saves;
+
+    let str_mod = ability_mod(eff_ability_score(get_int(sheet, "str", 10), item_add_str, item_set_str));
+    let dex_mod = ability_mod(eff_ability_score(get_int(sheet, "dex", 10), item_add_dex, item_set_dex));
+    let con_mod = ability_mod(eff_ability_score(get_int(sheet, "con", 10), item_add_con, item_set_con));
+    let int_mod = ability_mod(eff_ability_score(get_int(sheet, "int", 10), item_add_int, item_set_int));
+    let wis_mod = ability_mod(eff_ability_score(get_int(sheet, "wis", 10), item_add_wis, item_set_wis));
+    let cha_mod = ability_mod(eff_ability_score(get_int(sheet, "cha", 10), item_add_cha, item_set_cha));
 
     let shield_add = if get_bool(sheet, "shield_equipped") {
         get_int(sheet, "shield_bonus", 2)
     } else {
         0
     };
-    let effective_ac = get_int(sheet, "ac", 10) + shield_add;
+    let effective_ac = get_int(sheet, "ac", 10) + shield_add + item_ac;
 
     let base_max_hp = max2(1, get_int(sheet, "max_hp", 10));
     let effective_max_hp = calc_effective_max_hp(ed, ex, base_max_hp);
@@ -253,7 +321,7 @@ fn compute_derived(sheet) {
     let joat_add = if joat { prof / 2 } else { 0 };
     let init_bonus = dex_mod + joat_add + get_int(sheet, "init_misc_bonus", 0) + d20_pen;
 
-    let perception_bonus = skill_bonus(sheet, "wis", "prof_perception", "exp_perception", prof, joat, d20_pen);
+    let perception_bonus = skill_bonus(sheet, wis_mod, "prof_perception", "exp_perception", prof, joat, d20_pen);
     let pass_pen = if ed == "2014" && ex >= 1 { 5 } else { 0 };
     let passive_perception = 10 + perception_bonus - pass_pen;
 
@@ -284,8 +352,8 @@ fn compute_derived(sheet) {
         spell_mod = cha_mod;
     }
     let spell_misc = get_int(sheet, "spell_misc_bonus", 0);
-    let spell_attack_bonus = spell_mod + prof + spell_misc + d20_pen;
-    let spell_save_dc = 8 + prof + spell_mod + spell_misc;
+    let spell_attack_bonus = spell_mod + prof + spell_misc + item_spell_atk + d20_pen;
+    let spell_save_dc = 8 + prof + spell_mod + spell_misc + item_spell_dc;
     let spell_slots_summary = build_spell_slots_summary(sheet);
 
     let mastery_dc = 8 + prof + max2(str_mod, dex_mod);
@@ -311,37 +379,37 @@ fn compute_derived(sheet) {
         int_mod: int_mod,
         wis_mod: wis_mod,
         cha_mod: cha_mod,
-        check_str_bonus: check_bonus(sheet, "str", prof, joat, d20_pen),
-        check_dex_bonus: check_bonus(sheet, "dex", prof, joat, d20_pen),
-        check_con_bonus: check_bonus(sheet, "con", prof, joat, d20_pen),
-        check_int_bonus: check_bonus(sheet, "int", prof, joat, d20_pen),
-        check_wis_bonus: check_bonus(sheet, "wis", prof, joat, d20_pen),
-        check_cha_bonus: check_bonus(sheet, "cha", prof, joat, d20_pen),
-        save_str_bonus: save_bonus(sheet, "str", "prof_save_str", prof, save_misc, d20_pen),
-        save_dex_bonus: save_bonus(sheet, "dex", "prof_save_dex", prof, save_misc, d20_pen),
-        save_con_bonus: save_bonus(sheet, "con", "prof_save_con", prof, save_misc, d20_pen),
-        save_int_bonus: save_bonus(sheet, "int", "prof_save_int", prof, save_misc, d20_pen),
-        save_wis_bonus: save_bonus(sheet, "wis", "prof_save_wis", prof, save_misc, d20_pen),
-        save_cha_bonus: save_bonus(sheet, "cha", "prof_save_cha", prof, save_misc, d20_pen),
+        check_str_bonus: check_bonus(str_mod, prof, joat, d20_pen),
+        check_dex_bonus: check_bonus(dex_mod, prof, joat, d20_pen),
+        check_con_bonus: check_bonus(con_mod, prof, joat, d20_pen),
+        check_int_bonus: check_bonus(int_mod, prof, joat, d20_pen),
+        check_wis_bonus: check_bonus(wis_mod, prof, joat, d20_pen),
+        check_cha_bonus: check_bonus(cha_mod, prof, joat, d20_pen),
+        save_str_bonus: save_bonus(sheet, str_mod, "prof_save_str", prof, save_misc, d20_pen),
+        save_dex_bonus: save_bonus(sheet, dex_mod, "prof_save_dex", prof, save_misc, d20_pen),
+        save_con_bonus: save_bonus(sheet, con_mod, "prof_save_con", prof, save_misc, d20_pen),
+        save_int_bonus: save_bonus(sheet, int_mod, "prof_save_int", prof, save_misc, d20_pen),
+        save_wis_bonus: save_bonus(sheet, wis_mod, "prof_save_wis", prof, save_misc, d20_pen),
+        save_cha_bonus: save_bonus(sheet, cha_mod, "prof_save_cha", prof, save_misc, d20_pen),
         death_save_bonus: save_misc + d20_pen,
-        acrobatics_bonus: skill_bonus(sheet, "dex", "prof_acrobatics", "exp_acrobatics", prof, joat, d20_pen),
-        animal_handling_bonus: skill_bonus(sheet, "wis", "prof_animal_handling", "exp_animal_handling", prof, joat, d20_pen),
-        arcana_bonus: skill_bonus(sheet, "int", "prof_arcana", "exp_arcana", prof, joat, d20_pen),
-        athletics_bonus: skill_bonus(sheet, "str", "prof_athletics", "exp_athletics", prof, joat, d20_pen),
-        deception_bonus: skill_bonus(sheet, "cha", "prof_deception", "exp_deception", prof, joat, d20_pen),
-        history_bonus: skill_bonus(sheet, "int", "prof_history", "exp_history", prof, joat, d20_pen),
-        insight_bonus: skill_bonus(sheet, "wis", "prof_insight", "exp_insight", prof, joat, d20_pen),
-        intimidation_bonus: skill_bonus(sheet, "cha", "prof_intimidation", "exp_intimidation", prof, joat, d20_pen),
-        investigation_bonus: skill_bonus(sheet, "int", "prof_investigation", "exp_investigation", prof, joat, d20_pen),
-        medicine_bonus: skill_bonus(sheet, "wis", "prof_medicine", "exp_medicine", prof, joat, d20_pen),
-        nature_bonus: skill_bonus(sheet, "int", "prof_nature", "exp_nature", prof, joat, d20_pen),
+        acrobatics_bonus: skill_bonus(sheet, dex_mod, "prof_acrobatics", "exp_acrobatics", prof, joat, d20_pen),
+        animal_handling_bonus: skill_bonus(sheet, wis_mod, "prof_animal_handling", "exp_animal_handling", prof, joat, d20_pen),
+        arcana_bonus: skill_bonus(sheet, int_mod, "prof_arcana", "exp_arcana", prof, joat, d20_pen),
+        athletics_bonus: skill_bonus(sheet, str_mod, "prof_athletics", "exp_athletics", prof, joat, d20_pen),
+        deception_bonus: skill_bonus(sheet, cha_mod, "prof_deception", "exp_deception", prof, joat, d20_pen),
+        history_bonus: skill_bonus(sheet, int_mod, "prof_history", "exp_history", prof, joat, d20_pen),
+        insight_bonus: skill_bonus(sheet, wis_mod, "prof_insight", "exp_insight", prof, joat, d20_pen),
+        intimidation_bonus: skill_bonus(sheet, cha_mod, "prof_intimidation", "exp_intimidation", prof, joat, d20_pen),
+        investigation_bonus: skill_bonus(sheet, int_mod, "prof_investigation", "exp_investigation", prof, joat, d20_pen),
+        medicine_bonus: skill_bonus(sheet, wis_mod, "prof_medicine", "exp_medicine", prof, joat, d20_pen),
+        nature_bonus: skill_bonus(sheet, int_mod, "prof_nature", "exp_nature", prof, joat, d20_pen),
         perception_bonus: perception_bonus,
-        performance_bonus: skill_bonus(sheet, "cha", "prof_performance", "exp_performance", prof, joat, d20_pen),
-        persuasion_bonus: skill_bonus(sheet, "cha", "prof_persuasion", "exp_persuasion", prof, joat, d20_pen),
-        religion_bonus: skill_bonus(sheet, "int", "prof_religion", "exp_religion", prof, joat, d20_pen),
-        sleight_of_hand_bonus: skill_bonus(sheet, "dex", "prof_sleight_of_hand", "exp_sleight_of_hand", prof, joat, d20_pen),
-        stealth_bonus: skill_bonus(sheet, "dex", "prof_stealth", "exp_stealth", prof, joat, d20_pen),
-        survival_bonus: skill_bonus(sheet, "wis", "prof_survival", "exp_survival", prof, joat, d20_pen),
+        performance_bonus: skill_bonus(sheet, cha_mod, "prof_performance", "exp_performance", prof, joat, d20_pen),
+        persuasion_bonus: skill_bonus(sheet, cha_mod, "prof_persuasion", "exp_persuasion", prof, joat, d20_pen),
+        religion_bonus: skill_bonus(sheet, int_mod, "prof_religion", "exp_religion", prof, joat, d20_pen),
+        sleight_of_hand_bonus: skill_bonus(sheet, dex_mod, "prof_sleight_of_hand", "exp_sleight_of_hand", prof, joat, d20_pen),
+        stealth_bonus: skill_bonus(sheet, dex_mod, "prof_stealth", "exp_stealth", prof, joat, d20_pen),
+        survival_bonus: skill_bonus(sheet, wis_mod, "prof_survival", "exp_survival", prof, joat, d20_pen),
         melee_attack_bonus: melee_attack_bonus,
         melee_damage_summary: melee_damage_summary,
         ranged_attack_bonus: ranged_attack_bonus,

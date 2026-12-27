@@ -4147,6 +4147,8 @@ mod tests {
             upcast_note: None,
             attack_ability: None,
             attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
         };
         // Verify legacy ExecuteActorAction JSON without preferred_slot_is_pact deserializes cleanly.
         let legacy_req_json = serde_json::json!({
