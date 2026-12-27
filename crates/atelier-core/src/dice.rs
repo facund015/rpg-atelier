@@ -1196,6 +1196,12 @@ pub fn evaluate(input: &str) -> Result<RollOutcome, DiceError> {
     evaluate_with_rng(input, &mut rng)
 }
 
+pub fn evaluate_seeded(input: &str, seed: u64) -> Result<RollOutcome, DiceError> {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    evaluate_with_rng(input, &mut rng)
+}
+
 const DIE_LADDER: [u32; 5] = [4, 6, 8, 10, 12];
 
 fn roll_dice_node<R: Rng + ?Sized>(
@@ -2612,5 +2618,16 @@ mod tests {
             parse_expression("1d20 [unclosed"),
             Err(DiceError::InvalidSyntax(_))
         ));
+    }
+
+    #[test]
+    fn evaluate_seeded_is_deterministic() {
+        let first = evaluate_seeded("1d20+5", 42).unwrap();
+        let second = evaluate_seeded("1d20+5", 42).unwrap();
+        assert_eq!(first, second);
+        let kept: Vec<&DieRoll> = first.rolls.iter().filter(|r| r.kept).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].sides, 20);
+        assert!((1..=20).contains(&kept[0].value));
     }
 }

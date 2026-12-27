@@ -995,6 +995,8 @@ struct AtelierApp {
     ddb_characters_profile_id: Option<String>,
     #[cfg(all(test, feature = "ddb-auth"))]
     recorded_ddb_gamelog_events: Vec<GameLogEvent>,
+    #[cfg(test)]
+    test_dice_seed: Option<u64>,
     vault_portrait_textures: HashMap<String, egui::TextureHandle>,
     failed_vault_portrait_hashes: HashSet<String>,
     compendiums_dir: PathBuf,
@@ -1330,6 +1332,8 @@ impl AtelierApp {
             ddb_characters_profile_id: None,
             #[cfg(all(test, feature = "ddb-auth"))]
             recorded_ddb_gamelog_events: Vec::new(),
+            #[cfg(test)]
+            test_dice_seed: None,
             vault_portrait_textures: HashMap::new(),
             failed_vault_portrait_hashes: HashSet::new(),
             compendiums_dir,
@@ -7283,12 +7287,22 @@ impl AtelierApp {
         }
     }
 
-    fn evaluate_formula_outcome(formula: &str) -> (i64, Option<dice::RollOutcome>) {
+    fn evaluate_dice(&mut self, expr: &str) -> Result<dice::RollOutcome, dice::DiceError> {
+        #[cfg(test)]
+        if let Some(seed) = self.test_dice_seed.as_mut() {
+            let current = *seed;
+            *seed = seed.wrapping_add(1);
+            return dice::evaluate_seeded(expr, current);
+        }
+        dice::evaluate(expr)
+    }
+
+    fn evaluate_formula_outcome(&mut self, formula: &str) -> (i64, Option<dice::RollOutcome>) {
         let trimmed = formula.trim();
         if trimmed.is_empty() {
             return (0, None);
         }
-        if let Ok(outcome) = dice::evaluate(trimmed) {
+        if let Ok(outcome) = self.evaluate_dice(trimmed) {
             return (i64::from(outcome.total).max(0), Some(outcome));
         }
         (trimmed.parse::<i64>().unwrap_or(0).max(0), None)
@@ -7405,7 +7419,7 @@ impl AtelierApp {
             return;
         }
 
-        let outcome = match dice::evaluate(&expression) {
+        let outcome = match self.evaluate_dice(&expression) {
             Ok(out) => out,
             Err(err) => {
                 self.status_message = format!("Save roll error: {err}");
@@ -7669,7 +7683,7 @@ impl AtelierApp {
                 .damage_parts
                 .iter()
                 .map(|p| {
-                    let (amt, _) = Self::evaluate_formula_outcome(&p.formula);
+                    let (amt, _) = self.evaluate_formula_outcome(&p.formula);
                     if p.damage_type.trim().is_empty() {
                         format!("{amt}")
                     } else {
@@ -7695,7 +7709,7 @@ impl AtelierApp {
             } else {
                 format!("{d20_base}{atk_bonus}")
             };
-            if let Ok(atk_out) = dice::evaluate(&atk_expr) {
+            if let Ok(atk_out) = self.evaluate_dice(&atk_expr) {
                 let is_crit = atk_out
                     .rolls
                     .iter()
@@ -7708,7 +7722,7 @@ impl AtelierApp {
                     } else {
                         part.formula.clone()
                     };
-                    let (amt, _) = Self::evaluate_formula_outcome(&formula);
+                    let (amt, _) = self.evaluate_formula_outcome(&formula);
                     total_dmg = total_dmg.saturating_add(amt);
                     dmg_parts.push(format!(
                         "{amt}{}",
@@ -7735,12 +7749,12 @@ impl AtelierApp {
                 let sum: i64 = action
                     .damage_parts
                     .iter()
-                    .map(|p| Self::evaluate_formula_outcome(&p.formula).0)
+                    .map(|p| self.evaluate_formula_outcome(&p.formula).0)
                     .sum();
                 status_parts.push(format!("{sum} dmg"));
             }
             if let Some(hf) = action.healing_formula.as_deref() {
-                let (heal_amt, _) = Self::evaluate_formula_outcome(hf);
+                let (heal_amt, _) = self.evaluate_formula_outcome(hf);
                 if heal_amt > 0 {
                     status_parts.push(format!("+{heal_amt} HP"));
                 }
@@ -7893,7 +7907,7 @@ impl AtelierApp {
             let mut packets = Vec::new();
             let mut ddb_rolls: Vec<DdbRollEntry> = Vec::new();
             for part in &action.damage_parts {
-                let (amt, out_opt) = Self::evaluate_formula_outcome(&part.formula);
+                let (amt, out_opt) = self.evaluate_formula_outcome(&part.formula);
                 if let Some(out) = out_opt {
                     ddb_rolls.push(roll_entry_from_outcome(
                         &out,
@@ -8012,7 +8026,7 @@ impl AtelierApp {
             };
 
             if target_actor_ids.is_empty() {
-                if let Ok(atk_out) = dice::evaluate(&atk_expr) {
+                if let Ok(atk_out) = self.evaluate_dice(&atk_expr) {
                     let is_crit = atk_out
                         .rolls
                         .iter()
@@ -8030,7 +8044,7 @@ impl AtelierApp {
                         } else {
                             part.formula.clone()
                         };
-                        let (amt, out_opt) = Self::evaluate_formula_outcome(&formula);
+                        let (amt, out_opt) = self.evaluate_formula_outcome(&formula);
                         if let Some(out) = out_opt {
                             ddb_rolls.push(roll_entry_from_outcome(
                                 &out,
@@ -8078,7 +8092,7 @@ impl AtelierApp {
                     let Some(mut tgt) = target_actor else {
                         continue;
                     };
-                    let Ok(atk_out) = dice::evaluate(&atk_expr) else {
+                    let Ok(atk_out) = self.evaluate_dice(&atk_expr) else {
                         continue;
                     };
                     let is_crit = atk_out
@@ -8136,7 +8150,7 @@ impl AtelierApp {
                         } else {
                             part.formula.clone()
                         };
-                        let (amt, out_opt) = Self::evaluate_formula_outcome(&formula);
+                        let (amt, out_opt) = self.evaluate_formula_outcome(&formula);
                         if let Some(out) = out_opt {
                             ddb_rolls.push(roll_entry_from_outcome(
                                 &out,
@@ -8196,7 +8210,7 @@ impl AtelierApp {
             let mut dmg_packets = Vec::new();
             let mut ddb_rolls: Vec<DdbRollEntry> = Vec::new();
             for part in &action.damage_parts {
-                let (amt, out_opt) = Self::evaluate_formula_outcome(&part.formula);
+                let (amt, out_opt) = self.evaluate_formula_outcome(&part.formula);
                 if let Some(out) = out_opt {
                     ddb_rolls.push(roll_entry_from_outcome(
                         &out,
@@ -8212,7 +8226,7 @@ impl AtelierApp {
             let (heal_amt, heal_out_opt) = action
                 .healing_formula
                 .as_deref()
-                .map(Self::evaluate_formula_outcome)
+                .map(|f| self.evaluate_formula_outcome(f))
                 .unwrap_or((0, None));
             if let Some(out) = heal_out_opt {
                 ddb_rolls.push(roll_entry_from_outcome(
@@ -8375,7 +8389,7 @@ impl AtelierApp {
                     return;
                 }
             }
-            if let Ok(outcome) = dice::evaluate("1d20") {
+            if let Ok(outcome) = self.evaluate_dice("1d20") {
                 let saved = outcome.total >= challenge.target;
                 let tag = if saved { "SAVED" } else { "FAILED" };
                 let roll_detail = format!("{} vs DC {}", outcome.total, challenge.target);
@@ -8438,7 +8452,7 @@ impl AtelierApp {
             } else {
                 String::from("1d20")
             };
-            let Ok(outcome) = dice::evaluate(&expr) else {
+            let Ok(outcome) = self.evaluate_dice(&expr) else {
                 return;
             };
             let content = format!(
@@ -8478,7 +8492,7 @@ impl AtelierApp {
         } else {
             String::from("1d20")
         };
-        let Ok(outcome) = dice::evaluate(&expr) else {
+        let Ok(outcome) = self.evaluate_dice(&expr) else {
             return;
         };
         let beat = outcome.total > challenge.target;
@@ -39308,6 +39322,7 @@ mod tests {
             campaign_name_input: String::from("Combat Math Test"),
             campaign_system_id: Some(String::from("dnd5e")),
             campaign_path_input: db_path.display().to_string(),
+            test_dice_seed: Some(42),
             ..Default::default()
         };
         app.create_campaign();
@@ -39570,7 +39585,7 @@ mod tests {
         });
         let card_texts = collect_rendered_texts(&card_out);
         assert!(card_texts.iter().any(|t| t == "Synthetic Blade"));
-        assert!(card_texts.iter().any(|t| t == "HIT" || t == "CRIT"));
+        assert!(card_texts.iter().any(|t| t == "HIT"));
         assert!(card_texts.iter().any(|t| t == "10 dmg"));
 
         drop(app);
