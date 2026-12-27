@@ -29,9 +29,10 @@ use atelier_core::combat::{
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
-    import_compendium_sources, is_character_derived_snapshot, is_entry_applicable_to_character,
-    remove_compendium_item, CompendiumEntry, CompendiumImportReport, CompendiumItemStatus,
-    CompendiumQuery, CompendiumRegistry, CHARACTER_DERIVED_PACK_ID,
+    enrich_creature_spells_from_compendium, import_compendium_sources,
+    is_character_derived_snapshot, is_entry_applicable_to_character, remove_compendium_item,
+    CompendiumEntry, CompendiumImportReport, CompendiumItemStatus, CompendiumQuery,
+    CompendiumRegistry, CHARACTER_DERIVED_PACK_ID,
 };
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
@@ -9540,7 +9541,12 @@ impl AtelierApp {
         }
 
         let _ = self.add_compendium_entry_to_campaign(pack_id, entry);
-        let sheet = build_creature_sheet_from_compendium(pack_id, entry);
+        let mut sheet = build_creature_sheet_from_compendium(pack_id, entry);
+        enrich_creature_spells_from_compendium(
+            &mut sheet,
+            self.current_campaign_edition().as_deref(),
+            &self.compendium_registry,
+        );
         let token_size = sheet
             .get("size")
             .and_then(serde_json::Value::as_str)
@@ -23066,6 +23072,16 @@ impl AtelierApp {
                                         UpcastMode::AtSlotLevel => {
                                             tags.push(String::from("Upcast scales"));
                                         }
+                                        UpcastMode::CharacterLevel => {
+                                            let lvls: Vec<String> = first_rule
+                                                .steps
+                                                .iter()
+                                                .map(|s| s.slot_level.to_string())
+                                                .collect();
+                                            if !lvls.is_empty() {
+                                                tags.push(format!("Scales L{}", lvls.join("/")));
+                                            }
+                                        }
                                     }
                                 }
 
@@ -23571,6 +23587,10 @@ impl AtelierApp {
                                     if act.concentration {
                                         tags.push(String::from("Conc"));
                                     }
+                                } else if act.category == "lair_action"
+                                    || act.source_array_key.as_deref() == Some("lair_actions")
+                                {
+                                    tags.push(String::from("Lair Action"));
                                 } else if (act.category == "feature"
                                     || act.source_array_key.as_deref() == Some("sheet_features"))
                                     && is_active_activation(&act.activation)
@@ -28162,6 +28182,16 @@ fn format_upcast_scaling_summary(val: &serde_json::Value) -> Option<String> {
                     .collect();
                 if !steps.is_empty() {
                     parts.push(format!("{target_label} ({})", steps.join(", ")));
+                }
+            }
+            UpcastMode::CharacterLevel => {
+                let steps: Vec<String> = rule
+                    .steps
+                    .into_iter()
+                    .map(|s| format!("Lv{}: +{}", s.slot_level, s.formula))
+                    .collect();
+                if !steps.is_empty() {
+                    parts.push(format!("{target_label} by level ({})", steps.join(", ")));
                 }
             }
         }
@@ -45625,6 +45655,298 @@ mod tests {
                 .any(|t| t.contains("Bonuses (Active): STR = 19")),
             "expected active vault gauntlets bonus text, got: {vault_texts:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cantrip_level_scaling_and_monster_spellcasting_lair_actions() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_cantrip_monster_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spark = CompendiumEntry {
+            id: String::from("spark_flick"),
+            name: String::from("Spark Flick"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Arcing spark."),
+            data: serde_json::json!({
+                "spell_level": 0,
+                "activation": "Action",
+                "range": "60 ft",
+                "attack_type": "ranged_spell",
+                "damage_parts": [{ "formula": "1d8", "damage_type": "lightning" }],
+                "upcast_note": "The damage increases by 1d8 when you reach levels 5 (2d8), 11 (3d8), and 17 (4d8)."
+            }),
+            sheet_patch: None,
+        };
+        let ember_wave = CompendiumEntry {
+            id: String::from("ember_wave"),
+            name: String::from("Ember Wave"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Fire surge."),
+            data: serde_json::json!({
+                "spell_level": 3,
+                "activation": "Action",
+                "range": "150 ft",
+                "save_ability": "dex",
+                "save_half_on_success": true,
+                "damage_parts": [{ "formula": "8d6", "damage_type": "fire" }],
+                "upcast_note": "Damage increases by 1d6 for each slot level above 3rd."
+            }),
+            sheet_patch: None,
+        };
+        let frost_lance = CompendiumEntry {
+            id: String::from("frost_lance"),
+            name: String::from("Frost Lance"),
+            category: String::from("spells"),
+            tags: vec![],
+            summary: String::from("Ice spike."),
+            data: serde_json::json!({
+                "spell_level": 1,
+                "activation": "Action",
+                "range": "90 ft",
+                "attack_type": "ranged_spell",
+                "damage_parts": [{ "formula": "3d8", "damage_type": "cold" }]
+            }),
+            sheet_patch: None,
+        };
+        let archon = CompendiumEntry {
+            id: String::from("shadow_archon"),
+            name: String::from("Shadow Archon"),
+            category: String::from("monsters"),
+            tags: vec![],
+            summary: String::from("Arcane sovereign."),
+            data: serde_json::json!({
+                "size": "Large",
+                "ac": 17,
+                "hp": 140,
+                "spellcasting": {
+                    "ability": "Intelligence",
+                    "save_dc": 18,
+                    "attack_bonus": 10,
+                    "lists": {
+                        "at_will": ["Ember Wave (level 5 version)"],
+                        "2_per_day": ["frost lance"],
+                        "slots": {
+                            "1": { "slots": 4, "spells": ["frost lance"] }
+                        }
+                    }
+                },
+                "lair_actions": [
+                    "Cinder Rift: Each creature must make a DC 15 Dexterity saving throw, taking 21 (6d6) fire damage on a failed save, or half as much damage on a successful one."
+                ]
+            }),
+            sheet_patch: None,
+        };
+
+        // Write synthetic spell pack so spawn_monster_from_compendium enriches monster spells.
+        let packs_dir = dir.join("packs");
+        let pdir = packs_dir.join("syn-spells");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("pack.json"),
+            r#"{"schema_version":2,"id":"syn-spells","name":"Syn Spells","system_id":"dnd5e","edition":"2014","categories":{"spells":"spells.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("spells.json"),
+            serde_json::to_string(&vec![ember_wave, frost_lance]).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(dir.join("character_vault.json")).unwrap(),
+            compendium_registry: CompendiumRegistry::reload_from_dir(&packs_dir),
+            campaign_name_input: String::from("Cantrip Monster Test"),
+            campaign_path_input: dir.join("campaign.atelier").display().to_string(),
+            campaign_system_id: Some(String::from("dnd5e")),
+            ..Default::default()
+        };
+        app.create_campaign();
+        app.new_actor_name = String::from("Kestrel");
+        app.create_actor();
+        let mut kestrel = app.snapshot.as_ref().unwrap().actors[0].clone();
+        kestrel.sheet_json = serde_json::json!({
+            "actor_kind": "pc",
+            "level": 4,
+            "hp": 40,
+            "max_hp": 40,
+            "int": 16,
+            "spellcasting_ability": "int"
+        })
+        .to_string();
+        app.apply_actor_update(kestrel);
+        assert!(app.add_compendium_entry_to_selected_character("syn", &spark));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let render_chars = |app: &mut AtelierApp| -> Vec<String> {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 2200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| app.render_characters_tab(ui));
+                },
+            );
+            collect_texts(&out)
+        };
+
+        // Campaign cantrip scales 1d8 (Lv4) -> 2d8 (Lv5) -> 3d8 (Lv11) without re-importing.
+        let t4 = render_chars(&mut app);
+        assert!(t4.iter().any(|t| t.contains("1d8 lightning")));
+        assert!(t4.iter().any(|t| t.contains("Scales L5/11/17")));
+        assert!(!t4.iter().any(|t| t.contains("Upcast L")));
+
+        let mut k5 = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut s5: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&k5.sheet_json).unwrap();
+        s5.insert(String::from("level"), serde_json::json!(5));
+        k5.sheet_json = serde_json::to_string(&s5).unwrap();
+        app.apply_actor_update(k5);
+        let t5 = render_chars(&mut app);
+        assert!(t5.iter().any(|t| t.contains("2d8 lightning")));
+
+        let mut k11 = app.snapshot.as_ref().unwrap().actors[0].clone();
+        let mut s11: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&k11.sheet_json).unwrap();
+        s11.insert(String::from("level"), serde_json::json!(11));
+        k11.sheet_json = serde_json::to_string(&s11).unwrap();
+        app.apply_actor_update(k11);
+        let t11 = render_chars(&mut app);
+        assert!(t11.iter().any(|t| t.contains("3d8 lightning")));
+
+        // Spawn Shadow Archon onto active scene (create one if needed).
+        if app.snapshot.as_ref().unwrap().active_scene().is_none() {
+            app.create_named_scene("Arena");
+        }
+        let (archon_actor, _tok) = app
+            .spawn_monster_from_compendium("syn-monsters", &archon)
+            .expect("spawn Shadow Archon");
+        app.selected_actor_id = Some(archon_actor.id);
+        let monster_texts = render_chars(&mut app);
+        assert!(monster_texts.iter().any(|t| t.contains("Ember Wave (level 5 version)")));
+        assert!(monster_texts.iter().any(|t| t.contains("10d6 fire")));
+        assert!(monster_texts.iter().any(|t| t.contains("Cinder Rift")));
+        assert!(monster_texts.iter().any(|t| t.contains("Lair Action")));
+
+        // Execute per-day Frost Lance (decrements uses_remaining 2 -> 1 without spending slots).
+        let pack = app.active_pack.as_ref().unwrap();
+        let m_sheet = pack.parse_sheet(&archon_actor.sheet_json);
+        let m_acts = extract_actor_actions(&m_sheet, &serde_json::Map::new());
+        let daily_lance = m_acts
+            .iter()
+            .find(|a| a.name == "Frost Lance" && a.uses_max == Some(2))
+            .unwrap()
+            .clone();
+        app.execute_actor_action_authoritative(
+            archon_actor.id,
+            &daily_lance,
+            &[],
+            "normal",
+            None,
+            None,
+            false,
+        );
+        let after_lance = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == archon_actor.id)
+            .unwrap();
+        let after_sheet: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&after_lance.sheet_json).unwrap();
+        let after_acts = extract_actor_actions(&after_sheet, &serde_json::Map::new());
+        let after_daily = after_acts
+            .iter()
+            .find(|a| a.id == daily_lance.id)
+            .unwrap();
+        assert_eq!(after_daily.uses_remaining, Some(1));
+        assert_eq!(after_sheet.get("spell_slot_1_used").and_then(|v| v.as_i64()), Some(0));
+
+        // Execute Cinder Rift lair action targeting Kestrel: queues DC 15 DEX saving throw challenge.
+        let kestrel_id = app.snapshot.as_ref().unwrap().actors[0].id;
+        let lair_act = m_acts
+            .iter()
+            .find(|a| a.name == "Cinder Rift")
+            .unwrap()
+            .clone();
+        app.execute_actor_action_authoritative(
+            archon_actor.id,
+            &lair_act,
+            &[kestrel_id],
+            "normal",
+            None,
+            None,
+            false,
+        );
+        let ch = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .opposition_queue
+            .iter()
+            .find(|c| c.target_actor_id == Some(kestrel_id))
+            .expect("queued lair action save challenge");
+        assert_eq!(ch.target, 15);
+
+        // Vault parity: cantrip scales dynamically on level change in standalone Character Vault.
+        app.close_campaign();
+        app.select_launcher_role(LauncherRole::Player);
+        app.local_vault_view_open = true;
+        let profile_id = app.active_vault_profile_id();
+        let aria_id = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Aria",
+                "dnd5e",
+                default_pack_selection("dnd5e").unwrap(),
+                100,
+            )
+            .unwrap()
+            .id
+            .clone();
+        assert!(app.add_compendium_entry_to_vault_character(&aria_id, "syn", &spark));
+        let aria_ch = app.character_vault.get(&aria_id).unwrap().clone();
+        let mut aria_s: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&aria_ch.sheet_json).unwrap();
+        aria_s.insert(String::from("level"), serde_json::json!(5));
+        app.character_vault
+            .update_sheet(
+                &aria_id,
+                &aria_ch.name,
+                &serde_json::to_string(&aria_s).unwrap(),
+                101,
+            )
+            .unwrap();
+        let aria_after = app.character_vault.get(&aria_id).unwrap().clone();
+        let aria_pack = aria_after.compile_pack().unwrap();
+        let aria_parsed = aria_pack.parse_sheet(&aria_after.sheet_json);
+        let aria_acts = extract_actor_actions(&aria_parsed, &serde_json::Map::new());
+        assert_eq!(aria_acts[0].damage_parts[0].formula, "2d8");
 
         let _ = fs::remove_dir_all(&dir);
     }
