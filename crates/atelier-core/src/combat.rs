@@ -84,6 +84,7 @@ fn default_per_level_step() -> u8 {
 pub enum UpcastMode {
     PerSlotLevel,
     AtSlotLevel,
+    CharacterLevel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +99,7 @@ pub enum UpcastTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcastLevelStep {
+    #[serde(alias = "level", alias = "character_level")]
     pub slot_level: u8,
     pub formula: String,
 }
@@ -333,6 +335,135 @@ pub fn parse_higher_levels_text(
     (scaling, Some(trimmed.to_string()))
 }
 
+fn extract_all_dice_terms(text: &str) -> Vec<SimpleDiceTerm> {
+    let bytes = text.as_bytes();
+    let mut terms = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'd' || bytes[i] == b'D') {
+                let d_pos = i;
+                i += 1;
+                let sides_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > sides_start {
+                    if let (Ok(dice_count), Ok(die_sides)) = (
+                        text[start..d_pos].parse::<u32>(),
+                        text[sides_start..i].parse::<u32>(),
+                    ) {
+                        if dice_count > 0 && die_sides > 0 {
+                            terms.push(SimpleDiceTerm {
+                                dice_count,
+                                die_sides: Some(die_sides),
+                                flat: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    terms
+}
+
+fn parse_preceding_tier_level(prefix: &str) -> Option<u8> {
+    let mut s = prefix.trim_end();
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with("level") {
+        s = s[..s.len() - 5].trim_end();
+    }
+    let lower = s.to_ascii_lowercase();
+    for suffix in ["th", "st", "nd", "rd"] {
+        if lower.ends_with(suffix) {
+            s = s[..s.len() - 2].trim_end();
+            break;
+        }
+    }
+    let digit_start = s
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let num_str = &s[digit_start..];
+    let lvl = num_str.parse::<u8>().ok()?;
+    (2..=20).contains(&lvl).then_some(lvl)
+}
+
+/// Parses 2014/2024 cantrip tier progression notes into additive `UpcastMode::CharacterLevel` rules.
+pub fn parse_cantrip_scaling_text(
+    note: &str,
+    damage_parts: &[DamagePartSpec],
+) -> Vec<SpellUpcastScaling> {
+    if damage_parts.is_empty() || !note.to_ascii_lowercase().contains("level") {
+        return Vec::new();
+    }
+    let mut tiers: Vec<(u8, Vec<SimpleDiceTerm>)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = note[cursor..].find('(') {
+        let open_pos = cursor + rel_open;
+        let Some(rel_close) = note[open_pos + 1..].find(')') else {
+            break;
+        };
+        let close_pos = open_pos + 1 + rel_close;
+        if let Some(lvl) = parse_preceding_tier_level(&note[..open_pos]) {
+            let dice = extract_all_dice_terms(&note[open_pos + 1..close_pos]);
+            if !dice.is_empty() {
+                tiers.push((lvl, dice));
+            }
+        }
+        cursor = close_pos + 1;
+    }
+    if tiers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut rules = Vec::new();
+    for (part_idx, part) in damage_parts.iter().enumerate() {
+        let Some(base) = parse_simple_dice_term(&part.formula) else {
+            continue;
+        };
+        let (Some(base_sides), true) = (base.die_sides, base.dice_count > 0) else {
+            continue;
+        };
+        let mut steps: Vec<UpcastLevelStep> = Vec::new();
+        for (lvl, tier_dice) in &tiers {
+            let picked = tier_dice
+                .get(part_idx)
+                .filter(|t| t.die_sides == Some(base_sides))
+                .or_else(|| tier_dice.iter().find(|t| t.die_sides == Some(base_sides)));
+            if let Some(tier_term) = picked {
+                if tier_term.dice_count > base.dice_count {
+                    steps.push(UpcastLevelStep {
+                        slot_level: *lvl,
+                        formula: format!("{}d{base_sides}", tier_term.dice_count - base.dice_count),
+                    });
+                }
+            }
+        }
+        steps.sort_by_key(|s| s.slot_level);
+        steps.dedup_by_key(|s| s.slot_level);
+        if !steps.is_empty() {
+            rules.push(SpellUpcastScaling {
+                mode: UpcastMode::CharacterLevel,
+                target: UpcastTarget::Damage {
+                    part_index: part_idx,
+                },
+                per_level_step: 1,
+                formula: None,
+                steps,
+            });
+        }
+    }
+    rules
+}
+
 fn extract_first_dice_formula(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -534,7 +665,13 @@ impl SheetAction {
         let cat = self.category.trim().to_ascii_lowercase();
         if matches!(
             cat.as_str(),
-            "spell" | "attack" | "action" | "bonus_action" | "reaction" | "legendary_action"
+            "spell"
+                | "attack"
+                | "action"
+                | "bonus_action"
+                | "reaction"
+                | "legendary_action"
+                | "lair_action"
         ) {
             return true;
         }
@@ -547,6 +684,7 @@ impl SheetAction {
                     | "bonus_actions"
                     | "reactions"
                     | "legendary_actions"
+                    | "lair_actions"
             )
         ) {
             return true;
@@ -1141,11 +1279,23 @@ fn parse_action_entry(
         .get("concentration")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let upcast_scaling = obj
+    let mut upcast_scaling = obj
         .get("upcast_scaling")
         .and_then(|v| serde_json::from_value::<Vec<SpellUpcastScaling>>(v.clone()).ok())
         .unwrap_or_default();
     let upcast_note = str_field(obj, "upcast_note");
+    if spell_level == Some(0)
+        && !upcast_scaling
+            .iter()
+            .any(|r| r.mode == UpcastMode::CharacterLevel)
+    {
+        if let Some(note) = upcast_note.as_deref() {
+            let parsed = parse_cantrip_scaling_text(note, &damage_parts);
+            if !parsed.is_empty() {
+                upcast_scaling.extend(parsed);
+            }
+        }
+    }
 
     let mut action = SheetAction {
         id,
@@ -1178,14 +1328,189 @@ fn parse_action_entry(
         source_item_id,
     };
     action.normalize_resolution();
+    if action.spell_level == Some(0)
+        && action
+            .upcast_scaling
+            .iter()
+            .any(|r| r.mode == UpcastMode::CharacterLevel)
+    {
+        let char_level = sheet
+            .get("level")
+            .and_then(value_as_i32)
+            .unwrap_or(1)
+            .clamp(1, 20) as u8;
+        action = resolve_cantrip_for_character_level(&action, char_level);
+    }
     Some(action)
+}
+
+fn extract_lair_save(text: &str) -> Option<(String, i32)> {
+    let lower = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("dc ") {
+        let pos = cursor + rel + 3;
+        let rest = &text[pos..];
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if num_end > 0 {
+            if let Ok(dc) = rest[..num_end].parse::<i32>() {
+                let after_dc = rest[num_end..].trim_start();
+                let word_end = after_dc
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .unwrap_or(after_dc.len());
+                if word_end > 0 {
+                    if let Some(ab) = normalize_save_ability(&after_dc[..word_end]) {
+                        return Some((ab.to_string(), dc));
+                    }
+                }
+            }
+        }
+        cursor = pos;
+    }
+    None
+}
+
+fn extract_lair_attack_bonus(text: &str) -> Option<i32> {
+    let lower = text.to_ascii_lowercase();
+    let to_hit_pos = lower.find("to hit")?;
+    let prefix = text[..to_hit_pos].trim_end();
+    let digit_start = prefix
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if digit_start == prefix.len() {
+        return None;
+    }
+    let val = prefix[digit_start..].parse::<i32>().ok()?;
+    let neg = digit_start > 0 && prefix.as_bytes()[digit_start - 1] == b'-';
+    Some(if neg { -val } else { val })
+}
+
+fn extract_lair_damage_parts(text: &str) -> Vec<Value> {
+    let lower = text.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'd' {
+                let d_pos = i;
+                i += 1;
+                let sides_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > sides_start && d_pos > start {
+                    let formula_end = i;
+                    let formula = &lower[start..formula_end];
+                    let after_paren = lower[formula_end..]
+                        .trim_start()
+                        .strip_prefix(')')
+                        .unwrap_or(&lower[formula_end..])
+                        .trim_start();
+                    let word_end = after_paren
+                        .find(|c: char| !c.is_ascii_alphabetic())
+                        .unwrap_or(after_paren.len());
+                    if word_end > 0 {
+                        let maybe_type = &after_paren[..word_end];
+                        let after_type = after_paren[word_end..].trim_start();
+                        if after_type.starts_with("damage")
+                            && DAMAGE_TYPES.iter().any(|(id, _)| *id == maybe_type)
+                        {
+                            parts.push(serde_json::json!({
+                                "formula": formula,
+                                "damage_type": maybe_type,
+                            }));
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    parts
+}
+
+fn extract_lair_title(trimmed: &str, idx: usize) -> String {
+    const GENERIC_STARTERS: [&str; 12] = [
+        "a ", "an ", "the ", "each ", "any ", "part ", "walls ", "pools ", "water ", "magma ",
+        "lightning ", "volcanic ",
+    ];
+    if let Some((head, _)) = trimmed.split_once(':') {
+        let h = head.trim();
+        let word_count = h.split_whitespace().count();
+        if !h.is_empty() && h.len() <= 40 && (1..=5).contains(&word_count) {
+            return h.to_string();
+        }
+    }
+    if let Some((head, _)) = trimmed.split_once(". ") {
+        let h = head.trim();
+        let low = h.to_ascii_lowercase();
+        let word_count = h.split_whitespace().count();
+        let first_upper = h.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if first_upper
+            && !h.is_empty()
+            && h.len() <= 32
+            && (1..=4).contains(&word_count)
+            && !GENERIC_STARTERS.iter().any(|g| low.starts_with(g))
+        {
+            return h.to_string();
+        }
+    }
+    format!("Lair Action {}", idx + 1)
+}
+
+/// Parses a prose v2 `lair_actions` string into an executable action JSON object.
+pub fn parse_lair_action_text(raw: &str, idx: usize) -> Map<String, Value> {
+    let trimmed = raw.trim();
+    let mut out = Map::new();
+    out.insert(String::from("id"), Value::String(format!("monster_lair:{idx}")));
+    out.insert(
+        String::from("name"),
+        Value::String(extract_lair_title(trimmed, idx)),
+    );
+    out.insert(
+        String::from("category"),
+        Value::String(String::from("lair_action")),
+    );
+    out.insert(
+        String::from("activation"),
+        Value::String(String::from("Lair Action")),
+    );
+    out.insert(
+        String::from("description"),
+        Value::String(trimmed.to_string()),
+    );
+
+    if let Some((save_ab, save_dc)) = extract_lair_save(trimmed) {
+        out.insert(String::from("save_ability"), Value::String(save_ab));
+        out.insert(String::from("save_dc"), Value::from(save_dc));
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("half as much damage") || lower.contains("half damage") {
+            out.insert(String::from("save_half_on_success"), Value::Bool(true));
+        }
+    } else if let Some(atk) = extract_lair_attack_bonus(trimmed) {
+        out.insert(String::from("attack_bonus"), Value::from(atk));
+    }
+
+    let dmg_parts = extract_lair_damage_parts(trimmed);
+    if !dmg_parts.is_empty() {
+        out.insert(String::from("damage_parts"), Value::Array(dmg_parts));
+    }
+    out
 }
 
 pub fn extract_actor_actions(
     sheet: &Map<String, Value>,
     derived: &Map<String, Value>,
 ) -> Vec<SheetAction> {
-    const SOURCES: [(&str, &str); 8] = [
+    const SOURCES: [(&str, &str); 9] = [
         ("sheet_attacks", "attack"),
         ("sheet_spells", "spell"),
         ("sheet_features", "feature"),
@@ -1193,6 +1518,7 @@ pub fn extract_actor_actions(
         ("bonus_actions", "bonus_action"),
         ("reactions", "reaction"),
         ("legendary_actions", "legendary_action"),
+        ("lair_actions", "lair_action"),
         ("traits", "trait"),
     ];
     let inv_state = InventoryBonusState::from_sheet(sheet);
@@ -1200,8 +1526,19 @@ pub fn extract_actor_actions(
     for (array_key, default_cat) in SOURCES {
         if let Some(arr) = sheet.get(array_key).and_then(Value::as_array) {
             for (idx, item) in arr.iter().enumerate() {
+                let converted;
+                let entry_ref = if array_key == "lair_actions" {
+                    if let Some(raw) = item.as_str() {
+                        converted = Value::Object(parse_lair_action_text(raw, idx));
+                        &converted
+                    } else {
+                        item
+                    }
+                } else {
+                    item
+                };
                 if let Some(action) = parse_action_entry(
-                    item,
+                    entry_ref,
                     default_cat,
                     array_key,
                     idx,
@@ -1383,6 +1720,40 @@ pub fn combine_dice_formulas(base: &str, extra: &str) -> String {
     }
 }
 
+/// Returns a cloned cantrip with `UpcastMode::CharacterLevel` deltas applied for `char_level`.
+pub fn resolve_cantrip_for_character_level(action: &SheetAction, char_level: u8) -> SheetAction {
+    let mut resolved = action.clone();
+    if action.spell_level != Some(0) || action.upcast_scaling.is_empty() {
+        return resolved;
+    }
+    for rule in &action.upcast_scaling {
+        if rule.mode != UpcastMode::CharacterLevel {
+            continue;
+        }
+        let Some(best_step) = rule
+            .steps
+            .iter()
+            .filter(|s| s.slot_level <= char_level && !s.formula.trim().is_empty())
+            .max_by_key(|s| s.slot_level)
+        else {
+            continue;
+        };
+        let extra = best_step.formula.trim();
+        match rule.target {
+            UpcastTarget::Damage { part_index } => {
+                if let Some(part) = resolved.damage_parts.get_mut(part_index) {
+                    part.formula = combine_dice_formulas(&part.formula, extra);
+                }
+            }
+            UpcastTarget::Healing => {
+                let base = resolved.healing_formula.as_deref().unwrap_or("");
+                resolved.healing_formula = Some(combine_dice_formulas(base, extra));
+            }
+        }
+    }
+    resolved
+}
+
 /// Returns a cloned action with `damage_parts` and `healing_formula` scaled for `cast_level`.
 pub fn resolve_action_for_cast_level(action: &SheetAction, cast_level: u8) -> SheetAction {
     let mut resolved = action.clone();
@@ -1400,6 +1771,7 @@ pub fn resolve_action_for_cast_level(action: &SheetAction, cast_level: u8) -> Sh
 
     for rule in &action.upcast_scaling {
         let extra = match rule.mode {
+            UpcastMode::CharacterLevel => continue,
             UpcastMode::PerSlotLevel => {
                 let step = rule.per_level_step.max(1);
                 let count = u32::from(level_diff / step);
@@ -1720,7 +2092,7 @@ pub fn apply_dnd5e_rest(
     let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
     let mut summary = RestSummary::default();
 
-    const ACTION_ARRAYS: [&str; 8] = [
+    const ACTION_ARRAYS: [&str; 9] = [
         "sheet_attacks",
         "sheet_spells",
         "sheet_features",
@@ -1728,6 +2100,7 @@ pub fn apply_dnd5e_rest(
         "bonus_actions",
         "reactions",
         "legendary_actions",
+        "lair_actions",
         "traits",
     ];
     for array_key in ACTION_ARRAYS {
@@ -2970,5 +3343,149 @@ mod tests {
             acts.iter().find(|a| a.name == "Baked Burst").unwrap().save_dc,
             Some(14)
         );
+    }
+
+    #[test]
+    fn cantrip_character_level_scaling_parses_and_resolves_dynamically() {
+        // 2014 single-part phrasing.
+        let ember_parts = vec![DamagePartSpec {
+            formula: String::from("1d10"),
+            damage_type: String::from("fire"),
+        }];
+        let ember_rules = parse_cantrip_scaling_text(
+            "Damage increases by 1d10 when you reach 5th level (2d10), 11th level (3d10), and 17th level (4d10).",
+            &ember_parts,
+        );
+        assert_eq!(ember_rules.len(), 1);
+        assert_eq!(ember_rules[0].mode, UpcastMode::CharacterLevel);
+        assert_eq!(
+            ember_rules[0]
+                .steps
+                .iter()
+                .map(|s| (s.slot_level, s.formula.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(5, "1d10"), (11, "2d10"), (17, "3d10")]
+        );
+
+        // 2024 dual-part phrasing.
+        let toll_parts = vec![
+            DamagePartSpec {
+                formula: String::from("1d8"),
+                damage_type: String::from("necrotic"),
+            },
+            DamagePartSpec {
+                formula: String::from("1d12"),
+                damage_type: String::from("necrotic"),
+            },
+        ];
+        let toll_rules = parse_cantrip_scaling_text(
+            "Damage increases by one die when you reach levels 5 (2d8 or 2d12), 11 (3d8 or 3d12), and 17 (4d8 or 4d12).",
+            &toll_parts,
+        );
+        assert_eq!(toll_rules.len(), 2);
+        assert_eq!(toll_rules[0].target, UpcastTarget::Damage { part_index: 0 });
+        assert_eq!(toll_rules[0].steps[1].formula, "2d8");
+        assert_eq!(toll_rules[1].target, UpcastTarget::Damage { part_index: 1 });
+        assert_eq!(toll_rules[1].steps[2].formula, "3d12");
+
+        // Descriptive-only beam note produces empty rules.
+        assert!(parse_cantrip_scaling_text(
+            "The spell creates two beams at level 5, three beams at level 11, and four beams at level 17.",
+            &ember_parts,
+        )
+        .is_empty());
+
+        // Dynamic extraction scales across levels 4 -> 5 -> 11 -> 17 -> 4 without mutating JSON.
+        let mut sheet: Map<String, Value> = serde_json::from_value(json!({
+            "level": 4,
+            "sheet_spells": [
+                {
+                    "id": "spark_flick",
+                    "name": "Spark Flick",
+                    "spell_level": 0,
+                    "attack_type": "ranged_spell",
+                    "damage_parts": [{ "formula": "1d8", "damage_type": "lightning" }],
+                    "upcast_scaling": [{
+                        "mode": "character_level",
+                        "target": { "damage": { "part_index": 0 } },
+                        "steps": [
+                            { "level": 5, "formula": "1d8" },
+                            { "character_level": 11, "formula": "2d8" },
+                            { "slot_level": 17, "formula": "3d8" }
+                        ]
+                    }]
+                },
+                {
+                    "id": "legacy_ember",
+                    "name": "Ember Bolt",
+                    "spell_level": 0,
+                    "damage_parts": [{ "formula": "1d6", "damage_type": "fire" }],
+                    "upcast_note": "The damage increases by 1d6 when you reach levels 5 (2d6), 11 (3d6), and 17 (4d6)."
+                },
+                {
+                    "id": "beam_lash",
+                    "name": "Beam Lash",
+                    "spell_level": 0,
+                    "damage_parts": [{ "formula": "1d10", "damage_type": "force" }],
+                    "upcast_note": "Creates two beams at level 5, three at level 11, and four at level 17."
+                }
+            ]
+        }))
+        .unwrap();
+
+        for (lv, spark_exp, ember_exp) in [
+            (4, "1d8", "1d6"),
+            (5, "2d8", "2d6"),
+            (11, "3d8", "3d6"),
+            (17, "4d8", "4d6"),
+            (4, "1d8", "1d6"),
+        ] {
+            sheet["level"] = json!(lv);
+            let acts = extract_actor_actions(&sheet, &Map::new());
+            let spark = acts.iter().find(|a| a.name == "Spark Flick").unwrap();
+            assert_eq!(spark.damage_parts[0].formula, spark_exp);
+            assert_eq!(action_requires_spell_slot(spark), None);
+            let ember = acts.iter().find(|a| a.name == "Ember Bolt").unwrap();
+            assert_eq!(ember.damage_parts[0].formula, ember_exp);
+            let beam = acts.iter().find(|a| a.name == "Beam Lash").unwrap();
+            assert_eq!(beam.damage_parts[0].formula, "1d10");
+            assert!(beam.upcast_note.is_some());
+        }
+        // Stored base formulas remain unmutated.
+        assert_eq!(sheet["sheet_spells"][0]["damage_parts"][0]["formula"], "1d8");
+        assert_eq!(sheet["sheet_spells"][1]["damage_parts"][0]["formula"], "1d6");
+    }
+
+    #[test]
+    fn lair_action_raw_string_fallback_and_active_flag_work() {
+        let sheet: Map<String, Value> = serde_json::from_value(json!({
+            "lair_actions": [
+                "Cinder Geyser: Each creature in the area must make a DC 15 Dexterity saving throw, taking 21 (6d6) fire damage on a failed save, or half as much damage on a successful one.",
+                "Noxious Vent. A burst of choking vapor spreads across the cavern.",
+                "A tremor shakes the floor. Each creature must succeed on a DC 14 Strength saving throw or fall prone."
+            ]
+        }))
+        .unwrap();
+        let acts = extract_actor_actions(&sheet, &Map::new());
+        assert_eq!(acts.len(), 3);
+        let geyser = &acts[0];
+        assert_eq!(geyser.name, "Cinder Geyser");
+        assert_eq!(geyser.category, "lair_action");
+        assert_eq!(geyser.activation, "Lair Action");
+        assert_eq!(geyser.save_ability.as_deref(), Some("dex"));
+        assert_eq!(geyser.save_dc, Some(15));
+        assert!(geyser.save_half_on_success);
+        assert_eq!(geyser.damage_parts.len(), 1);
+        assert_eq!(geyser.damage_parts[0].formula, "6d6");
+        assert_eq!(geyser.damage_parts[0].damage_type, "fire");
+        assert!(geyser.is_active_ability());
+
+        assert_eq!(acts[1].name, "Noxious Vent");
+        assert!(acts[1].is_active_ability());
+
+        assert_eq!(acts[2].name, "Lair Action 3");
+        assert_eq!(acts[2].save_ability.as_deref(), Some("str"));
+        assert_eq!(acts[2].save_dc, Some(14));
+        assert!(!acts[2].save_half_on_success);
     }
 }

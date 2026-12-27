@@ -4419,19 +4419,25 @@ fn extract_at_higher_levels(
     out_scaling: &mut Vec<SpellUpcastScaling>,
     out_notes: &mut Vec<String>,
     include_rules: bool,
+    is_cantrip: bool,
 ) {
     let scale_type = ahl
         .get("scaleType")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    if scale_type == "characterlevel" {
+    if is_cantrip && scale_type != "characterlevel" {
+        return;
+    }
+    if scale_type == "characterlevel" && !is_cantrip {
         return;
     }
 
     collect_at_higher_level_notes(ahl, out_notes);
 
-    let mode = if scale_type == "spelllevel" {
+    let mode = if scale_type == "characterlevel" {
+        UpcastMode::CharacterLevel
+    } else if scale_type == "spelllevel" {
         UpcastMode::AtSlotLevel
     } else {
         UpcastMode::PerSlotLevel
@@ -4522,6 +4528,14 @@ fn extract_at_higher_levels(
                     });
                 }
             }
+            UpcastMode::CharacterLevel => {
+                if (1..=20).contains(&raw_level) {
+                    level_steps.push(UpcastLevelStep {
+                        slot_level: raw_level as u8,
+                        formula,
+                    });
+                }
+            }
         }
     }
 
@@ -4549,6 +4563,19 @@ fn extract_at_higher_levels(
                 level_steps.sort_by_key(|s| s.slot_level);
                 out_scaling.push(SpellUpcastScaling {
                     mode: UpcastMode::AtSlotLevel,
+                    target,
+                    per_level_step: 1,
+                    formula: None,
+                    steps: level_steps,
+                });
+            }
+        }
+        UpcastMode::CharacterLevel => {
+            if !level_steps.is_empty() {
+                level_steps.sort_by_key(|s| s.slot_level);
+                level_steps.dedup_by_key(|s| s.slot_level);
+                out_scaling.push(SpellUpcastScaling {
+                    mode: UpcastMode::CharacterLevel,
                     target,
                     per_level_step: 1,
                     formula: None,
@@ -4658,52 +4685,49 @@ fn parse_spell_entry(
                     formula,
                     damage_type: dtype,
                 });
-                if level > 0 {
-                    if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
-                        extract_at_higher_levels(
-                            ahl,
-                            Some(UpcastTarget::Damage { part_index }),
-                            &mut upcast_scaling,
-                            &mut upcast_notes,
-                            true,
-                        );
-                    }
+                if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
+                    extract_at_higher_levels(
+                        ahl,
+                        Some(UpcastTarget::Damage { part_index }),
+                        &mut upcast_scaling,
+                        &mut upcast_notes,
+                        true,
+                        level == 0,
+                    );
                 }
             } else if mtype == "bonus" && sub == "hit-points" && healing_formula.is_none() {
                 healing_formula = Some(formula);
-                if level > 0 {
-                    if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
-                        extract_at_higher_levels(
-                            ahl,
-                            Some(UpcastTarget::Healing),
-                            &mut upcast_scaling,
-                            &mut upcast_notes,
-                            true,
-                        );
-                    }
+                if let Some(ahl) = mobj.get("atHigherLevels").and_then(Value::as_object) {
+                    extract_at_higher_levels(
+                        ahl,
+                        Some(UpcastTarget::Healing),
+                        &mut upcast_scaling,
+                        &mut upcast_notes,
+                        true,
+                        level == 0,
+                    );
                 }
             }
         }
     }
 
-    if level > 0 {
-        if let Some(ahl) = def.get("atHigherLevels").and_then(Value::as_object) {
-            let fallback_target = if healing_formula.is_some() && damage_parts.is_empty() {
-                Some(UpcastTarget::Healing)
-            } else if !damage_parts.is_empty() {
-                Some(UpcastTarget::Damage { part_index: 0 })
-            } else {
-                None
-            };
-            let include_rules = upcast_scaling.is_empty();
-            extract_at_higher_levels(
-                ahl,
-                fallback_target,
-                &mut upcast_scaling,
-                &mut upcast_notes,
-                include_rules,
-            );
-        }
+    if let Some(ahl) = def.get("atHigherLevels").and_then(Value::as_object) {
+        let fallback_target = if healing_formula.is_some() && damage_parts.is_empty() {
+            Some(UpcastTarget::Healing)
+        } else if !damage_parts.is_empty() {
+            Some(UpcastTarget::Damage { part_index: 0 })
+        } else {
+            None
+        };
+        let include_rules = upcast_scaling.is_empty();
+        extract_at_higher_levels(
+            ahl,
+            fallback_target,
+            &mut upcast_scaling,
+            &mut upcast_notes,
+            include_rules,
+            level == 0,
+        );
     }
     let upcast_note = (!upcast_notes.is_empty()).then(|| upcast_notes.join(" · "));
 
@@ -7571,7 +7595,9 @@ mod tests {
                                         "atHigherLevels": {
                                             "scaleType": "characterlevel",
                                             "higherLevelDefinitions": [
-                                                { "level": 5, "dice": { "diceString": "1d8" } }
+                                                { "level": 5, "dice": { "diceString": "1d8" } },
+                                                { "level": 11, "dice": { "diceString": "2d8" } },
+                                                { "level": 17, "dice": { "diceString": "3d8" } }
                                             ]
                                         }
                                     }]
@@ -7614,8 +7640,42 @@ mod tests {
         );
 
         let spark = spells.iter().find(|s| s.name == "Spark Flick").unwrap();
-        assert!(spark.upcast_scaling.is_empty());
+        assert_eq!(spark.upcast_scaling.len(), 1);
+        assert_eq!(spark.upcast_scaling[0].mode, UpcastMode::CharacterLevel);
+        assert_eq!(
+            spark.upcast_scaling[0]
+                .steps
+                .iter()
+                .map(|s| (s.slot_level, s.formula.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(5, "1d8"), (11, "2d8"), (17, "3d8")]
+        );
+        assert_eq!(crate::combat::action_requires_spell_slot(spark), None);
         assert!(spark.upcast_note.is_none());
+
+        // Dynamic extraction resolves Spark Flick to 2d8 at level 5 and 3d8 at level 11.
+        let extracted_5 = crate::combat::extract_actor_actions(&sheet, &Map::new());
+        assert_eq!(
+            extracted_5
+                .iter()
+                .find(|s| s.name == "Spark Flick")
+                .unwrap()
+                .damage_parts[0]
+                .formula,
+            "2d8"
+        );
+        let mut sheet_11 = sheet.clone();
+        sheet_11.insert(String::from("level"), Value::from(11));
+        let extracted_11 = crate::combat::extract_actor_actions(&sheet_11, &Map::new());
+        assert_eq!(
+            extracted_11
+                .iter()
+                .find(|s| s.name == "Spark Flick")
+                .unwrap()
+                .damage_parts[0]
+                .formula,
+            "3d8"
+        );
 
         // Add custom spell with scaling and verify merge updates DDB spell while keeping custom spell.
         let mut with_custom = spells.clone();
