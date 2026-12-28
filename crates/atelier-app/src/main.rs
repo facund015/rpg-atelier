@@ -1,5 +1,6 @@
 mod canvas;
 mod ddb_webview;
+mod host_activity;
 mod theme;
 
 use atelier_core::assets::{
@@ -135,7 +136,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RPG Atelier",
         options,
-        Box::new(|cc| Ok(Box::new(AtelierApp::new(cc.egui_ctx.clone())))),
+        Box::new(|cc| Ok(Box::new(AtelierAppShell::new(cc.egui_ctx.clone())))),
     )
 }
 
@@ -1043,6 +1044,211 @@ struct AtelierApp {
     last_synced_camera: Option<(i64, egui::Vec2, f32)>,
     canvas: CanvasState,
     net: NetBridge,
+    host_activity_guard: Option<host_activity::HostActivityGuard>,
+    host_pump_signal: Arc<HostPumpSignal>,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<AtelierApp>();
+};
+
+#[derive(Default)]
+struct HostPumpState {
+    pending: bool,
+    hosting_active: bool,
+    stopped: bool,
+}
+
+struct HostPumpSignal {
+    state: std::sync::Mutex<HostPumpState>,
+    cvar: std::sync::Condvar,
+}
+
+impl HostPumpSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(HostPumpState::default()),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    fn notify_event(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.hosting_active {
+            st.pending = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    fn set_hosting_active(&self, active: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hosting_active = active;
+        st.pending = active;
+        self.cvar.notify_one();
+    }
+
+    #[cfg(test)]
+    fn is_hosting_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hosting_active
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = true;
+        st.hosting_active = false;
+        self.cvar.notify_all();
+    }
+
+    fn wait_next(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.stopped {
+                return false;
+            }
+            if st.pending {
+                st.pending = false;
+                return true;
+            }
+            if st.hosting_active {
+                let (next, timeout) = self
+                    .cvar
+                    .wait_timeout(st, std::time::Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if st.stopped {
+                    return false;
+                }
+                if st.pending || timeout.timed_out() {
+                    st.pending = false;
+                    return true;
+                }
+            } else {
+                st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+struct AtelierAppShell {
+    app: Arc<std::sync::Mutex<AtelierApp>>,
+    host_pump_signal: Arc<HostPumpSignal>,
+    pump_thread: Option<std::thread::JoinHandle<()>>,
+    shut_down: std::sync::atomic::AtomicBool,
+}
+
+impl AtelierAppShell {
+    fn new(ctx: egui::Context) -> Self {
+        theme::install(&ctx);
+        let ui_repaint_ctx = ctx.clone();
+        let ui_repaint: RepaintFn = Arc::new(move || ui_repaint_ctx.request_repaint());
+        let host_pump_signal = HostPumpSignal::new();
+        let signal_for_net = Arc::clone(&host_pump_signal);
+        let ui_repaint_for_net = Arc::clone(&ui_repaint);
+        let net_wakeup: RepaintFn = Arc::new(move || {
+            signal_for_net.notify_event();
+            (ui_repaint_for_net)();
+        });
+        #[cfg(feature = "ddb-auth")]
+        let store: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::new());
+        let app = Arc::new(std::sync::Mutex::new(AtelierApp::with_shell_wiring(
+            net_wakeup,
+            Arc::clone(&host_pump_signal),
+            #[cfg(feature = "ddb-auth")]
+            store,
+        )));
+        let pump_thread = Self::spawn_pump(Arc::clone(&app), Arc::clone(&host_pump_signal), ui_repaint);
+        Self {
+            app,
+            host_pump_signal,
+            pump_thread: Some(pump_thread),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(ui_repaint: RepaintFn, configure: impl FnOnce(&mut AtelierApp)) -> Self {
+        let host_pump_signal = HostPumpSignal::new();
+        let signal_for_net = Arc::clone(&host_pump_signal);
+        let ui_repaint_for_net = Arc::clone(&ui_repaint);
+        let net_wakeup: RepaintFn = Arc::new(move || {
+            signal_for_net.notify_event();
+            (ui_repaint_for_net)();
+        });
+        #[cfg(feature = "ddb-auth")]
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        let mut inner = AtelierApp::with_shell_wiring(
+            net_wakeup,
+            Arc::clone(&host_pump_signal),
+            #[cfg(feature = "ddb-auth")]
+            store,
+        );
+        configure(&mut inner);
+        let app = Arc::new(std::sync::Mutex::new(inner));
+        let pump_thread =
+            Self::spawn_pump(Arc::clone(&app), Arc::clone(&host_pump_signal), ui_repaint);
+        Self {
+            app,
+            host_pump_signal,
+            pump_thread: Some(pump_thread),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn spawn_pump(
+        app_ref: Arc<std::sync::Mutex<AtelierApp>>,
+        signal: Arc<HostPumpSignal>,
+        ui_repaint: RepaintFn,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::Builder::new()
+            .name(String::from("atelier-host-pump"))
+            .spawn(move || {
+                while signal.wait_next() {
+                    let changed = match app_ref.lock() {
+                        Ok(mut app) => app.process_background_host_tick(),
+                        Err(_) => break,
+                    };
+                    if changed {
+                        (ui_repaint)();
+                    }
+                }
+            })
+            .expect("failed to spawn background host pump thread")
+    }
+
+    fn shutdown(&mut self) {
+        if self.shut_down.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.host_pump_signal.stop();
+        if let Some(handle) = self.pump_thread.take() {
+            let _ = handle.join();
+        }
+        let mut app = self.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.flush_active_scene_camera();
+        app.release_host_background_state();
+        app.net.shutdown();
+    }
+}
+
+impl Drop for AtelierAppShell {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl eframe::App for AtelierAppShell {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut app = self.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.render_ui(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl Default for AtelierApp {
@@ -1058,19 +1264,21 @@ impl Default for AtelierApp {
 }
 
 impl AtelierApp {
-    fn new(ctx: egui::Context) -> Self {
-        theme::install(&ctx);
-        #[cfg(feature = "ddb-auth")]
-        let store: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::new());
-        Self::with_repaint_and_ddb_store(
-            Arc::new(move || ctx.request_repaint()),
+    fn with_repaint_and_ddb_store(
+        repaint: RepaintFn,
+        #[cfg(feature = "ddb-auth")] ddb_store: Arc<dyn CredentialStore>,
+    ) -> Self {
+        Self::with_shell_wiring(
+            repaint,
+            HostPumpSignal::new(),
             #[cfg(feature = "ddb-auth")]
-            store,
+            ddb_store,
         )
     }
 
-    fn with_repaint_and_ddb_store(
+    fn with_shell_wiring(
         repaint: RepaintFn,
+        host_pump_signal: Arc<HostPumpSignal>,
         #[cfg(feature = "ddb-auth")] ddb_store: Arc<dyn CredentialStore>,
     ) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
@@ -1380,6 +1588,8 @@ impl AtelierApp {
             last_synced_camera: None,
             canvas: CanvasState::default(),
             net,
+            host_activity_guard: None,
+            host_pump_signal,
         };
         if !cfg!(test) && app.compendiums_dir.is_dir() {
             app.trigger_compendium_reload();
@@ -1432,6 +1642,7 @@ impl AtelierApp {
         };
 
         self.net.stop_all();
+        self.release_host_background_state();
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
         self.reset_session_map_state();
@@ -1569,6 +1780,7 @@ impl AtelierApp {
     fn open_campaign_at(&mut self, path: &Path) {
         self.flush_active_scene_camera();
         self.net.stop_all();
+        self.release_host_background_state();
         self.campaign_load_gen += 1;
         let gen = self.campaign_load_gen;
         self.pending_campaign_load = None;
@@ -1840,7 +2052,7 @@ impl AtelierApp {
             }
         }
         #[cfg(feature = "ddb-auth")]
-        self.poll_ddb_auth_and_sync();
+        let _ = self.poll_ddb_auth_and_sync();
     }
 
     fn open_dndbeyond_import_modal(&mut self) {
@@ -2892,10 +3104,12 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn poll_ddb_auth_and_sync(&mut self) {
+    fn poll_ddb_auth_and_sync(&mut self) -> bool {
+        let mut changed = false;
         if let Some(task) = self.pending_ddb_login.as_ref() {
             match task.rx.try_recv() {
                 Ok(outcome) => {
+                    changed = true;
                     let profile_id = task.profile_id.clone();
                     self.pending_ddb_login = None;
                     match outcome {
@@ -3010,6 +3224,7 @@ impl AtelierApp {
         if let Some(dispatcher) = self.ddb_gamelog.as_ref() {
             while let Some(status) = dispatcher.try_recv_status() {
                 self.ddb_gamelog_status = Some(status);
+                changed = true;
             }
         }
         self.sync_ddb_inbound_worker_config();
@@ -3017,6 +3232,7 @@ impl AtelierApp {
         if let Some(worker) = self.ddb_inbound.as_ref() {
             while let Some(ev) = worker.try_recv_event() {
                 inbound_events.push(ev);
+                changed = true;
             }
         }
         for ev in inbound_events {
@@ -3041,6 +3257,7 @@ impl AtelierApp {
         if let Some(worker) = self.ddb_sync.as_ref() {
             let mut synced_updates = Vec::new();
             while let Some(ev) = worker.try_recv_event() {
+                changed = true;
                 if let DdbSyncStatus::Synced { at_unix } = ev.status {
                     synced_updates.push((ev.character_id, at_unix));
                 }
@@ -3059,6 +3276,7 @@ impl AtelierApp {
                 }
             }
         }
+        changed
     }
 
     #[cfg(feature = "ddb-auth")]
@@ -4063,6 +4281,10 @@ impl AtelierApp {
         self.status_message = String::from("Starting P2P lobby...");
         self.net
             .start_host(host_key, snap.clone(), initial_assets, initial_co_gm_ids);
+        self.host_activity_guard = Some(host_activity::HostActivityGuard::acquire(
+            "Hosting RPG Atelier P2P campaign lobby",
+        ));
+        self.host_pump_signal.set_hosting_active(true);
         for (asset_hash, data) in token_assets {
             self.net
                 .send_host(HostCommand::PublishAsset { asset_hash, data });
@@ -4074,8 +4296,14 @@ impl AtelierApp {
         }
     }
 
+    fn release_host_background_state(&mut self) {
+        self.host_activity_guard = None;
+        self.host_pump_signal.set_hosting_active(false);
+    }
+
     fn stop_hosting(&mut self) {
         self.net.stop_host();
+        self.release_host_background_state();
         self.host_ticket = None;
         self.lobby_id_popup_open = false;
         self.peers.clear();
@@ -4108,6 +4336,9 @@ impl AtelierApp {
             self.ticket_input.clone(),
             cache_dir,
         );
+        if !self.net.is_hosting() {
+            self.release_host_background_state();
+        }
         self.process_net_events();
     }
 
@@ -4257,6 +4488,7 @@ impl AtelierApp {
     fn close_campaign(&mut self) {
         self.flush_active_scene_camera();
         self.net.stop_all();
+        self.release_host_background_state();
         self.campaign_load_gen += 1;
         self.pending_campaign_load = None;
         self.reset_session_map_state();
@@ -10337,11 +10569,27 @@ impl AtelierApp {
         }
     }
 
-    fn process_net_events(&mut self) {
+    fn process_net_events(&mut self) -> bool {
         let events = self.net.poll_events();
+        let had_events = !events.is_empty();
         for ev in events {
             self.handle_net_event(ev);
         }
+        had_events
+    }
+
+    fn process_background_host_tick(&mut self) -> bool {
+        if !self.is_host() || !self.net.is_hosting() {
+            self.release_host_background_state();
+            return false;
+        }
+        let changed = self.process_net_events();
+        #[cfg(feature = "ddb-auth")]
+        let changed = self.poll_ddb_auth_and_sync() || changed;
+        if !self.is_host() || !self.net.is_hosting() {
+            self.release_host_background_state();
+        }
+        changed
     }
 
     fn handle_remote_gm_action(
@@ -10862,6 +11110,8 @@ impl AtelierApp {
                 self.status_message = String::from("Hosting P2P lobby — share Lobby ID.");
             }
             NetEvent::HostStopped => {
+                self.net.stop_host();
+                self.release_host_background_state();
                 self.host_ticket = None;
                 self.peers.clear();
                 self.status_message = String::from("P2P lobby stopped.");
@@ -12182,17 +12432,6 @@ impl AtelierApp {
         } else if let Some(path) = file.path {
             self.add_map_from_path(&path, self.new_map_kind_input, !self.maps_popup_open);
         }
-    }
-}
-
-impl eframe::App for AtelierApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.render_ui(ui);
-    }
-
-    fn on_exit(&mut self) {
-        self.flush_active_scene_camera();
-        self.net.shutdown();
     }
 }
 
@@ -48389,6 +48628,207 @@ mod tests {
         assert!(!revoked_texts.iter().any(|t| t == "CO-GM"));
         assert!(!revoked_texts.iter().any(|t| t.ends_with(" Play")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_host_pump_processes_peer_and_cogm_events_without_ui_frames() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_bg_host_pump_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+
+        let repaint_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let repaint_hits_cb = Arc::clone(&repaint_hits);
+        let ui_repaint: RepaintFn = Arc::new(move || {
+            repaint_hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let mut shell = AtelierAppShell::new_for_test(ui_repaint, |app| {
+            app.campaign_name_input = String::from("Background Host Test");
+            app.campaign_system_id = Some(String::from("dnd5e"));
+            app.campaign_path_input = db_path.display().to_string();
+            app.create_campaign();
+        });
+
+        let (initial_scene_id, token_id, aria_id, mut host_rx, tok_prep) = {
+            let mut app = shell.app.lock().unwrap();
+            let initial_scene_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+            app.new_token_label = String::from("Hero");
+            app.spawn_token();
+            let token_id = app.snapshot.as_ref().unwrap().tokens[0].id;
+
+            app.new_actor_name = String::from("Aria");
+            app.create_actor();
+            let mut aria = app.snapshot.as_ref().unwrap().actors[0].clone();
+            aria.owner_peer_id = Some(String::from("peer-player"));
+            aria.owner_name = Some(String::from("Player"));
+            aria.sheet_json = r#"{"actor_kind":"pc","hp":20,"max_hp":24}"#.to_string();
+            let aria = app.save_and_broadcast_actor_update(&aria).unwrap();
+
+            let co_gm = app
+                .store
+                .as_ref()
+                .unwrap()
+                .grant_co_gm("peer-cogm", "CoGM")
+                .unwrap();
+            app.persisted_co_gms.push(co_gm);
+
+            let host_rx = app.net.attach_mock_host_channel();
+            app.host_activity_guard = Some(host_activity::HostActivityGuard::acquire("test host"));
+            app.host_pump_signal.set_hosting_active(true);
+
+            let img = image::ImageBuffer::from_pixel(16, 16, image::Rgba([40u8, 170u8, 220u8, 255u8]));
+            let mut png_bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .unwrap();
+            let tok_prep = atelier_core::assets::prepare_token_image(&png_bytes).unwrap();
+            (initial_scene_id, token_id, aria.id, host_rx, tok_prep)
+        };
+
+        // Push peer and Co-GM events WITHOUT calling render_ui() at all.
+        let (ack_tx, mut ack_rx) = atelier_net::session::upload_ack_channel();
+        {
+            let app = shell.app.lock().unwrap();
+            app.net.push_host_event(NetEvent::RemoteMoveToken {
+                peer_id: String::from("peer-player"),
+                token_id,
+                x: 180.0,
+                y: 240.0,
+            });
+            app.net.push_host_event(NetEvent::RemoteRollDice {
+                peer_id: String::from("peer-player"),
+                nickname: String::from("Aria"),
+                expression: String::from("2d1+5"),
+            });
+            app.net.push_host_event(NetEvent::RemoteUpdateActorSheet {
+                peer_id: String::from("peer-player"),
+                actor_id: aria_id,
+                name: String::from("Aria Updated"),
+                sheet_json: r#"{"actor_kind":"pc","hp":17,"max_hp":24}"#.to_string(),
+            });
+            app.net.push_host_event(NetEvent::RemoteGmAction {
+                peer_id: String::from("peer-cogm"),
+                nickname: String::from("CoGM"),
+                action: Box::new(GmActionRequest::CreateScene {
+                    name: String::from("Vault Floor"),
+                }),
+            });
+            app.net.push_host_event(NetEvent::RemoteAssetUpload {
+                peer_id: String::from("peer-cogm"),
+                target: AssetUploadTarget::TokenPortrait { token_id },
+                prepared: tok_prep.clone(),
+                reply: ack_tx,
+            });
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let ack = loop {
+            if let Ok(ack) = ack_rx.try_recv() {
+                break ack;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background host pump did not process upload ack before timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(ack.ok, "upload ack failed: {}", ack.message);
+        assert!(
+            repaint_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "expected ui_repaint to be triggered by background host pump"
+        );
+
+        let mut saw_moved = false;
+        let mut saw_log = false;
+        let mut saw_actor = false;
+        let mut saw_token_updated = false;
+        let mut saw_publish_asset = false;
+        while let Ok(cmd) = host_rx.try_recv() {
+            match cmd {
+                HostCommand::Broadcast(ServerBroadcast::TokenMoved { token_id: tid, x, y })
+                    if tid == token_id && (x - 180.0).abs() < 0.1 && (y - 240.0).abs() < 0.1 =>
+                {
+                    saw_moved = true;
+                }
+                HostCommand::Broadcast(ServerBroadcast::LogAppended { entry })
+                    if entry.actor == "Aria" && entry.content.contains('7') =>
+                {
+                    saw_log = true;
+                }
+                HostCommand::Broadcast(ServerBroadcast::ActorUpserted { actor })
+                    if actor.id == aria_id && actor.name == "Aria Updated" =>
+                {
+                    saw_actor = true;
+                }
+                HostCommand::Broadcast(ServerBroadcast::TokenUpdated { token })
+                    if token.id == token_id
+                        && token.image_asset_hash.as_deref() == Some(tok_prep.hash.as_str()) =>
+                {
+                    saw_token_updated = true;
+                }
+                HostCommand::PublishAsset { asset_hash, .. } if asset_hash == tok_prep.hash => {
+                    saw_publish_asset = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_moved, "missing TokenMoved broadcast");
+        assert!(saw_log, "missing LogAppended broadcast");
+        assert!(saw_actor, "missing ActorUpserted broadcast");
+        assert!(saw_token_updated, "missing TokenUpdated broadcast");
+        assert!(saw_publish_asset, "missing PublishAsset command");
+
+        // Independent SQLite reopen confirms persistence without any UI frame.
+        let reopened = CampaignStore::open(&db_path).unwrap().load_snapshot().unwrap();
+        let moved_tok = reopened.tokens.iter().find(|t| t.id == token_id).unwrap();
+        assert!((moved_tok.x - 180.0).abs() < 0.1 && (moved_tok.y - 240.0).abs() < 0.1);
+        assert_eq!(moved_tok.image_asset_hash.as_deref(), Some(tok_prep.hash.as_str()));
+        assert!(reopened.actors.iter().any(|a| a.id == aria_id && a.name == "Aria Updated"));
+        assert!(reopened.scenes.iter().any(|s| s.name == "Vault Floor"));
+        assert!(reopened.log_entries.iter().any(|e| e.actor == "Aria" && e.content.contains('7')));
+
+        // Refocusing the GM window reconciles UI state and uploads the portrait texture cleanly.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        {
+            let mut app = shell.app.lock().unwrap();
+            app.select_active_scene(initial_scene_id);
+            let _ = ctx.run_ui(input, |ui| app.render_ui(ui));
+            assert!(app.snapshot.as_ref().unwrap().actors.iter().any(|a| a.name == "Aria Updated"));
+            assert!(app.snapshot.as_ref().unwrap().scenes.iter().any(|s| s.name == "Vault Floor"));
+            assert!(app.canvas.token_textures.contains_key(&tok_prep.hash));
+
+            // Lifecycle cleanup: HostStopped, stop_hosting, and close_campaign release guard and idle pump.
+            app.handle_net_event(NetEvent::HostStopped);
+            assert!(!app.net.is_hosting());
+            assert!(app.host_activity_guard.is_none());
+            assert!(!app.host_pump_signal.is_hosting_active());
+
+            app.host_activity_guard = Some(host_activity::HostActivityGuard::acquire("test host 2"));
+            app.host_pump_signal.set_hosting_active(true);
+            app.stop_hosting();
+            assert!(app.host_activity_guard.is_none());
+            assert!(!app.host_pump_signal.is_hosting_active());
+
+            app.host_activity_guard = Some(host_activity::HostActivityGuard::acquire("test host 3"));
+            app.host_pump_signal.set_hosting_active(true);
+            app.close_campaign();
+            assert!(app.host_activity_guard.is_none());
+            assert!(!app.host_pump_signal.is_hosting_active());
+        }
+
+        shell.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }
