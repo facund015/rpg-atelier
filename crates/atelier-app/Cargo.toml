@@ -3,6 +3,9 @@ name = "atelier-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [features]
 default = ["ddb-auth", "ddb-webview"]

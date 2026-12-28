@@ -37,8 +37,7 @@ $IconPath = Join-Path $RepoRoot "packaging/icons/rpg-atelier.ico"
 Copy-Item $ResolvedBinary (Join-Path $StageDir "atelier-app.exe")
 Copy-Item $IconPath (Join-Path $StageDir "rpg-atelier.ico")
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
-Copy-Item (Join-Path $RepoRoot "LICENSE-MIT") (Join-Path $StageDir "LICENSE-MIT")
-Copy-Item (Join-Path $RepoRoot "LICENSE-APACHE") (Join-Path $StageDir "LICENSE-APACHE")
+Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
 
 $ZipPath = Join-Path $ResolvedOut "$BaseName.zip"
 if (Test-Path $ZipPath) {

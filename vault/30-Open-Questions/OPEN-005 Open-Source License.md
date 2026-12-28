@@ -18,4 +18,4 @@ related:
 Which open-source license should govern the repository before public release?
 
 ## Resolution
-Resolved in [[DEC-011 Open-Source License]]: **`MIT OR Apache-2.0`** dual license.
+Resolved in [[DEC-011 Open-Source License]]: **`AGPL-3.0-or-later`** (updated from earlier `MIT OR Apache-2.0` prior to public release).

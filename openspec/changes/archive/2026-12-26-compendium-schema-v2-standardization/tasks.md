@@ -18,12 +18,12 @@
 
 ## 4. External Pack Standardization (`rpg-atelier-source`)
 
-- [x] 4.1 On a dedicated branch in `/Users/facundovecchi/Repos/rpg-atelier-source`, create and run deterministic `scripts/standardize-packs.mjs` across all 7 `packs/dnd5e/**` packs to upgrade to `schema_version: 2` (fixing 91 `"ring"` items, the 2024 pact-magic caster class, spell upcasting/symbolic formulas/saves/damage, item `uses_max`/`recharge`/`weapon_properties`/`effects`, feat/trait effects, and monster action normalization), and update `scripts/SCHEMA_CONTRACT.md`; verify `git diff --stat` covers expected packs only.
-- [x] 4.2 Fix root extraction bugs and hardcoded Windows `C:/` paths in `scripts/extract-*.mjs` and upgrade `scripts/audit-all-packs.mjs` to enforce strict `schema_version: 2`, canonical enums, and zero deprecated keys; verify `node /Users/facundovecchi/Repos/rpg-atelier-source/scripts/audit-all-packs.mjs` exits 0.
+- [x] 4.1 On a dedicated branch in `<external-packs-repo>`, create and run deterministic `scripts/standardize-packs.mjs` across all 7 `packs/dnd5e/**` packs to upgrade to `schema_version: 2` (fixing 91 `"ring"` items, the 2024 pact-magic caster class, spell upcasting/symbolic formulas/saves/damage, item `uses_max`/`recharge`/`weapon_properties`/`effects`, feat/trait effects, and monster action normalization), and update `scripts/SCHEMA_CONTRACT.md`; verify `git diff --stat` covers expected packs only.
+- [x] 4.2 Fix root extraction bugs and hardcoded Windows `C:/` paths in `scripts/extract-*.mjs` and upgrade `scripts/audit-all-packs.mjs` to enforce strict `schema_version: 2`, canonical enums, and zero deprecated keys; verify `node <external-packs-repo>/scripts/audit-all-packs.mjs` exits 0.
 
 ## 5. Cross-Repo Full Verification
 
-- [x] 5.1 Run `cargo run -p atelier-core --example validate_pack -- /Users/facundovecchi/Repos/rpg-atelier-source/packs`, `cargo test -p atelier-core`, `cargo test -p atelier-net -- --test-threads=1`, `cargo test -p atelier-app`, `cargo check --workspace --no-default-features`, `cargo build --workspace`, `node /Users/facundovecchi/Repos/rpg-atelier-source/scripts/audit-all-packs.mjs`, and `openspec validate "compendium-schema-v2-standardization" --strict`, confirming zero failures and zero warnings.
+- [x] 5.1 Run `cargo run -p atelier-core --example validate_pack -- <external-packs-repo>/packs`, `cargo test -p atelier-core`, `cargo test -p atelier-net -- --test-threads=1`, `cargo test -p atelier-app`, `cargo check --workspace --no-default-features`, `cargo build --workspace`, `node <external-packs-repo>/scripts/audit-all-packs.mjs`, and `openspec validate "compendium-schema-v2-standardization" --strict`, confirming zero failures and zero warnings.
 
 ## Workflow follow-up
 
