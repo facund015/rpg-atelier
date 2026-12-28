@@ -28,7 +28,7 @@ related:
 # DEC-014: Authenticated D&D Beyond Integration and Sign-In WebView
 
 ## Choice
-- **Keep `MIT OR Apache-2.0` (`DEC-011`)**: Do not re-license the project to GPLv3. Every external integration component must be written clean-room in Rust; do not copy or line-translate code or regexes from `avrae`. Capabilities missing from `avrae`'s open-source repository live in private cloud backends rather than under GPLv3 source code.
+- **License (`AGPL-3.0-or-later`, [[DEC-011 Open-Source License]])**: Keep clean-room Rust implementation across every external integration component; do not copy or line-translate code or regexes from `avrae`. Capabilities missing from `avrae`'s open-source repository live in private cloud backends. (Updated from `MIT OR Apache-2.0` prior to public release.)
 - **Scoped exception to [[DEC-003 Rendering Strategy]] and [[REQ-004 Zero WebView Native GPU Rendering]] (sign-in only)**:
   - Keep `eframe` (`egui` + `wgpu`) for the entire desktop application (Launcher, battlemap canvas, HUD, drawers, and character sheets).
   - Permit a temporary, on-demand native OS WebView (`WKWebView` on macOS ARM, `WebView2` on Windows 11, and `WebKitGTK` on Linux) **strictly for third-party sign-in**.
@@ -68,7 +68,7 @@ Results from an isolated out-of-repo spike binary (no personal IDs, cookies, or 
 ## Rationale
 - Keeping `eframe` + `wgpu` for the VTT while isolating third-party sign-in inside a short-lived native OS WebView subprocess delivers zero browser tabs and zero browser extensions during active play with minimal architectural disruption.
 - Storing only the user's `CobaltSession` in the OS keychain and exchanging it in memory for short-term bearer JWTs keeps campaign storage, profiles, logs, and P2P traffic free of credentials.
-- Keeping `MIT OR Apache-2.0` with clean-room Rust preserves permissive licensing while matching every D&D Beyond integration workflow accessible outside first-party private backends.
+- Using clean-room Rust under [[DEC-011 Open-Source License]] (`AGPL-3.0-or-later`, updated from `MIT OR Apache-2.0` prior to public release) matches every D&D Beyond integration workflow accessible outside first-party private backends.
 
 ## Rejected
 - **Browser extension companion**: Rejected because it forces a specific browser and an open tab during play, defeating the zero-tab goal.

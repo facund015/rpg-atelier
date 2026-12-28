@@ -4,7 +4,7 @@ Thank you for your interest in contributing to RPG Atelier. Please follow the gu
 
 ## License
 
-RPG Atelier is dual-licensed under `MIT OR Apache-2.0`. By submitting a contribution, you agree that it is intentionally submitted for inclusion under both licenses unless you explicitly state otherwise.
+RPG Atelier is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). By submitting a contribution, you agree that it is intentionally submitted for inclusion under `AGPL-3.0-or-later` unless you explicitly state otherwise.
 
 ## Strict Legal and IP Hygiene (Required)
 
