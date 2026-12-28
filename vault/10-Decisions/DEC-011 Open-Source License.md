@@ -14,8 +14,9 @@ related:
 # DEC-011: Open-Source License
 
 ## Choice
-Dual-license the codebase under **`MIT OR Apache-2.0`**.
+License the codebase under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`).
 
 ## Rationale
-- Standard Rust ecosystem convention (`Cargo.toml`: `license = "MIT OR Apache-2.0"`).
-- Maximizes compatibility for contributors and community-authored system packs.
+- Prevents closed-source desktop forks and closed hosted/SaaS wrappers around `rpg-atelier` (`Cargo.toml`: `license = "AGPL-3.0-or-later"`).
+- User-imported external JSON compendium packs remain separate data files.
+- Updated from the earlier `MIT OR Apache-2.0` decision prior to public release.
