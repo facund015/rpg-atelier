@@ -44,12 +44,16 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub struct HostActivityGuard {
+        #[cfg(test)]
         active: bool,
     }
 
     impl HostActivityGuard {
         pub fn acquire(_reason: &str) -> Self {
-            Self { active: true }
+            Self {
+                #[cfg(test)]
+                active: true,
+            }
         }
 
         #[cfg(test)]
@@ -60,7 +64,10 @@ mod imp {
 
     impl Drop for HostActivityGuard {
         fn drop(&mut self) {
-            self.active = false;
+            #[cfg(test)]
+            {
+                self.active = false;
+            }
         }
     }
 }
