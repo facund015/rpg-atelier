@@ -4,7 +4,7 @@
 
 See `proposal.md` for motivation and out-of-scope items. Key current constraints:
 - `atelier-core` defines `COMPENDIUM_SCHEMA_VERSION = 1` (`crates/atelier-core/src/compendium.rs`), `SheetAction` (`crates/atelier-core/src/combat.rs`), `InventoryItem` (`crates/atelier-core/src/inventory.rs`), and the D&D Beyond v5 importer (`crates/atelier-core/src/importers/dndbeyond.rs`).
-- External packs in `/Users/facundovecchi/Repos/rpg-atelier-source/packs/dnd5e/**` (7 packs, 7,352 entries) have no raw `dnd/` markdown/CSV inputs stored locally, but retain complete `description` and `higher_levels` text so deterministic JSON-to-JSON standardization works cleanly without losing source text.
+- External packs in `<external-packs-repo>/packs/dnd5e/**` (7 packs, 7,352 entries) have no raw `dnd/` markdown/CSV inputs stored locally, but retain complete `description` and `higher_levels` text so deterministic JSON-to-JSON standardization works cleanly without losing source text.
 - Existing campaign SQLite databases may already store pre-v2 `compendium_snapshots` payloads copied from v1 packs.
 
 ## Goals / Non-Goals
@@ -75,7 +75,7 @@ See `proposal.md` for motivation and out-of-scope items. Key current constraints
   - Normalize `attack_type` (`"melee_spell"` / `"ranged_spell"` on spells), `save_ability`, `activation`, `recharge`, `weapon_properties`, and symbolic healing/damage formulas (`"spell_mod"`).
   - Backfill missed spell `save_half_on_success`, `save_ability`, `damage_parts`, and `healing_formula` from preserved descriptions, populate item `recharge` and missing `uses_max`, and enrich feat/trait `effects[]` where descriptions state uses/recharge/saves/attacks/dice.
 - Update `scripts/SCHEMA_CONTRACT.md`, fix root extractor bugs and hardcoded `C:/` paths in `scripts/extract-*.mjs` (using `import.meta.dirname`), and upgrade `scripts/audit-all-packs.mjs` to validate v2 manifests, canonical enums, and absence of legacy keys.
-- Cross-validate all 7 upgraded packs using `cargo run -p atelier-core --example validate_pack -- /Users/facundovecchi/Repos/rpg-atelier-source/packs`.
+- Cross-validate all 7 upgraded packs using `cargo run -p atelier-core --example validate_pack -- <external-packs-repo>/packs`.
 
 ## Risks / Trade-offs
 

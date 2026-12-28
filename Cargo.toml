@@ -10,6 +10,9 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+description = "Cross-platform, cloudless Virtual Tabletop (VTT) built in Rust"
+repository = "https://github.com/facund015/rpg-atelier"
+readme = "README.md"
 
 [workspace.dependencies]
 atelier-core = { path = "crates/atelier-core" }
