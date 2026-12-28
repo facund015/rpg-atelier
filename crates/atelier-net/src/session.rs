@@ -326,6 +326,20 @@ impl NetBridge {
         }
     }
 
+    #[doc(hidden)]
+    pub fn attach_mock_host_channel(&mut self) -> tokio_mpsc::UnboundedReceiver<HostCommand> {
+        self.stop_all();
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        self.host_tx = Some(tx);
+        rx
+    }
+
+    #[doc(hidden)]
+    pub fn push_host_event(&self, ev: NetEvent) {
+        let _ = self.events_tx.send((None, ev));
+        (self.repaint)();
+    }
+
     pub fn join_lobby(
         &mut self,
         nickname: String,
@@ -1593,6 +1607,9 @@ async fn bind_host_with_preset_and_co_gms(
             .map_err(|e| format!("bind endpoint: {e}"))?
     } else {
         Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("configure minimal loopback addr: {e}"))?
             .secret_key(secret)
             .bind()
             .await
@@ -2034,6 +2051,9 @@ async fn run_client_with_preset(
                     .map_err(|e| format!("bind client endpoint: {e}"))?
             } else {
                 Endpoint::builder(presets::Minimal)
+                    .clear_ip_transports()
+                    .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .map_err(|e| format!("configure minimal client loopback addr: {e}"))?
                     .secret_key(client_secret)
                     .bind()
                     .await
@@ -2733,7 +2753,13 @@ mod tests {
         .await
         .unwrap();
 
-        let rogue_ep = Endpoint::bind(presets::Minimal).await.unwrap();
+        let rogue_ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
         let conn = rogue_ep.connect(host_addr, ALPN_PROTOCOL).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
 
