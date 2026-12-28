@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod canvas;
 mod ddb_webview;
 mod host_activity;
@@ -3320,12 +3322,15 @@ impl AtelierApp {
                 rx,
             });
             std::thread::spawn(move || {
-                let outcome = match std::process::Command::new(exe)
-                    .arg("--ddb-login")
-                    .arg("--profile")
-                    .arg(&pid)
-                    .output()
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--ddb-login").arg("--profile").arg(&pid);
+                #[cfg(target_os = "windows")]
                 {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let outcome = match cmd.output() {
                     Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         ddb_webview::parse_subprocess_output(&stdout, output.status.success())
@@ -31933,19 +31938,26 @@ fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
     }
 }
 
+fn trim_trailing_path_sep(raw: &str) -> &str {
+    let is_drive_prefix = raw.len() >= 2
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':';
+    let mut s = raw;
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        if is_drive_prefix && s.len() == 3 {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
 fn trim_picked_path_lines(stdout: &[u8]) -> Vec<PathBuf> {
     String::from_utf8_lossy(stdout)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|raw| {
-            let clean = if raw.len() > 1 {
-                raw.trim_end_matches('/')
-            } else {
-                raw
-            };
-            PathBuf::from(clean)
-        })
+        .map(|raw| PathBuf::from(trim_trailing_path_sep(raw)))
         .collect()
 }
 
@@ -48830,5 +48842,26 @@ mod tests {
 
         shell.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_picked_path_lines_handles_unix_and_windows_roots_and_trailing_separators() {
+        let input = b"/\n///\n/tmp/packs/\n\n  C:\\  \nC:\\\\\nC:\\Users\\packs\\\nC:/Users/packs/\n";
+        let got: Vec<String> = trim_picked_path_lines(input)
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "/",
+                "/",
+                "/tmp/packs",
+                "C:\\",
+                "C:\\",
+                "C:\\Users\\packs",
+                "C:/Users/packs",
+            ]
+        );
     }
 }

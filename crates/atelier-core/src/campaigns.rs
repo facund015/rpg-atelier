@@ -26,12 +26,15 @@ pub struct SavedCampaignsStore {
 
 impl SavedCampaignsStore {
     pub fn default_data_dir() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("rpg-atelier")
+        resolve_data_dir_from_env(
+            cfg!(target_os = "windows"),
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            std::env::temp_dir(),
+        )
     }
 
     pub fn default_path() -> PathBuf {
@@ -123,6 +126,34 @@ impl SavedCampaignsStore {
         fs::write(&self.index_path, json)?;
         Ok(())
     }
+}
+
+fn non_empty_path(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_data_dir_from_env(
+    is_windows: bool,
+    local_appdata: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    fallback: PathBuf,
+) -> PathBuf {
+    let base = if is_windows {
+        non_empty_path(local_appdata)
+            .or_else(|| non_empty_path(appdata))
+            .or_else(|| {
+                non_empty_path(userprofile).map(|p| p.join("AppData").join("Local"))
+            })
+            .unwrap_or(fallback)
+    } else {
+        non_empty_path(xdg_data_home)
+            .or_else(|| non_empty_path(home).map(|h| h.join(".local/share")))
+            .unwrap_or(fallback)
+    };
+    base.join("rpg-atelier")
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -228,5 +259,100 @@ mod tests {
         assert!(alpha.is_file(), "removing bookmark must keep .sqlite file on disk");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_data_dir_ignoring_empty_env_vars_on_windows_and_unix() {
+        use std::ffi::OsStr;
+
+        let fallback = PathBuf::from("/fallback");
+        assert_eq!(
+            resolve_data_dir_from_env(
+                true,
+                Some(OsStr::new("C:\\Local")),
+                Some(OsStr::new("C:\\Roaming")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Local").join("rpg-atelier")
+        );
+        assert_eq!(
+            resolve_data_dir_from_env(
+                true,
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Roaming")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Roaming").join("rpg-atelier")
+        );
+        assert_eq!(
+            resolve_data_dir_from_env(
+                true,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Users\\Ada")
+                .join("AppData")
+                .join("Local")
+                .join("rpg-atelier")
+        );
+        assert_eq!(
+            resolve_data_dir_from_env(
+                true,
+                Some(OsStr::new("")),
+                None,
+                Some(OsStr::new("")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            fallback.join("rpg-atelier")
+        );
+
+        assert_eq!(
+            resolve_data_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("/xdg/data")),
+                Some(OsStr::new("/home/ada")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/xdg/data").join("rpg-atelier")
+        );
+        assert_eq!(
+            resolve_data_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/ada")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/home/ada").join(".local/share").join("rpg-atelier")
+        );
+        assert_eq!(
+            resolve_data_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                fallback.clone(),
+            ),
+            fallback.join("rpg-atelier")
+        );
     }
 }

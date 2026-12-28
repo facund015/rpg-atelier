@@ -142,6 +142,56 @@ fn should_check_cookies_on_load(url: &str, saw_popup: bool) -> bool {
     saw_popup || (path != "/sign-in" && path != "/sign-in/")
 }
 
+#[allow(dead_code)]
+fn pick_cobalt_cookie<'a>(
+    cookies: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+) -> Option<String> {
+    let mut fallback = None;
+    for (name, value, domain) in cookies {
+        if name == "CobaltSession" && !value.trim().is_empty() {
+            if is_ddb_cookie_domain(domain) {
+                return Some(value.to_string());
+            }
+            if domain.is_none() && fallback.is_none() {
+                fallback = Some(value.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+#[allow(dead_code)]
+struct TempWebContextDir {
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl TempWebContextDir {
+    fn create_in(base: &std::path::Path, profile_id: &str) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "rpg_atelier_ddb_webview_{profile_id}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create temporary WebView directory: {e}"))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWebContextDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(feature = "ddb-webview")]
 pub fn run_ddb_login_subprocess(profile_id: &str) -> (String, i32) {
     if !is_valid_profile_id(profile_id) {
@@ -171,7 +221,9 @@ pub fn run_ddb_login_subprocess(_profile_id: &str) -> (String, i32) {
 
 #[cfg(feature = "ddb-webview")]
 mod webview_impl {
-    use super::{is_ddb_cookie_domain, should_check_cookies_on_load};
+    use super::{pick_cobalt_cookie, should_check_cookies_on_load};
+    #[cfg(not(target_os = "macos"))]
+    use super::TempWebContextDir;
     use atelier_net::ddb_auth::{redact_secrets, CredentialStore, KeyringCredentialStore};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -181,22 +233,38 @@ mod webview_impl {
     use tao::platform::run_return::EventLoopExtRunReturn;
     use tao::window::WindowBuilder;
     #[cfg(not(target_os = "macos"))]
-    use wry::NewWindowResponse;
+    use wry::{NewWindowResponse, WebContext};
     use wry::{PageLoadEvent, WebView, WebViewBuilder};
 
     const SIGN_IN_URL: &str = "https://www.dndbeyond.com/sign-in";
+    const COOKIE_FALLBACK_URL: &str = "https://www.dndbeyond.com/";
 
     #[derive(Debug, Clone, Copy)]
     enum UserEvent {
         CheckCookies,
     }
 
+    #[cfg(target_os = "macos")]
     fn schedule_delayed_cookie_checks(proxy: EventLoopProxy<UserEvent>) {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             let _ = proxy.send_event(UserEvent::CheckCookies);
             std::thread::sleep(Duration::from_millis(2500));
             let _ = proxy.send_event(UserEvent::CheckCookies);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn schedule_popup_cookie_polling(proxy: EventLoopProxy<UserEvent>, stop: Arc<AtomicBool>) {
+        std::thread::spawn(move || {
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(1500));
+                if stop.load(Ordering::Relaxed)
+                    || proxy.send_event(UserEvent::CheckCookies).is_err()
+                {
+                    break;
+                }
+            }
         });
     }
 
@@ -407,19 +475,21 @@ mod webview_impl {
     }
 
     fn read_cobalt_cookie(webview: &WebView) -> Option<String> {
-        let cookies = webview.cookies().ok()?;
-        let mut fallback = None;
-        for c in cookies {
-            if c.name() == "CobaltSession" && !c.value().trim().is_empty() {
-                if is_ddb_cookie_domain(c.domain()) {
-                    return Some(c.value().to_string());
-                }
-                if c.domain().is_none() && fallback.is_none() {
-                    fallback = Some(c.value().to_string());
-                }
+        if let Ok(cookies) = webview.cookies() {
+            if let Some(found) =
+                pick_cobalt_cookie(cookies.iter().map(|c| (c.name(), c.value(), c.domain())))
+            {
+                return Some(found);
             }
         }
-        fallback
+        if let Ok(cookies) = webview.cookies_for_url(COOKIE_FALLBACK_URL) {
+            if let Some(found) =
+                pick_cobalt_cookie(cookies.iter().map(|c| (c.name(), c.value(), c.domain())))
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub fn capture_and_store_cobalt(profile_id: &str) -> Result<Option<String>, String> {
@@ -442,6 +512,10 @@ mod webview_impl {
         let saw_popup = Arc::new(AtomicBool::new(false));
         let saw_popup_req = Arc::clone(&saw_popup);
         let saw_popup_load = Arc::clone(&saw_popup);
+        #[cfg(not(target_os = "macos"))]
+        let stop_polling = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_os = "macos"))]
+        let stop_polling_req = Arc::clone(&stop_polling);
 
         #[cfg(target_os = "macos")]
         let popups = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -450,7 +524,17 @@ mod webview_impl {
         let proxy_req = proxy.clone();
         let proxy_load = proxy.clone();
 
-        let webview = WebViewBuilder::new()
+        #[cfg(not(target_os = "macos"))]
+        let _temp_web_dir = TempWebContextDir::create_in(&std::env::temp_dir(), profile_id)?;
+        #[cfg(not(target_os = "macos"))]
+        let mut web_context = WebContext::new(Some(_temp_web_dir.path().to_path_buf()));
+
+        #[cfg(target_os = "macos")]
+        let builder = WebViewBuilder::new();
+        #[cfg(not(target_os = "macos"))]
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+
+        let builder = builder
             .with_url(SIGN_IN_URL)
             .with_new_window_req_handler(move |_url, features| {
                 saw_popup_req.store(true, Ordering::Relaxed);
@@ -460,7 +544,11 @@ mod webview_impl {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = (&features, &proxy_req);
+                    let _ = &features;
+                    schedule_popup_cookie_polling(
+                        proxy_req.clone(),
+                        Arc::clone(&stop_polling_req),
+                    );
                     NewWindowResponse::Allow
                 }
             })
@@ -470,7 +558,21 @@ mod webview_impl {
                 {
                     let _ = proxy_load.send_event(UserEvent::CheckCookies);
                 }
-            })
+            });
+
+        #[cfg(target_os = "linux")]
+        let webview = {
+            use tao::platform::unix::WindowExtUnix;
+            use wry::WebViewBuilderExtUnix;
+            let vbox = window
+                .default_vbox()
+                .ok_or_else(|| String::from("sign-in window is missing GTK container"))?;
+            builder
+                .build_gtk(vbox)
+                .map_err(|e| format!("failed to build WebView: {e}"))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let webview = builder
             .build(&window)
             .map_err(|e| format!("failed to build WebView: {e}"))?;
 
@@ -506,6 +608,8 @@ mod webview_impl {
                 }
             }
             if captured.is_some() || close_requested {
+                #[cfg(not(target_os = "macos"))]
+                stop_polling.store(true, Ordering::Relaxed);
                 #[cfg(target_os = "macos")]
                 macos_popup::close_all_popups(&popups);
                 if let Some(wv) = webview_opt.take() {
@@ -520,10 +624,14 @@ mod webview_impl {
             }
         });
 
+        #[cfg(not(target_os = "macos"))]
+        stop_polling.store(true, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         macos_popup::close_all_popups(&popups);
         drop(webview_opt);
         drop(window_opt);
+        #[cfg(not(target_os = "macos"))]
+        drop(web_context);
 
         if let Some(cobalt) = captured {
             KeyringCredentialStore::new()
@@ -617,5 +725,45 @@ mod tests {
             parse_subprocess_output(&err_line, false),
             DdbLoginOutcome::Error(String::from("bad cookie=[REDACTED]"))
         );
+    }
+
+    #[test]
+    fn temp_web_context_dir_creates_and_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "rpg_atelier_webctx_test_parent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let created_path = {
+            let guard = TempWebContextDir::create_in(&base, "profile-a").unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_dir());
+            std::fs::write(p.join("cookie.db"), b"temp").unwrap();
+            p
+        };
+        assert!(!created_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pick_cobalt_cookie_prefers_ddb_domain_and_falls_back_to_none_domain() {
+        let prioritized = pick_cobalt_cookie([
+            ("other", "skip", Some("dndbeyond.com")),
+            ("CobaltSession", "fallback-val", None),
+            ("CobaltSession", "evil-val", Some("evil-dndbeyond.com")),
+            ("CobaltSession", "ddb-val", Some(".dndbeyond.com")),
+        ]);
+        assert_eq!(prioritized.as_deref(), Some("ddb-val"));
+
+        let fallback_only = pick_cobalt_cookie([
+            ("CobaltSession", "   ", Some("dndbeyond.com")),
+            ("CobaltSession", "none-domain-val", None),
+        ]);
+        assert_eq!(fallback_only.as_deref(), Some("none-domain-val"));
+
+        let rejected = pick_cobalt_cookie([("CobaltSession", "x", Some("example.com"))]);
+        assert_eq!(rejected, None);
     }
 }
