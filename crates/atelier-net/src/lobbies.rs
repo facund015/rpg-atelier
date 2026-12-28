@@ -1,5 +1,6 @@
 use crate::cache::LruDiskCache;
 use atelier_core::campaign::{ActorRecord, SystemConfigRecord};
+use atelier_core::campaigns::SavedCampaignsStore;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,13 +49,42 @@ pub struct SavedLobbiesStore {
 }
 
 impl SavedLobbiesStore {
-    /// Returns the default user-local JSON path sibling to the asset cache directory.
+    /// Returns the default user-local JSON path inside the RPG Atelier data directory.
     pub fn default_path() -> PathBuf {
+        SavedCampaignsStore::default_data_dir().join("saved_lobbies.json")
+    }
+
+    /// Returns the legacy saved lobbies path sibling to the asset cache directory.
+    pub fn legacy_cache_path() -> PathBuf {
         let base = LruDiskCache::default_cache_dir()
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
         base.join("saved_lobbies.json")
+    }
+
+    /// Opens `path`, migrating once from `legacy_path` without deleting or overwriting existing data.
+    pub fn open_with_legacy_migration(
+        path: impl AsRef<Path>,
+        legacy_path: impl AsRef<Path>,
+    ) -> Result<Self, LobbyStoreError> {
+        let path = path.as_ref();
+        let legacy_path = legacy_path.as_ref();
+        if path.exists() || path == legacy_path {
+            return Self::open(path);
+        }
+        if let Ok(bytes) = fs::read(legacy_path) {
+            if let Ok(mut entries) = serde_json::from_slice::<Vec<SavedLobby>>(&bytes) {
+                sort_entries(&mut entries);
+                let store = Self {
+                    path: path.to_path_buf(),
+                    entries,
+                };
+                store.save()?;
+                return Ok(store);
+            }
+        }
+        Self::open(path)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LobbyStoreError> {
@@ -494,5 +524,66 @@ mod tests {
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn migrates_legacy_cache_lobbies_once_without_overwriting_existing_data_file() {
+        assert_eq!(
+            SavedLobbiesStore::default_path(),
+            SavedCampaignsStore::default_data_dir().join("saved_lobbies.json")
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "rpg_atelier_lobbies_migrate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let new_path = data_dir.join("saved_lobbies.json");
+        let legacy_path = cache_dir.join("saved_lobbies.json");
+
+        let mut legacy = SavedLobbiesStore::open(&legacy_path).unwrap();
+        legacy.upsert("lobby_mig", "Legacy Keep", "Aria", 100).unwrap();
+        let actor = ActorRecord {
+            id: 7,
+            rev: 2,
+            name: String::from("Aria"),
+            owner_peer_id: Some(String::from("peer_a")),
+            owner_name: Some(String::from("Alice")),
+            sheet_json: String::from(r#"{"hp":14}"#),
+            vault_linked: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        legacy
+            .cache_session_state("lobby_mig", "peer_a", "dnd5e", None, &[actor], 120)
+            .unwrap();
+        legacy
+            .update_actor_draft("lobby_mig", "peer_a", 7, "Aria Draft", r#"{"hp":11}"#, 130)
+            .unwrap();
+
+        let migrated = SavedLobbiesStore::open_with_legacy_migration(&new_path, &legacy_path).unwrap();
+        assert_eq!(migrated.list().len(), 1);
+        assert_eq!(migrated.list()[0].lobby_id, "lobby_mig");
+        let migrated_actors = migrated.actors_for_peer("lobby_mig", "peer_a");
+        assert_eq!(migrated_actors.len(), 1);
+        assert!(migrated_actors[0].dirty);
+        assert_eq!(migrated_actors[0].draft_name, "Aria Draft");
+        assert!(new_path.is_file());
+        assert!(legacy_path.is_file(), "legacy file must remain intact after migration");
+
+        // Modifying legacy afterward must never overwrite an existing data file.
+        legacy.upsert("lobby_late", "Should Not Overwrite", "Bob", 999).unwrap();
+        let reopened = SavedLobbiesStore::open_with_legacy_migration(&new_path, &legacy_path).unwrap();
+        assert_eq!(reopened.list().len(), 1);
+        assert_eq!(reopened.list()[0].lobby_id, "lobby_mig");
+
+        // Same-path call (Windows default layout) opens cleanly without error.
+        let same = SavedLobbiesStore::open_with_legacy_migration(&new_path, &new_path).unwrap();
+        assert_eq!(same.list().len(), 1);
+        assert_eq!(same.list()[0].lobby_id, "lobby_mig");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

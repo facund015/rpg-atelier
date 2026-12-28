@@ -1285,15 +1285,19 @@ impl AtelierApp {
     ) -> Self {
         let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
         let net = NetBridge::new(Arc::clone(&repaint)).expect("failed to create networking runtime");
-        let saved_lobbies_path = if cfg!(test) {
-            std::env::temp_dir().join(format!(
+        let saved_lobbies = if cfg!(test) {
+            let path = std::env::temp_dir().join(format!(
                 "rpg_atelier_test_saved_lobbies_{}.json",
                 std::process::id()
-            ))
+            ));
+            SavedLobbiesStore::open(&path)
         } else {
-            SavedLobbiesStore::default_path()
-        };
-        let saved_lobbies = SavedLobbiesStore::open(&saved_lobbies_path).unwrap_or_else(|_| {
+            SavedLobbiesStore::open_with_legacy_migration(
+                SavedLobbiesStore::default_path(),
+                SavedLobbiesStore::legacy_cache_path(),
+            )
+        }
+        .unwrap_or_else(|_| {
             SavedLobbiesStore::open(std::env::temp_dir().join("rpg_atelier_saved_lobbies.json"))
                 .expect("fallback saved lobbies path")
         });
