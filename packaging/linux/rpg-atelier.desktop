@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RPG Atelier
+GenericName=Virtual Tabletop
+Comment=Cross-platform, cloudless Virtual Tabletop desktop client
+Exec=atelier-app
+Icon=rpg-atelier
+Terminal=false
+Categories=Game;RolePlaying;
+StartupWMClass=atelier-app

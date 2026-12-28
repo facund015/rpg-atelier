@@ -255,3 +255,25 @@ When a GM or Co-GM selects tokens with no placed map selected, the shell SHALL r
 #### Scenario: Shared overlay position, non-overlapping layout, and role gating across viewport sizes
 - **WHEN** either a placed map or a token is selected across narrow and wide viewports with the dice & session log bar collapsed or expanded, or when viewed by a Host GM, promoted Co-GM, or regular remote player
 - **THEN** `hud_selected_token_menu` occupies the exact same floating slot and width as `hud_selected_map_menu` (staying clear of the top-left HUD bar, top-right HUD bar, dice & session log bar, and bottom tool bar with scroll clamping above the bottom bar), suppresses itself when a map placement is selected, displays for Host GMs and Co-GMs, and stays hidden for regular remote players and after live Co-GM revocation
+
+### Requirement: Run native sign-in WebView and OS data paths reliably on Windows 11 and Linux
+On Windows 11 and Linux, the opt-in sign-in subprocess SHALL store transient browser data in a per-session temporary directory deleted on exit, work on both Wayland and X11 on Linux, poll cookies after authentication popups, and fall back to URL-scoped cookie queries. Windows release builds SHALL hide console windows, and OS data, cache, and compendium paths SHALL ignore empty environment variables while preserving existing macOS paths.
+
+#### Scenario: Launching from a read-only Windows installation without a console window
+- **WHEN** a user runs the Windows release binary installed in a read-only directory and triggers opt-in third-party sign-in
+- **THEN** neither the main window nor the sign-in subprocess flashes a console window, the subprocess writes transient WebView data only to a temporary folder cleaned up on exit, cookie capture reads the session token cleanly without printing secrets, and empty `LOCALAPPDATA` falls back to `APPDATA`, `USERPROFILE\AppData\Local`, or temp storage
+
+#### Scenario: Running sign-in and resolving OS directories on Linux Wayland and X11
+- **WHEN** a user launches the application on Linux under Wayland or X11 and resolves local data, cache, and compendium directories with empty or set XDG environment variables
+- **THEN** the sign-in subprocess embeds its WebView inside a GTK container compatible with both Wayland and X11, cleans up transient WebView data on exit, and resolves data and compendium directories under `$XDG_DATA_HOME/rpg-atelier` (or `~/.local/share/rpg-atelier`) and cache under `$XDG_CACHE_HOME/rpg-atelier/assets` (or `~/.cache/rpg-atelier/assets`)
+
+### Requirement: Package cross-platform release archives and native installers via manual workflows
+The repository SHALL provide per-OS packaging scripts and strictly `workflow_dispatch`-only CI and release workflows for macOS ARM, Windows 11, and Linux. CI SHALL enforce zero warnings and verify tests across default and `--no-default-features` builds, while release packaging SHALL emit portable archives, native installers (Windows NSIS `.exe`, Linux `.AppImage`, macOS `.dmg`), and `SHA256SUMS.txt` alongside a documented cross-platform smoke checklist.
+
+#### Scenario: Running manual CI verification across macOS, Windows, and Linux
+- **WHEN** a maintainer triggers the CI workflow manually via `workflow_dispatch`
+- **THEN** the matrix runs on `ubuntu-latest`, `windows-latest`, and `macos-latest` with all required Linux desktop and D-Bus packages installed, enforces zero warnings, runs workspace tests, and verifies both default features and `--no-default-features` builds without running on push, pull request, or tag events
+
+#### Scenario: Generating cross-platform release installers, portable archives, and checksums
+- **WHEN** a maintainer triggers the release workflow manually via `workflow_dispatch` (or runs the OS packaging script locally)
+- **THEN** the build produces the platform's release portable archive and native installer (`.zip` and NSIS `.exe` on Windows, `.tar.gz` and `.AppImage` on Linux, `.app` `.tar.gz` and `.dmg` on macOS ARM) plus `SHA256SUMS.txt` without printing secrets or bundling WebView runtimes into the main VTT window
