@@ -183,7 +183,29 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-bundle/* --clobber
           else
+            cat > release-notes-header.md <<EOF
+          > [!WARNING]
+          > **Unsigned Builds:** These release binaries are not signed with paid Apple Developer or Windows code-signing certificates yet, so macOS Gatekeeper and Windows SmartScreen will warn on first launch. You can verify file integrity against \`SHA256SUMS.txt\`.
+
+          ### First-Launch Workarounds
+
+          - **macOS (Apple Silicon \`.dmg\` / \`.tar.gz\`)** — If macOS says *"Apple could not verify “RPG Atelier” is free of malware..."*:
+            1. Drag \`RPG Atelier.app\` into **Applications**, open it once, and click **Done** on the warning dialog.
+            2. Open **System Settings -> Privacy & Security**, scroll to **Security**, click **Open Anyway**, and authenticate.
+            - Or remove the download quarantine flag in Terminal:
+              \`\`\`bash
+              xattr -dr com.apple.quarantine "/Applications/RPG Atelier.app"
+              \`\`\`
+          - **Windows 11 (\`-setup.exe\` / \`.zip\`)** — On the Windows SmartScreen prompt, click **More info** -> **Run anyway**.
+          - **Linux (\`x86_64\` \`.AppImage\` / \`.tar.gz\`)** — Make the AppImage executable before running:
+            \`\`\`bash
+            chmod +x rpg-atelier-${VER}-linux-x86_64.AppImage
+            \`\`\`
+
+          ---
+          EOF
             gh release create "${TAG}" release-bundle/* \
               --title "RPG Atelier ${TAG}" \
+              --notes "$(cat release-notes-header.md)" \
               --generate-notes
           fi

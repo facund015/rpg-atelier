@@ -1,15 +1,15 @@
-# External Compendium Pack Contract (`rpg-atelier-source`)
+# External Compendium Pack Contract
 
-External system compendium packs live outside `rpg-atelier` (for example in the companion private repository `rpg-atelier-source`) so core application source remains free of third-party system content and rules text.
+External system compendium packs live outside `rpg-atelier` (for example in a separate local or private compendium repository) so core application source remains free of third-party system content and rules text.
 
 ## Directory Layout
 
 The local loader in `atelier-core` discovers either a single pack directory containing `pack.json`, a parent directory tree (up to 4 levels deep) containing multiple `pack.json` folders or `.zip` archives, or a `.zip` archive directly.
 
-Expected multi-pack layout for `rpg-atelier-source` (starting with `dnd5e` `2014` core book categories):
+Expected multi-pack layout for an external compendium repository:
 
 ```text
-rpg-atelier-source/
+my-compendium-packs/
   packs/
     <system_id>/
       <edition>/
@@ -31,7 +31,7 @@ rpg-atelier-source/
 For `dnd5e` (`2014`), packs split cleanly by source tag:
 
 ```text
-rpg-atelier-source/packs/dnd5e/2014/
+my-compendium-packs/packs/dnd5e/2014/
   core-phb/   # pack.json (source: "core-phb") + player handbook category files
   core-mm/    # pack.json (source: "core-mm")  + monster stat block category files
   core-dmg/   # pack.json (source: "core-dmg") + magic items, traits, and GM table files
@@ -100,5 +100,5 @@ Notes:
 Run the offline Rust pack validator included in `atelier-core` against any local folder or `.zip` archive:
 
 ```bash
-cargo run -p atelier-core --example validate_pack -- /path/to/rpg-atelier-source/packs
+cargo run -p atelier-core --example validate_pack -- /path/to/my-compendium-packs/packs
 ```

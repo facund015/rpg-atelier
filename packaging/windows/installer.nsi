@@ -31,7 +31,7 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "${ICON_PATH}"
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "..\..\LICENSE-MIT"
+!insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
@@ -49,8 +49,7 @@ Section "RPG Atelier (required)" SecMain
   File "${BINARY_PATH}"
   File "${ICON_PATH}"
   File "..\..\README.md"
-  File "..\..\LICENSE-MIT"
-  File "..\..\LICENSE-APACHE"
+  File "..\..\LICENSE"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -82,8 +81,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\rpg-atelier.ico"
   Delete "$INSTDIR\README.md"
-  Delete "$INSTDIR\LICENSE-MIT"
-  Delete "$INSTDIR\LICENSE-APACHE"
+  Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
