@@ -22373,247 +22373,541 @@ impl AtelierApp {
                 .map(|c| c.id.clone());
         }
 
+        let active_filter = if !self.has_gm_access() {
+            ActorKindFilter::All
+        } else {
+            self.actor_kind_filter
+        };
+        let mut selected_actor = self
+            .selected_actor_id
+            .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
+            .or_else(|| {
+                actors
+                    .iter()
+                    .zip(actor_kinds.iter())
+                    .find(|(_, kind)| active_filter.matches_kind(kind))
+                    .map(|(a, _)| a.clone())
+            })
+            .or_else(|| actors.first().cloned());
+        if let Some(ref a) = selected_actor {
+            self.selected_actor_id = Some(a.id);
+        }
+
+        let mut pc_count = 0usize;
+        let mut npc_count = 0usize;
+        let mut monster_count = 0usize;
+        for kind in &actor_kinds {
+            match kind.as_str() {
+                "npc" => npc_count += 1,
+                "monster" => monster_count += 1,
+                _ => pc_count += 1,
+            }
+        }
+
         let mut create_clicked = false;
         let mut vault_action: Option<SessionVaultAction> = None;
+        let mut picked_actor_id: Option<i64> = None;
+        let parent_layer = ui.layer_id();
+
         theme::show_full_width_subcard(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::section_icon_title(icons::USERS, "Characters"));
-                ui.label(theme::muted(format!("({pack_name})")));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(theme::small_button("Packs"))
-                        .on_hover_text("Import, reload, or remove local compendium packs")
-                        .clicked()
-                    {
-                        self.open_compendium_manager();
-                    }
-                    if ui
-                        .add(theme::small_button("Compendium"))
-                        .on_hover_text("Browse compendium entries to copy into campaign or sheet")
-                        .clicked()
-                    {
-                        self.open_compendium_browser(None);
-                    }
-                });
-            });
-            ui.add_space(4.0);
+            let toolbar_w = ui.available_width();
+            let show_compendium_labels = toolbar_w >= 460.0;
+            let row_h = ui.spacing().interact_size.y;
 
             theme::action_row(ui, |ui| {
-                if ui
-                    .add(theme::primary_button(icons::PLUS, "Create"))
+                let packs_resp = if show_compendium_labels {
+                    ui.add(theme::small_button(theme::icon_text(
+                        icons::FOLDER_OPEN,
+                        "Packs",
+                    )))
+                } else {
+                    ui.add(
+                        theme::small_button(theme::icon_text(icons::FOLDER_OPEN, ""))
+                            .min_size(egui::vec2(26.0, 22.0)),
+                    )
+                };
+                if packs_resp
+                    .on_hover_text("Import, reload, or remove local compendium packs")
                     .clicked()
                 {
-                    create_clicked = true;
+                    self.open_compendium_manager();
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_actor_name)
-                        .hint_text("Character name")
-                        .desired_width(ui.available_width()),
-                );
-            });
-            if !compatible_vault_chars.is_empty() && lobby_id_opt.is_some() {
-                ui.add_space(4.0);
-                let picker_label = self
-                    .vault_link_picker_id
-                    .as_deref()
-                    .and_then(|id| compatible_vault_chars.iter().find(|c| c.id == id))
-                    .map(|c| c.label.as_str())
-                    .unwrap_or("Choose Vault character...");
-                theme::action_row(ui, |ui| {
-                    let btn_label = if self.is_remote_player {
-                        "Create from Vault"
-                    } else {
-                        "Import from Vault"
-                    };
-                    if let Some(picked_id) = self.vault_link_picker_id.clone() {
-                        if ui
-                            .add(theme::secondary_accent_button(icons::PLUS, btn_label))
-                            .clicked()
-                        {
-                            vault_action = Some(SessionVaultAction::CreateOrImport(picked_id));
-                        }
-                    }
-                    egui::ComboBox::from_id_salt("session_vault_import_picker")
-                        .selected_text(picker_label)
-                        .truncate()
-                        .width(ui.available_width().max(60.0))
-                        .show_ui(ui, |ui| {
-                            for c in &compatible_vault_chars {
-                                ui.selectable_value(
-                                    &mut self.vault_link_picker_id,
-                                    Some(c.id.clone()),
-                                    c.label.as_str(),
+
+                let comp_resp = if show_compendium_labels {
+                    ui.add(theme::small_button(theme::icon_text(
+                        icons::SPARKLE,
+                        "Compendium",
+                    )))
+                } else {
+                    ui.add(
+                        theme::small_button(theme::icon_text(icons::SPARKLE, ""))
+                            .min_size(egui::vec2(26.0, 22.0)),
+                    )
+                };
+                if comp_resp
+                    .on_hover_text("Browse compendium entries to copy into campaign or sheet")
+                    .clicked()
+                {
+                    self.open_compendium_browser(None);
+                }
+
+                if !actors.is_empty() {
+                    let add_resp = ui
+                        .add(
+                            theme::primary_button(icons::PLUS, "")
+                                .min_size(egui::vec2(26.0, 22.0)),
+                        )
+                        .on_hover_text("Create or import character");
+                    let add_popup_id = ui.make_persistent_id("characters_add_popup");
+                    egui::Popup::menu(&add_resp)
+                        .id(add_popup_id)
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            if parent_layer.order == ui.layer_id().order {
+                                ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                            }
+                            ui.set_min_width(250.0);
+                            ui.set_max_width(320.0);
+                            ui.label(theme::section_icon_title(icons::PLUS, "New Character"));
+                            ui.add_space(4.0);
+                            theme::action_row(ui, |ui| {
+                                if ui
+                                    .add(theme::primary_button(icons::PLUS, "Create"))
+                                    .clicked()
+                                {
+                                    create_clicked = true;
+                                }
+                                let rem_w = ui.available_width().max(80.0);
+                                let resp = ui.add_sized(
+                                    [rem_w, row_h],
+                                    egui::TextEdit::singleline(&mut self.new_actor_name)
+                                        .id(egui::Id::new("characters_add_name_input"))
+                                        .hint_text("Character name")
+                                        .desired_width(rem_w)
+                                        .vertical_align(egui::Align::Center),
                                 );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !self.new_actor_name.trim().is_empty()
+                                {
+                                    create_clicked = true;
+                                }
+                            });
+
+                            if !compatible_vault_chars.is_empty() && lobby_id_opt.is_some() {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                let btn_label = if self.is_remote_player {
+                                    "Create from Vault"
+                                } else {
+                                    "Import from Vault"
+                                };
+                                ui.label(theme::section_icon_title(icons::USERS, btn_label));
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("characters_add_vault_scroll")
+                                    .auto_shrink([false, true])
+                                    .max_height(130.0)
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down_justified(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.style_mut().wrap_mode =
+                                                    Some(egui::TextWrapMode::Truncate);
+                                                for c in &compatible_vault_chars {
+                                                    ui.selectable_value(
+                                                        &mut self.vault_link_picker_id,
+                                                        Some(c.id.clone()),
+                                                        c.label.as_str(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                                if let Some(picked_id) = self.vault_link_picker_id.clone() {
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), row_h],
+                                            theme::secondary_accent_button(
+                                                icons::PLUS,
+                                                btn_label,
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        vault_action =
+                                            Some(SessionVaultAction::CreateOrImport(picked_id));
+                                    }
+                                }
+                            }
+                            if create_clicked || vault_action.is_some() {
+                                egui::Popup::close_id(ui.ctx(), add_popup_id);
                             }
                         });
-                });
-            }
-            ui.add_space(6.0);
-
-            if actors.is_empty() {
-                ui.label(theme::muted(if !self.has_gm_access() {
-                    "Create your character above or wait for the GM to assign one."
-                } else {
-                    "Create a character sheet above to assign and roll checks."
-                }));
-            } else {
-                let mut pc_count = 0usize;
-                let mut npc_count = 0usize;
-                let mut monster_count = 0usize;
-                for kind in &actor_kinds {
-                    match kind.as_str() {
-                        "npc" => npc_count += 1,
-                        "monster" => monster_count += 1,
-                        _ => pc_count += 1,
-                    }
                 }
-                if self.has_gm_access() {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::muted("Filter"));
-                        let filter_label = match self.actor_kind_filter {
-                            ActorKindFilter::All => format!("All ({})", actors.len()),
-                            ActorKindFilter::Pcs => format!("PCs ({pc_count})"),
-                            ActorKindFilter::Npcs => format!("NPCs ({npc_count})"),
-                            ActorKindFilter::Monsters => format!("Monsters ({monster_count})"),
-                        };
-                        egui::ComboBox::from_id_salt("actor_kind_filter_combo")
-                            .selected_text(filter_label)
-                            .width(ui.available_width().max(80.0))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.actor_kind_filter,
-                                    ActorKindFilter::All,
-                                    format!("All ({})", actors.len()),
-                                );
-                                ui.selectable_value(
-                                    &mut self.actor_kind_filter,
-                                    ActorKindFilter::Pcs,
-                                    format!("PCs ({pc_count})"),
-                                );
-                                ui.selectable_value(
-                                    &mut self.actor_kind_filter,
-                                    ActorKindFilter::Npcs,
-                                    format!("NPCs ({npc_count})"),
-                                );
-                                ui.selectable_value(
-                                    &mut self.actor_kind_filter,
-                                    ActorKindFilter::Monsters,
-                                    format!("Monsters ({monster_count})"),
+
+                let rem_w = ui.available_width().max(60.0);
+                if let Some(ref active_actor) = selected_actor {
+                    let active_kind = actor_kinds
+                        .iter()
+                        .zip(actors.iter())
+                        .find(|(_, a)| a.id == active_actor.id)
+                        .map(|(k, _)| match k.as_str() {
+                            "monster" => "Monster",
+                            "npc" => "NPC",
+                            _ => "PC",
+                        })
+                        .unwrap_or("PC");
+                    let active_linked = active_actor.vault_linked
+                        || lobby_id_opt.as_deref().is_some_and(|lid| {
+                            vault_chars
+                                .iter()
+                                .any(|c| c.link_for(lid, active_actor.id).is_some())
+                        });
+                    let selector_text = format!("{active_kind} · {}", active_actor.name);
+                    let selector_label: egui::WidgetText = if active_linked {
+                        theme::icon_text(icons::LINK, &selector_text)
+                    } else {
+                        egui::WidgetText::from(selector_text.as_str())
+                    };
+                    let selector_resp = {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(rem_w, row_h),
+                            egui::Sense::click(),
+                        );
+                        if ui.is_rect_visible(rect) {
+                            let visuals = ui.style().interact(&resp);
+                            ui.painter().rect(
+                                rect,
+                                visuals.corner_radius,
+                                visuals.bg_fill,
+                                visuals.bg_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            let label_max_w = (rem_w - 28.0).max(20.0);
+                            let mut job = Arc::unwrap_or_clone(selector_label.into_layout_job(
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                egui::Align::LEFT,
+                            ));
+                            for sec in &mut job.sections {
+                                if sec.format.color == egui::Color32::PLACEHOLDER {
+                                    sec.format.color = visuals.text_color();
+                                }
+                            }
+                            job.wrap.max_width = label_max_w;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let galley = ui.painter().layout_job(job);
+                            let text_pos = egui::pos2(
+                                rect.left() + 8.0,
+                                rect.center().y - galley.size().y * 0.5,
+                            );
+                            ui.painter()
+                                .galley(text_pos, galley, visuals.text_color());
+                            let caret_pos = egui::pos2(rect.right() - 10.0, rect.center().y);
+                            ui.painter().text(
+                                caret_pos,
+                                egui::Align2::CENTER_CENTER,
+                                icons::CARET_DOWN,
+                                egui::FontId::new(
+                                    13.0,
+                                    egui::FontFamily::Name("phosphor".into()),
+                                ),
+                                theme::TEXT_MUTED,
+                            );
+                        }
+                        resp
+                    }
+                    .on_hover_text("Switch, filter, or search characters");
+
+                    let selector_popup_id = ui.make_persistent_id("characters_selector_popup");
+                    egui::Popup::menu(&selector_resp)
+                        .id(selector_popup_id)
+                        .align(egui::RectAlign::BOTTOM_START)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            if parent_layer.order == ui.layer_id().order {
+                                ui.ctx().set_sublayer(parent_layer, ui.layer_id());
+                            }
+                            ui.set_width(toolbar_w.clamp(250.0, 360.0));
+
+                            if self.has_gm_access() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                    ui.selectable_value(
+                                        &mut self.actor_kind_filter,
+                                        ActorKindFilter::All,
+                                        format!("All ({})", actors.len()),
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.actor_kind_filter,
+                                        ActorKindFilter::Pcs,
+                                        format!("PCs ({pc_count})"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.actor_kind_filter,
+                                        ActorKindFilter::Npcs,
+                                        format!("NPCs ({npc_count})"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.actor_kind_filter,
+                                        ActorKindFilter::Monsters,
+                                        format!("Monsters ({monster_count})"),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            theme::action_row(ui, |ui| {
+                                if !self.actor_search_input.is_empty()
+                                    && ui
+                                        .add(theme::small_button(theme::icon_text(icons::X, "")))
+                                        .on_hover_text("Clear search")
+                                        .clicked()
+                                {
+                                    self.actor_search_input.clear();
+                                }
+                                let search_w = ui.available_width().max(80.0);
+                                ui.add_sized(
+                                    [search_w, row_h],
+                                    egui::TextEdit::singleline(&mut self.actor_search_input)
+                                        .id(egui::Id::new("actor_list_search_input"))
+                                        .hint_text("Search entities...")
+                                        .desired_width(search_w)
+                                        .vertical_align(egui::Align::Center),
                                 );
                             });
-                    });
-                    ui.add_space(4.0);
-                }
+                            ui.add_space(4.0);
 
-                theme::action_row(ui, |ui| {
-                    let has_query = !self.actor_search_input.is_empty();
-                    if has_query
-                        && ui
-                            .small_button(icons::X)
-                            .on_hover_text("Clear search")
-                            .clicked()
-                    {
-                        self.actor_search_input.clear();
-                    }
-                    let rem_w = ui.available_width().max(60.0);
-                    let row_h = ui.spacing().interact_size.y;
+                            let popup_filter = if !self.has_gm_access() {
+                                ActorKindFilter::All
+                            } else {
+                                self.actor_kind_filter
+                            };
+                            let search_tokens: Vec<String> = self
+                                .actor_search_input
+                                .split_whitespace()
+                                .map(str::to_ascii_lowercase)
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                            let filtered_actors: Vec<(&ActorRecord, &str)> = actors
+                                .iter()
+                                .zip(actor_kinds.iter())
+                                .filter(|(_, kind)| popup_filter.matches_kind(kind))
+                                .filter(|(a, _)| {
+                                    if search_tokens.is_empty() {
+                                        return true;
+                                    }
+                                    let hay = a.name.to_ascii_lowercase();
+                                    search_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                                })
+                                .map(|(a, kind)| (a, kind.as_str()))
+                                .collect();
+
+                            if filtered_actors.is_empty() {
+                                ui.label(theme::muted(
+                                    "No entities match active filter or search.",
+                                ));
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("characters_actor_list_scroll")
+                                    .auto_shrink([false, true])
+                                    .max_height(220.0)
+                                    .show(ui, |ui| {
+                                        let scroll_pad = ui.spacing().scroll.bar_width + 4.0;
+                                        let full_w = (ui.available_width() - scroll_pad).max(80.0);
+                                        for (actor, kind) in filtered_actors {
+                                            let selected = self.selected_actor_id == Some(actor.id);
+                                            let is_linked = actor.vault_linked
+                                                || lobby_id_opt.as_deref().is_some_and(|lid| {
+                                                    vault_chars
+                                                        .iter()
+                                                        .any(|c| c.link_for(lid, actor.id).is_some())
+                                                });
+                                            let kind_badge = match kind {
+                                                "monster" => "Monster",
+                                                "npc" => "NPC",
+                                                _ => "PC",
+                                            };
+                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                egui::vec2(full_w, row_h),
+                                                egui::Sense::click(),
+                                            );
+                                            if ui.is_rect_visible(row_rect) {
+                                                let visuals = ui
+                                                    .style()
+                                                    .interact_selectable(&row_resp, selected);
+                                                if selected
+                                                    || row_resp.hovered()
+                                                    || row_resp.highlighted()
+                                                    || row_resp.has_focus()
+                                                {
+                                                    ui.painter().rect(
+                                                        row_rect,
+                                                        visuals.corner_radius,
+                                                        visuals.bg_fill,
+                                                        visuals.bg_stroke,
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                let badge_galley = ui.painter().layout_no_wrap(
+                                                    String::from(kind_badge),
+                                                    egui::FontId::proportional(11.5),
+                                                    theme::TEXT_MUTED,
+                                                );
+                                                let badge_w = badge_galley.size().x;
+                                                let badge_pos = egui::pos2(
+                                                    row_rect.right() - 8.0 - badge_w,
+                                                    row_rect.center().y
+                                                        - badge_galley.size().y * 0.5,
+                                                );
+                                                let name_max_w =
+                                                    (row_rect.width() - 16.0 - badge_w - 8.0)
+                                                        .max(24.0);
+                                                let label: egui::WidgetText = if is_linked {
+                                                    theme::icon_text(icons::LINK, &actor.name)
+                                                } else {
+                                                    actor.name.as_str().into()
+                                                };
+                                                let mut job =
+                                                    Arc::unwrap_or_clone(label.into_layout_job(
+                                                        ui.style(),
+                                                        egui::FontSelection::Default,
+                                                        egui::Align::LEFT,
+                                                    ));
+                                                for sec in &mut job.sections {
+                                                    if sec.format.color
+                                                        == egui::Color32::PLACEHOLDER
+                                                    {
+                                                        sec.format.color = visuals.text_color();
+                                                    }
+                                                }
+                                                job.wrap.max_width = name_max_w;
+                                                job.wrap.max_rows = 1;
+                                                job.wrap.break_anywhere = true;
+                                                let name_galley = ui.painter().layout_job(job);
+                                                let name_pos = egui::pos2(
+                                                    row_rect.left() + 8.0,
+                                                    row_rect.center().y
+                                                        - name_galley.size().y * 0.5,
+                                                );
+                                                ui.painter().galley(
+                                                    name_pos,
+                                                    name_galley,
+                                                    visuals.text_color(),
+                                                );
+                                                ui.painter().galley(
+                                                    badge_pos,
+                                                    badge_galley,
+                                                    theme::TEXT_MUTED,
+                                                );
+                                            }
+                                            let row_resp = if is_linked {
+                                                row_resp.on_hover_text("Linked to Character Vault")
+                                            } else {
+                                                row_resp
+                                            };
+                                            if row_resp.clicked() {
+                                                picked_actor_id = Some(actor.id);
+                                                egui::Popup::close_id(ui.ctx(), selector_popup_id);
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                } else {
                     ui.allocate_ui_with_layout(
                         egui::vec2(rem_w, row_h),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add_sized(
-                                [rem_w, row_h],
-                                egui::TextEdit::singleline(&mut self.actor_search_input)
-                                    .id(egui::Id::new("actor_list_search_input"))
-                                    .hint_text("Search entities...")
-                                    .desired_width(rem_w)
-                                    .vertical_align(egui::Align::Center),
-                            );
+                            ui.label(theme::section_icon_title(icons::USERS, "Characters"));
+                            ui.label(theme::muted(format!("({pack_name})")));
                         },
                     );
-                });
-                ui.add_space(4.0);
-
-                let active_filter = if !self.has_gm_access() {
-                    ActorKindFilter::All
-                } else {
-                    self.actor_kind_filter
-                };
-                let search_tokens: Vec<String> = self
-                    .actor_search_input
-                    .split_whitespace()
-                    .map(str::to_ascii_lowercase)
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let filtered_actors: Vec<(&ActorRecord, &str)> = actors
-                    .iter()
-                    .zip(actor_kinds.iter())
-                    .filter(|(_, kind)| active_filter.matches_kind(kind))
-                    .filter(|(a, _)| {
-                        if search_tokens.is_empty() {
-                            return true;
-                        }
-                        let hay = a.name.to_ascii_lowercase();
-                        search_tokens.iter().all(|tok| hay.contains(tok.as_str()))
-                    })
-                    .map(|(a, kind)| (a, kind.as_str()))
-                    .collect();
-                if filtered_actors.is_empty() {
-                    ui.label(theme::muted("No entities match active filter or search."));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("characters_actor_list_scroll")
-                        .auto_shrink([false, true])
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            for (actor, kind) in filtered_actors {
-                                let selected = self.selected_actor_id == Some(actor.id);
-                                let is_linked = actor.vault_linked
-                                    || lobby_id_opt.as_deref().is_some_and(|lid| {
-                                        vault_chars
-                                            .iter()
-                                            .any(|c| c.link_for(lid, actor.id).is_some())
-                                    });
-                                let kind_badge = match kind {
-                                    "monster" => "Monster",
-                                    "npc" => "NPC",
-                                    _ => "PC",
-                                };
-                                let clicked = theme::action_row(ui, |ui| {
-                                    ui.add_space(ui.spacing().scroll.bar_width + 4.0);
-                                    ui.label(theme::muted(kind_badge));
-                                    let rem_w = ui.available_width().max(40.0);
-                                    let row_h = ui.spacing().interact_size.y;
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(rem_w, row_h),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_max_width(rem_w);
-                                            let label: egui::WidgetText = if is_linked {
-                                                theme::icon_text(icons::LINK, &actor.name)
-                                            } else {
-                                                actor.name.as_str().into()
-                                            };
-                                            let resp = ui.selectable_label(selected, label);
-                                            if is_linked {
-                                                resp.clone()
-                                                    .on_hover_text("Linked to Character Vault");
-                                            }
-                                            resp.clicked()
-                                        },
-                                    )
-                                    .inner
-                                });
-                                if clicked {
-                                    self.selected_actor_id = Some(actor.id);
-                                }
-                            }
-                        });
                 }
-            }
+            });
         });
 
+        if actors.is_empty() {
+            ui.add_space(6.0);
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.label(theme::muted(if !self.has_gm_access() {
+                    "Create your character below or wait for the GM to assign one."
+                } else {
+                    "Create a character sheet below to assign and roll checks."
+                }));
+                ui.add_space(6.0);
+                theme::action_row(ui, |ui| {
+                    if ui
+                        .add(theme::primary_button(icons::PLUS, "Create"))
+                        .clicked()
+                    {
+                        create_clicked = true;
+                    }
+                    let rem_w = ui.available_width().max(80.0);
+                    let row_h = ui.spacing().interact_size.y;
+                    let resp = ui.add_sized(
+                        [rem_w, row_h],
+                        egui::TextEdit::singleline(&mut self.new_actor_name)
+                            .hint_text("Character name")
+                            .desired_width(rem_w)
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !self.new_actor_name.trim().is_empty()
+                    {
+                        create_clicked = true;
+                    }
+                });
+                if !compatible_vault_chars.is_empty() && lobby_id_opt.is_some() {
+                    ui.add_space(4.0);
+                    let picker_label = self
+                        .vault_link_picker_id
+                        .as_deref()
+                        .and_then(|id| compatible_vault_chars.iter().find(|c| c.id == id))
+                        .map(|c| c.label.as_str())
+                        .unwrap_or("Choose Vault character...");
+                    theme::action_row(ui, |ui| {
+                        let btn_label = if self.is_remote_player {
+                            "Create from Vault"
+                        } else {
+                            "Import from Vault"
+                        };
+                        if let Some(picked_id) = self.vault_link_picker_id.clone() {
+                            if ui
+                                .add(theme::secondary_accent_button(icons::PLUS, btn_label))
+                                .clicked()
+                            {
+                                vault_action = Some(SessionVaultAction::CreateOrImport(picked_id));
+                            }
+                        }
+                        egui::ComboBox::from_id_salt("session_vault_import_picker")
+                            .selected_text(picker_label)
+                            .truncate()
+                            .width(ui.available_width().max(60.0))
+                            .show_ui(ui, |ui| {
+                                for c in &compatible_vault_chars {
+                                    ui.selectable_value(
+                                        &mut self.vault_link_picker_id,
+                                        Some(c.id.clone()),
+                                        c.label.as_str(),
+                                    );
+                                }
+                            });
+                    });
+                }
+            });
+        }
+
+        if let Some(aid) = picked_actor_id {
+            self.selected_actor_id = Some(aid);
+            selected_actor = actors.iter().find(|a| a.id == aid).cloned();
+        }
         if create_clicked {
             self.create_actor();
             return;
@@ -22627,23 +22921,7 @@ impl AtelierApp {
             return;
         }
 
-        let active_filter = if !self.has_gm_access() {
-            ActorKindFilter::All
-        } else {
-            self.actor_kind_filter
-        };
-        let Some(selected_actor) = self
-            .selected_actor_id
-            .and_then(|id| actors.iter().find(|a| a.id == id).cloned())
-            .or_else(|| {
-                actors
-                    .iter()
-                    .zip(actor_kinds.iter())
-                    .find(|(_, kind)| active_filter.matches_kind(kind))
-                    .map(|(a, _)| a.clone())
-            })
-            .or_else(|| actors.first().cloned())
-        else {
+        let Some(selected_actor) = selected_actor else {
             return;
         };
 
@@ -22701,8 +22979,6 @@ impl AtelierApp {
             can_edit,
         };
 
-        ui.add_space(6.0);
-        ui.separator();
         ui.add_space(6.0);
 
         let linked_vault_meta = lobby_id_opt
@@ -34932,8 +35208,8 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(drawer_texts.iter().any(|t| t == "(D&D 5.5e)"));
-        assert!(!drawer_texts.iter().any(|t| t == "(D&D 5e)"));
+        assert!(drawer_texts.iter().any(|t| t.starts_with("D&D 5.5e ·")));
+        assert!(!drawer_texts.iter().any(|t| t.starts_with("D&D 5e ·")));
 
         drop(app);
         let _ = fs::remove_file(&path);
@@ -38711,7 +38987,7 @@ mod tests {
         let alice_id = reopened.snapshot.as_ref().unwrap().actors[0].id;
         reopened.selected_actor_id = Some(alice_id);
         let alice_texts = collect_texts(ctx.run_ui(input.clone(), |ui| reopened.render_ui(ui)));
-        assert!(alice_texts.iter().any(|t| t == "(D&D 5e)"));
+        assert!(alice_texts.iter().any(|t| t.starts_with("D&D 5e ·")));
         assert!(alice_texts.iter().any(|t| t == "Alice"));
         assert!(!alice_texts
             .iter()
@@ -39025,7 +39301,7 @@ mod tests {
         assert!(dmg_rect.max.y < minus10_rect.min.y);
         assert!(minus10_rect.center().x < plus10_rect.center().x);
 
-        // Characters tab shows Monsters filter and Creature Statblock.
+        // Characters tab shows Monsters filter (inside selector popup) and Creature Statblock.
         app.actor_kind_filter = ActorKindFilter::Monsters;
         app.selected_actor_id = Some(a1.id);
         app.drawer_tab = DrawerTab::Characters;
@@ -39037,6 +39313,30 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let closed_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let sel_pos = collect_shape_text_rects(&closed_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.starts_with("Monster · "))
+            .map(|(_, r)| r.center())
+            .expect("compact monster selector button");
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_at(sel_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(sel_pos, false), |ui| app.render_ui(ui));
         let char_out = ctx.run_ui(tall_input, |ui| app.render_ui(ui));
         let char_texts = collect_rendered_texts(&char_out);
         assert!(char_texts.iter().any(|t| t.contains("Monsters (2)")));
@@ -39382,11 +39682,51 @@ mod tests {
             )),
             ..Default::default()
         };
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1200.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let closed_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
+        let closed_rects = collect_shape_text_rects(&closed_out.shapes);
+
+        // Clicking disabled Spawn Token does nothing when Aria already has a token on scene 1.
+        let spawn_btn_pos = closed_rects
+            .iter()
+            .find(|(t, _)| t.contains("Spawn Token"))
+            .map(|(_, r)| r.center())
+            .expect("Spawn Token button");
+        let _ = ctx.run_ui(click_at(spawn_btn_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(spawn_btn_pos, false), |ui| app.render_ui(ui));
+        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 4);
+
+        // Open compact selector popup and verify filter chips, search, and straight vertical list.
+        let selector_pos = closed_rects
+            .iter()
+            .find(|(t, _)| t.contains("PC · Aria"))
+            .map(|(_, r)| r.center())
+            .expect("compact selector button");
+        let _ = ctx.run_ui(click_at(selector_pos, true), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(click_at(selector_pos, false), |ui| app.render_ui(ui));
         let _ = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
         let char_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
         let char_texts = collect_rendered_texts(&char_out);
-        assert!(char_texts.iter().any(|t| t == "Filter"));
         assert!(char_texts.iter().any(|t| t == "All (3)"));
+        assert!(char_texts.iter().any(|t| t == "PCs (1)"));
+        assert!(char_texts.iter().any(|t| t == "NPCs (0)"));
+        assert!(char_texts.iter().any(|t| t == "Monsters (2)"));
         assert!(char_texts.iter().any(|t| t == "Search entities..."));
 
         let rects = collect_shape_text_rects(&char_out.shapes);
@@ -39410,33 +39750,7 @@ mod tests {
             "entities must render in a straight vertical list: aria={aria_rect:?} c1={c1_rect:?} c2={c2_rect:?}"
         );
 
-        // Clicking disabled Spawn Token does nothing when Aria already has a token on scene 1.
-        let spawn_btn_pos = rects
-            .iter()
-            .find(|(t, _)| t.contains("Spawn Token"))
-            .map(|(_, r)| r.center())
-            .expect("Spawn Token button");
-        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1200.0),
-            )),
-            events: vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        };
-        let _ = ctx.run_ui(click_at(spawn_btn_pos, true), |ui| app.render_ui(ui));
-        let _ = ctx.run_ui(click_at(spawn_btn_pos, false), |ui| app.render_ui(ui));
-        assert_eq!(app.snapshot.as_ref().unwrap().tokens.len(), 4);
-
-        // Searching entity list retains focus after first character and filters rows.
+        // Searching entity list inside the popup retains focus after first character and filters rows.
         let search_pos = rects
             .iter()
             .find(|(t, _)| t == "Search entities...")
@@ -39452,20 +39766,37 @@ mod tests {
             events: vec![egui::Event::Text(String::from(ch))],
             ..Default::default()
         };
+        let popup_texts_after_search = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+            let mut found_popup_header = false;
+            let mut rows = Vec::new();
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                    let s = t.galley.text().to_string();
+                    let r = t.visual_bounding_rect();
+                    if s.starts_with("Monsters (") {
+                        found_popup_header = true;
+                        continue;
+                    }
+                    if found_popup_header {
+                        rows.push((s, r));
+                    }
+                }
+            }
+            rows
+        };
+
         let _ = ctx.run_ui(type_char("c"), |ui| app.render_ui(ui));
         let filtered_out = ctx.run_ui(tall_input.clone(), |ui| app.render_ui(ui));
         assert_eq!(app.actor_search_input, "c");
         assert!(ctx.memory(|m| m.has_focus(egui::Id::new("actor_list_search_input"))));
-        let filtered_rects = collect_shape_text_rects(&filtered_out.shapes);
-        assert!(filtered_rects.iter().any(|(t, _)| t == "Synthetic Colossus"));
+        let filtered_popup = popup_texts_after_search(&filtered_out);
+        assert!(filtered_popup.iter().any(|(t, _)| t == "Synthetic Colossus"));
         assert!(
-            !filtered_rects
-                .iter()
-                .any(|(t, r)| t == "Aria" && r.max.y <= c2_rect.max.y + 4.0),
-            "Aria list row must be filtered out when searching 'c'"
+            !filtered_popup.iter().any(|(t, _)| t == "Aria"),
+            "Aria list row must be filtered out when searching 'c': {filtered_popup:?}"
         );
 
-        // NPCs and Monsters filter options remain separate, and GM Type selector renders.
+        // NPCs and Monsters filter options remain separate inside the popup, and GM Type selector renders.
         app.actor_search_input.clear();
         app.new_actor_name = String::from("Town Archivist");
         app.create_actor();
@@ -39488,11 +39819,9 @@ mod tests {
         app.apply_actor_update(npc_actor);
 
         let list_has = |out: &egui::FullOutput, needle: &str| {
-            let list_left = aria_rect.min.x - 40.0;
-            let list_bottom = c2_rect.max.y + 4.0;
-            collect_shape_text_rects(&out.shapes)
+            popup_texts_after_search(out)
                 .into_iter()
-                .any(|(t, r)| t == needle && r.min.x >= list_left && r.max.y <= list_bottom)
+                .any(|(t, _)| t == needle)
         };
 
         app.actor_kind_filter = ActorKindFilter::Npcs;
@@ -48867,5 +49196,309 @@ mod tests {
                 "C:/Users/packs",
             ]
         );
+    }
+
+    #[test]
+    fn characters_sidebar_compact_toolbar_popups_and_height_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_compact_chars_toolbar_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let vault_path = dir.join("vault.json");
+
+        let mut app = AtelierApp {
+            campaign_name_input: String::from("Compact Toolbar Test"),
+            campaign_system_id: Some(String::from(DEFAULT_SYSTEM_ID)),
+            campaign_path_input: db_path.display().to_string(),
+            character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        let vault_pc = app
+            .character_vault
+            .create(
+                GM_VAULT_PROFILE_ID,
+                "Kaelen Vault",
+                DEFAULT_SYSTEM_ID,
+                default_pack_selection(DEFAULT_SYSTEM_ID).unwrap(),
+                10,
+            )
+            .unwrap()
+            .clone();
+
+        let idle_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 0-actor state shows inline Create and Import from Vault controls.
+        let ctx_empty = egui::Context::default();
+        theme::install(&ctx_empty);
+        let _ = ctx_empty.run_ui(idle_input(), |ui| {
+            egui::Panel::right("compact_chars_empty")
+                .exact_size(340.0)
+                .show_inside(ui, |ui| app.render_characters_tab(ui));
+        });
+        let empty_out = ctx_empty.run_ui(idle_input(), |ui| {
+            egui::Panel::right("compact_chars_empty")
+                .exact_size(340.0)
+                .show_inside(ui, |ui| app.render_characters_tab(ui));
+        });
+        let empty_texts = collect_rendered_texts(&empty_out);
+        assert!(empty_texts.iter().any(|t| t.contains("Create")));
+        assert!(empty_texts.iter().any(|t| t.contains("Import from Vault")));
+
+        // Add a long-named PC and a monster to exercise truncation, height budget, and popups.
+        app.new_actor_name = String::from("Seraphina Dawnbreaker of the Silver Citadel");
+        app.create_actor();
+        let pc_id = app.snapshot.as_ref().unwrap().actors[0].id;
+        app.new_actor_name = String::from("Stone Guardian");
+        app.create_actor();
+        let mut mon = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.name == "Stone Guardian")
+            .unwrap()
+            .clone();
+        mon.sheet_json = atelier_core::character_vault::patch_sheet_value(
+            &mon.sheet_json,
+            "actor_kind",
+            serde_json::Value::String(String::from("monster")),
+        )
+        .unwrap();
+        let mon_id = mon.id;
+        app.apply_actor_update(mon);
+        app.selected_actor_id = Some(pc_id);
+
+        // Height budget and responsive Compendium/Packs labels across 280, 340, and 640 px drawers.
+        for width in [280.0_f32, 340.0_f32, 640.0_f32] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let panel_id = egui::Id::new(("compact_chars_w", width as u32));
+            let _ = ctx.run_ui(idle_input(), |ui| {
+                egui::Panel::right(panel_id)
+                    .exact_size(width)
+                    .show_inside(ui, |ui| app.render_characters_tab(ui));
+            });
+            let out = ctx.run_ui(idle_input(), |ui| {
+                egui::Panel::right(panel_id)
+                    .exact_size(width)
+                    .show_inside(ui, |ui| app.render_characters_tab(ui));
+            });
+            let texts = collect_rendered_texts(&out);
+            let rects = collect_shape_text_rects(&out.shapes);
+            let sel_rect = rects
+                .iter()
+                .find(|(t, _)| t.starts_with("PC · Seraphina"))
+                .map(|(_, r)| *r)
+                .expect("selector label");
+            let toolbar_bottom = sel_rect.max.y + 12.0;
+            let has_comp_label = rects
+                .iter()
+                .any(|(t, r)| r.max.y <= toolbar_bottom && t.contains("Compendium"));
+            let has_packs_label = rects
+                .iter()
+                .any(|(t, r)| r.max.y <= toolbar_bottom && t.contains("Packs"));
+            if width >= 480.0 {
+                assert!(has_comp_label && has_packs_label, "expected labels at {width}px: {texts:?}");
+            } else {
+                assert!(
+                    !has_comp_label && !has_packs_label,
+                    "expected icon-only buttons at {width}px: {texts:?}"
+                );
+                let phosphor = egui::FontFamily::Name("phosphor".into());
+                for icon_glyph in [icons::FOLDER_OPEN, icons::SPARKLE] {
+                    let uses_phosphor = out.shapes.iter().any(|c| match &c.shape {
+                        egui::epaint::Shape::Text(t)
+                            if t.visual_bounding_rect().max.y <= toolbar_bottom
+                                && t.galley.text() == icon_glyph =>
+                        {
+                            t.galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|s| s.format.font_id.family == phosphor)
+                        }
+                        _ => false,
+                    });
+                    assert!(
+                        uses_phosphor,
+                        "expected toolbar icon {icon_glyph:?} to use phosphor font at {width}px"
+                    );
+                }
+            }
+            assert!(
+                !texts.iter().any(|t| t == "Search entities..."),
+                "selector popup must stay closed by default at {width}px"
+            );
+            let plus_rect = rects
+                .iter()
+                .find(|(t, r)| r.max.y <= toolbar_bottom && t == icons::PLUS)
+                .map(|(_, r)| *r)
+                .expect("+ button");
+            assert!(
+                sel_rect.max.x < plus_rect.min.x,
+                "selector text must not clip behind + button at {width}px: sel={sel_rect:?} plus={plus_rect:?}"
+            );
+            let sheet_name_rect = rects
+                .iter()
+                .find(|(t, r)| t == "Seraphina Dawnbreaker of the Silver Citadel" && r.min.y > sel_rect.max.y)
+                .map(|(_, r)| *r)
+                .expect("sheet header name below toolbar");
+            assert!(
+                sheet_name_rect.min.y < 120.0,
+                "sheet must start well above old ~330px header at {width}px (got y={})",
+                sheet_name_rect.min.y
+            );
+        }
+
+        // Selector popup: open -> filter by Monsters -> click Stone Guardian -> switches and auto-closes.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let render = |app: &mut AtelierApp, input: egui::RawInput| {
+            ctx.run_ui(input, |ui| {
+                egui::Panel::right("compact_chars_popups")
+                    .exact_size(340.0)
+                    .show_inside(ui, |ui| app.render_characters_tab(ui));
+            })
+        };
+        let _ = render(&mut app, idle_input());
+        let base_out = render(&mut app, idle_input());
+        let base_rects = collect_shape_text_rects(&base_out.shapes);
+        let sel_pos = base_rects
+            .iter()
+            .find(|(t, _)| t.starts_with("PC · Seraphina"))
+            .map(|(_, r)| r.center())
+            .expect("selector button");
+        let _ = render(&mut app, click_at(sel_pos, true));
+        let _ = render(&mut app, click_at(sel_pos, false));
+        let open_out = render(&mut app, idle_input());
+        let open_rects = collect_shape_text_rects(&open_out.shapes);
+        let mon_chip_pos = open_rects
+            .iter()
+            .find(|(t, _)| t == "Monsters (1)")
+            .map(|(_, r)| r.center())
+            .expect("Monsters (1) chip");
+        let _ = render(&mut app, click_at(mon_chip_pos, true));
+        let _ = render(&mut app, click_at(mon_chip_pos, false));
+        let filtered_out = render(&mut app, idle_input());
+        assert_eq!(app.actor_kind_filter, ActorKindFilter::Monsters);
+        let mon_badge_pos = collect_shape_text_rects(&filtered_out.shapes)
+            .into_iter()
+            .filter(|(t, r)| t == "Monster" && r.min.y > sel_pos.y + 12.0)
+            .map(|(_, r)| r.center())
+            .next()
+            .expect("Monster badge on Stone Guardian row in popup");
+        let _ = render(&mut app, click_at(mon_badge_pos, true));
+        let _ = render(&mut app, click_at(mon_badge_pos, false));
+        let after_pick = render(&mut app, idle_input());
+        assert_eq!(app.selected_actor_id, Some(mon_id));
+        assert!(
+            !collect_rendered_texts(&after_pick)
+                .iter()
+                .any(|t| t == "Search entities..."),
+            "selector popup must close after picking an entity"
+        );
+
+        // + popup: create new actor and close automatically.
+        let plus_pos = collect_shape_text_rects(&after_pick.shapes)
+            .into_iter()
+            .find(|(t, _)| t == icons::PLUS)
+            .map(|(_, r)| r.center())
+            .expect("+ toolbar button");
+        let _ = render(&mut app, click_at(plus_pos, true));
+        let _ = render(&mut app, click_at(plus_pos, false));
+        let add_out = render(&mut app, idle_input());
+        app.new_actor_name = String::from("Bram Scout");
+        let create_pos = collect_shape_text_rects(&add_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Create") && !t.contains("Vault"))
+            .map(|(_, r)| r.center())
+            .expect("Create button inside + popup");
+        let _ = render(&mut app, click_at(create_pos, true));
+        let _ = render(&mut app, click_at(create_pos, false));
+        let after_create = render(&mut app, idle_input());
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .any(|a| a.name == "Bram Scout"));
+        assert!(
+            !collect_rendered_texts(&after_create)
+                .iter()
+                .any(|t| t.contains("New Character")),
+            "+ popup must close after creating an actor"
+        );
+
+        // + popup: import compatible Vault character and close automatically.
+        let plus_pos2 = collect_shape_text_rects(&after_create.shapes)
+            .into_iter()
+            .find(|(t, _)| t == icons::PLUS)
+            .map(|(_, r)| r.center())
+            .expect("+ toolbar button for vault import");
+        let _ = render(&mut app, click_at(plus_pos2, true));
+        let _ = render(&mut app, click_at(plus_pos2, false));
+        let vault_open = render(&mut app, idle_input());
+        let vault_row_pos = collect_shape_text_rects(&vault_open.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Kaelen Vault"))
+            .map(|(_, r)| r.center())
+            .expect("Vault character row in + popup");
+        let _ = render(&mut app, click_at(vault_row_pos, true));
+        let _ = render(&mut app, click_at(vault_row_pos, false));
+        assert_eq!(app.vault_link_picker_id.as_deref(), Some(vault_pc.id.as_str()));
+        let vault_selected = render(&mut app, idle_input());
+        let import_btn_pos = collect_shape_text_rects(&vault_selected.shapes)
+            .into_iter()
+            .filter(|(t, _)| t.contains("Import from Vault"))
+            .map(|(_, r)| r.center())
+            .last()
+            .expect("Import from Vault button in + popup");
+        let _ = render(&mut app, click_at(import_btn_pos, true));
+        let _ = render(&mut app, click_at(import_btn_pos, false));
+        let after_import = render(&mut app, idle_input());
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .any(|a| a.name == "Kaelen Vault" && a.vault_linked));
+        assert!(
+            !collect_rendered_texts(&after_import)
+                .iter()
+                .any(|t| t.contains("New Character")),
+            "+ popup must close after importing from Vault"
+        );
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
