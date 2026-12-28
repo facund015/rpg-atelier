@@ -2,6 +2,40 @@
 
 Cross-platform, cloudless Virtual Tabletop (VTT) built in Rust with native OS GPU rendering (`eframe` + `wgpu`).
 
+## Highlights
+
+- **Native desktop rendering**: Hardware-accelerated UI and battlemap canvas with no WebView runtime in the main VTT process (an opt-in, short-lived sign-in WebView subprocess is used only for external account authentication).
+- **Cloudless GM-hosted multiplayer**: Peer-to-peer lobbies powered by `iroh` and `iroh-blobs` with hash-deduplicated asset sync, Co-GM delegation, and host-authoritative state.
+- **Multi-map scenes**: Place, arrange, resize, and grid-configure multiple maps per scene with live peer sync.
+- **Scripted multi-system architecture**: Bundled JSON/Rhai sheet schemas and math scripts, plus an offline character vault and campaign-scoped compendium snapshots.
+- **External JSON compendium loader**: Import user-supplied `schema_version: 2` packs from local folders or `.zip` archives (see [`schemas/README.md`](schemas/README.md)).
+- **Optional third-party character import and sync**: Opt-in character import and account sync behind the `ddb-auth` and `ddb-webview` Cargo features.
+
+## Downloads
+
+Pre-built binaries for macOS ARM (`aarch64`), Windows 11 (`x86_64`), and Linux (`x86_64`) are published on the [GitHub Releases](https://github.com/facund015/rpg-atelier/releases/latest) page alongside `SHA256SUMS.txt`.
+
+### First-Launch Workarounds (Unsigned Builds)
+
+Release binaries are not signed with paid Apple Developer or Windows code-signing certificates yet, so OS security prompts appear on first launch. Verify file integrity against `SHA256SUMS.txt` before running.
+
+- **macOS (Apple Silicon `.dmg` / `.tar.gz`)** — If macOS says *"Apple could not verify “RPG Atelier” is free of malware..."*:
+  1. Drag `RPG Atelier.app` into **Applications**, open it once, and click **Done** on the warning dialog.
+  2. Open **System Settings -> Privacy & Security**, scroll to **Security**, click **Open Anyway**, and authenticate.
+  - Or remove the download quarantine flag in Terminal:
+    ```bash
+    xattr -dr com.apple.quarantine "/Applications/RPG Atelier.app"
+    ```
+- **Windows 11 (`-setup.exe` / `.zip`)** — On the Windows SmartScreen prompt, click **More info** -> **Run anyway**.
+- **Linux (`x86_64` `.AppImage` / `.tar.gz`)** — Make the AppImage executable before running:
+  ```bash
+  chmod +x rpg-atelier-<version>-linux-x86_64.AppImage
+  ```
+
+## External Compendiums and Non-Affiliation
+
+RPG Atelier does **not** ship third-party TTRPG rules text, stat blocks, spell lists, or copyrighted setting content. Bundled system definitions contain only generic sheet layouts and math scripts. Users supply their own external JSON compendium packs (documented in [`schemas/README.md`](schemas/README.md)) and character data locally. This project is not affiliated with, endorsed by, or sponsored by any tabletop RPG publisher.
+
 ## Build Dependencies
 
 - **All platforms**: Rust stable toolchain (`rustup`).
@@ -67,3 +101,16 @@ The app caches keychain reads in memory so you are prompted at most once per lau
 ```bash
 codesign --force --sign "rpg-atelier-local" target/debug/atelier-app
 ```
+
+## Contributing
+
+Contributions are welcome. Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request—especially the legal/IP hygiene rules and required checks.
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT License ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.
