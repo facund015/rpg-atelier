@@ -67,6 +67,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.feature_profile }}
+          cache-on-failure: true
+
       - name: Resolve version and flavor
         id: meta
         shell: bash
@@ -109,6 +115,14 @@ jobs:
             --out-dir dist \
             --download-appimagetool
 
+      - name: Ensure NSIS is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
       - name: Package Windows 11 (NSIS .exe, .zip)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -145,7 +159,8 @@ jobs:
       - name: Build combined SHA256SUMS.txt
         run: |
           cd release-bundle
-          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS-*.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle
