@@ -88,14 +88,15 @@ impl LruDiskCache {
     }
 
     pub fn default_cache_dir() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("rpg-atelier").join("assets")
+        resolve_cache_dir_from_env(
+            cfg!(target_os = "windows"),
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+            std::env::var_os("XDG_CACHE_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            std::env::temp_dir(),
+        )
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -213,6 +214,34 @@ impl LruDiskCache {
     }
 }
 
+fn non_empty_path(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_cache_dir_from_env(
+    is_windows: bool,
+    local_appdata: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    fallback: PathBuf,
+) -> PathBuf {
+    let base = if is_windows {
+        non_empty_path(local_appdata)
+            .or_else(|| non_empty_path(appdata))
+            .or_else(|| {
+                non_empty_path(userprofile).map(|p| p.join("AppData").join("Local"))
+            })
+            .unwrap_or(fallback)
+    } else {
+        non_empty_path(xdg_cache_home)
+            .or_else(|| non_empty_path(home).map(|h| h.join(".cache")))
+            .unwrap_or(fallback)
+    };
+    base.join("rpg-atelier").join("assets")
+}
+
 fn is_valid_blake3_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -276,5 +305,104 @@ mod tests {
         assert!(cache.contains(&hc));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_cache_dir_ignoring_empty_env_vars_on_windows_and_unix() {
+        use std::ffi::OsStr;
+
+        let fallback = PathBuf::from("/fallback");
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                true,
+                Some(OsStr::new("C:\\Local")),
+                Some(OsStr::new("C:\\Roaming")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Local").join("rpg-atelier").join("assets")
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                true,
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Roaming")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Roaming").join("rpg-atelier").join("assets")
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                true,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:\\Users\\Ada")),
+                None,
+                None,
+                fallback.clone(),
+            ),
+            PathBuf::from("C:\\Users\\Ada")
+                .join("AppData")
+                .join("Local")
+                .join("rpg-atelier")
+                .join("assets")
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                true,
+                None,
+                Some(OsStr::new("")),
+                None,
+                None,
+                None,
+                fallback.clone(),
+            ),
+            fallback.join("rpg-atelier").join("assets")
+        );
+
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("/xdg/cache")),
+                Some(OsStr::new("/home/ada")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/xdg/cache").join("rpg-atelier").join("assets")
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/ada")),
+                fallback.clone(),
+            ),
+            PathBuf::from("/home/ada")
+                .join(".cache")
+                .join("rpg-atelier")
+                .join("assets")
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                false,
+                None,
+                None,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                fallback.clone(),
+            ),
+            fallback.join("rpg-atelier").join("assets")
+        );
     }
 }
