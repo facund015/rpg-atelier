@@ -397,6 +397,7 @@ struct CachedCompendiumPreview {
 enum CompendiumApplyTarget {
     CampaignActor(i64),
     VaultCharacter(String),
+    OfflineActor { lobby_id: String, actor_id: i64 },
 }
 
 fn format_campaign_target_labels(actors: Vec<(i64, String, String)>) -> Vec<(i64, String)> {
@@ -527,7 +528,7 @@ fn render_compendium_target_apply_controls<T: PartialEq + Clone>(
                 egui::pos2(seam_x, arrow_resp.rect.top() + 4.0),
                 egui::pos2(seam_x, arrow_resp.rect.bottom() - 4.0),
             ],
-            egui::Stroke::new(1.0_f32, theme::TEXT_ON_ACCENT.gamma_multiply(0.28)),
+            egui::Stroke::new(1.0_f32, theme::text_on_accent().gamma_multiply(0.28)),
         );
         let popup_id = ui.make_persistent_id("compendium_browser_target_menu");
         let parent_layer = ui.layer_id();
@@ -1029,6 +1030,7 @@ struct AtelierApp {
     compendium_selected_key: Option<String>,
     compendium_browser_target_actor_id: Option<i64>,
     compendium_browser_target_vault_id: Option<String>,
+    compendium_browser_target_offline_actor_id: Option<i64>,
     compendium_view_campaign_snapshots: bool,
     compendium_browser_cache: CompendiumBrowserCache,
     compendium_preview_cache: Option<CachedCompendiumPreview>,
@@ -1038,6 +1040,10 @@ struct AtelierApp {
     quick_monster_list_open: bool,
     quick_monster_cache: QuickMonsterCache,
     profile_modal_open: bool,
+    launcher_campaign_modal_open: bool,
+    launcher_campaign_modal_error: Option<String>,
+    launcher_join_modal_open: bool,
+    launcher_join_modal_error: Option<String>,
     profile_editing_id: Option<String>,
     profile_name_input: String,
     profile_color_input: String,
@@ -1059,8 +1065,11 @@ struct AtelierApp {
     net: NetBridge,
     host_activity_guard: Option<host_activity::HostActivityGuard>,
     host_pump_signal: Arc<HostPumpSignal>,
-    update_prefs_path: PathBuf,
-    update_prefs: UpdatePrefs,
+    settings_path: PathBuf,
+    app_settings: AppSettings,
+    applied_appearance: Option<(theme::ThemePreset, theme::AccentPreset)>,
+    settings_modal_open: bool,
+    settings_tab: SettingsTab,
     updater_state: UpdaterState,
     updater_rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
     update_install_mode: updater_apply::InstallMode,
@@ -1068,8 +1077,30 @@ struct AtelierApp {
     session_version_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Appearance,
+    Controls,
+    Updates,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct UpdatePrefs {
+struct LegacyUpdatePrefs {
+    #[serde(default = "default_true")]
+    auto_check_updates: bool,
+    #[serde(default)]
+    skipped_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AppSettings {
+    #[serde(default)]
+    theme: theme::ThemePreset,
+    #[serde(default)]
+    accent: theme::AccentPreset,
+    #[serde(default)]
+    canvas_input_mode: CanvasInputMode,
     #[serde(default = "default_true")]
     auto_check_updates: bool,
     #[serde(default)]
@@ -1080,25 +1111,42 @@ fn default_true() -> bool {
     true
 }
 
-impl Default for UpdatePrefs {
+impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme: theme::ThemePreset::default(),
+            accent: theme::AccentPreset::default(),
+            canvas_input_mode: CanvasInputMode::default(),
             auto_check_updates: true,
             skipped_version: None,
         }
     }
 }
 
-impl UpdatePrefs {
+impl AppSettings {
     fn default_path() -> PathBuf {
-        SavedCampaignsStore::default_data_dir().join("update_prefs.json")
+        SavedCampaignsStore::default_data_dir().join("settings.json")
+    }
+
+    fn legacy_update_prefs_path(settings_path: &Path) -> PathBuf {
+        settings_path.with_file_name("update_prefs.json")
     }
 
     fn load(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read(path) else {
-            return Self::default();
-        };
-        serde_json::from_slice(&raw).unwrap_or_default()
+        if let Ok(raw) = std::fs::read(path) {
+            return serde_json::from_slice(&raw).unwrap_or_default();
+        }
+        let legacy_path = Self::legacy_update_prefs_path(path);
+        if let Ok(raw) = std::fs::read(&legacy_path) {
+            if let Ok(legacy) = serde_json::from_slice::<LegacyUpdatePrefs>(&raw) {
+                return Self {
+                    auto_check_updates: legacy.auto_check_updates,
+                    skipped_version: legacy.skipped_version,
+                    ..Self::default()
+                };
+            }
+        }
+        Self::default()
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -1109,7 +1157,14 @@ impl UpdatePrefs {
             }
         }
         let json = serde_json::to_vec_pretty(self)
-            .map_err(|e| format!("failed to serialize update preferences: {e}"))?;
+            .map_err(|e| format!("failed to serialize settings: {e}"))?;
+        let tmp_path = path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, &json).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         std::fs::write(path, json)
             .map_err(|e| format!("failed to save '{}': {e}", path.display()))
     }
@@ -1255,12 +1310,14 @@ impl AtelierAppShell {
         });
         #[cfg(feature = "ddb-auth")]
         let store: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::new());
-        let app = Arc::new(std::sync::Mutex::new(AtelierApp::with_shell_wiring(
+        let inner = AtelierApp::with_shell_wiring(
             net_wakeup,
             Arc::clone(&host_pump_signal),
             #[cfg(feature = "ddb-auth")]
             store,
-        )));
+        );
+        theme::apply_appearance(&ctx, inner.app_settings.theme, inner.app_settings.accent);
+        let app = Arc::new(std::sync::Mutex::new(inner));
         let pump_thread = Self::spawn_pump(Arc::clone(&app), Arc::clone(&host_pump_signal), ui_repaint);
         Self {
             app,
@@ -1382,7 +1439,6 @@ impl AtelierApp {
         host_pump_signal: Arc<HostPumpSignal>,
         #[cfg(feature = "ddb-auth")] ddb_store: Arc<dyn CredentialStore>,
     ) -> Self {
-        let protocol = String::from_utf8_lossy(atelier_net::ALPN_PROTOCOL);
         let net = NetBridge::new(Arc::clone(&repaint)).expect("failed to create networking runtime");
         let saved_lobbies = if cfg!(test) {
             let path = std::env::temp_dir().join(format!(
@@ -1454,15 +1510,17 @@ impl AtelierApp {
         } else {
             default_compendiums_dir()
         };
-        let update_prefs_path = if cfg!(test) {
+        let settings_path = if cfg!(test) {
             std::env::temp_dir().join(format!(
-                "rpg_atelier_test_update_prefs_{}.json",
+                "rpg_atelier_test_settings_{}.json",
                 std::process::id()
             ))
         } else {
-            UpdatePrefs::default_path()
+            AppSettings::default_path()
         };
-        let update_prefs = UpdatePrefs::load(&update_prefs_path);
+        let app_settings = AppSettings::load(&settings_path);
+        let mut canvas = CanvasState::default();
+        canvas.input_mode = app_settings.canvas_input_mode;
         let update_install_mode = if cfg!(test) {
             updater_apply::InstallMode::ManualFallback {
                 target: UpdateTarget::MacosAarch64,
@@ -1518,7 +1576,10 @@ impl AtelierApp {
             persisted_co_gms: Vec::new(),
             requested_remote_asset_hashes: HashSet::new(),
             is_remote_player: false,
-            status_message: format!("Ready ({protocol}) — create/open a campaign or join a lobby."),
+            status_message: format!(
+                "Ready (v{}) — create/open a campaign or join a lobby.",
+                env!("CARGO_PKG_VERSION")
+            ),
             store: None,
             snapshot: None,
             active_pack: None,
@@ -1682,6 +1743,7 @@ impl AtelierApp {
             compendium_selected_key: None,
             compendium_browser_target_actor_id: None,
             compendium_browser_target_vault_id: None,
+            compendium_browser_target_offline_actor_id: None,
             compendium_view_campaign_snapshots: false,
             compendium_browser_cache: CompendiumBrowserCache::default(),
             compendium_preview_cache: None,
@@ -1691,6 +1753,10 @@ impl AtelierApp {
             quick_monster_list_open: false,
             quick_monster_cache: QuickMonsterCache::default(),
             profile_modal_open: false,
+            launcher_campaign_modal_open: false,
+            launcher_campaign_modal_error: None,
+            launcher_join_modal_open: false,
+            launcher_join_modal_error: None,
             profile_editing_id: None,
             profile_name_input: String::new(),
             profile_color_input: String::from(DEFAULT_PROFILE_COLOR),
@@ -1708,12 +1774,15 @@ impl AtelierApp {
             failed_token_image_hashes: std::collections::HashSet::new(),
             camera_dirty_since: None,
             last_synced_camera: None,
-            canvas: CanvasState::default(),
+            canvas,
             net,
             host_activity_guard: None,
             host_pump_signal,
-            update_prefs_path,
-            update_prefs,
+            settings_path,
+            app_settings,
+            applied_appearance: None,
+            settings_modal_open: false,
+            settings_tab: SettingsTab::default(),
             updater_state: UpdaterState::Idle,
             updater_rx: None,
             update_install_mode,
@@ -1724,7 +1793,7 @@ impl AtelierApp {
             app.trigger_compendium_reload();
         }
         if !cfg!(test)
-            && app.update_prefs.auto_check_updates
+            && app.app_settings.auto_check_updates
             && is_public_key_configured(RELEASE_PUBLIC_KEY_B64)
         {
             app.start_update_check(false);
@@ -1836,6 +1905,7 @@ impl AtelierApp {
                         target_path.display()
                     );
                     self.launcher_role = Some(LauncherRole::Gm);
+                    self.close_launcher_action_modals();
                     self.load_pack_for_snapshot(&snap);
                     self.selected_actor_id = snap.actors.first().map(|a| a.id);
                     self.persisted_co_gms = store.list_co_gms().unwrap_or_default();
@@ -1935,6 +2005,7 @@ impl AtelierApp {
         self.local_vault_search.clear();
         self.vault_import_search.clear();
         self.close_dndbeyond_import_modal();
+        self.close_launcher_action_modals();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -2539,11 +2610,11 @@ impl AtelierApp {
     #[cfg(feature = "ddb-auth")]
     fn ddb_inbound_pill(&self) -> (&'static str, egui::Color32, bool) {
         match &self.ddb_inbound_status {
-            DdbInboundStatus::WsLive => ("WS live", theme::STATUS_OK, false),
-            DdbInboundStatus::Polling { .. } => ("Polling", theme::ACCENT_BRASS, false),
-            DdbInboundStatus::Connecting => ("WS connecting", theme::ACCENT_BRASS, false),
-            DdbInboundStatus::AuthRequired { .. } => ("Re-auth needed", theme::STATUS_DANGER, true),
-            DdbInboundStatus::Offline => ("Offline", theme::TEXT_MUTED, false),
+            DdbInboundStatus::WsLive => ("WS live", theme::status_ok(), false),
+            DdbInboundStatus::Polling { .. } => ("Polling", theme::accent(), false),
+            DdbInboundStatus::Connecting => ("WS connecting", theme::accent(), false),
+            DdbInboundStatus::AuthRequired { .. } => ("Re-auth needed", theme::status_danger(), true),
+            DdbInboundStatus::Offline => ("Offline", theme::text_muted(), false),
         }
     }
 
@@ -2888,7 +2959,7 @@ impl AtelierApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format!("● Linked: {campaign_label}"))
-                            .color(theme::STATUS_OK),
+                            .color(theme::status_ok()),
                     );
                     if ui.add(theme::small_button("Unlink")).clicked() {
                         unlink_clicked = true;
@@ -2920,7 +2991,7 @@ impl AtelierApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             egui::RichText::new("Re-auth needed to post rolls.")
-                                                .color(theme::STATUS_DANGER),
+                                                .color(theme::status_danger()),
                                         );
                                         if ui.add(theme::small_button("Sign in")).clicked() {
                                             open_account = true;
@@ -2932,7 +3003,7 @@ impl AtelierApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(format!("Game Log error: {detail}"))
-                                                .color(theme::STATUS_DANGER),
+                                                .color(theme::status_danger()),
                                         )
                                         .wrap(),
                                     );
@@ -2973,7 +3044,7 @@ impl AtelierApp {
                     if let Some(err) = self.ddb_campaigns_error.as_deref() {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(err).color(theme::STATUS_DANGER),
+                                egui::RichText::new(err).color(theme::status_danger()),
                             )
                             .wrap(),
                         );
@@ -3030,7 +3101,7 @@ impl AtelierApp {
                         if let Some(err) = self.ddb_campaign_link_error.as_deref() {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(err).color(theme::STATUS_DANGER),
+                                    egui::RichText::new(err).color(theme::status_danger()),
                                 )
                                 .wrap(),
                             );
@@ -3643,7 +3714,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_width(inner_w);
                         ui.set_max_width(inner_w);
 
@@ -3736,7 +3807,7 @@ impl AtelierApp {
                             (false, Some(name)) => format!("Connected as {name}"),
                             (false, None) => String::from("Signed in (OS keychain)"),
                         };
-                        ui.label(egui::RichText::new(status_text).color(theme::STATUS_OK));
+                        ui.label(egui::RichText::new(status_text).color(theme::status_ok()));
                         if ui.add(theme::small_button("Sign out")).clicked() {
                             sign_out = true;
                         }
@@ -3802,7 +3873,7 @@ impl AtelierApp {
                                 egui::RichText::new(format!(
                                     "Keychain access failed or denied: {kerr}"
                                 ))
-                                .color(theme::STATUS_DANGER),
+                                .color(theme::status_danger()),
                             );
                             if ui.add(theme::small_button("Retry Keychain")).clicked() {
                                 retry_keychain = true;
@@ -3813,7 +3884,7 @@ impl AtelierApp {
                 if let Some(err) = acct.error.as_deref() {
                     ui.add_space(4.0);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(err).color(theme::STATUS_DANGER))
+                        egui::Label::new(egui::RichText::new(err).color(theme::status_danger()))
                             .wrap(),
                     );
                 }
@@ -3865,25 +3936,25 @@ impl AtelierApp {
         let (pill_text, pill_color, out_needs_reauth) = match &status {
             DdbSyncStatus::Idle => {
                 if !signed_in {
-                    ("DDB signed out", theme::TEXT_MUTED, false)
+                    ("DDB signed out", theme::text_muted(), false)
                 } else if sync_outbound {
-                    ("DDB ready", theme::TEXT_MUTED, false)
+                    ("DDB ready", theme::text_muted(), false)
                 } else {
-                    ("DDB sync off", theme::TEXT_MUTED, false)
+                    ("DDB sync off", theme::text_muted(), false)
                 }
             }
             DdbSyncStatus::Pending | DdbSyncStatus::Syncing => {
-                ("DDB syncing", theme::ACCENT_BRASS, false)
+                ("DDB syncing", theme::accent(), false)
             }
-            DdbSyncStatus::Synced { .. } => ("DDB synced", theme::STATUS_OK, false),
+            DdbSyncStatus::Synced { .. } => ("DDB synced", theme::status_ok(), false),
             DdbSyncStatus::OfflinePending { .. } => {
-                ("DDB offline / pending", theme::ACCENT_BRASS, false)
+                ("DDB offline / pending", theme::accent(), false)
             }
             DdbSyncStatus::AuthRequired { .. } => {
-                ("DDB re-auth needed", theme::STATUS_DANGER, true)
+                ("DDB re-auth needed", theme::status_danger(), true)
             }
             DdbSyncStatus::Forbidden { .. } => {
-                ("DDB read-only (403)", theme::STATUS_DANGER, false)
+                ("DDB read-only (403)", theme::status_danger(), false)
             }
         };
         let (in_pill_text, in_pill_color, in_needs_reauth) = self.ddb_inbound_pill();
@@ -4501,6 +4572,7 @@ impl AtelierApp {
     }
 
     fn open_create_profile_modal(&mut self) {
+        self.close_launcher_action_modals();
         self.profile_modal_open = true;
         self.profile_editing_id = None;
         self.profile_name_input.clear();
@@ -4508,6 +4580,7 @@ impl AtelierApp {
     }
 
     fn open_edit_profile_modal(&mut self, profile: &UserProfile) {
+        self.close_launcher_action_modals();
         self.profile_modal_open = true;
         self.profile_editing_id = Some(profile.id.clone());
         self.profile_name_input = profile.display_name.clone();
@@ -4615,6 +4688,7 @@ impl AtelierApp {
         self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.compendium_browser_target_actor_id = None;
+        self.compendium_browser_target_offline_actor_id = None;
         self.push_roll_as_contest = false;
         self.contest_target_actor_id = None;
         self.peers.clear();
@@ -4648,6 +4722,7 @@ impl AtelierApp {
         self.local_vault_search.clear();
         self.vault_import_search.clear();
         self.close_dndbeyond_import_modal();
+        self.close_launcher_action_modals();
         self.pending_vault_create_link = None;
         self.pending_vault_pushes.clear();
         self.pending_draft_conflicts.clear();
@@ -4665,6 +4740,7 @@ impl AtelierApp {
         self.gm_sheet.clear();
         self.selected_actor_id = None;
         self.compendium_browser_target_actor_id = None;
+        self.compendium_browser_target_offline_actor_id = None;
         self.push_roll_as_contest = false;
         self.contest_target_actor_id = None;
         self.peers.clear();
@@ -5344,6 +5420,10 @@ impl AtelierApp {
                 if let Err(err) = self.saved_campaigns.remove(&path) {
                     self.status_message = format!("Failed to remove saved campaign: {err}");
                 }
+                if self.saved_campaigns.list().is_empty() {
+                    self.launcher_campaign_modal_open = false;
+                    self.launcher_campaign_modal_error = None;
+                }
             }
             PendingDeleteAction::SavedLobby { lobby_id, .. } => {
                 if self.offline_draft_lobby_id.as_deref() == Some(lobby_id.as_str()) {
@@ -5352,6 +5432,10 @@ impl AtelierApp {
                 }
                 if let Err(err) = self.saved_lobbies.remove(&lobby_id) {
                     self.status_message = format!("Failed to remove saved lobby: {err}");
+                }
+                if self.saved_lobbies.list().is_empty() {
+                    self.launcher_join_modal_open = false;
+                    self.launcher_join_modal_error = None;
                 }
             }
             PendingDeleteAction::Profile { id, .. } => {
@@ -5468,6 +5552,7 @@ impl AtelierApp {
                                     &json,
                                     current_unix_seconds(),
                                 );
+                                self.standalone_sheet_cache = None;
                             }
                         }
                     }
@@ -5610,7 +5695,7 @@ impl AtelierApp {
         egui::Modal::new(modal_id)
             .area(modal_area)
             .backdrop_color(egui::Color32::from_rgba_premultiplied(8, 10, 14, 175))
-            .frame(theme::card_frame().fill(theme::BG_PANEL))
+            .frame(theme::card_frame().fill(theme::bg_panel()))
             .show(ctx, |ui| {
                 ui.set_width(card_w);
                 ui.label(theme::section_icon_title(icons::TRASH, &headline));
@@ -5655,6 +5740,7 @@ impl AtelierApp {
         self.scenes_popup_open = false;
         self.compendium_browser_target_actor_id = None;
         self.compendium_browser_target_vault_id = None;
+        self.compendium_browser_target_offline_actor_id = None;
         let (active_sys, active_ed) = self.active_compendium_context();
         self.compendium_browser_system_filter = preferred_system
             .filter(|s| !s.is_empty())
@@ -6030,6 +6116,74 @@ impl AtelierApp {
             String::from(GM_VAULT_PROFILE_ID)
         } else {
             self.user_profiles.active().id.clone()
+        }
+    }
+
+    fn add_compendium_entry_to_offline_actor(
+        &mut self,
+        lobby_id: &str,
+        actor_id: i64,
+        pack_id: &str,
+        entry: &CompendiumEntry,
+    ) -> bool {
+        let local_id = self.local_peer_id();
+        let Some(lobby) = self
+            .saved_lobbies
+            .list()
+            .iter()
+            .find(|l| l.lobby_id == lobby_id)
+            .cloned()
+        else {
+            self.status_message = String::from("Saved lobby is no longer available.");
+            return false;
+        };
+        let Some(cached) = self
+            .saved_lobbies
+            .actors_for_peer(lobby_id, &local_id)
+            .into_iter()
+            .find(|c| c.actor_id == actor_id)
+        else {
+            self.status_message =
+                String::from("Select an owned offline character before applying an entry.");
+            return false;
+        };
+        let system_id = if lobby.system_id.is_empty() {
+            DEFAULT_SYSTEM_ID
+        } else {
+            lobby.system_id.as_str()
+        };
+        let pack_opt = compile_pack_for_campaign(system_id, lobby.system_config.as_ref()).0;
+        let mut sheet = pack_opt
+            .as_ref()
+            .map(|p| p.parse_sheet(&cached.draft_sheet_json))
+            .unwrap_or_else(|| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    &cached.draft_sheet_json,
+                )
+                .unwrap_or_default()
+            });
+        apply_entry_to_sheet(&mut sheet, pack_id, entry);
+        let Ok(json) = serde_json::to_string(&sheet) else {
+            return false;
+        };
+        match self.saved_lobbies.update_actor_draft(
+            lobby_id,
+            &local_id,
+            actor_id,
+            &cached.draft_name,
+            &json,
+            current_unix_seconds(),
+        ) {
+            Ok(_) => {
+                self.standalone_sheet_cache = None;
+                self.status_message =
+                    format!("Applied '{}' to '{}'.", entry.name, cached.draft_name);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to apply entry: {err}");
+                false
+            }
         }
     }
 
@@ -7943,15 +8097,14 @@ impl AtelierApp {
         );
     }
 
-    fn execute_vault_action(
+    fn execute_standalone_sheet_action(
         &mut self,
-        id: &str,
         name: &str,
         mut sheet_json: String,
         action: &SheetAction,
         preferred_slot_level: Option<u8>,
         preferred_slot_is_pact: bool,
-    ) {
+    ) -> Option<(String, bool)> {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
         let base_spell_level = normalized_action
@@ -7959,11 +8112,6 @@ impl AtelierApp {
             .filter(|&l| l > 0)
             .map(|l| l.clamp(1, 9) as u8);
 
-        #[cfg(feature = "ddb-auth")]
-        let prev_sheet_json = self
-            .character_vault
-            .get(id)
-            .map(|c| c.sheet_json.clone());
         let mut mutated = false;
         let mut status_parts: Vec<String> = Vec::new();
         let mut cast_level_override: Option<u8> = preferred_slot_level;
@@ -7981,13 +8129,13 @@ impl AtelierApp {
                     None => {
                         self.status_message =
                             format!("No uses remaining for '{}'.", normalized_action.name);
-                        return;
+                        return None;
                     }
                 }
             } else if normalized_action.uses_remaining == Some(0) {
                 self.status_message =
                     format!("No uses remaining for '{}'.", normalized_action.name);
-                return;
+                return None;
             }
         }
 
@@ -8008,7 +8156,7 @@ impl AtelierApp {
                         "No level {req}+ spell slots remaining for '{}'.",
                         normalized_action.name
                     );
-                    return;
+                    return None;
                 }
                 SpellSlotPlan::Spend(spend) => {
                     let Some(updated) = spend_spell_slot(&sheet_json, spend) else {
@@ -8016,7 +8164,7 @@ impl AtelierApp {
                             "No level {}+ spell slots remaining for '{}'.",
                             min_level, normalized_action.name
                         );
-                        return;
+                        return None;
                     };
                     sheet_json = updated;
                     mutated = true;
@@ -8139,20 +8287,82 @@ impl AtelierApp {
             }
         }
 
+        self.status_message = format!("{name} — {}: {}", action.name, status_parts.join(" · "));
+        Some((sheet_json, mutated))
+    }
+
+    fn execute_vault_action(
+        &mut self,
+        id: &str,
+        name: &str,
+        sheet_json: String,
+        action: &SheetAction,
+        preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
+    ) {
+        #[cfg(feature = "ddb-auth")]
+        let prev_sheet_json = self
+            .character_vault
+            .get(id)
+            .map(|c| c.sheet_json.clone());
+        let Some((updated_json, mutated)) = self.execute_standalone_sheet_action(
+            name,
+            sheet_json,
+            action,
+            preferred_slot_level,
+            preferred_slot_is_pact,
+        ) else {
+            return;
+        };
         if mutated {
             if let Err(err) =
                 self.character_vault
-                    .update_sheet(id, name, &sheet_json, current_unix_seconds())
+                    .update_sheet(id, name, &updated_json, current_unix_seconds())
             {
                 self.status_message = format!("Vault save error: {err}");
                 return;
             }
             self.standalone_sheet_cache = None;
             #[cfg(feature = "ddb-auth")]
-            self.notify_ddb_outbound_if_owned(id, prev_sheet_json.as_deref(), &sheet_json);
+            self.notify_ddb_outbound_if_owned(id, prev_sheet_json.as_deref(), &updated_json);
         }
+    }
 
-        self.status_message = format!("{name} — {}: {}", action.name, status_parts.join(" · "));
+    #[allow(clippy::too_many_arguments)]
+    fn execute_offline_draft_action(
+        &mut self,
+        lobby_id: &str,
+        actor_id: i64,
+        name: &str,
+        sheet_json: String,
+        action: &SheetAction,
+        preferred_slot_level: Option<u8>,
+        preferred_slot_is_pact: bool,
+    ) {
+        let Some((updated_json, mutated)) = self.execute_standalone_sheet_action(
+            name,
+            sheet_json,
+            action,
+            preferred_slot_level,
+            preferred_slot_is_pact,
+        ) else {
+            return;
+        };
+        if mutated {
+            let local_id = self.local_peer_id();
+            if let Err(err) = self.saved_lobbies.update_actor_draft(
+                lobby_id,
+                &local_id,
+                actor_id,
+                name,
+                &updated_json,
+                current_unix_seconds(),
+            ) {
+                self.status_message = format!("Offline draft save error: {err}");
+                return;
+            }
+            self.standalone_sheet_cache = None;
+        }
     }
 
     fn execute_actor_action_authoritative(
@@ -12640,6 +12850,13 @@ impl AtelierApp {
 
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let desired_appearance = (self.app_settings.theme, self.app_settings.accent);
+        if self.applied_appearance != Some(desired_appearance) {
+            theme::apply_appearance(&ctx, desired_appearance.0, desired_appearance.1);
+            self.applied_appearance = Some(desired_appearance);
+        } else {
+            theme::set_active_palette(desired_appearance.0, desired_appearance.1);
+        }
         self.process_net_events();
         self.poll_async_loads();
 
@@ -12662,13 +12879,56 @@ impl AtelierApp {
         self.sync_token_textures(&ctx);
 
         if self.snapshot.is_none() {
+            egui::Panel::top("launcher_top_bar")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.global_style())
+                        .fill(theme::bg_panel())
+                        .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
+                        .inner_margin(egui::Margin::symmetric(14, 8)),
+                )
+                .show_inside(ui, |ui| {
+                    let bar_h = ui.spacing().interact_size.y.max(30.0);
+                    ui.set_min_height(bar_h);
+                    if let Some(role) = self.launcher_role {
+                        let role_title = match role {
+                            LauncherRole::Gm => "Game Master",
+                            LauncherRole::Player => "Player / Co-GM",
+                        };
+                        self.render_role_header_contents(ui, role_title, None);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(bar_h);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.draw_launcher_settings_controls_rtl(ui);
+                                },
+                            );
+                        });
+                    }
+                });
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
+                .frame(egui::Frame::NONE.fill(theme::bg_canvas()))
                 .show_inside(ui, |ui| {
                     self.render_launcher(ui);
                 });
             if self.profile_modal_open && self.launcher_role == Some(LauncherRole::Player) {
                 self.render_profile_modal(&ctx);
+            }
+            if self.launcher_campaign_modal_open
+                && self.launcher_role == Some(LauncherRole::Gm)
+                && !self.local_vault_view_open
+                && !self.saved_campaigns.list().is_empty()
+            {
+                self.render_launcher_campaign_modal(&ctx);
+            }
+            if self.launcher_join_modal_open
+                && self.launcher_role == Some(LauncherRole::Player)
+                && !self.local_vault_view_open
+                && self.offline_draft_lobby_id.is_none()
+                && !self.saved_lobbies.list().is_empty()
+            {
+                self.render_launcher_join_modal(&ctx);
             }
             if self.local_vault_view_open && self.local_vault_importing {
                 self.render_vault_import_modal(&ctx);
@@ -12682,6 +12942,9 @@ impl AtelierApp {
             }
             self.render_compendium_modals(&ctx);
             self.render_delete_confirm_modal(&ctx);
+            if self.settings_modal_open {
+                self.render_settings_modal(&ctx);
+            }
             return;
         }
 
@@ -12694,7 +12957,7 @@ impl AtelierApp {
                 .max_size(max_drawer_w)
                 .frame(
                     egui::Frame::side_top_panel(&ctx.global_style())
-                        .fill(theme::BG_PANEL)
+                        .fill(theme::bg_panel())
                         .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                 )
                 .show_inside(ui, |ui| {
@@ -12709,7 +12972,7 @@ impl AtelierApp {
         let mut pending_remote_placement: Option<(i64, atelier_core::campaign::SceneMapPlacement)> =
             None;
         let canvas_rect = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
+            .frame(egui::Frame::NONE.fill(theme::bg_canvas()))
             .show_inside(ui, |ui| {
                 let Some(snap) = &mut self.snapshot else {
                     return ui.max_rect();
@@ -12797,10 +13060,22 @@ impl AtelierApp {
         }
         self.render_compendium_modals(&ctx);
         self.render_delete_confirm_modal(&ctx);
+        if self.settings_modal_open {
+            self.render_settings_modal(&ctx);
+        }
+    }
+
+    fn close_launcher_action_modals(&mut self) {
+        self.launcher_campaign_modal_open = false;
+        self.launcher_campaign_modal_error = None;
+        self.launcher_join_modal_open = false;
+        self.launcher_join_modal_error = None;
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
         if self.launcher_role != Some(role) {
+            self.close_launcher_action_modals();
+            self.compendium_browser_target_offline_actor_id = None;
             self.local_vault_view_open = false;
             self.local_vault_creating = false;
             self.local_vault_importing = false;
@@ -12825,6 +13100,8 @@ impl AtelierApp {
             return;
         }
         self.launcher_role = None;
+        self.close_launcher_action_modals();
+        self.compendium_browser_target_offline_actor_id = None;
         self.profile_modal_open = false;
         self.profile_id_popup = None;
         self.saved_lobby_id_popup = None;
@@ -12864,11 +13141,7 @@ impl AtelierApp {
                 let min_w = avail_w.min(280.0);
                 let content_w = (avail_w - side_margin * 2.0).clamp(min_w, max_w).floor();
                 let side_pad = ((avail_w - content_w) * 0.5).floor().max(0.0);
-                let top_pad = if ui.available_height() < 640.0 {
-                    16.0
-                } else {
-                    32.0
-                };
+                let top_pad = 16.0;
                 let default_spacing_x = ui.spacing().item_spacing.x;
                 ui.add_space(top_pad);
                 ui.horizontal(|ui| {
@@ -12889,7 +13162,6 @@ impl AtelierApp {
                             theme::show_full_width_subcard(ui, |ui| {
                                 ui.add(egui::Label::new(theme::muted(&self.status_message)).wrap());
                             });
-                            self.render_launcher_update_banner(ui);
                             ui.add_space(16.0);
 
                             match self.launcher_role {
@@ -12898,8 +13170,6 @@ impl AtelierApp {
                                     ui.with_layout(
                                         egui::Layout::top_down(egui::Align::Min),
                                         |ui| {
-                                            self.render_role_header(ui, "Game Master", None);
-                                            ui.add_space(14.0);
                                             self.render_gm_launcher(ui);
                                         },
                                     );
@@ -12908,21 +13178,20 @@ impl AtelierApp {
                                     ui.with_layout(
                                         egui::Layout::top_down(egui::Align::Min),
                                         |ui| {
-                                            self.render_role_header(
-                                                ui,
-                                                "Player / Co-GM",
-                                                Some("Join as a Player by default; unlock Co-GM controls when promoted by the campaign Host."),
+                                            ui.add(
+                                                egui::Label::new(theme::muted(
+                                                    "Join as a Player by default; unlock Co-GM controls when promoted by the campaign Host.",
+                                                ))
+                                                .wrap(),
                                             );
-                                            ui.add_space(14.0);
+                                            ui.add_space(10.0);
                                             self.render_player_launcher(ui);
                                         },
                                     );
                                 }
                             }
 
-                            ui.add_space(16.0);
-                            self.render_launcher_update_footer(ui);
-                            ui.add_space(16.0);
+                            ui.add_space(24.0);
                         },
                     );
                 });
@@ -13022,7 +13291,7 @@ impl AtelierApp {
                             };
                         }
                         Ok(UpdateCheckOutcome::UpdateAvailable(update)) => {
-                            if self.update_prefs.skipped_version.as_deref()
+                            if self.app_settings.skipped_version.as_deref()
                                 == Some(update.version.as_str())
                             {
                                 self.updater_state = if manual {
@@ -13103,14 +13372,71 @@ impl AtelierApp {
         }
     }
 
-    fn render_launcher_update_banner(&mut self, ui: &mut egui::Ui) {
-        if matches!(
-            self.updater_state,
-            UpdaterState::Idle | UpdaterState::Checking | UpdaterState::UpToDate { .. }
-        ) {
+    fn has_launcher_update_notice(&self) -> bool {
+        self.snapshot.is_none()
+            && matches!(
+                self.updater_state,
+                UpdaterState::Available(_)
+                    | UpdaterState::Downloading { .. }
+                    | UpdaterState::ManualFallback { .. }
+            )
+    }
+
+    fn draw_launcher_settings_controls_rtl(&mut self, ui: &mut egui::Ui) {
+        let notice_tooltip = match &self.updater_state {
+            UpdaterState::Available(update) => {
+                Some(format!("Update v{} available — click to open Updates", update.version))
+            }
+            UpdaterState::Downloading { update, .. } => {
+                Some(format!("Downloading update v{} — click to view", update.version))
+            }
+            UpdaterState::ManualFallback { update, .. } => {
+                Some(format!("Manual update ready for v{} — click to view", update.version))
+            }
+            _ => None,
+        };
+
+        if ui
+            .selectable_label(
+                self.settings_modal_open,
+                theme::icon_text(icons::GEAR, ""),
+            )
+            .on_hover_text("General Settings")
+            .clicked()
+        {
+            self.settings_modal_open = !self.settings_modal_open;
+            if self.settings_modal_open {
+                self.close_launcher_action_modals();
+            }
+        }
+        if let Some(tip) = notice_tooltip {
+            if ui
+                .add(
+                    egui::Button::new(theme::accent_icon(icons::ARROW_CIRCLE_UP))
+                        .fill(theme::accent_bg())
+                        .stroke(egui::Stroke::new(1.0_f32, theme::accent())),
+                )
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.close_launcher_action_modals();
+                self.settings_tab = SettingsTab::Updates;
+                self.settings_modal_open = true;
+            }
+        }
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_modal_open = false;
             return;
         }
 
+        let in_session = self.snapshot.is_some();
+        let has_notice = self.has_launcher_update_notice();
+        let mut close_modal = false;
+        let mut save_settings = false;
+        let mut appearance_changed = false;
         let mut action_check = false;
         let mut action_download: Option<VerifiedUpdate> = None;
         let mut action_skip: Option<String> = None;
@@ -13118,117 +13444,390 @@ impl AtelierApp {
         let mut action_open_url: Option<String> = None;
         let mut action_open_folder: Option<PathBuf> = None;
 
-        ui.add_space(8.0);
-        theme::show_full_width_subcard(ui, |ui| match &self.updater_state {
-            UpdaterState::Available(update) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Update v{} available", update.version))
-                            .color(theme::TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    let cta = if self.update_install_mode.supports_auto_apply() {
-                        "Update & Restart"
-                    } else {
-                        "Download Update"
-                    };
-                    if ui.add(theme::small_button(cta)).clicked() {
-                        action_download = Some(update.clone());
-                    }
-                    if ui.add(theme::small_button("Release Notes")).clicked() {
-                        action_open_url = Some(update.release_url.clone());
-                    }
-                    if ui.add(theme::small_button("Skip")).clicked() {
-                        action_skip = Some(update.version.clone());
-                    }
-                });
-            }
-            UpdaterState::Downloading {
-                update,
-                downloaded,
-                total,
-                ..
-            } => {
-                let frac = if *total > 0 {
-                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 32.0).clamp(280.0, 480.0);
+        let modal_h = (content.height() - 48.0).clamp(240.0, 400.0);
+        let modal_pos = egui::pos2(
+            (content.left() + (content.width() - modal_w) * 0.5).floor(),
+            (content.top() + (content.height() - modal_h) * 0.5).floor(),
+        );
+        let modal_id = egui::Id::new("general_settings_modal");
+        let modal_area = egui::Modal::default_area(modal_id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(modal_pos)
+            .fade_in(false);
+        ctx.move_to_top(modal_area.layer());
+        let backdrop = if theme::palette().is_light {
+            egui::Color32::from_rgba_unmultiplied(15, 19, 27, 120)
+        } else {
+            egui::Color32::from_rgba_premultiplied(8, 10, 14, 175)
+        };
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(modal_area)
+            .backdrop_color(backdrop)
+            .frame(theme::card_frame().fill(theme::bg_panel()))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.set_min_height(modal_h.min(280.0));
+                ui.set_max_height(modal_h);
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!(
-                                "Downloading v{} ({:.1} / {:.1} MB)",
-                                update.version,
-                                *downloaded as f64 / (1024.0 * 1024.0),
-                                *total as f64 / (1024.0 * 1024.0)
-                            ))
-                            .desired_width((ui.available_width() - 88.0).max(120.0)),
-                    );
-                    if ui.add(theme::small_button("Cancel")).clicked() {
-                        action_cancel = true;
-                    }
+                    ui.label(theme::section_icon_title(icons::GEAR, "General Settings"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(theme::icon_text(icons::X, "Close"))
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
                 });
-            }
-            UpdaterState::Applying { version } => {
-                ui.label(theme::muted(format!(
-                    "Applying v{version} and restarting..."
-                )));
-            }
-            UpdaterState::ManualFallback {
-                update,
-                asset_path,
-                reason,
-            } => {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "Manual update required for v{}: {reason}",
-                            update.version
-                        ))
-                        .color(theme::TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(path) = asset_path {
-                        if let Some(parent) = path.parent() {
-                            if ui.add(theme::small_button("Open Download Folder")).clicked() {
-                                action_open_folder = Some(parent.to_path_buf());
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Appearance, "Appearance");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Controls, "Controls");
+                    let updates_label = if has_notice { "Updates ●" } else { "Updates" };
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Updates, updates_label);
+                });
+                ui.separator();
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.settings_tab {
+                        SettingsTab::Appearance => {
+                            ui.label(theme::section_title("Theme"));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for preset in theme::ThemePreset::ALL {
+                                    let selected = self.app_settings.theme == preset;
+                                    let mut text = egui::text::LayoutJob::default();
+                                    text.append(
+                                        "■ ",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(13.0),
+                                            color: preset.preview_surface(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    text.append(
+                                        preset.label(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(13.0),
+                                            color: theme::text_primary(),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if ui
+                                        .selectable_label(selected, egui::WidgetText::LayoutJob(Arc::new(text)))
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        self.app_settings.theme = preset;
+                                        appearance_changed = true;
+                                        save_settings = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(12.0);
+                            ui.label(theme::section_title("Accent Color"));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for accent in theme::AccentPreset::ALL {
+                                    let selected = self.app_settings.accent == accent;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(26.0, 26.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let center = rect.center();
+                                    let dot_r = 8.5_f32;
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            dot_r + 2.5,
+                                            egui::Stroke::new(2.0_f32, theme::text_primary()),
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            dot_r + 2.0,
+                                            egui::Stroke::new(1.5_f32, theme::border_strong()),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(
+                                        center,
+                                        dot_r,
+                                        accent.swatch_color(),
+                                    );
+                                    if resp.on_hover_text(accent.label()).clicked() && !selected {
+                                        self.app_settings.accent = accent;
+                                        appearance_changed = true;
+                                        save_settings = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(14.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            if ui.button("Reset Defaults").clicked() {
+                                self.app_settings.theme = theme::ThemePreset::DarkAtelier;
+                                self.app_settings.accent = theme::AccentPreset::Brass;
+                                self.app_settings.canvas_input_mode = CanvasInputMode::Auto;
+                                self.canvas.input_mode = CanvasInputMode::Auto;
+                                appearance_changed = true;
+                                save_settings = true;
                             }
                         }
-                    }
-                    if ui.add(theme::small_button("Release Notes")).clicked() {
-                        action_open_url = Some(update.release_url.clone());
-                    }
-                });
-            }
-            UpdaterState::Error(err) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("Update check failed: {err}"))
-                                .color(theme::STATUS_DANGER),
-                        )
-                        .wrap(),
-                    );
-                    if ui.add(theme::small_button("Retry")).clicked() {
-                        action_check = true;
-                    }
-                });
-            }
-            UpdaterState::Idle | UpdaterState::Checking | UpdaterState::UpToDate { .. } => {}
-        });
+                        SettingsTab::Controls => {
+                            ui.label(theme::section_title("Canvas Navigation"));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(theme::muted(
+                                    "Choose how scrolling and pinch gestures pan or zoom the battlemap canvas.",
+                                ))
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            let modes = [
+                                (
+                                    CanvasInputMode::Auto,
+                                    "Auto",
+                                    "Auto-detects trackpad panning vs. mouse wheel zoom per gesture.",
+                                ),
+                                (
+                                    CanvasInputMode::Trackpad,
+                                    "Trackpad",
+                                    "Two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms.",
+                                ),
+                                (
+                                    CanvasInputMode::Mouse,
+                                    "Mouse",
+                                    "Scroll wheel zooms around the cursor; drag with middle/right button to pan.",
+                                ),
+                            ];
+                            theme::field_group_frame().show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.horizontal(|ui| {
+                                    for (mode, label, _) in modes {
+                                        let selected = self.app_settings.canvas_input_mode == mode;
+                                        if ui.selectable_label(selected, label).clicked()
+                                            && !selected
+                                        {
+                                            self.app_settings.canvas_input_mode = mode;
+                                            self.canvas.input_mode = mode;
+                                            save_settings = true;
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            if let Some((_, _, desc)) = modes
+                                .iter()
+                                .find(|(m, _, _)| *m == self.app_settings.canvas_input_mode)
+                            {
+                                ui.add(egui::Label::new(theme::muted(*desc)).wrap());
+                            }
+                        }
+                        SettingsTab::Updates => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("Version v{}", env!("CARGO_PKG_VERSION")));
+                                let check_enabled = !matches!(
+                                    self.updater_state,
+                                    UpdaterState::Checking
+                                        | UpdaterState::Downloading { .. }
+                                        | UpdaterState::Applying { .. }
+                                );
+                                if ui
+                                    .add_enabled(
+                                        check_enabled,
+                                        theme::small_button("Check for Updates"),
+                                    )
+                                    .clicked()
+                                {
+                                    action_check = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let mut auto_check = self.app_settings.auto_check_updates;
+                            if ui
+                                .checkbox(&mut auto_check, "Auto-check on startup")
+                                .changed()
+                            {
+                                self.app_settings.auto_check_updates = auto_check;
+                                save_settings = true;
+                            }
+                            if in_session {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(theme::muted(
+                                        "Return to the Launcher to download or apply updates.",
+                                    ))
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            match &self.updater_state {
+                                UpdaterState::Idle => {
+                                    ui.label(theme::muted("No update check run yet."));
+                                }
+                                UpdaterState::Checking => {
+                                    ui.label(theme::muted("Checking for updates..."));
+                                }
+                                UpdaterState::UpToDate { latest } => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Up to date (latest v{latest})"
+                                        ))
+                                        .color(theme::status_ok()),
+                                    );
+                                }
+                                UpdaterState::Available(update) => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Update v{} available",
+                                            update.version
+                                        ))
+                                        .color(theme::text_primary())
+                                        .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !in_session {
+                                            let cta = if self.update_install_mode.supports_auto_apply()
+                                            {
+                                                "Update & Restart"
+                                            } else {
+                                                "Download Update"
+                                            };
+                                            if ui.add(theme::small_button(cta)).clicked() {
+                                                action_download = Some(update.clone());
+                                            }
+                                        }
+                                        if ui.add(theme::small_button("Release Notes")).clicked() {
+                                            action_open_url = Some(update.release_url.clone());
+                                        }
+                                        if ui.add(theme::small_button("Skip")).clicked() {
+                                            action_skip = Some(update.version.clone());
+                                        }
+                                    });
+                                }
+                                UpdaterState::Downloading {
+                                    update,
+                                    downloaded,
+                                    total,
+                                    ..
+                                } => {
+                                    let frac = if *total > 0 {
+                                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .text(format!(
+                                                    "Downloading v{} ({:.1} / {:.1} MB)",
+                                                    update.version,
+                                                    *downloaded as f64 / (1024.0 * 1024.0),
+                                                    *total as f64 / (1024.0 * 1024.0)
+                                                ))
+                                                .desired_width(
+                                                    (ui.available_width() - 88.0).max(120.0),
+                                                ),
+                                        );
+                                        if ui.add(theme::small_button("Cancel")).clicked() {
+                                            action_cancel = true;
+                                        }
+                                    });
+                                }
+                                UpdaterState::Applying { version } => {
+                                    ui.label(theme::muted(format!(
+                                        "Applying v{version} and restarting..."
+                                    )));
+                                }
+                                UpdaterState::ManualFallback {
+                                    update,
+                                    asset_path,
+                                    reason,
+                                } => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "Manual update required for v{}: {reason}",
+                                                update.version
+                                            ))
+                                            .color(theme::text_muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(path) = asset_path {
+                                            if let Some(parent) = path.parent() {
+                                                if ui
+                                                    .add(theme::small_button(
+                                                        "Open Download Folder",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action_open_folder =
+                                                        Some(parent.to_path_buf());
+                                                }
+                                            }
+                                        }
+                                        if ui.add(theme::small_button("Release Notes")).clicked() {
+                                            action_open_url = Some(update.release_url.clone());
+                                        }
+                                    });
+                                }
+                                UpdaterState::Error(err) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "Update check failed: {err}"
+                                                ))
+                                                .color(theme::status_danger()),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if ui.add(theme::small_button("Retry")).clicked() {
+                                            action_check = true;
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
+            });
 
+        if close_modal || modal_resp.should_close() {
+            self.settings_modal_open = false;
+        }
+        if appearance_changed {
+            theme::apply_appearance(ctx, self.app_settings.theme, self.app_settings.accent);
+            self.applied_appearance = Some((self.app_settings.theme, self.app_settings.accent));
+        }
+        if save_settings {
+            let _ = self.app_settings.save(&self.settings_path);
+        }
         if action_check {
             self.start_update_check(true);
         }
         if let Some(update) = action_download {
-            self.start_update_download(update);
+            if !in_session {
+                self.start_update_download(update);
+            }
         }
         if let Some(ver) = action_skip {
-            self.update_prefs.skipped_version = Some(ver.clone());
-            let _ = self.update_prefs.save(&self.update_prefs_path);
+            self.app_settings.skipped_version = Some(ver.clone());
+            let _ = self.app_settings.save(&self.settings_path);
             self.updater_state = UpdaterState::UpToDate { latest: ver };
         }
         if action_cancel {
@@ -13237,58 +13836,10 @@ impl AtelierApp {
             }
         }
         if let Some(url) = action_open_url {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ctx.open_url(egui::OpenUrl::new_tab(url));
         }
         if let Some(folder) = action_open_folder {
             let _ = open_folder_in_file_manager(&folder);
-        }
-    }
-
-    fn render_launcher_update_footer(&mut self, ui: &mut egui::Ui) {
-        let mut action_check = false;
-        let check_enabled = !matches!(
-            self.updater_state,
-            UpdaterState::Checking
-                | UpdaterState::Downloading { .. }
-                | UpdaterState::Applying { .. }
-        );
-
-        theme::show_full_width_subcard(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::muted(format!("v{}", env!("CARGO_PKG_VERSION"))));
-                if ui
-                    .add_enabled(check_enabled, theme::small_button("Check for Updates"))
-                    .clicked()
-                {
-                    action_check = true;
-                }
-                let mut auto_check = self.update_prefs.auto_check_updates;
-                if ui
-                    .checkbox(&mut auto_check, theme::muted("Auto-check"))
-                    .changed()
-                {
-                    self.update_prefs.auto_check_updates = auto_check;
-                    let _ = self.update_prefs.save(&self.update_prefs_path);
-                }
-                match &self.updater_state {
-                    UpdaterState::Checking => {
-                        ui.label(theme::muted("Checking for updates..."));
-                    }
-                    UpdaterState::UpToDate { latest } => {
-                        ui.label(theme::muted(format!("Up to date (latest v{latest})")));
-                    }
-                    UpdaterState::Idle
-                    | UpdaterState::Available(_)
-                    | UpdaterState::Downloading { .. }
-                    | UpdaterState::Applying { .. }
-                    | UpdaterState::ManualFallback { .. }
-                    | UpdaterState::Error(_) => {}
-                }
-            });
-        });
-
-        if action_check {
-            self.start_update_check(true);
         }
     }
 
@@ -13380,7 +13931,19 @@ impl AtelierApp {
         }
     }
 
+    #[cfg(test)]
     fn render_role_header(&mut self, ui: &mut egui::Ui, role_title: &str, subtitle: Option<&str>) {
+        theme::show_full_width_subcard(ui, |ui| {
+            self.render_role_header_contents(ui, role_title, subtitle);
+        });
+    }
+
+    fn render_role_header_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        role_title: &str,
+        subtitle: Option<&str>,
+    ) {
         let is_joining = self.is_joining_lobby();
         let is_loading = self.is_loading_campaign();
         let role_switch_blocked = is_joining || is_loading;
@@ -13399,7 +13962,7 @@ impl AtelierApp {
             let (label, hover): (egui::WidgetText, &str) = if ddb_signed_in {
                 (
                     egui::RichText::new("● D&D Beyond")
-                        .color(theme::STATUS_OK)
+                        .color(theme::status_ok())
                         .into(),
                     "Connected to D&D Beyond — click to manage",
                 )
@@ -13431,56 +13994,14 @@ impl AtelierApp {
             }
         };
 
-        theme::show_full_width_subcard(ui, |ui| {
-            if ui.available_width() >= 560.0 {
-                ui.horizontal(|ui| {
-                    draw_change_role(ui, &mut go_back);
+        if ui.available_width() >= 680.0 {
+            ui.horizontal(|ui| {
+                draw_change_role(ui, &mut go_back);
+                ui.separator();
+                ui.strong(format!("Role: {role_title}"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.draw_launcher_settings_controls_rtl(ui);
                     ui.separator();
-                    ui.strong(format!("Role: {role_title}"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(theme::icon_text(icons::SPARKLE, "Browser"))
-                            .on_hover_text("Browse installed compendium packs")
-                            .clicked()
-                        {
-                            open_browser = true;
-                        }
-                        if ui
-                            .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
-                            .on_hover_text("Import, reload, or remove local JSON compendium packs")
-                            .clicked()
-                        {
-                            open_manager = true;
-                        }
-                        #[cfg(feature = "ddb-auth")]
-                        draw_ddb_btn(ui, &mut open_ddb_account);
-                    });
-                });
-                if let Some(note) = subtitle {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(theme::muted(note)).wrap());
-                }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    draw_change_role(ui, &mut go_back);
-                    ui.separator();
-                    ui.strong(format!("Role: {role_title}"));
-                });
-                if let Some(note) = subtitle {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(theme::muted(note)).wrap());
-                }
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    #[cfg(feature = "ddb-auth")]
-                    draw_ddb_btn(ui, &mut open_ddb_account);
-                    if ui
-                        .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
-                        .on_hover_text("Import, reload, or remove local JSON compendium packs")
-                        .clicked()
-                    {
-                        open_manager = true;
-                    }
                     if ui
                         .button(theme::icon_text(icons::SPARKLE, "Browser"))
                         .on_hover_text("Browse installed compendium packs")
@@ -13488,9 +14009,54 @@ impl AtelierApp {
                     {
                         open_browser = true;
                     }
+                    if ui
+                        .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
+                        .on_hover_text("Import, reload, or remove local JSON compendium packs")
+                        .clicked()
+                    {
+                        open_manager = true;
+                    }
+                    #[cfg(feature = "ddb-auth")]
+                    draw_ddb_btn(ui, &mut open_ddb_account);
                 });
+            });
+            if let Some(note) = subtitle {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(theme::muted(note)).wrap());
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                draw_change_role(ui, &mut go_back);
+                ui.separator();
+                ui.strong(format!("Role: {role_title}"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.draw_launcher_settings_controls_rtl(ui);
+                });
+            });
+            if let Some(note) = subtitle {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(theme::muted(note)).wrap());
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(feature = "ddb-auth")]
+                draw_ddb_btn(ui, &mut open_ddb_account);
+                if ui
+                    .button(theme::icon_text(icons::FOLDER_OPEN, "Compendiums"))
+                    .on_hover_text("Import, reload, or remove local JSON compendium packs")
+                    .clicked()
+                {
+                    open_manager = true;
+                }
+                if ui
+                    .button(theme::icon_text(icons::SPARKLE, "Browser"))
+                    .on_hover_text("Browse installed compendium packs")
+                    .clicked()
+                {
+                    open_browser = true;
+                }
+            });
+        }
 
         if go_back {
             self.clear_launcher_role();
@@ -13503,6 +14069,254 @@ impl AtelierApp {
         if open_ddb_account {
             self.ddb_account_modal_open = true;
         }
+    }
+
+    fn render_gm_workspace_form_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_loading: bool,
+        in_modal: bool,
+    ) -> bool {
+        let mut enter_create = false;
+        let mut open_clicked = false;
+        if ui.available_width() >= 380.0 {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.campaign_name_input)
+                        .hint_text("Campaign title")
+                        .desired_width(ui.available_width()),
+                );
+                if resp.changed() {
+                    self.launcher_campaign_modal_error = None;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_create = true;
+                }
+            });
+        } else {
+            ui.label("Name");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.campaign_name_input)
+                    .hint_text("Campaign title")
+                    .desired_width(ui.available_width()),
+            );
+            if resp.changed() {
+                self.launcher_campaign_modal_error = None;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                enter_create = true;
+            }
+        }
+        ui.add_space(6.0);
+        let prev_system = self.campaign_system_id.clone();
+        let selected_label = self
+            .campaign_system_id
+            .as_deref()
+            .and_then(|id| {
+                builtin_systems()
+                    .iter()
+                    .find(|(k, _)| *k == id)
+                    .map(|(_, label)| *label)
+            })
+            .unwrap_or("Choose a system...");
+        if ui.available_width() >= 380.0 {
+            ui.horizontal(|ui| {
+                ui.label("System");
+                egui::ComboBox::from_id_salt("gm_campaign_system")
+                    .selected_text(selected_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in builtin_systems() {
+                            ui.selectable_value(
+                                &mut self.campaign_system_id,
+                                Some(id.to_string()),
+                                label,
+                            );
+                        }
+                    });
+            });
+        } else {
+            ui.label("System");
+            egui::ComboBox::from_id_salt("gm_campaign_system")
+                .selected_text(selected_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for &(id, label) in builtin_systems() {
+                        ui.selectable_value(
+                            &mut self.campaign_system_id,
+                            Some(id.to_string()),
+                            label,
+                        );
+                    }
+                });
+        }
+        if self.campaign_system_id != prev_system {
+            self.launcher_campaign_modal_error = None;
+        }
+        if self.campaign_system_id != prev_system
+            || (self.campaign_system_id.is_some() && self.campaign_pack_selection.is_empty())
+        {
+            self.campaign_pack_selection = self
+                .campaign_system_id
+                .as_deref()
+                .and_then(|id| default_pack_selection(id).ok())
+                .unwrap_or_default();
+        }
+        let mut setup_error: Option<String> = None;
+        if let Some(spec) = self
+            .campaign_system_id
+            .as_deref()
+            .and_then(|id| builtin_pack_setup(id).ok().flatten())
+        {
+            ui.add_space(6.0);
+            theme::show_full_width_subcard(ui, |ui| {
+                egui::CollapsingHeader::new(theme::section_title("System Modules"))
+                    .id_salt((
+                        "system_modules",
+                        self.campaign_system_id.as_deref().unwrap_or(""),
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        render_pack_setup_ui(ui, &spec, &mut self.campaign_pack_selection);
+                    });
+            });
+            if let Err(err) = validate_pack_selection(&spec, &self.campaign_pack_selection) {
+                let msg = err.to_string();
+                ui.label(
+                    egui::RichText::new(&msg)
+                        .color(theme::status_danger())
+                        .small(),
+                );
+                setup_error = Some(msg);
+            }
+        }
+        ui.add_space(10.0);
+        let has_system = self.campaign_system_id.is_some();
+        let can_create = has_system && setup_error.is_none() && !is_loading;
+        let create_resp = ui
+            .with_layout(
+                egui::Layout::top_down_justified(egui::Align::Center),
+                |ui| {
+                    ui.add_enabled(
+                        can_create,
+                        theme::primary_button(icons::PLUS, "Create Campaign"),
+                    )
+                },
+            )
+            .inner;
+        let mut create_clicked = false;
+        if !has_system {
+            create_resp
+                .on_hover_text("Select a system pack above before creating a campaign.");
+            if enter_create && in_modal {
+                self.launcher_campaign_modal_error =
+                    Some(String::from("Select a system pack before creating a campaign."));
+            }
+        } else if let Some(err) = setup_error {
+            create_resp.on_hover_text(err.clone());
+            if enter_create && in_modal {
+                self.launcher_campaign_modal_error = Some(err);
+            }
+        } else if create_resp.clicked() || (enter_create && can_create) {
+            create_clicked = true;
+        }
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new(theme::muted("Custom file path..."))
+            .default_open(false)
+            .show(ui, |ui| {
+                if ui.available_width() >= 420.0 {
+                    theme::action_row(ui, |ui| {
+                        if ui
+                            .add_enabled(
+                                !is_loading,
+                                egui::Button::new(theme::icon_text(
+                                    icons::FOLDER_OPEN,
+                                    "Open",
+                                )),
+                            )
+                            .clicked()
+                        {
+                            open_clicked = true;
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.campaign_path_input)
+                                .hint_text("Leave blank to auto-save")
+                                .font(egui::FontId::monospace(12.0))
+                                .desired_width(ui.available_width()),
+                        );
+                        if resp.changed() {
+                            self.launcher_campaign_modal_error = None;
+                        }
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !is_loading
+                        {
+                            open_clicked = true;
+                        }
+                    });
+                } else {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.campaign_path_input)
+                            .hint_text("Leave blank to auto-save")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(ui.available_width()),
+                    );
+                    if resp.changed() {
+                        self.launcher_campaign_modal_error = None;
+                    }
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !is_loading
+                    {
+                        open_clicked = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled(
+                            !is_loading,
+                            egui::Button::new(theme::icon_text(icons::FOLDER_OPEN, "Open")),
+                        )
+                        .clicked()
+                    {
+                        open_clicked = true;
+                    }
+                }
+            });
+
+        let mut submitted_ok = false;
+        if create_clicked {
+            self.create_campaign();
+            if self.snapshot.is_some() {
+                self.launcher_campaign_modal_error = None;
+                submitted_ok = true;
+            } else if in_modal {
+                self.launcher_campaign_modal_error = Some(self.status_message.clone());
+            }
+        } else if open_clicked {
+            self.open_campaign();
+            if self.is_loading_campaign() || self.snapshot.is_some() {
+                self.launcher_campaign_modal_error = None;
+                submitted_ok = true;
+            } else if in_modal {
+                self.launcher_campaign_modal_error = Some(self.status_message.clone());
+            }
+        }
+
+        if in_modal {
+            if let Some(err) = &self.launcher_campaign_modal_error {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(err)
+                            .color(theme::status_danger())
+                            .small(),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        submitted_ok
     }
 
     fn render_gm_workspace_card(&mut self, ui: &mut egui::Ui, is_loading: bool) {
@@ -13518,174 +14332,79 @@ impl AtelierApp {
                 .wrap(),
             );
             ui.add_space(10.0);
-            if ui.available_width() >= 380.0 {
+            let _ = self.render_gm_workspace_form_contents(ui, is_loading, false);
+        });
+    }
+
+    fn render_launcher_campaign_modal(&mut self, ctx: &egui::Context) {
+        let popup_open = egui::Popup::is_any_open(ctx);
+        if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.launcher_campaign_modal_open = false;
+            self.launcher_campaign_modal_error = None;
+            return;
+        }
+
+        let is_loading = self.is_loading_campaign();
+        let mut close_modal = false;
+        let mut submitted_ok = false;
+
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 32.0).clamp(280.0, 500.0);
+        let modal_max_h = (content.height() - 48.0).clamp(260.0, 560.0);
+        let modal_pos = egui::pos2(
+            (content.left() + (content.width() - modal_w) * 0.5).floor(),
+            (content.top() + (content.height() - modal_max_h) * 0.5).floor(),
+        );
+        let modal_id = egui::Id::new("launcher_new_campaign_modal");
+        let modal_area = egui::Modal::default_area(modal_id)
+            .fixed_pos(modal_pos)
+            .fade_in(false);
+        let backdrop = if theme::palette().is_light {
+            egui::Color32::from_rgba_unmultiplied(15, 19, 27, 120)
+        } else {
+            egui::Color32::from_rgba_premultiplied(8, 10, 14, 175)
+        };
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(modal_area)
+            .backdrop_color(backdrop)
+            .frame(theme::card_frame().fill(theme::bg_panel()))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.set_max_height(modal_max_h);
                 ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.campaign_name_input)
-                            .hint_text("Campaign title")
-                            .desired_width(ui.available_width()),
-                    );
-                });
-            } else {
-                ui.label("Name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.campaign_name_input)
-                        .hint_text("Campaign title")
-                        .desired_width(ui.available_width()),
-                );
-            }
-            ui.add_space(6.0);
-            let prev_system = self.campaign_system_id.clone();
-            let selected_label = self
-                .campaign_system_id
-                .as_deref()
-                .and_then(|id| {
-                    builtin_systems()
-                        .iter()
-                        .find(|(k, _)| *k == id)
-                        .map(|(_, label)| *label)
-                })
-                .unwrap_or("Choose a system...");
-            if ui.available_width() >= 380.0 {
-                ui.horizontal(|ui| {
-                    ui.label("System");
-                    egui::ComboBox::from_id_salt("gm_campaign_system")
-                        .selected_text(selected_label)
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            for &(id, label) in builtin_systems() {
-                                ui.selectable_value(
-                                    &mut self.campaign_system_id,
-                                    Some(id.to_string()),
-                                    label,
-                                );
-                            }
-                        });
-                });
-            } else {
-                ui.label("System");
-                egui::ComboBox::from_id_salt("gm_campaign_system")
-                    .selected_text(selected_label)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for &(id, label) in builtin_systems() {
-                            ui.selectable_value(
-                                &mut self.campaign_system_id,
-                                Some(id.to_string()),
-                                label,
-                            );
+                    ui.label(theme::section_icon_title(
+                        icons::MAP_TRIFOLD,
+                        "New Campaign",
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(theme::icon_text(icons::X, "Close")).clicked() {
+                            close_modal = true;
                         }
                     });
-            }
-            if self.campaign_system_id != prev_system
-                || (self.campaign_system_id.is_some() && self.campaign_pack_selection.is_empty())
-            {
-                self.campaign_pack_selection = self
-                    .campaign_system_id
-                    .as_deref()
-                    .and_then(|id| default_pack_selection(id).ok())
-                    .unwrap_or_default();
-            }
-            let mut setup_error: Option<String> = None;
-            if let Some(spec) = self
-                .campaign_system_id
-                .as_deref()
-                .and_then(|id| builtin_pack_setup(id).ok().flatten())
-            {
+                });
+                ui.separator();
                 ui.add_space(6.0);
-                theme::show_full_width_subcard(ui, |ui| {
-                    egui::CollapsingHeader::new(theme::section_title("System Modules"))
-                        .id_salt((
-                            "system_modules",
-                            self.campaign_system_id.as_deref().unwrap_or(""),
-                        ))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            render_pack_setup_ui(ui, &spec, &mut self.campaign_pack_selection);
-                        });
-                });
-                if let Err(err) = validate_pack_selection(&spec, &self.campaign_pack_selection) {
-                    let msg = err.to_string();
-                    ui.label(
-                        egui::RichText::new(&msg)
-                            .color(theme::STATUS_DANGER)
-                            .small(),
-                    );
-                    setup_error = Some(msg);
-                }
-            }
-            ui.add_space(10.0);
-            let has_system = self.campaign_system_id.is_some();
-            let can_create = has_system && setup_error.is_none() && !is_loading;
-            let create_resp = ui
-                .with_layout(
-                    egui::Layout::top_down_justified(egui::Align::Center),
-                    |ui| {
-                        ui.add_enabled(
-                            can_create,
-                            theme::primary_button(icons::PLUS, "Create Campaign"),
-                        )
-                    },
-                )
-                .inner;
-            if !has_system {
-                create_resp
-                    .on_hover_text("Select a system pack above before creating a campaign.");
-            } else if let Some(err) = setup_error {
-                create_resp.on_hover_text(err);
-            } else if create_resp.clicked() {
-                self.create_campaign();
-            }
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new(theme::muted("Custom file path..."))
-                .default_open(false)
-                .show(ui, |ui| {
-                    if ui.available_width() >= 420.0 {
-                        theme::action_row(ui, |ui| {
-                            if ui
-                                .add_enabled(
-                                    !is_loading,
-                                    egui::Button::new(theme::icon_text(
-                                        icons::FOLDER_OPEN,
-                                        "Open",
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                self.open_campaign();
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.campaign_path_input)
-                                    .hint_text("Leave blank to auto-save")
-                                    .font(egui::FontId::monospace(12.0))
-                                    .desired_width(ui.available_width()),
-                            );
-                        });
-                    } else {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.campaign_path_input)
-                                .hint_text("Leave blank to auto-save")
-                                .font(egui::FontId::monospace(12.0))
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(6.0);
-                        if ui
-                            .add_enabled(
-                                !is_loading,
-                                egui::Button::new(theme::icon_text(icons::FOLDER_OPEN, "Open")),
-                            )
-                            .clicked()
-                        {
-                            self.open_campaign();
-                        }
-                    }
-                });
-        });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((modal_max_h - 68.0).max(160.0))
+                    .show(ui, |ui| {
+                        submitted_ok =
+                            self.render_gm_workspace_form_contents(ui, is_loading, true);
+                    });
+            });
+
+        if close_modal
+            || submitted_ok
+            || (modal_resp.should_close() && !popup_open && !egui::Popup::is_any_open(ctx))
+        {
+            self.launcher_campaign_modal_open = false;
+            self.launcher_campaign_modal_error = None;
+        }
     }
 
     fn render_saved_campaigns_card(&mut self, ui: &mut egui::Ui, is_loading: bool) {
         theme::show_full_width_card(ui, |ui| {
+            let card_w = ui.available_width();
             ui.horizontal(|ui| {
                 ui.label(theme::section_icon_title(
                     icons::FOLDER_OPEN,
@@ -13695,13 +14414,34 @@ impl AtelierApp {
                     "({} saved)",
                     self.saved_campaigns.list().len()
                 )));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let add_btn = if card_w >= 480.0 {
+                        theme::primary_button(icons::PLUS, "New Campaign")
+                    } else {
+                        theme::primary_button(icons::PLUS, "").min_size(egui::vec2(28.0, 24.0))
+                    };
+                    let tip = if is_loading {
+                        "Cancel or wait for campaign loading to finish."
+                    } else {
+                        "Create a new campaign or open a custom .sqlite file"
+                    };
+                    if ui
+                        .add_enabled(!is_loading, add_btn)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.launcher_campaign_modal_open = true;
+                        self.launcher_campaign_modal_error = None;
+                    }
+                });
             });
             ui.add_space(8.0);
 
             let mut open_target: Option<SavedCampaign> = None;
             let mut remove_target: Option<(PathBuf, String)> = None;
+            let campaigns: Vec<SavedCampaign> = self.saved_campaigns.list().to_vec();
 
-            for campaign in self.saved_campaigns.list() {
+            let mut draw_campaign_subcard = |ui: &mut egui::Ui, campaign: &SavedCampaign| {
                 let exists = campaign.path.is_file();
                 let file_label = campaign
                     .path
@@ -13724,7 +14464,7 @@ impl AtelierApp {
                                     egui::Label::new(
                                         egui::RichText::new(format!("{file_label} (missing)"))
                                             .size(12.0)
-                                            .color(theme::STATUS_DANGER),
+                                            .color(theme::status_danger()),
                                     )
                                     .truncate(),
                                 )
@@ -13767,7 +14507,7 @@ impl AtelierApp {
                                 ui.label(
                                     egui::RichText::new(format!("{file_label} (missing)"))
                                         .size(12.0)
-                                        .color(theme::STATUS_DANGER),
+                                        .color(theme::status_danger()),
                                 )
                                 .on_hover_text(&full_path);
                             }
@@ -13797,7 +14537,23 @@ impl AtelierApp {
                         });
                     }
                 });
-                ui.add_space(4.0);
+            };
+
+            if ui.available_width() >= 960.0 && campaigns.len() >= 2 {
+                for pair in campaigns.chunks(2) {
+                    ui.columns(2, |cols| {
+                        draw_campaign_subcard(&mut cols[0], &pair[0]);
+                        if let Some(second) = pair.get(1) {
+                            draw_campaign_subcard(&mut cols[1], second);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            } else {
+                for campaign in &campaigns {
+                    draw_campaign_subcard(ui, campaign);
+                    ui.add_space(4.0);
+                }
             }
 
             if let Some(campaign) = open_target {
@@ -13852,29 +14608,23 @@ impl AtelierApp {
             .character_vault
             .list_for_profile(GM_VAULT_PROFILE_ID)
             .len();
-        let has_saved = !self.saved_campaigns.list().is_empty();
-        if ui.available_width() >= 960.0 {
-            if has_saved {
-                ui.columns(2, |cols| {
-                    self.render_gm_workspace_card(&mut cols[0], is_loading);
-                    cols[0].add_space(16.0);
-                    self.render_local_characters_summary_card(&mut cols[0], gm_vault_count, true);
-                    self.render_saved_campaigns_card(&mut cols[1], is_loading);
-                });
-            } else {
+        if self.saved_campaigns.list().is_empty() {
+            self.launcher_campaign_modal_open = false;
+            self.launcher_campaign_modal_error = None;
+            if ui.available_width() >= 960.0 {
                 ui.columns(2, |cols| {
                     self.render_gm_workspace_card(&mut cols[0], is_loading);
                     self.render_local_characters_summary_card(&mut cols[1], gm_vault_count, true);
                 });
+            } else {
+                self.render_gm_workspace_card(ui, is_loading);
+                ui.add_space(16.0);
+                self.render_local_characters_summary_card(ui, gm_vault_count, true);
             }
         } else {
-            self.render_gm_workspace_card(ui, is_loading);
-            ui.add_space(16.0);
             self.render_local_characters_summary_card(ui, gm_vault_count, true);
-            if has_saved {
-                ui.add_space(16.0);
-                self.render_saved_campaigns_card(ui, is_loading);
-            }
+            ui.add_space(16.0);
+            self.render_saved_campaigns_card(ui, is_loading);
         }
     }
 
@@ -13916,6 +14666,7 @@ impl AtelierApp {
                             .add(theme::primary_button(icons::PLUS, "New Character"))
                             .clicked()
                         {
+                            self.close_launcher_action_modals();
                             self.local_vault_view_open = true;
                             self.local_vault_creating = true;
                             self.local_vault_importing = false;
@@ -13927,6 +14678,7 @@ impl AtelierApp {
                             .on_hover_text(open_tooltip)
                             .clicked()
                         {
+                            self.close_launcher_action_modals();
                             self.local_vault_view_open = true;
                             self.local_vault_creating = false;
                             self.local_vault_importing = false;
@@ -13946,6 +14698,7 @@ impl AtelierApp {
                         .on_hover_text(open_tooltip)
                         .clicked()
                     {
+                        self.close_launcher_action_modals();
                         self.local_vault_view_open = true;
                         self.local_vault_creating = false;
                         self.local_vault_importing = false;
@@ -13955,6 +14708,7 @@ impl AtelierApp {
                         .add(theme::primary_button(icons::PLUS, "New Character"))
                         .clicked()
                     {
+                        self.close_launcher_action_modals();
                         self.local_vault_view_open = true;
                         self.local_vault_creating = true;
                         self.local_vault_importing = false;
@@ -13968,70 +14722,183 @@ impl AtelierApp {
         });
     }
 
+    fn render_join_p2p_form_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_joining: bool,
+        in_modal: bool,
+    ) -> bool {
+        let active = self.user_profiles.active().clone();
+        let active_color = canvas::parse_hex_color(&active.accent_color);
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Joining as"));
+            ui.label(egui::RichText::new("●").size(11.0).color(active_color));
+            ui.strong(&active.display_name);
+        });
+        ui.add_space(10.0);
+        let mut enter_join = false;
+        if ui.available_width() >= 380.0 {
+            ui.horizontal(|ui| {
+                ui.label("Lobby ID");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.ticket_input)
+                        .hint_text("Lobby ID or atelier1:...")
+                        .font(egui::FontId::monospace(12.0))
+                        .desired_width(ui.available_width()),
+                );
+                if resp.changed() {
+                    self.launcher_join_modal_error = None;
+                }
+                if resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !is_joining
+                {
+                    enter_join = true;
+                }
+            });
+        } else {
+            ui.label("Lobby ID");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.ticket_input)
+                    .hint_text("Lobby ID or atelier1:...")
+                    .font(egui::FontId::monospace(12.0))
+                    .desired_width(ui.available_width()),
+            );
+            if resp.changed() {
+                self.launcher_join_modal_error = None;
+            }
+            if resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !is_joining
+            {
+                enter_join = true;
+            }
+        }
+        ui.add_space(12.0);
+        let mut join_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            let join_label = if is_joining {
+                "Connecting..."
+            } else {
+                "Join Lobby"
+            };
+            if ui
+                .add_enabled(
+                    !is_joining,
+                    theme::secondary_accent_button(icons::SIGN_IN, join_label),
+                )
+                .clicked()
+                || enter_join
+            {
+                join_clicked = true;
+            }
+            if !in_modal
+                && is_joining
+                && ui
+                    .add(theme::danger_button(icons::X, "Cancel"))
+                    .on_hover_text("Cancel the current connection attempt")
+                    .clicked()
+            {
+                self.cancel_join();
+            }
+        });
+
+        let mut started_join = false;
+        if join_clicked {
+            self.join_lobby();
+            if self.is_joining_lobby() {
+                self.launcher_join_modal_error = None;
+                started_join = true;
+            } else if in_modal {
+                self.launcher_join_modal_error = Some(self.status_message.clone());
+            }
+        }
+
+        if in_modal {
+            if let Some(err) = &self.launcher_join_modal_error {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(err)
+                            .color(theme::status_danger())
+                            .small(),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        started_join
+    }
+
     fn render_join_p2p_card(&mut self, ui: &mut egui::Ui, is_joining: bool) {
         theme::show_full_width_card(ui, |ui| {
             ui.label(theme::section_icon_title(
                 icons::BROADCAST,
                 "Join P2P Session",
             ));
-            let active = self.user_profiles.active().clone();
-            let active_color = canvas::parse_hex_color(&active.accent_color);
-            ui.horizontal(|ui| {
-                ui.label(theme::muted("Joining as"));
-                ui.label(egui::RichText::new("●").size(11.0).color(active_color));
-                ui.strong(&active.display_name);
-            });
-            ui.add_space(10.0);
-            if ui.available_width() >= 380.0 {
-                ui.horizontal(|ui| {
-                    ui.label("Lobby ID");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ticket_input)
-                            .hint_text("Lobby ID or atelier1:...")
-                            .font(egui::FontId::monospace(12.0))
-                            .desired_width(ui.available_width()),
-                    );
-                });
-            } else {
-                ui.label("Lobby ID");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ticket_input)
-                        .hint_text("Lobby ID or atelier1:...")
-                        .font(egui::FontId::monospace(12.0))
-                        .desired_width(ui.available_width()),
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let join_label = if is_joining {
-                    "Connecting..."
-                } else {
-                    "Join Lobby"
-                };
-                if ui
-                    .add_enabled(
-                        !is_joining,
-                        theme::secondary_accent_button(icons::SIGN_IN, join_label),
-                    )
-                    .clicked()
-                {
-                    self.join_lobby();
-                }
-                if is_joining
-                    && ui
-                        .add(theme::danger_button(icons::X, "Cancel"))
-                        .on_hover_text("Cancel the current connection attempt")
-                        .clicked()
-                {
-                    self.cancel_join();
-                }
-            });
+            let _ = self.render_join_p2p_form_contents(ui, is_joining, false);
         });
+    }
+
+    fn render_launcher_join_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.launcher_join_modal_open = false;
+            self.launcher_join_modal_error = None;
+            return;
+        }
+
+        let is_joining = self.is_joining_lobby();
+        let mut close_modal = false;
+        let mut started_join = false;
+
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 32.0).clamp(280.0, 440.0);
+        let modal_h_est = 220.0_f32.min((content.height() - 48.0).max(180.0));
+        let modal_pos = egui::pos2(
+            (content.left() + (content.width() - modal_w) * 0.5).floor(),
+            (content.top() + (content.height() - modal_h_est) * 0.5).floor(),
+        );
+        let modal_id = egui::Id::new("launcher_join_lobby_modal");
+        let modal_area = egui::Modal::default_area(modal_id)
+            .fixed_pos(modal_pos)
+            .fade_in(false);
+        let backdrop = if theme::palette().is_light {
+            egui::Color32::from_rgba_unmultiplied(15, 19, 27, 120)
+        } else {
+            egui::Color32::from_rgba_premultiplied(8, 10, 14, 175)
+        };
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(modal_area)
+            .backdrop_color(backdrop)
+            .frame(theme::card_frame().fill(theme::bg_panel()))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_icon_title(
+                        icons::BROADCAST,
+                        "Join P2P Session",
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(theme::icon_text(icons::X, "Close")).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_space(6.0);
+                started_join = self.render_join_p2p_form_contents(ui, is_joining, true);
+            });
+
+        if close_modal || started_join || modal_resp.should_close() {
+            self.launcher_join_modal_open = false;
+            self.launcher_join_modal_error = None;
+        }
     }
 
     fn render_player_launcher(&mut self, ui: &mut egui::Ui) {
         if self.local_vault_view_open {
             self.saved_lobby_id_popup = None;
+            self.close_launcher_action_modals();
             self.render_local_character_vault(ui);
             return;
         }
@@ -14039,6 +14906,7 @@ impl AtelierApp {
             let local_id = self.local_peer_id();
             if !self.saved_lobbies.actors_for_peer(lobby_id, &local_id).is_empty() {
                 self.saved_lobby_id_popup = None;
+                self.close_launcher_action_modals();
                 self.render_offline_draft_editor(ui);
                 return;
             }
@@ -14049,31 +14917,90 @@ impl AtelierApp {
         self.render_active_profile_bar(ui);
         ui.add_space(16.0);
 
+        let is_joining = self.is_joining_lobby();
+        if is_joining {
+            theme::show_full_width_subcard(ui, |ui| {
+                if ui.available_width() >= 460.0 {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.strong("Joining lobby...");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::danger_button(icons::X, "Cancel"))
+                                .on_hover_text("Cancel the current connection attempt")
+                                .clicked()
+                            {
+                                self.cancel_join();
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.strong("Joining lobby...");
+                    });
+                    ui.add_space(6.0);
+                    if ui
+                        .add(theme::danger_button(icons::X, "Cancel"))
+                        .on_hover_text("Cancel the current connection attempt")
+                        .clicked()
+                    {
+                        self.cancel_join();
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
+
         let profile_id = self.user_profiles.active().id.clone();
         let vault_count = self.character_vault.list_for_profile(&profile_id).len();
-        let is_joining = self.is_joining_lobby();
-        if ui.available_width() >= 920.0 {
-            ui.columns(2, |cols| {
-                self.render_local_characters_summary_card(&mut cols[0], vault_count, false);
-                self.render_join_p2p_card(&mut cols[1], is_joining);
-            });
+        if self.saved_lobbies.list().is_empty() {
+            self.saved_lobby_id_popup = None;
+            self.launcher_join_modal_open = false;
+            self.launcher_join_modal_error = None;
+            if ui.available_width() >= 920.0 {
+                ui.columns(2, |cols| {
+                    self.render_local_characters_summary_card(&mut cols[0], vault_count, false);
+                    self.render_join_p2p_card(&mut cols[1], is_joining);
+                });
+            } else {
+                self.render_local_characters_summary_card(ui, vault_count, false);
+                ui.add_space(16.0);
+                self.render_join_p2p_card(ui, is_joining);
+            }
         } else {
             self.render_local_characters_summary_card(ui, vault_count, false);
             ui.add_space(16.0);
-            self.render_join_p2p_card(ui, is_joining);
-        }
-
-        if self.saved_lobbies.list().is_empty() {
-            self.saved_lobby_id_popup = None;
-        } else {
-            ui.add_space(16.0);
             theme::show_full_width_card(ui, |ui| {
+                let card_w = ui.available_width();
                 ui.horizontal(|ui| {
                     ui.label(theme::section_icon_title(icons::USERS, "Saved Lobbies"));
                     ui.label(theme::muted(format!(
                         "({} bookmarked)",
                         self.saved_lobbies.list().len()
                     )));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let join_btn = if card_w >= 480.0 {
+                            theme::secondary_accent_button(icons::PLUS, "Join Lobby")
+                        } else {
+                            theme::secondary_accent_button(icons::PLUS, "")
+                                .min_size(egui::vec2(28.0, 24.0))
+                        };
+                        let tip = if is_joining {
+                            "Cancel or wait for the active connection attempt to finish"
+                        } else {
+                            "Join a P2P lobby by ID"
+                        };
+                        if ui
+                            .add_enabled(!is_joining, join_btn)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.launcher_join_modal_open = true;
+                            self.launcher_join_modal_error = None;
+                            self.saved_lobby_id_popup = None;
+                        }
+                    });
                 });
                 ui.add_space(8.0);
 
@@ -14262,7 +15189,11 @@ impl AtelierApp {
                     ui.ctx().copy_text(lobby_id);
                     self.status_message = String::from("Lobby ID copied.");
                 }
-                if self.pending_delete.is_none() && !self.profile_modal_open {
+                if self.pending_delete.is_none()
+                    && !self.profile_modal_open
+                    && !self.settings_modal_open
+                    && !self.launcher_join_modal_open
+                {
                     if let Some((lobby_id, btn_rect, hovered)) = id_popup_anchor {
                         if hovered {
                             self.saved_lobby_id_popup = Some(lobby_id.clone());
@@ -14300,6 +15231,7 @@ impl AtelierApp {
                             .actors_for_peer(&lobby_id, &local_id)
                             .first()
                             .map(|c| c.actor_id);
+                        self.close_launcher_action_modals();
                         self.offline_draft_lobby_id = Some(lobby_id);
                         self.offline_selected_actor_id = first_id;
                     }
@@ -14311,6 +15243,28 @@ impl AtelierApp {
     }
 
     fn render_offline_draft_editor(&mut self, ui: &mut egui::Ui) {
+        enum OfflineAction {
+            Close,
+            Discard,
+            UpdateDraft {
+                name: String,
+                sheet_json: String,
+                preserve_status: bool,
+            },
+            RemoveTraitItem {
+                field_id: String,
+                index: usize,
+                item_label: String,
+            },
+            ExecuteAction {
+                name: String,
+                sheet_json: String,
+                action: SheetAction,
+                preferred_slot_level: Option<u8>,
+                preferred_slot_is_pact: bool,
+            },
+        }
+
         let Some(lobby_id) = self.offline_draft_lobby_id.clone() else {
             return;
         };
@@ -14322,6 +15276,8 @@ impl AtelierApp {
             .cloned()
         else {
             self.offline_draft_lobby_id = None;
+            self.offline_selected_actor_id = None;
+            self.compendium_browser_target_offline_actor_id = None;
             return;
         };
         let local_id = self.local_peer_id();
@@ -14329,6 +15285,7 @@ impl AtelierApp {
         if cached.is_empty() {
             self.offline_draft_lobby_id = None;
             self.offline_selected_actor_id = None;
+            self.compendium_browser_target_offline_actor_id = None;
             return;
         }
         let selected_id = self
@@ -14344,47 +15301,39 @@ impl AtelierApp {
         } else {
             lobby.system_id.as_str()
         };
-        let pack_key = (
-            system_id.to_string(),
-            lobby
-                .system_config
-                .as_ref()
-                .map(|c| hash_str_u64(&c.manifest_json))
-                .unwrap_or(0),
-            lobby
-                .system_config
-                .as_ref()
-                .map(|c| hash_str_u64(&c.script_src))
-                .unwrap_or(0),
-        );
-        let cached_pack = self
-            .take_or_compile_standalone_pack(pack_key.clone(), || {
-                compile_pack_for_campaign(system_id, lobby.system_config.as_ref())
-                    .0
-                    .ok_or_else(|| String::from("pack unavailable"))
-            })
-            .ok();
 
-        let mut close_editor = false;
-        let mut discard_clicked = false;
-        let mut changed = false;
+        let active_profile_id = self.user_profiles.active().id.clone();
+        let active_profile_name = self.user_profiles.active().display_name.clone();
+        let linked_vault_char = self
+            .character_vault
+            .list_for_profile(&active_profile_id)
+            .into_iter()
+            .find(|c| c.link_for(&lobby_id, actor.actor_id).is_some());
+        let is_vault_linked = linked_vault_char.is_some();
+        let portrait_hash = linked_vault_char.and_then(|c| c.portrait_asset_hash.clone());
+        let portrait_tex = portrait_hash
+            .as_deref()
+            .and_then(|h| self.ensure_vault_portrait_texture(ui.ctx(), h, None));
+
+        let mut action: Option<OfflineAction> = None;
 
         theme::show_full_width_card(ui, |ui| {
-            let draw_status_and_discard = |ui: &mut egui::Ui, discard_clicked: &mut bool| {
-                if actor.dirty && ui.button("Discard Draft").clicked() {
-                    *discard_clicked = true;
-                }
-                if actor.dirty {
-                    ui.label(
-                        egui::RichText::new("Unsynced Draft")
-                            .size(11.0)
-                            .color(theme::ACCENT_BRASS)
-                            .strong(),
-                    );
-                } else {
-                    ui.label(theme::muted(format!("Base rev {}", actor.base_rev)));
-                }
-            };
+            let draw_status_and_discard =
+                |ui: &mut egui::Ui, action: &mut Option<OfflineAction>| {
+                    if actor.dirty && ui.button("Discard Draft").clicked() {
+                        *action = Some(OfflineAction::Discard);
+                    }
+                    if actor.dirty {
+                        ui.label(
+                            egui::RichText::new("Unsynced Draft")
+                                .size(11.0)
+                                .color(theme::accent())
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(theme::muted(format!("Base rev {}", actor.base_rev)));
+                    }
+                };
 
             if ui.available_width() >= 560.0 {
                 ui.horizontal(|ui| {
@@ -14393,7 +15342,7 @@ impl AtelierApp {
                         .on_hover_text("Return to Player menu")
                         .clicked()
                     {
-                        close_editor = true;
+                        action = Some(OfflineAction::Close);
                     }
                     ui.separator();
                     ui.label(theme::section_icon_title(
@@ -14401,7 +15350,7 @@ impl AtelierApp {
                         &format!("Offline Character Sheets — {}", lobby.campaign_name),
                     ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        draw_status_and_discard(ui, &mut discard_clicked);
+                        draw_status_and_discard(ui, &mut action);
                     });
                 });
             } else {
@@ -14411,7 +15360,7 @@ impl AtelierApp {
                         .on_hover_text("Return to Player menu")
                         .clicked()
                     {
-                        close_editor = true;
+                        action = Some(OfflineAction::Close);
                     }
                     ui.separator();
                     ui.label(theme::section_icon_title(
@@ -14421,7 +15370,7 @@ impl AtelierApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    draw_status_and_discard(ui, &mut discard_clicked);
+                    draw_status_and_discard(ui, &mut action);
                 });
             }
             ui.add_space(8.0);
@@ -14448,58 +15397,346 @@ impl AtelierApp {
                                 .clicked()
                             {
                                 self.offline_selected_actor_id = Some(c.actor_id);
+                                self.compendium_browser_target_offline_actor_id = Some(c.actor_id);
                             }
                         }
                     });
             });
-            ui.add_space(6.0);
+        });
 
-            ui.horizontal(|ui| {
-                ui.label(theme::muted("Name"));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut actor.draft_name)
-                            .desired_width(ui.available_width()),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
+        ui.add_space(12.0);
+        let pack_key = (
+            system_id.to_string(),
+            lobby
+                .system_config
+                .as_ref()
+                .map(|c| hash_str_u64(&c.manifest_json))
+                .unwrap_or(0),
+            lobby
+                .system_config
+                .as_ref()
+                .map(|c| hash_str_u64(&c.script_src))
+                .unwrap_or(0),
+        );
+        theme::show_full_width_card(ui, |ui| {
+            let mut changed = false;
+            match self.take_or_compile_standalone_pack(pack_key, || {
+                compile_pack_for_campaign(system_id, lobby.system_config.as_ref())
+                    .0
+                    .ok_or_else(|| String::from("pack unavailable"))
+            }) {
+                Ok(cached_pack) => {
+                    let edition = cached_pack
+                        .pack
+                        .manifest
+                        .config
+                        .get("edition")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let sys_name = system_display_name(system_id);
+                    let meta_badge = match edition.as_deref() {
+                        Some(ed) => format!("{sys_name} · {ed} · rev {}", actor.base_rev),
+                        None => format!("{sys_name} · rev {}", actor.base_rev),
+                    };
 
-            let mut pending_trait_remove = None;
-            if let Some(cp) = &cached_pack {
-                let target_key = format!("offline:{lobby_id}:{}", actor.actor_id);
-                let mut cached_sheet = self.take_or_build_standalone_sheet_cache(
-                    target_key,
-                    &actor.draft_sheet_json,
-                    &cp.cache_key,
-                    &cp.pack,
-                );
-                render_pack_sections_with_derived(
-                    ui,
-                    "offline",
-                    actor.actor_id,
-                    &cp.pack,
-                    &cached_sheet.derived,
-                    &mut cached_sheet.parsed_sheet,
-                    true,
-                    &mut changed,
-                    &mut pending_trait_remove,
-                );
-                if changed {
-                    if let Ok(json) = serde_json::to_string(&cached_sheet.parsed_sheet) {
-                        actor.draft_sheet_json = json;
+                    let target_key = format!("offline:{lobby_id}:{}", actor.actor_id);
+                    let mut cached_sheet = self.take_or_build_standalone_sheet_cache(
+                        target_key,
+                        &actor.draft_sheet_json,
+                        &cached_pack.cache_key,
+                        &cached_pack.pack,
+                    );
+                    let mut ops = CharSheetDeferredOps::default();
+                    let mut working_actor = ActorRecord {
+                        id: actor.actor_id,
+                        name: actor.draft_name.clone(),
+                        owner_peer_id: Some(local_id.clone()),
+                        owner_name: Some(active_profile_name),
+                        sheet_json: actor.draft_sheet_json.clone(),
+                        rev: actor.base_rev,
+                        vault_linked: is_vault_linked,
+                        created_at: 0,
+                        updated_at: actor.updated_at as i64,
+                    };
+                    let offline_sheet_ctx = CharSheetContext {
+                        id_scope: "offline",
+                        is_standalone_vault: true,
+                        actors: &[],
+                        actor_kinds: &[],
+                        vault_chars: &[],
+                        compatible_vault_chars: &[],
+                        lobby_id_opt: Some(&lobby_id),
+                        local_peer_id: &local_id,
+                        actor_challenges: &[],
+                        transfer_targets: &[],
+                        existing_scene_token_id: None,
+                        has_active_scene: false,
+                        can_edit: true,
+                    };
+                    let header_meta = CharacterHeaderMeta {
+                        portrait_tex,
+                        meta_badge: &meta_badge,
+                        show_gm_controls: false,
+                        show_read_only_hint: false,
+                        edition: edition.as_deref(),
+                    };
+                    self.render_character_header_card(
+                        ui,
+                        &header_meta,
+                        Some(&cached_pack.pack),
+                        Some(&mut cached_sheet.parsed_sheet),
+                        Some(&cached_sheet.derived),
+                        &offline_sheet_ctx,
+                        &mut working_actor,
+                        &mut changed,
+                        &mut ops,
+                    );
+                    if changed {
+                        actor.draft_name = working_actor.name.clone();
                     }
-                    self.standalone_sheet_cache = None;
-                } else {
-                    self.standalone_sheet_cache = Some(cached_sheet);
+
+                    let mut runtime = SheetRuntimeData {
+                        pack: &cached_pack.pack,
+                        sheet: &mut cached_sheet.parsed_sheet,
+                        derived: &mut cached_sheet.derived,
+                        actions: &mut cached_sheet.actions,
+                        inventory: &mut cached_sheet.inventory,
+                        currency: &mut cached_sheet.currency,
+                        defenses: &mut cached_sheet.defenses,
+                        actor_kind: &cached_sheet.actor_kind,
+                        has_creature_statblock: cached_sheet.has_creature_statblock,
+                        hp: cached_sheet.hp,
+                    };
+                    if changed {
+                        runtime.refresh_derived_and_actions(&mut working_actor);
+                    }
+
+                    ui.add_space(6.0);
+                    self.render_character_sheet_body(
+                        ui,
+                        &mut runtime,
+                        &offline_sheet_ctx,
+                        &mut working_actor,
+                        &mut changed,
+                        &mut ops,
+                    );
+
+                    let mut invalidate_cache = changed;
+                    if let Some((field_id, index, item_label)) = ops.pending_trait_remove {
+                        action = Some(OfflineAction::RemoveTraitItem {
+                            field_id,
+                            index,
+                            item_label,
+                        });
+                    } else if let Some((act, preferred_slot_level, preferred_slot_is_pact)) =
+                        ops.exec_action
+                    {
+                        invalidate_cache = true;
+                        action = Some(OfflineAction::ExecuteAction {
+                            name: actor.draft_name.clone(),
+                            sheet_json: working_actor.sheet_json.clone(),
+                            action: act,
+                            preferred_slot_level,
+                            preferred_slot_is_pact,
+                        });
+                    } else if let Some((arr_key, act_id)) = ops.uses_reset_op {
+                        if let Some(patched) =
+                            reset_action_uses(&working_actor.sheet_json, &arr_key, &act_id)
+                        {
+                            invalidate_cache = true;
+                            action = Some(OfflineAction::UpdateDraft {
+                                name: actor.draft_name.clone(),
+                                sheet_json: patched,
+                                preserve_status: false,
+                            });
+                        }
+                    } else if let Some((arr_key, act_id)) = ops.remove_action_op {
+                        if let Some(patched) =
+                            remove_sheet_action(&working_actor.sheet_json, &arr_key, &act_id)
+                        {
+                            invalidate_cache = true;
+                            action = Some(OfflineAction::UpdateDraft {
+                                name: actor.draft_name.clone(),
+                                sheet_json: patched,
+                                preserve_status: false,
+                            });
+                        }
+                    } else if let Some(rest_kind) = ops.rest_op {
+                        let rest_edition = edition.as_deref().unwrap_or("2014");
+                        if let Some((patched, summary)) =
+                            apply_dnd5e_rest(&working_actor.sheet_json, rest_kind, rest_edition)
+                        {
+                            invalidate_cache = true;
+                            self.status_message = format_rest_status_message(
+                                &actor.draft_name,
+                                rest_kind,
+                                &summary,
+                            );
+                            action = Some(OfflineAction::UpdateDraft {
+                                name: actor.draft_name.clone(),
+                                sheet_json: patched,
+                                preserve_status: true,
+                            });
+                        }
+                    } else if changed && !actor.draft_name.trim().is_empty() {
+                        action = Some(OfflineAction::UpdateDraft {
+                            name: actor.draft_name.clone(),
+                            sheet_json: working_actor.sheet_json.clone(),
+                            preserve_status: false,
+                        });
+                    }
+
+                    if let Some((action_id, action_label)) = ops.trigger_check {
+                        let mode_id = if self.actor_roll_mode_id.is_empty() {
+                            cached_pack.pack.default_roll_mode_id()
+                        } else {
+                            self.actor_roll_mode_id.clone()
+                        };
+                        match cached_pack.pack.build_roll_expression(
+                            &cached_sheet.parsed_sheet,
+                            &action_id,
+                            &mode_id,
+                        ) {
+                            Ok(expr) => match dice::evaluate(&expr) {
+                                Ok(outcome) => {
+                                    let mode_label = cached_pack.pack.roll_mode_label(&mode_id);
+                                    let label = if mode_label.is_empty() {
+                                        action_label
+                                    } else {
+                                        format!("{action_label} ({mode_label})")
+                                    };
+                                    self.status_message = format!(
+                                        "{} rolled [{label}] {}",
+                                        actor.draft_name,
+                                        outcome.summary_with_target(None)
+                                    );
+                                }
+                                Err(err) => {
+                                    self.status_message = format!("Check roll error: {err}");
+                                }
+                            },
+                            Err(err) => {
+                                self.status_message = format!("Check script error: {err}");
+                            }
+                        }
+                    }
+
+                    if invalidate_cache {
+                        self.standalone_sheet_cache = None;
+                    } else {
+                        self.standalone_sheet_cache = Some(cached_sheet);
+                    }
+                    self.standalone_pack_cache = Some(cached_pack);
+                }
+                Err(err) => {
+                    let meta_badge = format!(
+                        "{} · rev {}",
+                        system_display_name(system_id),
+                        actor.base_rev
+                    );
+                    if ui.available_width() >= 460.0 {
+                        ui.horizontal(|ui| {
+                            if let Some(tex_id) = portrait_tex {
+                                ui.image((tex_id, egui::vec2(36.0, 36.0)));
+                            }
+                            ui.label(theme::muted("Name"));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut actor.draft_name)
+                                        .desired_width((ui.available_width() - 220.0).max(120.0)),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label(theme::muted(&meta_badge));
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if let Some(tex_id) = portrait_tex {
+                                ui.image((tex_id, egui::vec2(36.0, 36.0)));
+                            }
+                            ui.label(theme::muted("Name"));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut actor.draft_name)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.label(theme::muted(&meta_badge));
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("Sheet pack compile error: {err}"))
+                            .color(theme::status_danger()),
+                    );
+                    if changed && !actor.draft_name.trim().is_empty() {
+                        action = Some(OfflineAction::UpdateDraft {
+                            name: actor.draft_name.clone(),
+                            sheet_json: actor.draft_sheet_json.clone(),
+                            preserve_status: false,
+                        });
+                    }
                 }
             }
-            if let Some((field_id, index, item_label)) = pending_trait_remove {
+        });
+
+        match action {
+            Some(OfflineAction::Close) => {
+                self.offline_draft_lobby_id = None;
+                self.offline_selected_actor_id = None;
+                self.compendium_browser_target_offline_actor_id = None;
+            }
+            Some(OfflineAction::Discard) => {
+                match self.saved_lobbies.discard_actor_draft(
+                    &lobby_id,
+                    &local_id,
+                    actor.actor_id,
+                    current_unix_seconds(),
+                ) {
+                    Ok(_) => {
+                        self.standalone_sheet_cache = None;
+                        self.status_message =
+                            format!("Discarded offline draft for '{}'.", actor.base_name);
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Discard draft error: {err}");
+                    }
+                }
+            }
+            Some(OfflineAction::UpdateDraft {
+                name,
+                sheet_json,
+                preserve_status,
+            }) => {
+                if let Err(err) = self.saved_lobbies.update_actor_draft(
+                    &lobby_id,
+                    &local_id,
+                    actor.actor_id,
+                    &name,
+                    &sheet_json,
+                    current_unix_seconds(),
+                ) {
+                    self.status_message = format!("Offline draft save error: {err}");
+                } else {
+                    self.standalone_sheet_cache = None;
+                    if !preserve_status {
+                        self.status_message = format!("Saved offline draft for '{}'.", name.trim());
+                    }
+                }
+            }
+            Some(OfflineAction::RemoveTraitItem {
+                field_id,
+                index,
+                item_label,
+            }) => {
                 self.pending_delete = Some(PendingDeleteAction::TraitListItem {
                     target: TraitRemoveTarget::OfflineActor {
-                        lobby_id: lobby_id.clone(),
+                        lobby_id,
                         actor_id: actor.actor_id,
                     },
                     field_id,
@@ -14507,42 +15744,24 @@ impl AtelierApp {
                     item_label,
                 });
             }
-        });
-        if let Some(cp) = cached_pack {
-            self.standalone_pack_cache = Some(cp);
-        }
-
-        if close_editor {
-            self.offline_draft_lobby_id = None;
-            self.offline_selected_actor_id = None;
-        } else if discard_clicked {
-            match self.saved_lobbies.discard_actor_draft(
-                &lobby_id,
-                &local_id,
-                actor.actor_id,
-                current_unix_seconds(),
-            ) {
-                Ok(_) => {
-                    self.status_message =
-                        format!("Discarded offline draft for '{}'.", actor.base_name);
-                }
-                Err(err) => {
-                    self.status_message = format!("Discard draft error: {err}");
-                }
+            Some(OfflineAction::ExecuteAction {
+                name,
+                sheet_json,
+                action,
+                preferred_slot_level,
+                preferred_slot_is_pact,
+            }) => {
+                self.execute_offline_draft_action(
+                    &lobby_id,
+                    actor.actor_id,
+                    &name,
+                    sheet_json,
+                    &action,
+                    preferred_slot_level,
+                    preferred_slot_is_pact,
+                );
             }
-        } else if changed {
-            if let Err(err) = self.saved_lobbies.update_actor_draft(
-                &lobby_id,
-                &local_id,
-                actor.actor_id,
-                &actor.draft_name,
-                &actor.draft_sheet_json,
-                current_unix_seconds(),
-            ) {
-                self.status_message = format!("Offline draft save error: {err}");
-            } else {
-                self.status_message = format!("Saved offline draft for '{}'.", actor.draft_name);
-            }
+            None => {}
         }
     }
 
@@ -14897,7 +16116,7 @@ impl AtelierApp {
                         let msg = err.to_string();
                         ui.label(
                             egui::RichText::new(&msg)
-                                .color(theme::STATUS_DANGER)
+                                .color(theme::status_danger())
                                 .small(),
                         );
                         setup_error = Some(msg);
@@ -15328,7 +16547,7 @@ impl AtelierApp {
                                                 ui.label(
                                                     egui::RichText::new("Local Ahead")
                                                         .size(11.0)
-                                                        .color(theme::ACCENT_BRASS)
+                                                        .color(theme::accent())
                                                         .strong(),
                                                 );
                                             }
@@ -15558,7 +16777,7 @@ impl AtelierApp {
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(format!("Sheet pack compile error: {err}"))
-                                    .color(theme::STATUS_DANGER),
+                                    .color(theme::status_danger()),
                             );
                             if changed && !selected.name.trim().is_empty() {
                                 action = Some(VaultAction::UpdateSheet {
@@ -15777,7 +16996,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -16066,7 +17285,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -16094,7 +17313,7 @@ impl AtelierApp {
                             theme::show_full_width_subcard(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(err).color(theme::STATUS_DANGER),
+                                        egui::RichText::new(err).color(theme::status_danger()),
                                     )
                                     .wrap(),
                                 );
@@ -16177,7 +17396,7 @@ impl AtelierApp {
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(err)
-                                                            .color(theme::STATUS_DANGER),
+                                                            .color(theme::status_danger()),
                                                     )
                                                     .wrap(),
                                                 );
@@ -16221,7 +17440,7 @@ impl AtelierApp {
                                                         if in_vault {
                                                             ui.label(
                                                                 egui::RichText::new("In Vault")
-                                                                    .color(theme::STATUS_OK)
+                                                                    .color(theme::status_ok())
                                                                     .small(),
                                                             );
                                                         }
@@ -16790,7 +18009,7 @@ impl AtelierApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .fixed_size(egui::vec2(520.0, 520.0))
-            .frame(theme::card_frame().fill(theme::BG_PANEL))
+            .frame(theme::card_frame().fill(theme::bg_panel()))
             .show(ctx, |ui| {
                 ui.label(theme::muted(
                     "Each profile carries its own display name, accent color, and persistent P2P identity.",
@@ -16812,7 +18031,7 @@ impl AtelierApp {
                                         ui.label(
                                             egui::RichText::new("Active")
                                                 .size(11.0)
-                                                .color(theme::STATUS_OK)
+                                                .color(theme::status_ok())
                                                 .strong(),
                                         );
                                     }
@@ -17036,7 +18255,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -17733,6 +18952,59 @@ impl AtelierApp {
             }
         }
 
+        let offline_lobby_id_for_browser = if !has_campaign {
+            self.offline_draft_lobby_id.clone()
+        } else {
+            None
+        };
+        let offline_targets: Vec<(i64, String)> = if let Some(ref lid) =
+            offline_lobby_id_for_browser
+        {
+            let entry_system_id = active_entry_meta
+                .as_ref()
+                .map(|a| a.system_id.as_str())
+                .unwrap_or("");
+            let local_id = self.local_peer_id();
+            let compatible_lobby = self
+                .saved_lobbies
+                .list()
+                .iter()
+                .find(|l| &l.lobby_id == lid)
+                .is_some_and(|l| {
+                    l.system_id.is_empty()
+                        || entry_system_id.is_empty()
+                        || l.system_id.eq_ignore_ascii_case(entry_system_id)
+                });
+            if compatible_lobby {
+                let raw: Vec<(i64, String, String)> = self
+                    .saved_lobbies
+                    .actors_for_peer(lid, &local_id)
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            c.actor_id,
+                            c.draft_name.clone(),
+                            extract_actor_kind(&c.draft_sheet_json),
+                        )
+                    })
+                    .collect();
+                format_campaign_target_labels(raw)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut selected_offline_target: Option<i64> = self
+            .compendium_browser_target_offline_actor_id
+            .filter(|id| offline_targets.iter().any(|(tid, _)| tid == id))
+            .or_else(|| {
+                self.offline_selected_actor_id
+                    .filter(|id| offline_targets.iter().any(|(tid, _)| tid == id))
+            })
+            .or_else(|| offline_targets.first().map(|(id, _)| *id));
+        let mut offline_target_changed = false;
+
         let vault_targets: Vec<(String, String)> =
             if !has_campaign && (self.local_vault_view_open || self.launcher_role.is_some()) {
                 let entry_system_id = active_entry_meta
@@ -17827,7 +19099,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -18354,6 +19626,8 @@ impl AtelierApp {
                             let draw_entry_preview = |ui: &mut egui::Ui,
                                                       selected_actor: &mut Option<i64>,
                                                       actor_changed: &mut bool,
+                                                      selected_offline: &mut Option<i64>,
+                                                      offline_changed: &mut bool,
                                                       selected_vault: &mut Option<String>,
                                                       vault_changed: &mut bool,
                                                       add_campaign: &mut Option<(String, CompendiumEntry)>,
@@ -18368,7 +19642,10 @@ impl AtelierApp {
                                         active.source.as_deref(),
                                         preview_max_h,
                                     );
-                                    if has_campaign || !vault_targets.is_empty() {
+                                    if has_campaign
+                                        || !offline_targets.is_empty()
+                                        || !vault_targets.is_empty()
+                                    {
                                         ui.add_space(8.0);
                                         ui.horizontal_wrapped(|ui| {
                                             if has_gm_access
@@ -18417,6 +19694,27 @@ impl AtelierApp {
                                                             active.entry.clone(),
                                                         ));
                                                     }
+                                                } else if !has_campaign
+                                                    && !offline_targets.is_empty()
+                                                {
+                                                    if let (Some(lobby_id), Some(target_id)) = (
+                                                        offline_lobby_id_for_browser.as_deref(),
+                                                        render_compendium_target_apply_controls(
+                                                            ui,
+                                                            &offline_targets,
+                                                            selected_offline,
+                                                            offline_changed,
+                                                        ),
+                                                    ) {
+                                                        *add_char = Some((
+                                                            CompendiumApplyTarget::OfflineActor {
+                                                                lobby_id: lobby_id.to_string(),
+                                                                actor_id: target_id,
+                                                            },
+                                                            active.pack_id.clone(),
+                                                            active.entry.clone(),
+                                                        ));
+                                                    }
                                                 } else if !has_campaign && !vault_targets.is_empty()
                                                 {
                                                     if let Some(target_id) =
@@ -18453,6 +19751,8 @@ impl AtelierApp {
                                         &mut cols[1],
                                         &mut selected_campaign_target,
                                         &mut campaign_target_changed,
+                                        &mut selected_offline_target,
+                                        &mut offline_target_changed,
                                         &mut selected_vault_target,
                                         &mut vault_target_changed,
                                         &mut add_campaign_target,
@@ -18469,6 +19769,8 @@ impl AtelierApp {
                                     ui,
                                     &mut selected_campaign_target,
                                     &mut campaign_target_changed,
+                                    &mut selected_offline_target,
+                                    &mut offline_target_changed,
                                     &mut selected_vault_target,
                                     &mut vault_target_changed,
                                     &mut add_campaign_target,
@@ -18484,6 +19786,9 @@ impl AtelierApp {
         self.compendium_browser_open = open;
         if campaign_target_changed {
             self.compendium_browser_target_actor_id = selected_campaign_target;
+        }
+        if offline_target_changed {
+            self.compendium_browser_target_offline_actor_id = selected_offline_target;
         }
         if vault_target_changed {
             self.compendium_browser_target_vault_id = selected_vault_target;
@@ -18501,6 +19806,11 @@ impl AtelierApp {
             match target {
                 CompendiumApplyTarget::CampaignActor(actor_id) => {
                     let _ = self.add_compendium_entry_to_actor(actor_id, &pack_id, &entry);
+                }
+                CompendiumApplyTarget::OfflineActor { lobby_id, actor_id } => {
+                    let _ = self.add_compendium_entry_to_offline_actor(
+                        &lobby_id, actor_id, &pack_id, &entry,
+                    );
                 }
                 CompendiumApplyTarget::VaultCharacter(local_id) => {
                     let _ =
@@ -18545,7 +19855,7 @@ impl AtelierApp {
                             ui.label(
                                 egui::RichText::new("● CONNECTED")
                                     .size(11.5)
-                                    .color(theme::STATUS_OK)
+                                    .color(theme::status_ok())
                                     .strong(),
                             );
                             ui.label(egui::RichText::new("●").size(10.0).color(active_color));
@@ -18567,7 +19877,7 @@ impl AtelierApp {
                             ui.label(
                                 egui::RichText::new("● LIVE")
                                     .size(11.5)
-                                    .color(theme::STATUS_OK)
+                                    .color(theme::status_ok())
                                     .strong(),
                             );
                             if let Some(ticket) = &self.host_ticket {
@@ -18611,6 +19921,16 @@ impl AtelierApp {
                             .clicked()
                         {
                             self.drawer_open = !self.drawer_open;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.settings_modal_open,
+                                theme::icon_text(icons::GEAR, ""),
+                            )
+                            .on_hover_text("General Settings")
+                            .clicked()
+                        {
+                            self.settings_modal_open = !self.settings_modal_open;
                         }
                     });
                 });
@@ -18673,21 +19993,21 @@ impl AtelierApp {
                             ui.label(
                                 egui::RichText::new("CO-GM")
                                     .size(11.0)
-                                    .color(theme::ACCENT_BRASS)
+                                    .color(theme::accent())
                                     .strong(),
                             );
                         } else if self.is_remote_player {
                             ui.label(
                                 egui::RichText::new("PLAYER")
                                     .size(11.0)
-                                    .color(theme::ACCENT_SAPPHIRE)
+                                    .color(theme::accent_secondary())
                                     .strong(),
                             );
                         } else {
                             ui.label(
                                 egui::RichText::new("GM")
                                     .size(11.0)
-                                    .color(theme::ACCENT_BRASS)
+                                    .color(theme::accent())
                                     .strong(),
                             );
                         }
@@ -18842,6 +20162,8 @@ impl AtelierApp {
                                 CanvasInputMode::Trackpad => CanvasInputMode::Mouse,
                                 CanvasInputMode::Mouse => CanvasInputMode::Auto,
                             };
+                            self.app_settings.canvas_input_mode = self.canvas.input_mode;
+                            let _ = self.app_settings.save(&self.settings_path);
                         }
                         ui.separator();
                         ui.label(theme::mono(format!("{:.0}%", self.canvas.camera.zoom * 100.0)));
@@ -19049,7 +20371,7 @@ impl AtelierApp {
                                     egui::RichText::new(&map_name)
                                         .size(12.5)
                                         .strong()
-                                        .color(theme::ACCENT_BRASS),
+                                        .color(theme::accent()),
                                 )
                                 .truncate(),
                             )
@@ -19104,7 +20426,7 @@ impl AtelierApp {
                 ui.label(
                     egui::RichText::new("Grid")
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 )
                 .on_hover_text("Applies only to this placed copy");
                 ui.horizontal(|ui| {
@@ -19319,7 +20641,7 @@ impl AtelierApp {
                                         egui::RichText::new(&title)
                                             .size(12.5)
                                             .strong()
-                                            .color(theme::ACCENT_BRASS),
+                                            .color(theme::accent()),
                                     )
                                     .truncate(),
                                 )
@@ -19440,7 +20762,7 @@ impl AtelierApp {
                                                     egui::RichText::new(&title)
                                                         .size(12.5)
                                                         .strong()
-                                                        .color(theme::ACCENT_BRASS),
+                                                        .color(theme::accent()),
                                                 )
                                                 .truncate(),
                                             )
@@ -19786,7 +21108,7 @@ impl AtelierApp {
                                 egui::RichText::new(&toast.title)
                                     .size(12.0)
                                     .strong()
-                                    .color(theme::ACCENT_BRASS),
+                                    .color(theme::accent()),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -19931,9 +21253,9 @@ impl AtelierApp {
                     egui::Sense::click_and_drag(),
                 );
                 let grip_color = if resize_resp.dragged() || resize_resp.hovered() {
-                    theme::ACCENT_BRASS
+                    theme::accent()
                 } else {
-                    theme::BORDER_SUBTLE
+                    theme::border_subtle()
                 };
                 let grip_h = (bar_rect.height() - 18.0).clamp(14.0, 36.0);
                 let grip_rect = egui::Rect::from_center_size(
@@ -20034,13 +21356,13 @@ impl AtelierApp {
                     ui.label(
                         egui::RichText::new(&short_name)
                             .size(12.0)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     )
                     .on_hover_text(name);
                     ui.label(
                         egui::RichText::new(format!("· {placement_count} {map_word}"))
                             .size(12.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 });
                 if *placement_count > 0 {
@@ -20173,7 +21495,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -20263,7 +21585,7 @@ impl AtelierApp {
                             if let Some(err) = &import_error {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(err).color(theme::STATUS_DANGER));
+                                    ui.label(egui::RichText::new(err).color(theme::status_danger()));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -20326,7 +21648,7 @@ impl AtelierApp {
                                                     egui::CornerRadius::same(
                                                         theme::RADIUS_CONTROL,
                                                     ),
-                                                    theme::BG_INPUT,
+                                                    theme::bg_input(),
                                                 );
                                                 ui.painter().rect_stroke(
                                                     thumb_rect,
@@ -20335,7 +21657,7 @@ impl AtelierApp {
                                                     ),
                                                     egui::Stroke::new(
                                                         1.0_f32,
-                                                        theme::ACCENT_BRASS,
+                                                        theme::accent(),
                                                     ),
                                                     egui::StrokeKind::Middle,
                                                 );
@@ -20348,7 +21670,7 @@ impl AtelierApp {
                                                     ui.label(
                                                         egui::RichText::new(name)
                                                             .strong()
-                                                            .color(theme::TEXT_PRIMARY),
+                                                            .color(theme::text_primary()),
                                                     );
                                                     ui.label(theme::muted(format!(
                                                         "{} • {}",
@@ -20393,7 +21715,7 @@ impl AtelierApp {
                                                         egui::CornerRadius::same(
                                                             theme::RADIUS_CONTROL,
                                                         ),
-                                                        theme::BG_INPUT,
+                                                        theme::bg_input(),
                                                     );
                                                     ui.painter().rect_stroke(
                                                         thumb_rect,
@@ -20402,7 +21724,7 @@ impl AtelierApp {
                                                         ),
                                                         egui::Stroke::new(
                                                             1.0_f32,
-                                                            theme::BORDER_SUBTLE,
+                                                            theme::border_subtle(),
                                                         ),
                                                         egui::StrokeKind::Middle,
                                                     );
@@ -20442,7 +21764,7 @@ impl AtelierApp {
                                                             egui::Align2::CENTER_CENTER,
                                                             "No Image",
                                                             egui::FontId::proportional(10.5),
-                                                            theme::TEXT_MUTED,
+                                                            theme::text_muted(),
                                                         );
                                                     }
 
@@ -20833,7 +22155,7 @@ impl AtelierApp {
                 }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::BG_PANEL).show(ui, |ui| {
+                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.set_max_size(egui::vec2(inner_w, inner_h));
 
@@ -20957,7 +22279,7 @@ impl AtelierApp {
                                                         ui.label(
                                                             egui::RichText::new("Active")
                                                                 .size(12.0)
-                                                                .color(theme::STATUS_OK)
+                                                                .color(theme::status_ok())
                                                                 .strong(),
                                                         );
                                                     } else if ui
@@ -21048,7 +22370,7 @@ impl AtelierApp {
                                                         egui::Label::new(
                                                             egui::RichText::new(map_name)
                                                                 .strong()
-                                                                .color(theme::TEXT_PRIMARY),
+                                                                .color(theme::text_primary()),
                                                         )
                                                         .truncate(),
                                                     )
@@ -21234,9 +22556,9 @@ impl AtelierApp {
                 for peer in &self.peers {
                     ui.horizontal(|ui| {
                         let (badge, color) = if peer.is_gm {
-                            ("GM", theme::ACCENT_BRASS)
+                            ("GM", theme::accent())
                         } else if peer.is_co_gm {
-                            ("Co-GM", theme::ACCENT_BRASS)
+                            ("Co-GM", theme::accent())
                         } else {
                             ("Player", canvas::parse_hex_color(&peer.accent_color))
                         };
@@ -21276,13 +22598,13 @@ impl AtelierApp {
                     ui.label(theme::muted("Saved Co-GMs (offline)"));
                     for co_gm in &offline_co_gms {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("●").size(10.0).color(theme::TEXT_MUTED));
+                            ui.label(egui::RichText::new("●").size(10.0).color(theme::text_muted()));
                             ui.label(&co_gm.nickname)
                                 .on_hover_text(format!("Peer ID: {}", co_gm.peer_id));
                             ui.label(
                                 egui::RichText::new("Co-GM")
                                     .size(11.0)
-                                    .color(theme::ACCENT_BRASS),
+                                    .color(theme::accent()),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -21332,12 +22654,12 @@ impl AtelierApp {
             let mut player_end_turn_actor_id: Option<i64> = None;
             theme::show_full_width_subcard(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("●").size(10.0).color(theme::STATUS_OK));
+                    ui.label(egui::RichText::new("●").size(10.0).color(theme::status_ok()));
                     ui.label(
                         egui::RichText::new(format!("R{round}"))
                             .size(11.5)
                             .strong()
-                            .color(theme::STATUS_OK),
+                            .color(theme::status_ok()),
                     );
                     if ui
                         .selectable_label(false, egui::RichText::new(&active_name).strong())
@@ -21536,7 +22858,7 @@ impl AtelierApp {
                             egui::RichText::new(format!("Active · Round {round}"))
                                 .size(12.0)
                                 .strong()
-                                .color(theme::STATUS_OK),
+                                .color(theme::status_ok()),
                         );
                     } else {
                         ui.label(theme::muted(format!("Standby · {entry_count} ready")));
@@ -21806,14 +23128,14 @@ impl AtelierApp {
                         .fill(if is_current {
                             LOG_STATUS_OK_BG
                         } else {
-                            theme::BG_CARD
+                            theme::bg_card()
                         })
                         .stroke(egui::Stroke::new(
                             if is_current { 1.5_f32 } else { 1.0_f32 },
                             if is_current {
-                                theme::STATUS_OK
+                                theme::status_ok()
                             } else {
-                                theme::BORDER_SUBTLE
+                                theme::border_subtle()
                             },
                         ))
                         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
@@ -21829,7 +23151,7 @@ impl AtelierApp {
                                 ui.label(
                                     egui::RichText::new(icons::PLAY)
                                         .size(12.0)
-                                        .color(theme::STATUS_OK),
+                                        .color(theme::status_ok()),
                                 );
                             }
                             let kind_tag = match entry.actor_kind.as_str() {
@@ -21852,9 +23174,9 @@ impl AtelierApp {
                                     false,
                                     egui::RichText::new(&entry.name).strong().color(
                                         if entry.hidden_from_players {
-                                            theme::TEXT_MUTED
+                                            theme::text_muted()
                                         } else {
-                                            theme::TEXT_PRIMARY
+                                            theme::text_primary()
                                         },
                                     ),
                                 )
@@ -21862,7 +23184,7 @@ impl AtelierApp {
                             {
                                 select_entry = Some((resolved_token, entry.actor_id));
                             }
-                            ui.label(egui::RichText::new(kind_tag).size(10.5).color(theme::TEXT_MUTED));
+                            ui.label(egui::RichText::new(kind_tag).size(10.5).color(theme::text_muted()));
 
                             if let Some(actor) = entry
                                 .actor_id
@@ -21877,7 +23199,7 @@ impl AtelierApp {
                                             egui::RichText::new(format!("{hp}/{max_hp}"))
                                                 .size(11.0)
                                                 .family(egui::FontFamily::Monospace)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                     }
                                 }
@@ -21934,9 +23256,9 @@ impl AtelierApp {
                                     render_log_pill(
                                         ui,
                                         entry.initiative.to_string(),
-                                        theme::ACCENT_BRASS,
-                                        theme::ACCENT_BRASS_BG,
-                                        theme::ACCENT_BRASS,
+                                        theme::accent(),
+                                        theme::accent_bg(),
+                                        theme::accent(),
                                         true,
                                     );
                                 }
@@ -22389,7 +23711,7 @@ impl AtelierApp {
                         server_name, conflict.peer_nickname, conflict.base_rev, server_rev
                     ))
                     .strong()
-                    .color(theme::ACCENT_BRASS),
+                    .color(theme::accent()),
                 );
                 if conflict.draft_name != server_name {
                     ui.label(theme::muted(format!(
@@ -23142,7 +24464,7 @@ impl AtelierApp {
                                     13.0,
                                     egui::FontFamily::Name("phosphor".into()),
                                 ),
-                                theme::TEXT_MUTED,
+                                theme::text_muted(),
                             );
                         }
                         resp
@@ -23282,7 +24604,7 @@ impl AtelierApp {
                                                 let badge_galley = ui.painter().layout_no_wrap(
                                                     String::from(kind_badge),
                                                     egui::FontId::proportional(11.5),
-                                                    theme::TEXT_MUTED,
+                                                    theme::text_muted(),
                                                 );
                                                 let badge_w = badge_galley.size().x;
                                                 let badge_pos = egui::pos2(
@@ -23328,7 +24650,7 @@ impl AtelierApp {
                                                 ui.painter().galley(
                                                     badge_pos,
                                                     badge_galley,
-                                                    theme::TEXT_MUTED,
+                                                    theme::text_muted(),
                                                 );
                                             }
                                             let row_resp = if is_linked {
@@ -23770,7 +25092,7 @@ impl AtelierApp {
                                 front.label, front.target
                             ))
                             .strong()
-                            .color(theme::ACCENT_BRASS),
+                            .color(theme::accent()),
                         );
                         if !front.summary.is_empty() {
                             render_roll_summary_str(ui, &front.summary, false);
@@ -23854,7 +25176,7 @@ impl AtelierApp {
                         f.layout_no_wrap(
                             header.meta_badge.to_string(),
                             egui::FontId::proportional(12.0),
-                            theme::TEXT_MUTED,
+                            theme::text_muted(),
                         )
                         .size()
                         .x
@@ -24007,7 +25329,7 @@ impl AtelierApp {
                             egui::Label::new(
                                 egui::RichText::new(format!("Linked (Local Vault — {local_name})"))
                                     .size(12.0)
-                                    .color(theme::STATUS_OK)
+                                    .color(theme::status_ok())
                                     .strong(),
                             )
                             .truncate(),
@@ -24017,7 +25339,7 @@ impl AtelierApp {
                             egui::Label::new(
                                 egui::RichText::new("Linked (Player Vault)")
                                     .size(12.0)
-                                    .color(theme::STATUS_OK)
+                                    .color(theme::status_ok())
                                     .strong(),
                             )
                             .truncate(),
@@ -24142,13 +25464,13 @@ impl AtelierApp {
                     .pending_vault_pushes
                     .contains_key(&(lobby_id.to_string(), updated_actor.id));
                 let (badge_text, badge_color) = if is_pushing {
-                    ("Syncing...", theme::ACCENT_BRASS)
+                    ("Syncing...", theme::accent())
                 } else {
                     let color = match status {
-                        VaultSyncStatus::Synced => theme::STATUS_OK,
-                        VaultSyncStatus::LocalAhead => theme::ACCENT_BRASS,
-                        VaultSyncStatus::CampaignAhead => theme::ACCENT_SAPPHIRE,
-                        VaultSyncStatus::Diverged => theme::STATUS_DANGER,
+                        VaultSyncStatus::Synced => theme::status_ok(),
+                        VaultSyncStatus::LocalAhead => theme::accent(),
+                        VaultSyncStatus::CampaignAhead => theme::accent_secondary(),
+                        VaultSyncStatus::Diverged => theme::status_danger(),
                     };
                     (status.label(), color)
                 };
@@ -24172,7 +25494,7 @@ impl AtelierApp {
                                     egui::Label::new(
                                         egui::RichText::new(&linked.name)
                                             .size(13.0)
-                                            .color(theme::ACCENT_BRASS)
+                                            .color(theme::accent())
                                             .strong(),
                                     )
                                     .truncate(),
@@ -24288,7 +25610,7 @@ impl AtelierApp {
                                 {
                                     ui.label(
                                         egui::RichText::new(warn)
-                                            .color(theme::ACCENT_BRASS)
+                                            .color(theme::accent())
                                             .small(),
                                     );
                                 }
@@ -25378,11 +26700,11 @@ impl AtelierApp {
                                 let used = read_i64(sheet, &used_key).clamp(0, max_v);
                                 let rem = max_v - used;
                                 let rem_color = if max_v == 0 {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 } else if rem > 0 {
-                                    theme::TEXT_PRIMARY
+                                    theme::text_primary()
                                 } else {
-                                    theme::STATUS_DANGER
+                                    theme::status_danger()
                                 };
                                 let mut left_x = ui.max_rect().right();
                                 ui.push_id(("sc_slot_lvl", lvl), |ui| {
@@ -25441,7 +26763,7 @@ impl AtelierApp {
                                         ui.label(
                                             egui::RichText::new("/")
                                                 .size(12.5)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                         let rem_resp = ui.label(
                                             egui::RichText::new(format!("{rem}"))
@@ -25474,9 +26796,9 @@ impl AtelierApp {
                                 let pused = read_i64(sheet, "pact_slot_used").clamp(0, pmax);
                                 let prem = pmax - pused;
                                 let rem_color = if prem > 0 {
-                                    theme::TEXT_PRIMARY
+                                    theme::text_primary()
                                 } else {
-                                    theme::STATUS_DANGER
+                                    theme::status_danger()
                                 };
                                 let mut left_x = ui.max_rect().right();
                                 ui.push_id(("sc_pact_slots", lvl), |ui| {
@@ -25538,7 +26860,7 @@ impl AtelierApp {
                                         ui.label(
                                             egui::RichText::new("/")
                                                 .size(12.5)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                         ui.label(
                                             egui::RichText::new(format!("{prem}"))
@@ -25562,7 +26884,7 @@ impl AtelierApp {
                                         let pact_lbl_resp = ui.label(
                                             egui::RichText::new("Pact lvl")
                                                 .size(12.5)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                         left_x = pact_lbl_resp.rect.left() - 8.0;
                                     } else {
@@ -25598,7 +26920,7 @@ impl AtelierApp {
                                     egui::RichText::new(&group_hdr)
                                         .family(theme::semibold_family())
                                         .size(13.0)
-                                        .color(theme::ACCENT_BRASS),
+                                        .color(theme::accent()),
                                 );
                                 let line_left = ui.cursor().left();
                                 let mut line_right = ui.max_rect().right();
@@ -25633,7 +26955,7 @@ impl AtelierApp {
                                     ui.painter().hline(
                                         line_left..=line_right,
                                         hdr_resp.rect.center().y,
-                                        egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                                        egui::Stroke::new(1.0_f32, theme::border_strong()),
                                     );
                                 }
                             });
@@ -25876,7 +27198,7 @@ impl AtelierApp {
                                         egui::Label::new(
                                             egui::RichText::new(tags.join(" · "))
                                                 .size(11.5)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         )
                                         .wrap(),
                                     );
@@ -25953,7 +27275,7 @@ impl AtelierApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(format!("Upcast: {note}"))
                                                         .size(11.5)
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(theme::text_muted()),
                                                 )
                                                 .wrap(),
                                             );
@@ -26910,9 +28232,9 @@ impl AtelierApp {
                                             ui.add(egui::Label::new(
                                                 egui::RichText::new(&item.name).strong().color(
                                                     if active_fx {
-                                                        theme::TEXT_PRIMARY
+                                                        theme::text_primary()
                                                     } else {
-                                                        theme::TEXT_MUTED
+                                                        theme::text_muted()
                                                     },
                                                 ),
                                             ).wrap());
@@ -27159,14 +28481,14 @@ fn render_pack_setup_ui(
                 if picked.len() < *min {
                     ui.label(
                         egui::RichText::new(format!("Select at least {min}"))
-                            .color(theme::STATUS_DANGER)
+                            .color(theme::status_danger())
                             .small(),
                     );
                 } else if let Some(limit) = max {
                     if picked.len() > *limit {
                         ui.label(
                             egui::RichText::new(format!("Select at most {limit}"))
-                                .color(theme::STATUS_DANGER)
+                                .color(theme::status_danger())
                                 .small(),
                         );
                     }
@@ -27921,7 +29243,7 @@ fn render_dnd5e_rests_bar(
 }
 
 fn should_skip_pack_section(id_scope: &str, pack: &SystemPack, section_id: &str) -> bool {
-    (id_scope == "live" || id_scope == "vault")
+    (id_scope == "live" || id_scope == "vault" || id_scope == "offline")
         && pack.manifest.id == DEFAULT_SYSTEM_ID
         && (section_id == "spellcasting" || section_id == "identity")
 }
@@ -27934,6 +29256,7 @@ fn default_open_for_pack_section(pack: &SystemPack, section_id: &str, visible_id
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_pack_sections_with_derived(
     ui: &mut egui::Ui,
@@ -28460,7 +29783,7 @@ fn render_pack_field_row(
                             egui::pos2(x, sep_rect.top() + 1.0),
                             egui::pos2(x, sep_rect.bottom() - 1.0),
                         ],
-                        egui::Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                        egui::Stroke::new(1.0_f32, theme::border_strong()),
                     );
                 } else {
                     ui.add_space(if is_grouped { 2.0 } else { 4.0 });
@@ -28548,7 +29871,7 @@ fn render_field_label(ui: &mut egui::Ui, label: &str) {
         ui.label(theme::muted_icon(icons::SHIELD, ""))
             .on_hover_text("Shield");
     } else {
-        ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new(label).size(12.0).color(theme::text_muted()));
     }
 }
 
@@ -28584,7 +29907,7 @@ fn measure_text_width(ui: &egui::Ui, text: &str, size: f32, monospace: bool) -> 
         f.layout_no_wrap(
             text.to_string(),
             egui::FontId::new(size, family),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         )
         .size()
         .x
@@ -28722,11 +30045,11 @@ fn render_pack_field_control(
                 .unwrap_or(*default);
             if field.pips {
                 let fill_color = if field.id.contains("fail") {
-                    theme::STATUS_DANGER
+                    theme::status_danger()
                 } else if field.id.contains("success") {
-                    theme::STATUS_OK
+                    theme::status_ok()
                 } else {
-                    theme::ACCENT_BRASS
+                    theme::accent()
                 };
                 // Passes fill from center toward the left; failures fill from center toward the right.
                 let reverse_pips = field.id.contains("success");
@@ -28737,7 +30060,7 @@ fn render_pack_field_control(
                     let color = if filled {
                         fill_color
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     if ui
                         .add_enabled(
@@ -28785,7 +30108,7 @@ fn render_pack_field_control(
                 ui.label(
                     egui::RichText::new("Prof")
                         .size(12.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             }
             let mut val = sheet
@@ -29344,7 +30667,7 @@ fn render_parsed_roll_summary(
                     egui::RichText::new(header)
                         .size(12.0)
                         .strong()
-                        .color(theme::ACCENT_SAPPHIRE),
+                        .color(theme::accent_secondary()),
                 )
                 .wrap(),
             );
@@ -29352,11 +30675,11 @@ fn render_parsed_roll_summary(
     }
 
     let total_color = if parsed.is_fail {
-        theme::STATUS_DANGER
+        theme::status_danger()
     } else if parsed.is_pass {
-        theme::STATUS_OK
+        theme::status_ok()
     } else {
-        theme::ACCENT_BRASS
+        theme::accent()
     };
 
     let chip_count = parsed.kept_dice.len()
@@ -29375,12 +30698,12 @@ fn render_parsed_roll_summary(
         if let Some(target) = &parsed.target_result {
             let (fg, bg, border) = if parsed.is_fail {
                 (
-                    theme::STATUS_DANGER,
-                    theme::STATUS_DANGER_BG,
-                    theme::STATUS_DANGER,
+                    theme::status_danger(),
+                    theme::status_danger_bg(),
+                    theme::status_danger(),
                 )
             } else {
-                (theme::STATUS_OK, STATUS_OK_BG, theme::STATUS_OK)
+                (theme::status_ok(), STATUS_OK_BG, theme::status_ok())
             };
             render_log_pill(ui, target, fg, bg, border, false);
         }
@@ -29388,9 +30711,9 @@ fn render_parsed_roll_summary(
             render_log_pill(
                 ui,
                 eff,
-                theme::ACCENT_BRASS,
-                theme::ACCENT_BRASS_BG,
-                theme::ACCENT_BRASS,
+                theme::accent(),
+                theme::accent_bg(),
+                theme::accent(),
                 false,
             );
         }
@@ -29422,9 +30745,9 @@ fn render_parsed_roll_summary(
                 render_log_pill(
                     ui,
                     format_die_chip_label(die),
-                    theme::TEXT_PRIMARY,
-                    theme::BG_ELEVATED,
-                    theme::BORDER_STRONG,
+                    theme::text_primary(),
+                    theme::bg_elevated(),
+                    theme::border_strong(),
                     true,
                 );
             }
@@ -29432,9 +30755,9 @@ fn render_parsed_roll_summary(
                 render_log_pill(
                     ui,
                     format!("+ {}", format_die_chip_label(die)),
-                    theme::TEXT_PRIMARY,
-                    theme::ACCENT_SAPPHIRE_BG,
-                    theme::ACCENT_SAPPHIRE,
+                    theme::text_primary(),
+                    theme::accent_secondary_bg(),
+                    theme::accent_secondary(),
                     true,
                 );
             }
@@ -29442,9 +30765,9 @@ fn render_parsed_roll_summary(
                 render_log_pill(
                     ui,
                     m,
-                    theme::ACCENT_BRASS,
-                    theme::BG_PANEL,
-                    theme::BORDER_SUBTLE,
+                    theme::accent(),
+                    theme::bg_panel(),
+                    theme::border_subtle(),
                     true,
                 );
             }
@@ -29452,9 +30775,9 @@ fn render_parsed_roll_summary(
                 render_log_pill(
                     ui,
                     format_die_chip_label(die),
-                    theme::TEXT_MUTED,
-                    theme::BG_INPUT,
-                    theme::BORDER_SUBTLE,
+                    theme::text_muted(),
+                    theme::bg_input(),
+                    theme::border_subtle(),
                     true,
                 )
                 .on_hover_text("Unkept / dropped die");
@@ -29463,9 +30786,9 @@ fn render_parsed_roll_summary(
                 render_log_pill(
                     ui,
                     format_die_chip_label(die),
-                    theme::STATUS_DANGER,
-                    theme::STATUS_DANGER_BG,
-                    theme::STATUS_DANGER,
+                    theme::status_danger(),
+                    theme::status_danger_bg(),
+                    theme::status_danger(),
                     true,
                 )
                 .on_hover_text("Excluded die");
@@ -29479,7 +30802,7 @@ fn render_parsed_roll_summary(
                 ui.label(
                     egui::RichText::new(note)
                         .size(11.0)
-                        .color(theme::STATUS_DANGER),
+                        .color(theme::status_danger()),
                 );
             }
         }
@@ -29489,7 +30812,7 @@ fn render_parsed_roll_summary(
                     egui::RichText::new(expr)
                         .family(egui::FontFamily::Monospace)
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 )
                 .wrap(),
             );
@@ -29511,7 +30834,7 @@ fn render_parsed_combat_log(
                 egui::RichText::new(&parsed.action_name)
                     .size(12.0)
                     .strong()
-                    .color(theme::ACCENT_SAPPHIRE),
+                    .color(theme::accent_secondary()),
             )
             .wrap(),
         );
@@ -29520,21 +30843,21 @@ fn render_parsed_combat_log(
     for row in &parsed.rows {
         let (fg, bg, border) = match row.badge.as_str() {
             "CRIT" => (
-                theme::ACCENT_BRASS,
-                theme::ACCENT_BRASS_BG,
-                theme::ACCENT_BRASS,
+                theme::accent(),
+                theme::accent_bg(),
+                theme::accent(),
             ),
             "HIT" | "DMG" | "FAILED" => (
-                theme::STATUS_DANGER,
-                theme::STATUS_DANGER_BG,
-                theme::STATUS_DANGER,
+                theme::status_danger(),
+                theme::status_danger_bg(),
+                theme::status_danger(),
             ),
-            "SAVED" | "HEAL" => (theme::STATUS_OK, LOG_STATUS_OK_BG, theme::STATUS_OK),
-            "MISS" => (theme::TEXT_MUTED, theme::BG_INPUT, theme::BORDER_SUBTLE),
+            "SAVED" | "HEAL" => (theme::status_ok(), LOG_STATUS_OK_BG, theme::status_ok()),
+            "MISS" => (theme::text_muted(), theme::bg_input(), theme::border_subtle()),
             _ => (
-                theme::ACCENT_SAPPHIRE,
-                theme::ACCENT_SAPPHIRE_BG,
-                theme::ACCENT_SAPPHIRE,
+                theme::accent_secondary(),
+                theme::accent_secondary_bg(),
+                theme::accent_secondary(),
             ),
         };
         ui.horizontal_wrapped(|ui| {
@@ -29543,19 +30866,19 @@ fn render_parsed_combat_log(
                     egui::RichText::new(&row.subject)
                         .size(if compact { 12.0 } else { 12.5 })
                         .strong()
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
             }
             render_log_pill(ui, &row.badge, fg, bg, border, false);
             if let Some(headline) = &row.headline {
                 let h_color = if row.badge == "HEAL" || headline.starts_with('+') {
-                    theme::STATUS_OK
+                    theme::status_ok()
                 } else if row.badge.starts_with("DC ") {
-                    theme::ACCENT_BRASS
+                    theme::accent()
                 } else if headline == "0 dmg" {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 } else {
-                    theme::STATUS_DANGER
+                    theme::status_danger()
                 };
                 ui.label(
                     egui::RichText::new(headline)
@@ -29568,9 +30891,9 @@ fn render_parsed_combat_log(
                 render_log_pill(
                     ui,
                     roll,
-                    theme::TEXT_MUTED,
-                    theme::BG_PANEL,
-                    theme::BORDER_SUBTLE,
+                    theme::text_muted(),
+                    theme::bg_panel(),
+                    theme::border_subtle(),
                     true,
                 );
             }
@@ -29580,7 +30903,7 @@ fn render_parsed_combat_log(
                 egui::Label::new(
                     egui::RichText::new(row.notes.join(" · "))
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 )
                 .wrap(),
             );
@@ -29616,7 +30939,7 @@ fn render_log_entry_contents(
                     egui::RichText::new(header)
                         .size(11.5)
                         .strong()
-                        .color(theme::ACCENT_SAPPHIRE),
+                        .color(theme::accent_secondary()),
                 );
             }
         }
@@ -29981,12 +31304,12 @@ fn preview_kv_line(ui: &mut egui::Ui, label: &str, value: &str) {
     let mut job = egui::text::LayoutJob::default();
     let bold = egui::TextFormat {
         font_id: egui::FontId::proportional(13.0),
-        color: theme::TEXT_PRIMARY,
+        color: theme::text_primary(),
         ..Default::default()
     };
     let body = egui::TextFormat {
         font_id: egui::FontId::proportional(13.0),
-        color: theme::TEXT_MUTED,
+        color: theme::text_muted(),
         ..Default::default()
     };
     job.append(&format!("{label}: "), 0.0, bold);
@@ -30005,7 +31328,7 @@ fn render_preview_kv_card(ui: &mut egui::Ui, rows: &[(&str, String)]) {
     if visible.is_empty() {
         return;
     }
-    theme::card_frame().fill(theme::BG_CARD).show(ui, |ui| {
+    theme::card_frame().fill(theme::bg_card()).show(ui, |ui| {
         for (label, value) in visible {
             preview_kv_line(ui, label, value);
         }
@@ -30194,7 +31517,7 @@ fn append_markdown_inline(
                         egui::TextFormat {
                             font_id: egui::FontId::new((base_size - 0.5).max(10.5), egui::FontFamily::Monospace),
                             color: base_color,
-                            background: theme::BG_INPUT,
+                            background: theme::bg_input(),
                             ..Default::default()
                         },
                     );
@@ -30303,7 +31626,7 @@ fn render_preview_markdown_text(
         let joined = buf.join(" ");
         let clean = joined.trim();
         if !clean.is_empty() {
-            let job = markdown_inline_job(clean, 13.0, theme::TEXT_PRIMARY, false, false);
+            let job = markdown_inline_job(clean, 13.0, theme::text_primary(), false, false);
             ui.add(egui::Label::new(job).wrap());
             ui.add_space(3.0);
         }
@@ -30343,9 +31666,9 @@ fn render_preview_markdown_text(
                 flush_para(ui, &mut para_buf);
                 let heading_text = line_trimmed[hash_count..].trim();
                 let (size, color) = match hash_count {
-                    1 | 2 => (15.5, theme::ACCENT_BRASS),
-                    3 | 4 => (14.2, theme::ACCENT_BRASS),
-                    _ => (13.5, theme::TEXT_PRIMARY),
+                    1 | 2 => (15.5, theme::accent()),
+                    3 | 4 => (14.2, theme::accent()),
+                    _ => (13.5, theme::text_primary()),
                 };
                 ui.add_space(4.0);
                 let job = markdown_inline_job(heading_text, size, color, true, false);
@@ -30372,7 +31695,7 @@ fn render_preview_markdown_text(
                 }
                 let q_text = quote_parts.join("\n");
                 ui.indent(("md_quote", idx), |ui| {
-                    let job = markdown_inline_job(&q_text, 12.8, theme::TEXT_MUTED, false, true);
+                    let job = markdown_inline_job(&q_text, 12.8, theme::text_muted(), false, true);
                     ui.add(egui::Label::new(job).wrap());
                 });
                 ui.add_space(3.0);
@@ -30405,8 +31728,8 @@ fn render_preview_markdown_text(
                 let item_body = item_parts.join(" ");
                 ui.horizontal_top(|ui| {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("•").color(theme::ACCENT_BRASS));
-                    let job = markdown_inline_job(&item_body, 13.0, theme::TEXT_PRIMARY, false, false);
+                    ui.label(egui::RichText::new("•").color(theme::accent()));
+                    let job = markdown_inline_job(&item_body, 13.0, theme::text_primary(), false, false);
                     ui.add(egui::Label::new(job).wrap());
                 });
                 continue;
@@ -30438,8 +31761,8 @@ fn render_preview_markdown_text(
                 let item_body = item_parts.join(" ");
                 ui.horizontal_top(|ui| {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("{num}.")).color(theme::ACCENT_BRASS));
-                    let job = markdown_inline_job(&item_body, 13.0, theme::TEXT_PRIMARY, false, false);
+                    ui.label(egui::RichText::new(format!("{num}.")).color(theme::accent()));
+                    let job = markdown_inline_job(&item_body, 13.0, theme::text_primary(), false, false);
                     ui.add(egui::Label::new(job).wrap());
                 });
                 continue;
@@ -30462,7 +31785,7 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
     for item in arr {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             if let Some(line) = json_string_opt(item) {
-                let job = markdown_inline_job(&format!("• {line}"), 13.0, theme::TEXT_PRIMARY, false, false);
+                let job = markdown_inline_job(&format!("• {line}"), 13.0, theme::text_primary(), false, false);
                 ui.add(egui::Label::new(job).wrap());
             }
             continue;
@@ -30571,7 +31894,7 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
             0.0,
             egui::TextFormat {
                 font_id: egui::FontId::new(13.5, theme::semibold_family()),
-                color: theme::TEXT_PRIMARY,
+                color: theme::text_primary(),
                 ..Default::default()
             },
         );
@@ -30581,7 +31904,7 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
                 0.0,
                 egui::TextFormat {
                     font_id: egui::FontId::proportional(12.5),
-                    color: theme::TEXT_MUTED,
+                    color: theme::text_muted(),
                     italics: true,
                     ..Default::default()
                 },
@@ -30600,11 +31923,11 @@ fn render_compendium_action_block(ui: &mut egui::Ui, heading: &str, arr: &[serde
                     0.0,
                     egui::TextFormat {
                         font_id: egui::FontId::proportional(13.0),
-                        color: theme::TEXT_PRIMARY,
+                        color: theme::text_primary(),
                         ..Default::default()
                     },
                 );
-                append_markdown_inline(&mut job, desc, 13.0, theme::TEXT_PRIMARY, false, false);
+                append_markdown_inline(&mut job, desc, 13.0, theme::text_primary(), false, false);
             }
         }
         ui.add(egui::Label::new(job).wrap());
@@ -31252,8 +32575,8 @@ fn render_table_grid(
     let inner_w = (avail_w - 18.0).max(100.0);
     let spacing_x = 12.0_f32;
     let frame = egui::Frame::NONE
-        .fill(theme::BG_PANEL)
-        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .fill(theme::bg_panel())
+        .stroke(egui::Stroke::new(1.0_f32, theme::border_subtle()))
         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
         .inner_margin(egui::Margin::symmetric(8, 6));
 
@@ -31308,7 +32631,7 @@ fn render_table_grid(
                                         let job = markdown_inline_job(
                                             hdr,
                                             13.0,
-                                            theme::TEXT_PRIMARY,
+                                            theme::text_primary(),
                                             true,
                                             false,
                                         );
@@ -31330,7 +32653,7 @@ fn render_table_grid(
                                         let job = markdown_inline_job(
                                             cell,
                                             12.8,
-                                            theme::TEXT_PRIMARY,
+                                            theme::text_primary(),
                                             false,
                                             false,
                                         );
@@ -31361,7 +32684,7 @@ fn render_table_grid(
                                         let job = markdown_inline_job(
                                             hdr,
                                             13.0,
-                                            theme::TEXT_PRIMARY,
+                                            theme::text_primary(),
                                             true,
                                             false,
                                         );
@@ -31375,7 +32698,7 @@ fn render_table_grid(
                                         let job = markdown_inline_job(
                                             cell,
                                             12.8,
-                                            theme::TEXT_PRIMARY,
+                                            theme::text_primary(),
                                             false,
                                             false,
                                         );
@@ -32652,7 +33975,7 @@ fn render_compendium_item_card(
             ui.label(
                 egui::RichText::new(err)
                     .size(11.5)
-                    .color(theme::STATUS_DANGER),
+                    .color(theme::status_danger()),
             );
         }
     });
@@ -33549,7 +34872,7 @@ mod tests {
                     .exact_size(310.0)
                     .frame(
                         egui::Frame::side_top_panel(&ui.ctx().global_style())
-                            .fill(theme::BG_PANEL)
+                            .fill(theme::bg_panel())
                             .inner_margin(egui::Margin::same(theme::MARGIN_PANEL)),
                     )
                     .show_inside(ui, |ui| {
@@ -35581,11 +36904,14 @@ mod tests {
 
     #[test]
     fn gm_launcher_renders_dnd5e_edition_presets_validates_and_creates_2024_campaign() {
-        let mut path = std::env::temp_dir();
-        path.push(format!("rpg_atelier_dnd5e_editions_{}.sqlite", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rpg_atelier_dnd5e_editions_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("campaign.sqlite");
 
         let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
             launcher_role: Some(LauncherRole::Gm),
             campaign_name_input: String::from("Phandalin 2024"),
             campaign_system_id: Some(String::from("dnd5e")),
@@ -35642,7 +36968,7 @@ mod tests {
                 egui::epaint::Shape::Text(t) if t.galley.text().contains("Create Campaign") => {
                     create_text_rect = Some(t.galley.rect.translate(t.pos.to_vec2()));
                 }
-                egui::epaint::Shape::Rect(r) if r.fill == theme::ACCENT_BRASS => {
+                egui::epaint::Shape::Rect(r) if r.fill == theme::accent() => {
                     brass_rects.push(r.rect);
                 }
                 _ => {}
@@ -36779,7 +38105,7 @@ mod tests {
 
         fn has_bg_card_rect(shape: &egui::epaint::Shape) -> bool {
             match shape {
-                egui::epaint::Shape::Rect(r) => r.fill == theme::BG_CARD,
+                egui::epaint::Shape::Rect(r) => r.fill == theme::bg_card(),
                 egui::epaint::Shape::Vec(children) => children.iter().any(has_bg_card_rect),
                 _ => false,
             }
@@ -36839,7 +38165,7 @@ mod tests {
 
         fn max_bg_panel_rect_width(shape: &egui::epaint::Shape) -> f32 {
             match shape {
-                egui::epaint::Shape::Rect(r) if r.fill == theme::BG_PANEL => r.rect.width(),
+                egui::epaint::Shape::Rect(r) if r.fill == theme::bg_panel() => r.rect.width(),
                 egui::epaint::Shape::Vec(children) => children
                     .iter()
                     .map(max_bg_panel_rect_width)
@@ -38205,7 +39531,7 @@ mod tests {
             .iter()
             .filter_map(|cs| match &cs.shape {
                 egui::epaint::Shape::Rect(r)
-                    if r.fill == theme::BG_CARD
+                    if r.fill == theme::bg_card()
                         && r.rect.width() > 200.0
                         && r.rect.height() > 60.0 =>
                 {
@@ -38371,6 +39697,31 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
 
+        // Capture main menu hero Y and confirm settings gear is in the pinned top bar.
+        let main_size = egui::vec2(1280.0, 800.0);
+        let mut main_app = AtelierApp::default();
+        let main_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, main_size)),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(main_input.clone(), |ui| main_app.render_ui(ui));
+        let main_out = ctx.run_ui(main_input, |ui| main_app.render_ui(ui));
+        let main_rects = collect_shape_text_rects(&main_out.shapes);
+        let main_hero_rect = main_rects
+            .iter()
+            .find(|(t, _)| t.contains("RPG Atelier"))
+            .map(|(_, r)| *r)
+            .expect("missing main menu hero title");
+        let main_gear_rect = main_rects
+            .iter()
+            .find(|(t, _)| t.contains(icons::GEAR))
+            .map(|(_, r)| *r)
+            .expect("missing main menu top bar gear");
+        assert!(
+            main_gear_rect.max.y < main_hero_rect.min.y,
+            "main menu gear ({main_gear_rect:?}) should sit in the top bar above hero ({main_hero_rect:?})"
+        );
+
         for (role, role_label) in [
             (LauncherRole::Gm, "Role: Game Master"),
             (LauncherRole::Player, "Role: Player / Co-GM"),
@@ -38409,20 +39760,72 @@ mod tests {
                     .map(|(_, r)| *r)
                     .expect("missing Browser button");
 
+                let hero_rect = rects
+                    .iter()
+                    .find(|(t, _)| t.contains("RPG Atelier"))
+                    .map(|(_, r)| *r)
+                    .expect("missing RPG Atelier hero title");
+                let gear_rects: Vec<egui::Rect> = rects
+                    .iter()
+                    .filter(|(t, _)| t.contains(icons::GEAR))
+                    .map(|(_, r)| *r)
+                    .collect();
+                assert_eq!(
+                    gear_rects.len(),
+                    1,
+                    "expected exactly one Settings gear button inside role menu at {size:?}"
+                );
+                let gear_rect = gear_rects[0];
+                assert!(
+                    change_rect.max.y < hero_rect.min.y,
+                    "role bar ({change_rect:?}) should be pinned above hero title ({hero_rect:?}) at {size:?}"
+                );
                 assert!(
                     change_rect.center().x < role_rect.center().x,
                     "Change Role ({change_rect:?}) should be to the left of {role_label} ({role_rect:?}) at {size:?}"
                 );
                 assert!(
-                    comp_rect.max.x <= size.x + 1.0 && browser_rect.max.x <= size.x + 1.0,
+                    comp_rect.max.x <= size.x + 1.0
+                        && browser_rect.max.x <= size.x + 1.0
+                        && gear_rect.max.x <= size.x + 1.0,
                     "header buttons should stay within viewport {size:?}"
                 );
-                if size.x >= 560.0 {
+                if size.x >= 680.0 {
                     assert!(
-                        role_rect.max.x < comp_rect.min.x && comp_rect.max.x < browser_rect.min.x,
-                        "wide header should keep Compendiums/Browser right-aligned: role={role_rect:?}, comp={comp_rect:?}, browser={browser_rect:?}"
+                        (hero_rect.min.y - main_hero_rect.min.y).abs() <= 1.0,
+                        "entering {role_label} should not shift hero vertically: main={main_hero_rect:?}, role={hero_rect:?}"
+                    );
+                    assert!(
+                        role_rect.max.x < comp_rect.min.x
+                            && comp_rect.max.x < browser_rect.min.x
+                            && browser_rect.max.x < gear_rect.min.x,
+                        "wide header should keep Compendiums/Browser/Gear right-aligned: role={role_rect:?}, comp={comp_rect:?}, browser={browser_rect:?}, gear={gear_rect:?}"
                     );
                 }
+
+                // Clicking gear inside role menu opens General Settings.
+                let click_pos = gear_rect.center();
+                let click_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(click_input, |ui| app.render_ui(ui));
+                assert!(app.settings_modal_open, "gear in top role bar should open settings");
             }
         }
     }
@@ -39958,7 +41361,7 @@ mod tests {
             fn visit(shape: &egui::epaint::Shape) -> Option<f32> {
                 match shape {
                     egui::epaint::Shape::Rect(r)
-                        if r.fill == theme::BG_PANEL && r.rect.height() >= 800.0 =>
+                        if r.fill == theme::bg_panel() && r.rect.height() >= 800.0 =>
                     {
                         Some(r.rect.width())
                     }
@@ -45045,8 +46448,8 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing text '{needle}'"))
         };
-        assert_eq!(find_text_color(&c_frame, "Level 1"), theme::ACCENT_BRASS);
-        assert_eq!(find_text_color(&c_frame, "Lv 1"), theme::TEXT_MUTED);
+        assert_eq!(find_text_color(&c_frame, "Level 1"), theme::accent());
+        assert_eq!(find_text_color(&c_frame, "Lv 1"), theme::text_muted());
 
         // 3. Cantrip and limited-use spell do not consume spell slots.
         let read_actor = |app: &AtelierApp| {
@@ -50028,25 +51431,41 @@ mod tests {
     }
 
     #[test]
-    fn updater_prefs_round_trip_and_corrupt_fallback() {
+    fn settings_prefs_round_trip_legacy_migration_and_corrupt_fallback() {
         let dir = std::env::temp_dir().join(format!(
-            "rpg_atelier_update_prefs_test_{}",
+            "rpg_atelier_settings_prefs_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("update_prefs.json");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
 
-        assert_eq!(UpdatePrefs::load(&path), UpdatePrefs::default());
+        assert_eq!(AppSettings::load(&path), AppSettings::default());
 
-        let prefs = UpdatePrefs {
+        // Legacy update_prefs.json migrates when settings.json is absent.
+        let legacy_path = dir.join("update_prefs.json");
+        fs::write(
+            &legacy_path,
+            br#"{"auto_check_updates":false,"skipped_version":"0.2.0"}"#,
+        )
+        .unwrap();
+        let migrated = AppSettings::load(&path);
+        assert!(!migrated.auto_check_updates);
+        assert_eq!(migrated.skipped_version.as_deref(), Some("0.2.0"));
+        assert_eq!(migrated.theme, theme::ThemePreset::DarkAtelier);
+
+        let prefs = AppSettings {
+            theme: theme::ThemePreset::AtelierLight,
+            accent: theme::AccentPreset::Emerald,
+            canvas_input_mode: CanvasInputMode::Trackpad,
             auto_check_updates: false,
-            skipped_version: Some(String::from("0.2.0")),
+            skipped_version: Some(String::from("0.3.0")),
         };
         prefs.save(&path).unwrap();
-        assert_eq!(UpdatePrefs::load(&path), prefs);
+        assert_eq!(AppSettings::load(&path), prefs);
 
         fs::write(&path, b"{not valid json").unwrap();
-        assert_eq!(UpdatePrefs::load(&path), UpdatePrefs::default());
+        assert_eq!(AppSettings::load(&path), AppSettings::default());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -50087,11 +51506,11 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let prefs_path = dir.join("update_prefs.json");
+        let prefs_path = dir.join("settings.json");
 
         let mut app = AtelierApp {
-            update_prefs_path: prefs_path.clone(),
-            update_prefs: UpdatePrefs::default(),
+            settings_path: prefs_path.clone(),
+            app_settings: AppSettings::default(),
             update_install_mode: updater_apply::InstallMode::ManualFallback {
                 target: UpdateTarget::MacosAarch64,
                 reason: String::from("Read-only folder"),
@@ -50146,22 +51565,42 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Available state displays banner and Skip persists skipped_version.
-        app.updater_state = UpdaterState::Available(sample_update.clone());
-        let out = render(&mut app, idle());
-        let texts = collect_rendered_texts(&out);
-        assert!(texts.iter().any(|t| t.contains("Check for Updates")));
-        assert!(texts.iter().any(|t| t.contains("Update v0.2.0 available")));
-        assert!(texts.iter().any(|t| t.contains("Download Update")));
+        // 0. Idle Launcher shows corner gear button and no permanent update bar or notice icon.
+        let idle_out = render(&mut app, idle());
+        let idle_texts = collect_rendered_texts(&idle_out);
+        assert!(idle_texts.iter().any(|t| t.contains(icons::GEAR)));
+        assert!(!idle_texts.iter().any(|t| t.contains(icons::ARROW_CIRCLE_UP)));
+        assert!(!idle_texts.iter().any(|t| t.contains("Check for Updates")));
 
-        let skip_pos = collect_shape_text_rects(&out.shapes)
+        // 1. Available state shows subtle notification icon; clicking opens Updates tab.
+        app.updater_state = UpdaterState::Available(sample_update.clone());
+        let notice_out = render(&mut app, idle());
+        let notice_texts = collect_rendered_texts(&notice_out);
+        assert!(!notice_texts.iter().any(|t| t.contains("Update v0.2.0 available")));
+        let notice_pos = collect_shape_text_rects(&notice_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains(icons::ARROW_CIRCLE_UP))
+            .map(|(_, r)| r.center())
+            .expect("update notification icon");
+        let _ = render(&mut app, click_at(notice_pos, true));
+        let _ = render(&mut app, click_at(notice_pos, false));
+        assert!(app.settings_modal_open);
+        assert_eq!(app.settings_tab, SettingsTab::Updates);
+
+        let modal_out = render(&mut app, idle());
+        let modal_texts = collect_rendered_texts(&modal_out);
+        assert!(modal_texts.iter().any(|t| t.contains("Check for Updates")));
+        assert!(modal_texts.iter().any(|t| t.contains("Update v0.2.0 available")));
+        assert!(modal_texts.iter().any(|t| t.contains("Download Update")));
+
+        let skip_pos = collect_shape_text_rects(&modal_out.shapes)
             .into_iter()
             .find(|(t, _)| t.trim() == "Skip")
             .map(|(_, r)| r.center())
             .expect("Skip button");
         let _ = render(&mut app, click_at(skip_pos, true));
         let _ = render(&mut app, click_at(skip_pos, false));
-        assert_eq!(app.update_prefs.skipped_version.as_deref(), Some("0.2.0"));
+        assert_eq!(app.app_settings.skipped_version.as_deref(), Some("0.2.0"));
         assert!(matches!(app.updater_state, UpdaterState::UpToDate { .. }));
 
         // 2. Downloading state displays Cancel and sets cancel flag.
@@ -50193,7 +51632,7 @@ mod tests {
         assert!(fb_texts.iter().any(|t| t.contains("Manual update required for v0.2.0")));
         assert!(fb_texts.iter().any(|t| t.contains("Open Download Folder")));
 
-        // 4. Active session hides updater UI completely.
+        // 4. Active session hides notification icon and blocks download/apply in modal.
         app.updater_state = UpdaterState::Available(sample_update);
         app.snapshot = Some(CampaignSnapshot {
             metadata: CampaignMetadata {
@@ -50217,10 +51656,183 @@ mod tests {
         });
         let session_out = render(&mut app, idle());
         let session_texts = collect_rendered_texts(&session_out);
-        assert!(!session_texts.iter().any(|t| t.contains("Update v0.2.0 available")));
-        assert!(!session_texts.iter().any(|t| t.contains("Check for Updates")));
+        assert!(!session_texts.iter().any(|t| t.contains(icons::ARROW_CIRCLE_UP)));
+        assert!(session_texts
+            .iter()
+            .any(|t| t.contains("Return to the Launcher to download or apply updates.")));
+        assert!(!session_texts.iter().any(|t| t.contains("Download Update")));
+        assert!(!session_texts.iter().any(|t| t.contains("Update & Restart")));
 
         drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_modal_switches_theme_accent_input_mode_and_resets_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_settings_modal_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("settings.json");
+
+        let mut app = AtelierApp {
+            settings_path: prefs_path.clone(),
+            app_settings: AppSettings::default(),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let render = |app: &mut AtelierApp, raw_input: egui::RawInput| {
+            ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui);
+            })
+        };
+        let idle = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let click_label = |app: &mut AtelierApp, out: &egui::FullOutput, needle: &str| {
+            let pos = collect_shape_text_rects(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.contains(needle))
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("missing clickable text matching {needle:?}"));
+            let _ = render(app, click_at(pos, true));
+            let _ = render(app, click_at(pos, false));
+        };
+
+        // Open General Settings via gear button and confirm backdrop blocks background clicks.
+        let out = render(&mut app, idle());
+        let gm_btn_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Continue as GM"))
+            .map(|(_, r)| r.center())
+            .expect("Continue as GM button");
+        click_label(&mut app, &out, icons::GEAR);
+        assert!(app.settings_modal_open);
+        assert_eq!(app.settings_tab, SettingsTab::Appearance);
+        let _ = render(&mut app, click_at(gm_btn_pos, true));
+        let _ = render(&mut app, click_at(gm_btn_pos, false));
+        assert!(
+            app.launcher_role.is_none(),
+            "background Launcher button must not be clickable behind open settings modal"
+        );
+        if !app.settings_modal_open {
+            let reopen = render(&mut app, idle());
+            click_label(&mut app, &reopen, icons::GEAR);
+        }
+
+        // Switch theme to Atelier Light.
+        let out = render(&mut app, idle());
+        click_label(&mut app, &out, "Atelier Light");
+        assert_eq!(app.app_settings.theme, theme::ThemePreset::AtelierLight);
+        assert!(!ctx.global_style().visuals.dark_mode);
+        assert_eq!(
+            theme::bg_canvas(),
+            theme::ThemePalette::for_presets(
+                theme::ThemePreset::AtelierLight,
+                theme::AccentPreset::Brass
+            )
+            .bg_canvas
+        );
+
+        // Switch accent to Sapphire via its dot-only circle (no text label shown).
+        let out = render(&mut app, idle());
+        let modal_texts = collect_rendered_texts(&out);
+        assert!(!modal_texts.iter().any(|t| t.trim() == "Sapphire"));
+        let sapphire_color = theme::AccentPreset::Sapphire.swatch_color();
+        fn find_circle_fill(shape: &egui::epaint::Shape, target: egui::Color32) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Circle(c) if c.fill == target => Some(c.center),
+                egui::epaint::Shape::Vec(children) => {
+                    children.iter().find_map(|c| find_circle_fill(c, target))
+                }
+                _ => None,
+            }
+        }
+        let sapphire_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_circle_fill(&cs.shape, sapphire_color))
+            .expect("Sapphire accent dot");
+        let _ = render(&mut app, click_at(sapphire_pos, true));
+        let _ = render(&mut app, click_at(sapphire_pos, false));
+        assert_eq!(app.app_settings.accent, theme::AccentPreset::Sapphire);
+        assert_eq!(
+            theme::accent(),
+            theme::ThemePalette::for_presets(
+                theme::ThemePreset::AtelierLight,
+                theme::AccentPreset::Sapphire
+            )
+            .accent
+        );
+
+        // Switch to Controls tab, pick Trackpad, and verify only its description renders.
+        let out = render(&mut app, idle());
+        click_label(&mut app, &out, "Controls");
+        let out = render(&mut app, idle());
+        click_label(&mut app, &out, "Trackpad");
+        let ctrl_out = render(&mut app, idle());
+        let ctrl_texts = collect_rendered_texts(&ctrl_out);
+        assert!(ctrl_texts.iter().any(|t| t.contains("Two-finger scroll pans")));
+        assert!(!ctrl_texts
+            .iter()
+            .any(|t| t.contains("Scroll wheel zooms around the cursor")));
+        assert_eq!(app.app_settings.canvas_input_mode, CanvasInputMode::Trackpad);
+        assert_eq!(app.canvas.input_mode, CanvasInputMode::Trackpad);
+        assert_eq!(AppSettings::load(&prefs_path).canvas_input_mode, CanvasInputMode::Trackpad);
+        assert_eq!(AppSettings::load(&prefs_path).theme, theme::ThemePreset::AtelierLight);
+
+        // Back to Appearance and Reset Defaults.
+        let out = render(&mut app, idle());
+        click_label(&mut app, &out, "Appearance");
+        let out = render(&mut app, idle());
+        click_label(&mut app, &out, "Reset Defaults");
+        assert_eq!(app.app_settings.theme, theme::ThemePreset::DarkAtelier);
+        assert_eq!(app.app_settings.accent, theme::AccentPreset::Brass);
+        assert_eq!(app.app_settings.canvas_input_mode, CanvasInputMode::Auto);
+        assert_eq!(app.canvas.input_mode, CanvasInputMode::Auto);
+        assert!(ctx.global_style().visuals.dark_mode);
+
+        // Escape dismisses modal.
+        let esc = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = render(&mut app, esc);
+        assert!(!app.settings_modal_open);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -50254,5 +51866,697 @@ mod tests {
 
         app.leave_lobby();
         assert!(app.session_version_warning.is_none());
+    }
+
+    #[test]
+    fn gm_launcher_collapses_new_campaign_into_modal_when_saved_and_falls_back_inline_when_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_gm_compact_launcher_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let saved_db = dir.join("saved.sqlite");
+        fs::write(&saved_db, b"").unwrap();
+        let created_db = dir.join("created.sqlite");
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            campaigns_dir: dir.clone(),
+            launcher_role: Some(LauncherRole::Gm),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let press_esc = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let find_pos = |out: &egui::FullOutput, needle: &str| {
+            collect_shape_text_rects(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.contains(needle))
+                .map(|(_, r)| r.center())
+        };
+
+        // Empty saved_campaigns: inline Campaign Workspace visible, Saved Campaigns hidden.
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let empty_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let empty_texts = collect_rendered_texts(&empty_out);
+        assert!(empty_texts.iter().any(|t| t.contains("Campaign Workspace")));
+        assert!(empty_texts.iter().any(|t| t.contains("Create Campaign")));
+        assert!(!empty_texts.iter().any(|t| t.ends_with("Saved Campaigns")));
+
+        // Add saved campaign: inline Campaign Workspace collapses behind + New Campaign.
+        app.saved_campaigns
+            .upsert(String::from("Alpha Keep"), &saved_db, 10)
+            .unwrap();
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let saved_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let saved_texts = collect_rendered_texts(&saved_out);
+        assert!(saved_texts.iter().any(|t| t.ends_with("Saved Campaigns")));
+        assert!(saved_texts.iter().any(|t| t.contains("New Campaign")));
+        assert!(!saved_texts.iter().any(|t| t.contains("Campaign Workspace")));
+        assert!(!app.launcher_campaign_modal_open);
+
+        // Clicking New Campaign opens modal.
+        let new_btn = find_pos(&saved_out, "New Campaign").expect("New Campaign button");
+        let _ = ctx.run_ui(click_at(new_btn), |ui| app.render_ui(ui));
+        assert!(app.launcher_campaign_modal_open);
+        let modal_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let modal_texts = collect_rendered_texts(&modal_out);
+        assert!(modal_texts.iter().any(|t| t.contains("Create Campaign")));
+
+        // Nested System ComboBox stays open without closing the campaign modal.
+        let sys_btn = find_pos(&modal_out, "Choose a system...").expect("System dropdown");
+        let _ = ctx.run_ui(click_at(sys_btn), |ui| app.render_ui(ui));
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(app.launcher_campaign_modal_open);
+        // First Escape closes ComboBox popup, keeping campaign modal open.
+        let _ = ctx.run_ui(press_esc(), |ui| app.render_ui(ui));
+        assert!(app.launcher_campaign_modal_open);
+        // Next Escape dismisses campaign modal.
+        let _ = ctx.run_ui(press_esc(), |ui| app.render_ui(ui));
+        assert!(!app.launcher_campaign_modal_open);
+
+        // Close button dismisses modal.
+        app.launcher_campaign_modal_open = true;
+        let open_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let close_btn = find_pos(&open_out, "Close").expect("Close button");
+        let _ = ctx.run_ui(click_at(close_btn), |ui| app.render_ui(ui));
+        assert!(!app.launcher_campaign_modal_open);
+
+        // Validation error on empty custom path keeps modal open with error text.
+        app.launcher_campaign_modal_open = true;
+        app.campaign_path_input.clear();
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let custom_pos = find_pos(&out, "Custom file path...").expect("Custom path header");
+        let _ = ctx.run_ui(click_at(custom_pos), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let open_btn = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .filter(|(t, _)| t.ends_with("Open"))
+            .map(|(_, r)| r.center())
+            .last()
+            .expect("custom path Open button");
+        let _ = ctx.run_ui(click_at(open_btn), |ui| app.render_ui(ui));
+        assert!(app.launcher_campaign_modal_open);
+        assert!(app.launcher_campaign_modal_error.is_some());
+
+        // Valid campaign creation closes modal and enters campaign.
+        app.campaign_system_id = Some(String::from("dnd5e"));
+        app.campaign_name_input = String::from("Created Realm");
+        app.campaign_path_input = created_db.display().to_string();
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let create_btn = find_pos(&out, "Create Campaign").expect("Create Campaign button");
+        let _ = ctx.run_ui(click_at(create_btn), |ui| app.render_ui(ui));
+        assert!(app.snapshot.is_some());
+        assert!(!app.launcher_campaign_modal_open);
+        assert!(app.launcher_campaign_modal_error.is_none());
+
+        // Switching roles resets modal state.
+        app.close_campaign();
+        app.launcher_campaign_modal_open = true;
+        app.clear_launcher_role();
+        assert!(!app.launcher_campaign_modal_open);
+
+        // Removing the last saved campaign resets modal flag and restores inline form.
+        app.select_launcher_role(LauncherRole::Gm);
+        app.launcher_campaign_modal_open = true;
+        let paths: Vec<(PathBuf, String)> = app
+            .saved_campaigns
+            .list()
+            .iter()
+            .map(|c| (c.path.clone(), c.name.clone()))
+            .collect();
+        for (path, name) in paths {
+            app.execute_pending_delete(PendingDeleteAction::SavedCampaign { path, name });
+        }
+        assert!(!app.launcher_campaign_modal_open);
+        let back_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(collect_rendered_texts(&back_out)
+            .iter()
+            .any(|t| t.contains("Campaign Workspace")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_launcher_collapses_join_into_modal_shows_cancel_banner_and_falls_back_inline() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_player_compact_launcher_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let saved_db = dir.join("saved.sqlite");
+        fs::write(&saved_db, b"").unwrap();
+
+        let mut app = AtelierApp {
+            saved_campaigns: SavedCampaignsStore::open(dir.join("saved_campaigns.json")).unwrap(),
+            saved_lobbies: SavedLobbiesStore::open(&dir.join("saved_lobbies.json")).unwrap(),
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            launcher_role: Some(LauncherRole::Player),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let press_esc = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let find_pos = |out: &egui::FullOutput, needle: &str| {
+            collect_shape_text_rects(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.contains(needle))
+                .map(|(_, r)| r.center())
+        };
+
+        // Empty saved_lobbies: inline Join P2P Session visible, Saved Lobbies hidden.
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let empty_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let empty_texts = collect_rendered_texts(&empty_out);
+        assert!(empty_texts.iter().any(|t| t.contains("Join P2P Session")));
+        assert!(empty_texts.iter().any(|t| t.contains("Join Lobby")));
+        assert!(!empty_texts.iter().any(|t| t.contains("Saved Lobbies")));
+
+        // Add saved lobby: inline Join P2P Session collapses behind header + Join Lobby.
+        app.saved_lobbies
+            .upsert("lobby_one", "Citadel", "Aria", 10)
+            .unwrap();
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let saved_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let saved_texts = collect_rendered_texts(&saved_out);
+        assert!(saved_texts.iter().any(|t| t.contains("Saved Lobbies")));
+        assert!(saved_texts.iter().any(|t| t.contains("Join Lobby")));
+        assert!(!saved_texts.iter().any(|t| t.contains("Join P2P Session")));
+        assert!(!app.launcher_join_modal_open);
+
+        // Opening Join Lobby clears saved_lobby_id_popup and displays modal.
+        app.saved_lobby_id_popup = Some(String::from("lobby_one"));
+        let join_hdr = find_pos(&saved_out, "Join Lobby").expect("Join Lobby header button");
+        let _ = ctx.run_ui(click_at(join_hdr), |ui| app.render_ui(ui));
+        assert!(app.launcher_join_modal_open);
+        assert!(app.saved_lobby_id_popup.is_none());
+        let modal_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(collect_rendered_texts(&modal_out)
+            .iter()
+            .any(|t| t.contains("Join P2P Session")));
+
+        // Invalid Lobby ID keeps modal open with inline error.
+        app.ticket_input = String::from("not-a-valid-lobby-id");
+        let submit_pos = collect_shape_text_rects(&modal_out.shapes)
+            .into_iter()
+            .filter(|(t, _)| t.contains("Join Lobby"))
+            .map(|(_, r)| r.center())
+            .last()
+            .expect("modal Join Lobby submit button");
+        let _ = ctx.run_ui(click_at(submit_pos), |ui| app.render_ui(ui));
+        assert!(app.launcher_join_modal_open);
+        assert!(app.launcher_join_modal_error.is_some());
+
+        // Escape dismisses modal.
+        let _ = ctx.run_ui(press_esc(), |ui| app.render_ui(ui));
+        assert!(!app.launcher_join_modal_open);
+
+        // In-flight join shows inline banner with Cancel independent of modal state.
+        app.pending_join_id = Some(String::from("in_flight_lobby"));
+        let join_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let join_texts = collect_rendered_texts(&join_out);
+        assert!(join_texts.iter().any(|t| t.contains("Joining lobby...")));
+        let cancel_btn = find_pos(&join_out, "Cancel").expect("Cancel button");
+        let _ = ctx.run_ui(click_at(cancel_btn), |ui| app.render_ui(ui));
+        assert!(!app.is_joining_lobby());
+        assert_eq!(app.status_message, "Connection cancelled.");
+
+        // Role switch resets modal flag.
+        app.launcher_join_modal_open = true;
+        app.select_launcher_role(LauncherRole::Gm);
+        assert!(!app.launcher_join_modal_open);
+
+        // Removing the last saved lobby resets modal flag and restores inline Join P2P Session.
+        app.select_launcher_role(LauncherRole::Player);
+        app.launcher_join_modal_open = true;
+        app.execute_pending_delete(PendingDeleteAction::SavedLobby {
+            lobby_id: String::from("lobby_one"),
+            name: String::from("Citadel"),
+        });
+        assert!(!app.launcher_join_modal_open);
+        let back_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(collect_rendered_texts(&back_out)
+            .iter()
+            .any(|t| t.contains("Join P2P Session")));
+
+        // Responsive smoke checks across 420x700, 1024x768, and 1920x1080 with 2+ saved items.
+        app.saved_campaigns
+            .upsert(String::from("Alpha"), &saved_db, 10)
+            .unwrap();
+        app.saved_campaigns
+            .upsert(String::from("Bravo"), &saved_db, 20)
+            .unwrap();
+        app.saved_lobbies
+            .upsert("lobby_one", "Citadel", "Aria", 10)
+            .unwrap();
+        app.saved_lobbies
+            .upsert("lobby_two", "Spire", "Aria", 20)
+            .unwrap();
+
+        for size in [
+            egui::vec2(420.0, 700.0),
+            egui::vec2(1024.0, 768.0),
+            egui::vec2(1920.0, 1080.0),
+        ] {
+            let vp = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            app.launcher_role = Some(LauncherRole::Gm);
+            app.launcher_campaign_modal_open = false;
+            let gm_out = ctx.run_ui(vp(), |ui| app.render_ui(ui));
+            if size.x < 480.0 {
+                assert!(
+                    !collect_rendered_texts(&gm_out)
+                        .iter()
+                        .any(|t| t.contains("New Campaign")),
+                    "narrow GM header should condense New Campaign to icon-only +"
+                );
+            }
+            app.launcher_campaign_modal_open = true;
+            let _ = ctx.run_ui(vp(), |ui| app.render_ui(ui));
+            app.launcher_campaign_modal_open = false;
+
+            app.launcher_role = Some(LauncherRole::Player);
+            app.launcher_join_modal_open = false;
+            let pl_out = ctx.run_ui(vp(), |ui| app.render_ui(ui));
+            if size.x < 480.0 {
+                assert!(
+                    !collect_rendered_texts(&pl_out)
+                        .iter()
+                        .any(|t| t.contains("Join Lobby")),
+                    "narrow Player header should condense Join Lobby to icon-only +"
+                );
+            }
+            app.launcher_join_modal_open = true;
+            let _ = ctx.run_ui(vp(), |ui| app.render_ui(ui));
+            app.launcher_join_modal_open = false;
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_sheet_renders_unified_vault_ui_rolls_rests_bonuses_and_discards() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_offline_vault_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AtelierApp {
+            saved_lobbies: SavedLobbiesStore::open(&dir.join("saved_lobbies.json")).unwrap(),
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            launcher_role: Some(LauncherRole::Player),
+            ..Default::default()
+        };
+        let local_id = app.local_peer_id();
+        let lobby_id = String::from("offline_parity_lobby");
+        app.saved_lobbies
+            .upsert(&lobby_id, "Moonstone Keep", "Aria", 10)
+            .unwrap();
+
+        let sheet_json = serde_json::json!({
+            "class_name": "Wizard",
+            "race": "Elf",
+            "level": 3,
+            "hp": 18,
+            "max_hp": 22,
+            "str": 10,
+            "dex": 14,
+            "int": 16,
+            "spellcasting_ability": "int",
+            "spell_slot_1_max": 2,
+            "spell_slot_1_used": 0,
+            "sheet_spells": [{
+                "id": "sp_ember",
+                "name": "Ember Bolt",
+                "category": "spell",
+                "spell_level": 1,
+                "prepared": true,
+                "damage_parts": [{ "formula": "3d6", "damage_type": "fire" }],
+                "source_array_key": "sheet_spells"
+            }],
+            "sheet_inventory": [{
+                "id": "itm_ring",
+                "name": "Ring of Guarding",
+                "quantity": 1,
+                "equipped": true,
+                "attuned": true,
+                "requires_attunement": true,
+                "bonuses": { "ac": 1 }
+            }]
+        })
+        .to_string();
+
+        let actor = ActorRecord {
+            id: 42,
+            name: String::from("Aria"),
+            owner_peer_id: Some(local_id.clone()),
+            owner_name: Some(String::from("Aria")),
+            sheet_json: sheet_json.clone(),
+            rev: 3,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        app.saved_lobbies
+            .cache_session_state(&lobby_id, &local_id, "dnd5e", None, &[actor], 20)
+            .unwrap();
+        app.offline_draft_lobby_id = Some(lobby_id.clone());
+        app.offline_selected_actor_id = Some(42);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 2200.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let texts = collect_rendered_texts(&out);
+        let rects = collect_shape_text_rects(&out.shapes);
+
+        for needle in [
+            "Offline Character Sheets",
+            "Checks & Rolls",
+            "Actions",
+            "Spellcasting",
+            "Inventory",
+            "Currency",
+            "Short Rest",
+            "Long Rest",
+            "Bonuses (Active): AC +1",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(needle)),
+                "expected '{needle}' in unified Offline Sheet UI"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t == "Identity"),
+            "legacy raw Identity collapsing section should be suppressed on D&D 5e offline sheets"
+        );
+        let checks_rect = rects
+            .iter()
+            .find(|(t, _)| t.contains("Checks & Rolls"))
+            .map(|(_, r)| *r)
+            .expect("Checks & Rolls rect");
+        let actions_rect = rects
+            .iter()
+            .find(|(t, _)| t.contains("Actions"))
+            .map(|(_, r)| *r)
+            .expect("Actions rect");
+        assert!(
+            checks_rect.min.x < actions_rect.min.x,
+            "expected two-column layout on 1280px viewport: checks={checks_rect:?} actions={actions_rect:?}"
+        );
+
+        // Execute spell action: spends level-1 slot and marks offline draft dirty.
+        let spell: SheetAction = serde_json::from_value(serde_json::json!({
+            "id": "sp_ember",
+            "name": "Ember Bolt",
+            "category": "spell",
+            "spell_level": 1,
+            "prepared": true,
+            "damage_parts": [{ "formula": "3d6", "damage_type": "fire" }],
+            "source_array_key": "sheet_spells"
+        }))
+        .unwrap();
+        app.execute_offline_draft_action(&lobby_id, 42, "Aria", sheet_json, &spell, Some(1), false);
+        assert!(app.status_message.contains("Ember Bolt"));
+        let after_cast = app
+            .saved_lobbies
+            .actors_for_peer(&lobby_id, &local_id)
+            .into_iter()
+            .find(|c| c.actor_id == 42)
+            .unwrap();
+        assert!(after_cast.dirty);
+        let after_cast_map: serde_json::Value =
+            serde_json::from_str(&after_cast.draft_sheet_json).unwrap();
+        assert_eq!(after_cast_map["spell_slot_1_used"], 1);
+
+        // Click Long Rest in the rendered UI: restores slot and keeps rest status message.
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let rest_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Long Rest"))
+            .map(|(_, r)| r.center())
+            .expect("Long Rest button");
+        let _ = ctx.run_ui(click_at(rest_pos), |ui| app.render_ui(ui));
+        let after_rest = app
+            .saved_lobbies
+            .actors_for_peer(&lobby_id, &local_id)
+            .into_iter()
+            .find(|c| c.actor_id == 42)
+            .unwrap();
+        let after_rest_map: serde_json::Value =
+            serde_json::from_str(&after_rest.draft_sheet_json).unwrap();
+        assert_eq!(after_rest_map["spell_slot_1_used"], 0);
+        assert!(
+            app.status_message.contains("Long Rest"),
+            "expected Long Rest status, got: {}",
+            app.status_message
+        );
+
+        // Click Roll in Checks & Rolls.
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let roll_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.ends_with("Roll"))
+            .map(|(_, r)| r.center())
+            .expect("Roll button");
+        let _ = ctx.run_ui(click_at(roll_pos), |ui| app.render_ui(ui));
+        assert!(
+            app.status_message.contains("rolled ["),
+            "expected check roll status, got: {}",
+            app.status_message
+        );
+
+        // Discard Draft reverts dirty flag and clears standalone sheet cache.
+        let out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let discard_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Discard Draft"))
+            .map(|(_, r)| r.center())
+            .expect("Discard Draft button");
+        let _ = ctx.run_ui(click_at(discard_pos), |ui| app.render_ui(ui));
+        let after_discard = app
+            .saved_lobbies
+            .actors_for_peer(&lobby_id, &local_id)
+            .into_iter()
+            .find(|c| c.actor_id == 42)
+            .unwrap();
+        assert!(!after_discard.dirty);
+        assert!(app.standalone_sheet_cache.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compendium_browser_applies_entry_to_open_offline_sheet_draft() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_offline_compendium_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let compendiums_dir = dir.join("compendiums");
+        let pack_src = dir.join("src_pack");
+        fs::create_dir_all(&compendiums_dir).unwrap();
+        fs::create_dir_all(&pack_src).unwrap();
+        fs::write(
+            pack_src.join("pack.json"),
+            r#"{"schema_version":2,"id":"syn-offline","name":"Synthetic Offline Pack","system_id":"dnd5e","edition":"2014","categories":{"items":"items.json"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pack_src.join("items.json"),
+            r#"[{"id":"iron-slash","name":"Iron Slash","tags":["weapon"],"summary":"Test blade.","data":{"item_type":"weapon","damage_parts":[{"formula":"1d8","damage_type":"slashing"}]}}]"#,
+        )
+        .unwrap();
+
+        let mut app = AtelierApp {
+            compendiums_dir,
+            saved_lobbies: SavedLobbiesStore::open(&dir.join("saved_lobbies.json")).unwrap(),
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            launcher_role: Some(LauncherRole::Player),
+            ..Default::default()
+        };
+        app.import_compendium_paths(vec![pack_src]);
+
+        let local_id = app.local_peer_id();
+        let lobby_id = String::from("offline_comp_lobby");
+        app.saved_lobbies
+            .upsert(&lobby_id, "Citadel", "Aria", 10)
+            .unwrap();
+        let actor = ActorRecord {
+            id: 7,
+            name: String::from("Aria"),
+            owner_peer_id: Some(local_id.clone()),
+            owner_name: Some(String::from("Aria")),
+            sheet_json: String::from(r#"{"level":1,"hp":10,"max_hp":10,"str":14}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        app.saved_lobbies
+            .cache_session_state(&lobby_id, &local_id, "dnd5e", None, &[actor], 20)
+            .unwrap();
+        app.offline_draft_lobby_id = Some(lobby_id.clone());
+        app.offline_selected_actor_id = Some(7);
+        app.open_compendium_browser(Some(String::from("dnd5e")));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1400.0));
+        let idle = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2| egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let _ = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let browser_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        let add_btn = collect_shape_text_rects(&browser_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.contains("Add to Aria"))
+            .map(|(_, r)| r.center())
+            .expect("Add to Aria button in Compendium Browser");
+        let _ = ctx.run_ui(click_at(add_btn), |ui| app.render_ui(ui));
+
+        let updated = app
+            .saved_lobbies
+            .actors_for_peer(&lobby_id, &local_id)
+            .into_iter()
+            .find(|c| c.actor_id == 7)
+            .unwrap();
+        assert!(updated.dirty);
+        assert!(updated.draft_sheet_json.contains("Iron Slash"));
+
+        app.compendium_browser_open = false;
+        let sheet_out = ctx.run_ui(idle(), |ui| app.render_ui(ui));
+        assert!(collect_rendered_texts(&sheet_out)
+            .iter()
+            .any(|t| t.contains("Iron Slash")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

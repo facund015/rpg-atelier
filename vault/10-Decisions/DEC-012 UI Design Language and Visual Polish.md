@@ -21,6 +21,7 @@ related:
 - **Theme ("Modern Dark Atelier")**:
   - Neutral obsidian slate surfaces (`#13151B` canvas, `#1A1D26` panels/HUD surfaces, `#242834` cards/elevated widgets, `#323846` subtle 1 px hairlines) so the UI stays genre-neutral across fantasy, sci-fi, and modern TTRPGs.
   - Warm brass/amber primary accent (`#D4A34F`) paired with crisp sapphire secondary (`#4F8CF5`) and semantic status tones (`#48B884` success, `#E56B6F` danger).
+  - Optional user-selectable theme presets (`Dark Atelier` default, `Midnight`, `Atelier Light`) and accent presets (`Brass` default, `Sapphire`, `Emerald`, `Crimson`, `Amethyst`, `Copper`) available live via `General Settings` and persisted locally in `DATA_DIR/settings.json`.
   - Consistent corner radii (6–10 px on cards/HUD pills, 5 px on buttons/inputs), generous button/input padding, and clean section dividers.
 - **Layout Architecture ("Launcher + Floating Tabletop HUD")**:
   - **Launcher view** (no active campaign or remote lobby): Centered clean workspace featuring side-by-side Campaign (`Create` / `Open`) and Join Lobby (`Nickname` / `Lobby ID`) cards plus the `Saved Lobbies` bookmark list with one-click `Join` and `Remove`.

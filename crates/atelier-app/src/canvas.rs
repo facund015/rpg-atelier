@@ -33,7 +33,7 @@ pub enum DetectedInputDevice {
     Mouse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum CanvasInputMode {
     #[default]
     Auto,
@@ -364,7 +364,7 @@ impl CanvasState {
         let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
+        painter.rect_filled(rect, 0.0, theme::bg_canvas());
 
         if !allow_map_edit
             || self.tool != CanvasTool::Select
@@ -430,11 +430,11 @@ impl CanvasState {
                     Color32::WHITE,
                 );
             } else {
-                painter.rect_filled(map_rect, 0.0, theme::BG_PANEL);
+                painter.rect_filled(map_rect, 0.0, theme::bg_panel());
                 painter.rect_stroke(
                     map_rect,
                     0.0,
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, theme::border_subtle()),
                     StrokeKind::Inside,
                 );
                 painter.text(
@@ -442,7 +442,7 @@ impl CanvasState {
                     egui::Align2::CENTER_CENTER,
                     format!("Loading '{}'...", map.name),
                     FontId::proportional(13.0),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
             }
 
@@ -469,7 +469,7 @@ impl CanvasState {
                 painter.rect_stroke(
                     map_rect,
                     0.0,
-                    Stroke::new(2.5_f32, theme::ACCENT_BRASS),
+                    Stroke::new(2.5_f32, theme::accent()),
                     StrokeKind::Outside,
                 );
                 for corner in [
@@ -478,7 +478,7 @@ impl CanvasState {
                     map_rect.left_bottom(),
                     map_rect.right_bottom(),
                 ] {
-                    painter.circle_filled(corner, 4.5, theme::ACCENT_BRASS);
+                    painter.circle_filled(corner, 4.5, theme::accent());
                 }
             }
         }
@@ -605,16 +605,16 @@ impl CanvasState {
                 marquee_rect,
                 0.0,
                 Color32::from_rgba_unmultiplied(
-                    theme::ACCENT_SAPPHIRE.r(),
-                    theme::ACCENT_SAPPHIRE.g(),
-                    theme::ACCENT_SAPPHIRE.b(),
+                    theme::accent_secondary().r(),
+                    theme::accent_secondary().g(),
+                    theme::accent_secondary().b(),
                     40,
                 ),
             );
             painter.rect_stroke(
                 marquee_rect,
                 0.0,
-                Stroke::new(1.5_f32, theme::ACCENT_SAPPHIRE),
+                Stroke::new(1.5_f32, theme::accent_secondary()),
                 StrokeKind::Inside,
             );
         }
@@ -1295,7 +1295,7 @@ fn draw_clipped_grid(
         return;
     }
 
-    let stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
+    let stroke = Stroke::new(1.0_f32, theme::grid_line());
     let clip = painter.clip_rect();
     let world_min = camera.screen_to_world(clip.min.max(rect.min), rect);
     let world_max = camera.screen_to_world(clip.max.min(rect.max), rect);
@@ -1388,9 +1388,9 @@ fn draw_tokens(
                 Stroke::new(
                     4.0_f32,
                     Color32::from_rgba_unmultiplied(
-                        theme::STATUS_OK.r(),
-                        theme::STATUS_OK.g(),
-                        theme::STATUS_OK.b(),
+                        theme::status_ok().r(),
+                        theme::status_ok().g(),
+                        theme::status_ok().b(),
                         70,
                     ),
                 ),
@@ -1398,7 +1398,7 @@ fn draw_tokens(
             painter.circle_stroke(
                 center,
                 radius + 5.0,
-                Stroke::new(2.5_f32, theme::STATUS_OK),
+                Stroke::new(2.5_f32, theme::status_ok()),
             );
         }
 
@@ -1406,13 +1406,13 @@ fn draw_tokens(
             painter.circle_stroke(
                 center,
                 radius + 3.5,
-                Stroke::new(2.0_f32, theme::ACCENT_BRASS),
+                Stroke::new(2.0_f32, theme::accent()),
             );
         } else if is_hovered {
             painter.circle_stroke(
                 center,
                 radius + 3.0,
-                Stroke::new(1.5_f32, theme::ACCENT_SAPPHIRE),
+                Stroke::new(1.5_f32, theme::accent_secondary()),
             );
         }
 
@@ -1448,11 +1448,11 @@ fn draw_tokens(
             Stroke::new(
                 if is_selected { 2.0_f32 } else { 1.5_f32 },
                 if is_selected {
-                    theme::ACCENT_BRASS
+                    theme::accent()
                 } else if !token.visible_to_players {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 } else {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 },
             ),
         );
@@ -1465,7 +1465,7 @@ fn draw_tokens(
                     egui::Align2::CENTER_CENTER,
                     initials,
                     FontId::proportional((radius * 0.72).clamp(10.0, 18.0)),
-                    theme::TEXT_PRIMARY,
+                    theme::text_primary(),
                 );
             }
         }
@@ -1477,35 +1477,37 @@ fn draw_tokens(
             } else {
                 center
             };
-            painter.circle_filled(
-                badge_center,
-                badge_r,
-                Color32::from_rgba_premultiplied(15, 19, 25, 230),
-            );
+            painter.circle_filled(badge_center, badge_r, theme::ruler_label_bg());
             painter.circle_stroke(
                 badge_center,
                 badge_r,
-                Stroke::new(1.25_f32, theme::ACCENT_BRASS),
+                Stroke::new(1.25_f32, theme::accent()),
             );
             painter.text(
                 badge_center,
                 egui::Align2::CENTER_CENTER,
                 egui_phosphor::regular::EYE_SLASH,
                 FontId::proportional((badge_r * 1.2).clamp(9.0, 15.0)),
-                theme::ACCENT_BRASS,
+                theme::accent(),
             );
         }
 
         let label_galley = painter.layout_no_wrap(
             token.label.clone(),
             FontId::proportional(12.0),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
         let label_top = center + Vec2::new(0.0, radius + 7.0);
         let label_pos = Pos2::new(label_top.x - label_galley.size().x * 0.5, label_top.y);
         let pill = Rect::from_min_size(label_pos, label_galley.size()).expand2(Vec2::new(6.0, 2.0));
-        painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::RULER_LABEL_BG);
-        painter.galley(label_pos, label_galley, theme::TEXT_PRIMARY);
+        painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::ruler_label_bg());
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(theme::RADIUS_CONTROL),
+            Stroke::new(1.0_f32, theme::border_subtle()),
+            StrokeKind::Inside,
+        );
+        painter.galley(label_pos, label_galley, theme::text_primary());
 
         if let Some(bar) = &token.health_bar {
             if radius >= 10.0 {
@@ -1518,7 +1520,7 @@ fn draw_tokens(
                     Vec2::new(bar_w, bar_h),
                 );
                 let bar_radius = CornerRadius::same(3);
-                painter.rect_filled(bar_rect, bar_radius, theme::RULER_LABEL_BG);
+                painter.rect_filled(bar_rect, bar_radius, theme::ruler_label_bg());
 
                 let fill_w = (bar_rect.width() * ratio).max(0.0);
                 if fill_w > 0.5 {
@@ -1526,20 +1528,14 @@ fn draw_tokens(
                         bar_rect.min,
                         Vec2::new(fill_w, bar_rect.height()),
                     );
-                    let fill_color = if ratio > 0.5 {
-                        theme::STATUS_OK
-                    } else if ratio > 0.25 {
-                        theme::ACCENT_BRASS
-                    } else {
-                        theme::STATUS_DANGER
-                    };
+                    let fill_color = theme::hp_bar_fill(ratio);
                     painter.rect_filled(fill_rect, bar_radius, fill_color);
                 }
 
                 let border_color = if bar.has_temp_hp {
-                    theme::ACCENT_SAPPHIRE
+                    theme::accent_secondary()
                 } else {
-                    theme::BORDER_STRONG
+                    theme::border_strong()
                 };
                 painter.rect_stroke(
                     bar_rect,
@@ -1558,7 +1554,7 @@ fn draw_tokens(
                         egui::Align2::CENTER_CENTER,
                         label,
                         FontId::proportional(10.5),
-                        theme::TEXT_PRIMARY,
+                        theme::text_primary(),
                     );
                 }
             }
@@ -1568,7 +1564,7 @@ fn draw_tokens(
             let badge_galley = painter.layout_no_wrap(
                 String::from("TURN"),
                 FontId::proportional(10.0),
-                theme::STATUS_OK,
+                theme::status_ok(),
             );
             let bar_offset = if token.health_bar.is_some() && radius >= 10.0 {
                 24.0
@@ -1583,18 +1579,18 @@ fn draw_tokens(
             painter.rect_filled(
                 badge_rect,
                 CornerRadius::same(theme::RADIUS_CONTROL),
-                theme::RULER_LABEL_BG,
+                theme::ruler_label_bg(),
             );
             painter.rect_stroke(
                 badge_rect,
                 CornerRadius::same(theme::RADIUS_CONTROL),
-                Stroke::new(1.0_f32, theme::STATUS_OK),
+                Stroke::new(1.0_f32, theme::status_ok()),
                 StrokeKind::Inside,
             );
             painter.galley(
                 badge_center - badge_galley.size() * 0.5,
                 badge_galley,
-                theme::STATUS_OK,
+                theme::status_ok(),
             );
         }
     }
@@ -1620,9 +1616,9 @@ fn draw_ruler(
 ) {
     let sa = camera.world_to_screen(a, rect);
     let sb = camera.world_to_screen(b, rect);
-    painter.line_segment([sa, sb], Stroke::new(2.5_f32, theme::RULER_GOLD));
-    painter.circle_filled(sa, 4.5, theme::RULER_GOLD);
-    painter.circle_filled(sb, 4.5, theme::RULER_GOLD);
+    painter.line_segment([sa, sb], Stroke::new(2.5_f32, theme::ruler_gold()));
+    painter.circle_filled(sa, 4.5, theme::ruler_gold());
+    painter.circle_filled(sb, 4.5, theme::ruler_gold());
 
     let (grid_size, unit_per_cell, unit_label) = scene
         .topmost_placement_at(maps, a.x, a.y)
@@ -1643,15 +1639,15 @@ fn draw_ruler(
         ));
     let (cells, units) = measure_distance(a.x, a.y, b.x, b.y, grid_size, unit_per_cell);
     let label = format!("{units:.1} {unit_label} ({cells:.1} cells)");
-    let galley = painter.layout_no_wrap(label, FontId::monospace(12.5), theme::RULER_GOLD);
+    let galley = painter.layout_no_wrap(label, FontId::monospace(12.5), theme::ruler_gold());
     let anchor = Pos2::new(
         (sa.x + sb.x) * 0.5 - galley.size().x * 0.5,
         (sa.y + sb.y) * 0.5 - galley.size().y - 14.0,
     );
     let pill = Rect::from_min_size(anchor, galley.size()).expand2(Vec2::new(8.0, 4.0));
-    painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::RULER_LABEL_BG);
-    painter.rect_stroke(pill, CornerRadius::same(theme::RADIUS_CONTROL), Stroke::new(1.0_f32, theme::RULER_GOLD), StrokeKind::Middle);
-    painter.galley(anchor, galley, theme::RULER_GOLD);
+    painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::ruler_label_bg());
+    painter.rect_stroke(pill, CornerRadius::same(theme::RADIUS_CONTROL), Stroke::new(1.0_f32, theme::ruler_gold()), StrokeKind::Middle);
+    painter.galley(anchor, galley, theme::ruler_gold());
 }
 
 pub fn parse_hex_color(hex: &str) -> Color32 {
@@ -2437,7 +2433,7 @@ mod tests {
         ) {
             match shape {
                 egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
-                egui::epaint::Shape::Circle(c) if c.stroke.color == theme::STATUS_OK => {
+                egui::epaint::Shape::Circle(c) if c.stroke.color == theme::status_ok() => {
                     *green_strokes += 1;
                 }
                 egui::epaint::Shape::Vec(children) => {
@@ -2732,5 +2728,92 @@ mod tests {
         state.clear_placement_selection();
         assert_eq!(state.selected_placement_id, None);
         assert!(!state.move_tokens_with_map);
+    }
+
+    #[test]
+    fn draw_tokens_adapts_name_pill_and_health_bar_to_light_theme() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::apply_appearance(
+            &ctx,
+            theme::ThemePreset::AtelierLight,
+            theme::AccentPreset::Brass,
+        );
+        let light_bg = theme::ruler_label_bg();
+        let light_text = theme::text_primary();
+        let light_hp_ok = theme::hp_bar_fill(0.8);
+
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Light Arena"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: Vec::new(),
+        };
+        let tokens = vec![TokenRecord {
+            id: 1,
+            scene_id: 1,
+            label: String::from("Scout"),
+            x: 100.0,
+            y: 100.0,
+            size: 1.0,
+            color: String::from("#3b82f6"),
+            actor_id: Some(1),
+            image_asset_hash: None,
+            visible_to_players: true,
+            health_bar: Some(atelier_core::campaign::TokenHealthBar {
+                ratio: 0.8,
+                has_temp_hp: false,
+                current: Some(16),
+                max: Some(20),
+                temp: Some(0),
+            }),
+        }];
+        let camera = Camera2D {
+            center: Vec2::new(100.0, 100.0),
+            zoom: 1.0,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            draw_tokens(
+                ui.painter(),
+                ui.max_rect(),
+                &camera,
+                &scene,
+                &[],
+                &tokens,
+                &[],
+                None,
+                None,
+                &HashMap::new(),
+            );
+        });
+        let has_light_pill = out
+            .shapes
+            .iter()
+            .any(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.fill == light_bg));
+        let has_light_hp = out
+            .shapes
+            .iter()
+            .any(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.fill == light_hp_ok));
+        let has_dark_label = out.shapes.iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                egui::epaint::Shape::Text(t)
+                    if t.galley.text() == "Scout"
+                        && t.galley.job.sections.first().map(|s| s.format.color) == Some(light_text)
+            )
+        });
+        assert!(has_light_pill, "expected light-themed name/HP pill background");
+        assert!(has_light_hp, "expected light-themed HP bar fill");
+        assert!(has_dark_label, "expected dark label text on Atelier Light");
+        assert_ne!(light_bg, Color32::from_rgba_premultiplied(14, 16, 21, 224));
     }
 }
