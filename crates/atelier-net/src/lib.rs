@@ -11,6 +11,7 @@ pub mod dndbeyond;
 pub mod lobbies;
 pub mod protocol;
 pub mod session;
+pub mod updater;
 
 /// Default ALPN protocol identifier reserved for RPG Atelier P2P sessions.
 pub const ALPN_PROTOCOL: &[u8] = b"rpg-atelier/0.1";

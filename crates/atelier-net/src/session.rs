@@ -189,6 +189,12 @@ pub enum NetEvent {
         peers: Vec<PeerInfo>,
         active_assets: Vec<AssetRef>,
     },
+    VersionMismatch {
+        local_version: String,
+        remote_version: String,
+        peer_nickname: Option<String>,
+        remote_is_host: bool,
+    },
     ClientBroadcast(ServerBroadcast),
     AssetReady {
         hash: String,
@@ -921,11 +927,16 @@ impl ProtocolHandler for AtelierProtocol {
         let peer_id = connection.remote_id().to_string();
         let (mut send, mut recv) = connection.accept_bi().await?;
 
-        let (hello_nick, accent_color) = match read_frame(&mut recv).await {
+        let (hello_nick, accent_color, client_version) = match read_frame(&mut recv).await {
             Ok(Some(WireMessage::Hello {
                 nickname,
                 accent_color,
-            })) => (nickname, accent_color.trim().to_string()),
+                client_version,
+            })) => (
+                nickname,
+                accent_color.trim().to_string(),
+                client_version.trim().to_string(),
+            ),
             _ => {
                 return Err(AcceptError::from_err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -967,11 +978,23 @@ impl ProtocolHandler for AtelierProtocol {
         let token_assets = self.shared.token_assets_for_snapshot(&snapshot).await;
         let peers_snapshot = self.shared.peer_list().await;
 
+        let host_version = env!("CARGO_PKG_VERSION").to_string();
+        if !client_version.is_empty() && client_version != host_version {
+            self.shared.events_tx.send(NetEvent::VersionMismatch {
+                local_version: host_version.clone(),
+                remote_version: client_version,
+                peer_nickname: Some(clean_nick.clone()),
+                remote_is_host: false,
+            });
+            (self.shared.repaint)();
+        }
+
         let _ = peer_tx.send(WireMessage::Welcome {
             snapshot: Box::new(snapshot),
             peers: peers_snapshot.clone(),
             active_assets,
             token_assets,
+            host_version,
         });
         if is_co_gm {
             let conflicts = self.shared.draft_conflicts.read().await.clone();
@@ -2076,11 +2099,13 @@ async fn run_client_with_preset(
                 .await
                 .map_err(|e| format!("open session stream: {e}"))?;
 
+            let local_client_version = env!("CARGO_PKG_VERSION").to_string();
             write_frame(
                 &mut send,
                 &WireMessage::Hello {
                     nickname,
                     accent_color,
+                    client_version: local_client_version.clone(),
                 },
             )
             .await
@@ -2094,10 +2119,21 @@ async fn run_client_with_preset(
                 peers,
                 active_assets,
                 token_assets,
+                host_version,
             }) = welcome
             else {
                 return Err(String::from("unexpected handshake response from host"));
             };
+
+            let host_version = host_version.trim().to_string();
+            if !host_version.is_empty() && host_version != local_client_version {
+                events_tx.send(NetEvent::VersionMismatch {
+                    local_version: local_client_version,
+                    remote_version: host_version,
+                    peer_nickname: None,
+                    remote_is_host: true,
+                });
+            }
 
             Ok::<_, String>((
                 conn,
@@ -2768,6 +2804,7 @@ mod tests {
             &WireMessage::Hello {
                 nickname: String::from("RoguePlayer"),
                 accent_color: String::from("#ef4444"),
+                client_version: env!("CARGO_PKG_VERSION").to_string(),
             },
         )
         .await

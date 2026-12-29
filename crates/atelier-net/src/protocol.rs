@@ -490,6 +490,8 @@ pub enum WireMessage {
         nickname: String,
         #[serde(default)]
         accent_color: String,
+        #[serde(default)]
+        client_version: String,
     },
     Welcome {
         snapshot: Box<CampaignSnapshot>,
@@ -498,6 +500,8 @@ pub enum WireMessage {
         active_assets: Vec<AssetRef>,
         #[serde(default)]
         token_assets: Vec<AssetRef>,
+        #[serde(default)]
+        host_version: String,
     },
     Request(ClientRequest),
     Broadcast(ServerBroadcast),
@@ -653,10 +657,49 @@ mod tests {
             WireMessage::Hello {
                 nickname,
                 accent_color,
+                client_version,
             } => {
                 assert_eq!(nickname, "Aria");
                 assert!(accent_color.is_empty());
+                assert!(client_version.is_empty());
             }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let versioned_hello: WireMessage = serde_json::from_str(
+            r##"{"Hello":{"nickname":"Aria","accent_color":"#22c55e","client_version":"0.2.0"}}"##,
+        )
+        .unwrap();
+        match versioned_hello {
+            WireMessage::Hello { client_version, .. } => {
+                assert_eq!(client_version, "0.2.0");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let legacy_welcome_json = serde_json::json!({
+            "Welcome": {
+                "snapshot": {
+                    "metadata": {
+                        "id": 1,
+                        "name": "Test",
+                        "system_id": "dnd5e",
+                        "created_at": 1
+                    },
+                    "active_scene_id": null,
+                    "maps": [],
+                    "scenes": [],
+                    "tokens": [],
+                    "actors": [],
+                    "log_entries": [],
+                    "system_config": null
+                },
+                "peers": []
+            }
+        });
+        let legacy_welcome: WireMessage = serde_json::from_value(legacy_welcome_json).unwrap();
+        match legacy_welcome {
+            WireMessage::Welcome { host_version, .. } => assert!(host_version.is_empty()),
             other => panic!("unexpected frame: {other:?}"),
         }
 

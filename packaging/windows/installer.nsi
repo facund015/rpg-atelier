@@ -1,4 +1,5 @@
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "0.1.0"
@@ -87,3 +88,11 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd
+
+Function .onInstSuccess
+  IfSilent 0 +4
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/RELAUNCH" $R1
+  IfErrors +2 0
+  Exec '"$INSTDIR\${APP_EXE}"'
+FunctionEnd

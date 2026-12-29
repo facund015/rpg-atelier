@@ -3985,13 +3985,22 @@ impl<'a> ZipArchive<'a> {
     }
 
     fn read_entry(&self, name: &str, archive_path: &str) -> Result<Vec<u8>, CompendiumError> {
+        self.read_entry_with_limit(name, archive_path, MAX_ZIP_ENTRY_BYTES)
+    }
+
+    fn read_entry_with_limit(
+        &self,
+        name: &str,
+        archive_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CompendiumError> {
         let Some(meta) = self.entries.get(name) else {
             return Err(CompendiumError::Validation {
                 path: format!("{archive_path}!/{name}"),
                 message: format!("missing file '{name}' in zip archive"),
             });
         };
-        if meta.uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+        if meta.uncompressed_size > max_bytes {
             return Err(CompendiumError::InvalidArchive {
                 path: format!("{archive_path}!/{name}"),
                 message: format!("archive entry '{name}' exceeds size limit"),
@@ -4024,15 +4033,15 @@ impl<'a> ZipArchive<'a> {
             0 => Ok(slice.to_vec()),
             8 => {
                 let mut decoder = DeflateDecoder::new(slice);
-                let mut out = Vec::with_capacity(meta.uncompressed_size.min(MAX_ZIP_ENTRY_BYTES));
-                let mut limited = decoder.by_ref().take((MAX_ZIP_ENTRY_BYTES + 1) as u64);
+                let mut out = Vec::with_capacity(meta.uncompressed_size.min(max_bytes));
+                let mut limited = decoder.by_ref().take((max_bytes + 1) as u64);
                 limited.read_to_end(&mut out).map_err(|e| {
                     CompendiumError::InvalidArchive {
                         path: format!("{archive_path}!/{name}"),
                         message: format!("deflate decompression failed: {e}"),
                     }
                 })?;
-                if out.len() > MAX_ZIP_ENTRY_BYTES {
+                if out.len() > max_bytes {
                     return Err(CompendiumError::InvalidArchive {
                         path: format!("{archive_path}!/{name}"),
                         message: format!("decompressed '{name}' exceeds size limit"),
@@ -4046,6 +4055,20 @@ impl<'a> ZipArchive<'a> {
             }),
         }
     }
+}
+
+/// Extracts a single named entry from an in-memory ZIP archive with an explicit byte limit.
+pub fn extract_zip_entry_bounded(
+    zip_bytes: &[u8],
+    entry_name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let archive = ZipArchive::parse(zip_bytes, "<zip>").map_err(|e| e.to_string())?;
+    let clean = entry_name.replace('\\', "/");
+    let clean = clean.trim_start_matches("./");
+    archive
+        .read_entry_with_limit(clean, "<zip>", max_bytes)
+        .map_err(|e| e.to_string())
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {
