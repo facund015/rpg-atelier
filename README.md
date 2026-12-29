@@ -88,6 +88,21 @@ CI (`.github/workflows/ci.yml`) and release packaging (`.github/workflows/releas
 
 See [docs/release-smoke-checklist.md](docs/release-smoke-checklist.md) for the full cross-platform verification checklist.
 
+## Auto-Updates and Release Signing
+
+Released builds check `https://github.com/facund015/rpg-atelier/releases/latest/download/latest.json` and its detached Ed25519 signature `latest.json.sig` asynchronously from the Launcher (opt-out via the **Auto-check** toggle or manual **Check for Updates** button). Updates are never forced during an active campaign or P2P lobby, and development (`target/`) or read-only installs fall back safely to opening the verified installer or release page.
+
+Maintainers generate the Ed25519 signing keypair once locally:
+
+```bash
+cargo run -p atelier-net --no-default-features --example sign_release -- \
+  keygen --private-out ~/.config/rpg-atelier/release-signing.key
+```
+
+1. Embed the printed base64 public key into `RELEASE_PUBLIC_KEY_B64` in `crates/atelier-net/src/updater.rs`.
+2. Store the contents of the generated private key file in the repository's `RELEASE_SIGNING_KEY` GitHub Actions secret and keep an encrypted offline backup (never commit it).
+3. `.github/workflows/release.yml` fails fast if `publish_release=true` and `RELEASE_SIGNING_KEY` is missing, and automatically signs and attaches `latest.json` and `latest.json.sig` to each published release.
+
 ## macOS Keychain & Local Development
 
 When running locally built binaries (`cargo run` / `cargo build`), macOS binds legacy Login Keychain "Always Allow" approvals to the binary's code-signature hash. Each unsigned or ad-hoc rebuild changes that hash, which causes macOS to prompt again for your D&D Beyond keychain entry on the next launch.

@@ -16,4 +16,5 @@ related:
 
 ## Choice
 - Non-commercial project; no monetization planned.
-- Private use with friends initially, with a planned public open-source release later under [[DEC-011 Open-Source License]].
+- Publicly released open-source repository (`facund015/rpg-atelier`) under [[DEC-011 Open-Source License]] (`AGPL-3.0-or-later`).
+- External compendium pack repositories remain separate and private outside this repository.

@@ -18,7 +18,7 @@ Status values: `decided` | `proposed` | `superseded`
 - [[DEC-002 Core Language]] — Rust (`decided`)
 - [[DEC-003 Rendering Strategy]] — Native GPU rendering (`eframe` + `wgpu`), no WebView in VTT; sign-in subprocess exception per [[DEC-014 Authenticated D&D Beyond Integration and Sign-In WebView]] (`decided`)
 - [[DEC-004 Hosting and Networking]] — Cloudless GM-hosted client (`iroh` + `iroh-blobs`) (`decided`)
-- [[DEC-005 Distribution and Monetization]] — Private first, public open-source later (`decided`)
+- [[DEC-005 Distribution and Monetization]] — Non-commercial public open-source release under `AGPL-3.0-or-later` (`decided`)
 - [[DEC-006 MVP v0.1 Scope]] — Map-first Owlbear-style vertical slice (`decided`)
 - [[DEC-007 Feature Specification Workflow]] — OpenSpec (`spec-driven`) for feature implementations (`decided`)
 - [[DEC-008 System Pack Depth and Rollout]] — Full scripted system packs; D&D (`5e` 2014 / `5.5e` 2024 presets), then Cortex, then Pathfinder (`decided`)

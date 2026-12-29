@@ -4,6 +4,7 @@ mod canvas;
 mod ddb_webview;
 mod host_activity;
 mod theme;
+mod updater_apply;
 
 use atelier_core::assets::{
     prepare_map_image_with_decoded_progress, MapPrepareStage, PreparedImage,
@@ -99,6 +100,12 @@ use atelier_net::protocol::{
     AssetUploadTarget, ClientRequest, GmActionRequest, PeerInfo, ServerBroadcast,
     MAX_MAP_UPLOAD_BYTES, MAX_TOKEN_UPLOAD_BYTES,
 };
+use atelier_net::updater::{
+    check_for_update_blocking, download_verified_asset_blocking, is_public_key_configured,
+    FeedConfig, UpdateCheckOutcome, UpdateTarget, VerifiedUpdate, RELEASE_PUBLIC_KEY_B64,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use atelier_net::session::{
     ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn, UploadAckSender,
 };
@@ -124,6 +131,10 @@ fn main() -> eframe::Result<()> {
             println!("error: {err}");
             std::process::exit(2);
         }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        updater_apply::cleanup_stale_update_artifacts(&exe);
     }
 
     let options = eframe::NativeOptions {
@@ -1048,6 +1059,91 @@ struct AtelierApp {
     net: NetBridge,
     host_activity_guard: Option<host_activity::HostActivityGuard>,
     host_pump_signal: Arc<HostPumpSignal>,
+    update_prefs_path: PathBuf,
+    update_prefs: UpdatePrefs,
+    updater_state: UpdaterState,
+    updater_rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
+    update_install_mode: updater_apply::InstallMode,
+    pending_update_restart: bool,
+    session_version_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdatePrefs {
+    #[serde(default = "default_true")]
+    auto_check_updates: bool,
+    #[serde(default)]
+    skipped_version: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: true,
+            skipped_version: None,
+        }
+    }
+}
+
+impl UpdatePrefs {
+    fn default_path() -> PathBuf {
+        SavedCampaignsStore::default_data_dir().join("update_prefs.json")
+    }
+
+    fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to prepare '{}': {e}", parent.display()))?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("failed to serialize update preferences: {e}"))?;
+        std::fs::write(path, json)
+            .map_err(|e| format!("failed to save '{}': {e}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum UpdaterState {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available(VerifiedUpdate),
+    Downloading {
+        update: VerifiedUpdate,
+        downloaded: u64,
+        total: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    Applying { version: String },
+    ManualFallback {
+        update: VerifiedUpdate,
+        asset_path: Option<PathBuf>,
+        reason: String,
+    },
+    Error(String),
+}
+
+enum UpdateWorkerMsg {
+    CheckDone(Result<UpdateCheckOutcome, String>),
+    DownloadProgress { downloaded: u64, total: u64 },
+    DownloadDone {
+        update: VerifiedUpdate,
+        result: Result<PathBuf, String>,
+        cancelled: bool,
+    },
 }
 
 const _: fn() = || {
@@ -1355,6 +1451,23 @@ impl AtelierApp {
         } else {
             default_compendiums_dir()
         };
+        let update_prefs_path = if cfg!(test) {
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_update_prefs_{}.json",
+                std::process::id()
+            ))
+        } else {
+            UpdatePrefs::default_path()
+        };
+        let update_prefs = UpdatePrefs::load(&update_prefs_path);
+        let update_install_mode = if cfg!(test) {
+            updater_apply::InstallMode::ManualFallback {
+                target: UpdateTarget::MacosAarch64,
+                reason: String::from("Tests run in manual fallback mode."),
+            }
+        } else {
+            updater_apply::detect_install_mode()
+        };
         let mut app = Self {
             repaint,
             campaign_load_gen: 0,
@@ -1596,9 +1709,22 @@ impl AtelierApp {
             net,
             host_activity_guard: None,
             host_pump_signal,
+            update_prefs_path,
+            update_prefs,
+            updater_state: UpdaterState::Idle,
+            updater_rx: None,
+            update_install_mode,
+            pending_update_restart: false,
+            session_version_warning: None,
         };
         if !cfg!(test) && app.compendiums_dir.is_dir() {
             app.trigger_compendium_reload();
+        }
+        if !cfg!(test)
+            && app.update_prefs.auto_check_updates
+            && is_public_key_configured(RELEASE_PUBLIC_KEY_B64)
+        {
+            app.start_update_check(false);
         }
         app
     }
@@ -1653,6 +1779,7 @@ impl AtelierApp {
         self.pending_campaign_load = None;
         self.reset_session_map_state();
         self.reset_ddb_campaign_ui_state();
+        self.session_version_warning = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1792,6 +1919,7 @@ impl AtelierApp {
         self.pending_campaign_load = None;
         self.reset_session_map_state();
         self.reset_ddb_campaign_ui_state();
+        self.session_version_warning = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -1882,6 +2010,7 @@ impl AtelierApp {
     }
 
     fn poll_async_loads(&mut self) {
+        self.poll_updater_events();
         if let Some(pending) = self.pending_campaign_load.as_ref() {
             match pending.rx.try_recv() {
                 Ok(msg) => {
@@ -4491,6 +4620,7 @@ impl AtelierApp {
         self.canvas = CanvasState::default();
         self.reset_session_map_state();
         self.reset_ddb_campaign_ui_state();
+        self.session_version_warning = None;
         self.status_message = String::from("Left P2P lobby.");
     }
 
@@ -4502,6 +4632,7 @@ impl AtelierApp {
         self.pending_campaign_load = None;
         self.reset_session_map_state();
         self.reset_ddb_campaign_ui_state();
+        self.session_version_warning = None;
         self.is_remote_player = false;
         self.pending_join_id = None;
         self.connected_lobby_id = None;
@@ -11751,6 +11882,26 @@ impl AtelierApp {
                     self.map_import_error = None;
                 }
             }
+            NetEvent::VersionMismatch {
+                local_version,
+                remote_version,
+                peer_nickname,
+                remote_is_host,
+            } => {
+                let msg = if remote_is_host {
+                    format!(
+                        "Host is running v{remote_version} (you are on v{local_version}). An update may be available on the Launcher."
+                    )
+                } else {
+                    let peer_label = peer_nickname.as_deref().unwrap_or("A peer");
+                    format!(
+                        "{peer_label} is running v{remote_version} (host is on v{local_version})."
+                    )
+                };
+                self.session_version_warning = Some(msg.clone());
+                self.status_message = msg.clone();
+                self.push_local_notification("Version mismatch", msg);
+            }
             NetEvent::ClientConnected {
                 snapshot, peers, ..
             } => {
@@ -12489,6 +12640,11 @@ impl AtelierApp {
         self.process_net_events();
         self.poll_async_loads();
 
+        if std::mem::take(&mut self.pending_update_restart) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
         // Apply session teardown before painting the canvas so TextureHandle drops never race wgpu submission.
         if std::mem::take(&mut self.pending_return_to_launcher) {
             if self.is_remote_player {
@@ -12730,6 +12886,7 @@ impl AtelierApp {
                             theme::show_full_width_subcard(ui, |ui| {
                                 ui.add(egui::Label::new(theme::muted(&self.status_message)).wrap());
                             });
+                            self.render_launcher_update_banner(ui);
                             ui.add_space(16.0);
 
                             match self.launcher_role {
@@ -12760,11 +12917,361 @@ impl AtelierApp {
                                 }
                             }
 
-                            ui.add_space(24.0);
+                            ui.add_space(16.0);
+                            self.render_launcher_update_footer(ui);
+                            ui.add_space(16.0);
                         },
                     );
                 });
             });
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.updater_state,
+            UpdaterState::Checking | UpdaterState::Downloading { .. } | UpdaterState::Applying { .. }
+        ) {
+            return;
+        }
+        let config = FeedConfig::production();
+        if !is_public_key_configured(&config.public_key_b64) {
+            if manual {
+                self.updater_state = UpdaterState::Error(String::from(
+                    "Release signing public key is not configured in this build.",
+                ));
+            }
+            return;
+        }
+        let target = self.update_install_mode.target();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        self.updater_state = UpdaterState::Checking;
+        self.updater_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = check_for_update_blocking(&config, &current_version, target)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateWorkerMsg::CheckDone(res));
+            (repaint)();
+        });
+    }
+
+    fn start_update_download(&mut self, update: VerifiedUpdate) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let config = FeedConfig::production();
+        let dest_dir = SavedCampaignsStore::default_data_dir().join("updates");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = Arc::clone(&self.repaint);
+        let update_worker = update.clone();
+        self.updater_state = UpdaterState::Downloading {
+            update: update.clone(),
+            downloaded: 0,
+            total: update.asset.size,
+            cancel,
+        };
+        self.updater_rx = Some(rx);
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let repaint_prog = Arc::clone(&repaint);
+            let res = download_verified_asset_blocking(
+                &config,
+                &update_worker,
+                &dest_dir,
+                Arc::clone(&cancel_worker),
+                move |downloaded, total| {
+                    let _ = tx_prog
+                        .send(UpdateWorkerMsg::DownloadProgress { downloaded, total });
+                    (repaint_prog)();
+                },
+            )
+            .map_err(|e| e.to_string());
+            let cancelled = cancel_worker.load(Ordering::Relaxed);
+            let _ = tx.send(UpdateWorkerMsg::DownloadDone {
+                update: update_worker,
+                result: res,
+                cancelled,
+            });
+            (repaint)();
+        });
+    }
+
+    fn poll_updater_events(&mut self) {
+        let Some(rx) = self.updater_rx.take() else {
+            return;
+        };
+        let mut keep_rx = true;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                UpdateWorkerMsg::CheckDone(res) => {
+                    keep_rx = false;
+                    match res {
+                        Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                            self.updater_state = UpdaterState::UpToDate {
+                                latest: latest_version,
+                            };
+                        }
+                        Ok(UpdateCheckOutcome::UpdateAvailable(update)) => {
+                            if self.update_prefs.skipped_version.as_deref()
+                                == Some(update.version.as_str())
+                            {
+                                self.updater_state = UpdaterState::UpToDate {
+                                    latest: update.version,
+                                };
+                            } else {
+                                self.updater_state = UpdaterState::Available(update);
+                            }
+                        }
+                        Err(err) => {
+                            self.updater_state = UpdaterState::Error(err);
+                        }
+                    }
+                }
+                UpdateWorkerMsg::DownloadProgress { downloaded, total } => {
+                    if let UpdaterState::Downloading {
+                        downloaded: cur,
+                        total: tot,
+                        ..
+                    } = &mut self.updater_state
+                    {
+                        *cur = downloaded;
+                        *tot = total;
+                    }
+                }
+                UpdateWorkerMsg::DownloadDone {
+                    update,
+                    result,
+                    cancelled,
+                } => {
+                    keep_rx = false;
+                    if cancelled {
+                        self.updater_state = UpdaterState::Available(update);
+                        continue;
+                    }
+                    match result {
+                        Ok(asset_path) => {
+                            self.updater_state = UpdaterState::Applying {
+                                version: update.version.clone(),
+                            };
+                            match updater_apply::stage_and_apply_update(
+                                &self.update_install_mode,
+                                &asset_path,
+                                &update.version,
+                            ) {
+                                updater_apply::ApplyOutcome::RestartTriggered => {
+                                    self.pending_update_restart = true;
+                                }
+                                updater_apply::ApplyOutcome::ManualFallback {
+                                    asset_path,
+                                    reason,
+                                } => {
+                                    self.updater_state = UpdaterState::ManualFallback {
+                                        update,
+                                        asset_path: Some(asset_path),
+                                        reason,
+                                    };
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.updater_state = UpdaterState::Error(err);
+                        }
+                    }
+                }
+            }
+        }
+        if keep_rx {
+            self.updater_rx = Some(rx);
+        }
+    }
+
+    fn render_launcher_update_banner(&mut self, ui: &mut egui::Ui) {
+        if matches!(
+            self.updater_state,
+            UpdaterState::Idle | UpdaterState::Checking | UpdaterState::UpToDate { .. }
+        ) {
+            return;
+        }
+
+        let mut action_check = false;
+        let mut action_download: Option<VerifiedUpdate> = None;
+        let mut action_skip: Option<String> = None;
+        let mut action_cancel = false;
+        let mut action_open_url: Option<String> = None;
+        let mut action_open_folder: Option<PathBuf> = None;
+
+        ui.add_space(8.0);
+        theme::show_full_width_subcard(ui, |ui| match &self.updater_state {
+            UpdaterState::Available(update) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Update v{} available", update.version))
+                            .color(theme::TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    let cta = if self.update_install_mode.supports_auto_apply() {
+                        "Update & Restart"
+                    } else {
+                        "Download Update"
+                    };
+                    if ui.add(theme::small_button(cta)).clicked() {
+                        action_download = Some(update.clone());
+                    }
+                    if ui.add(theme::small_button("Release Notes")).clicked() {
+                        action_open_url = Some(update.release_url.clone());
+                    }
+                    if ui.add(theme::small_button("Skip")).clicked() {
+                        action_skip = Some(update.version.clone());
+                    }
+                });
+            }
+            UpdaterState::Downloading {
+                update,
+                downloaded,
+                total,
+                ..
+            } => {
+                let frac = if *total > 0 {
+                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!(
+                                "Downloading v{} ({:.1} / {:.1} MB)",
+                                update.version,
+                                *downloaded as f64 / (1024.0 * 1024.0),
+                                *total as f64 / (1024.0 * 1024.0)
+                            ))
+                            .desired_width((ui.available_width() - 88.0).max(120.0)),
+                    );
+                    if ui.add(theme::small_button("Cancel")).clicked() {
+                        action_cancel = true;
+                    }
+                });
+            }
+            UpdaterState::Applying { version } => {
+                ui.label(theme::muted(format!(
+                    "Applying v{version} and restarting..."
+                )));
+            }
+            UpdaterState::ManualFallback {
+                update,
+                asset_path,
+                reason,
+            } => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Manual update required for v{}: {reason}",
+                            update.version
+                        ))
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(path) = asset_path {
+                        if let Some(parent) = path.parent() {
+                            if ui.add(theme::small_button("Open Download Folder")).clicked() {
+                                action_open_folder = Some(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    if ui.add(theme::small_button("Release Notes")).clicked() {
+                        action_open_url = Some(update.release_url.clone());
+                    }
+                });
+            }
+            UpdaterState::Error(err) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Update check failed: {err}"))
+                                .color(theme::STATUS_DANGER),
+                        )
+                        .wrap(),
+                    );
+                    if ui.add(theme::small_button("Retry")).clicked() {
+                        action_check = true;
+                    }
+                });
+            }
+            UpdaterState::Idle | UpdaterState::Checking | UpdaterState::UpToDate { .. } => {}
+        });
+
+        if action_check {
+            self.start_update_check(true);
+        }
+        if let Some(update) = action_download {
+            self.start_update_download(update);
+        }
+        if let Some(ver) = action_skip {
+            self.update_prefs.skipped_version = Some(ver.clone());
+            let _ = self.update_prefs.save(&self.update_prefs_path);
+            self.updater_state = UpdaterState::UpToDate { latest: ver };
+        }
+        if action_cancel {
+            if let UpdaterState::Downloading { cancel, .. } = &self.updater_state {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(url) = action_open_url {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if let Some(folder) = action_open_folder {
+            let _ = open_folder_in_file_manager(&folder);
+        }
+    }
+
+    fn render_launcher_update_footer(&mut self, ui: &mut egui::Ui) {
+        let mut action_check = false;
+        let check_enabled = !matches!(
+            self.updater_state,
+            UpdaterState::Checking
+                | UpdaterState::Downloading { .. }
+                | UpdaterState::Applying { .. }
+        );
+
+        theme::show_full_width_subcard(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::muted(format!("v{}", env!("CARGO_PKG_VERSION"))));
+                if ui
+                    .add_enabled(check_enabled, theme::small_button("Check for Updates"))
+                    .clicked()
+                {
+                    action_check = true;
+                }
+                let mut auto_check = self.update_prefs.auto_check_updates;
+                if ui
+                    .checkbox(&mut auto_check, theme::muted("Auto-check"))
+                    .changed()
+                {
+                    self.update_prefs.auto_check_updates = auto_check;
+                    let _ = self.update_prefs.save(&self.update_prefs_path);
+                }
+                match &self.updater_state {
+                    UpdaterState::Checking => {
+                        ui.label(theme::muted("Checking for updates..."));
+                    }
+                    UpdaterState::UpToDate { latest } => {
+                        ui.label(theme::muted(format!("Up to date (latest v{latest})")));
+                    }
+                    UpdaterState::Idle
+                    | UpdaterState::Available(_)
+                    | UpdaterState::Downloading { .. }
+                    | UpdaterState::Applying { .. }
+                    | UpdaterState::ManualFallback { .. }
+                    | UpdaterState::Error(_) => {}
+                }
+            });
+        });
+
+        if action_check {
+            self.start_update_check(true);
+        }
     }
 
     fn render_role_selector(&mut self, ui: &mut egui::Ui) {
@@ -49500,5 +50007,205 @@ mod tests {
 
         drop(app);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updater_prefs_round_trip_and_corrupt_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_update_prefs_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("update_prefs.json");
+
+        assert_eq!(UpdatePrefs::load(&path), UpdatePrefs::default());
+
+        let prefs = UpdatePrefs {
+            auto_check_updates: false,
+            skipped_version: Some(String::from("0.2.0")),
+        };
+        prefs.save(&path).unwrap();
+        assert_eq!(UpdatePrefs::load(&path), prefs);
+
+        fs::write(&path, b"{not valid json").unwrap();
+        assert_eq!(UpdatePrefs::load(&path), UpdatePrefs::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_updater_ui_states_and_hidden_in_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_launcher_updater_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("update_prefs.json");
+
+        let mut app = AtelierApp {
+            update_prefs_path: prefs_path.clone(),
+            update_prefs: UpdatePrefs::default(),
+            update_install_mode: updater_apply::InstallMode::ManualFallback {
+                target: UpdateTarget::MacosAarch64,
+                reason: String::from("Read-only folder"),
+            },
+            ..Default::default()
+        };
+
+        let sample_update = VerifiedUpdate {
+            version: String::from("0.2.0"),
+            tag: String::from("v0.2.0"),
+            published_at: String::from("2026-12-29T00:00:00Z"),
+            release_url: String::from("https://github.com/facund015/rpg-atelier/releases/tag/v0.2.0"),
+            target: UpdateTarget::MacosAarch64,
+            asset: atelier_net::updater::PlatformAsset {
+                url: String::from(
+                    "https://github.com/facund015/rpg-atelier/releases/download/v0.2.0/rpg-atelier-0.2.0-macos-aarch64.tar.gz",
+                ),
+                sha256: "a".repeat(64),
+                size: 1024 * 1024,
+            },
+            filename: String::from("rpg-atelier-0.2.0-macos-aarch64.tar.gz"),
+        };
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let render = |app: &mut AtelierApp, raw_input: egui::RawInput| {
+            ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui);
+            })
+        };
+        let idle = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let click_at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Available state displays banner and Skip persists skipped_version.
+        app.updater_state = UpdaterState::Available(sample_update.clone());
+        let out = render(&mut app, idle());
+        let texts = collect_rendered_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("Check for Updates")));
+        assert!(texts.iter().any(|t| t.contains("Update v0.2.0 available")));
+        assert!(texts.iter().any(|t| t.contains("Download Update")));
+
+        let skip_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.trim() == "Skip")
+            .map(|(_, r)| r.center())
+            .expect("Skip button");
+        let _ = render(&mut app, click_at(skip_pos, true));
+        let _ = render(&mut app, click_at(skip_pos, false));
+        assert_eq!(app.update_prefs.skipped_version.as_deref(), Some("0.2.0"));
+        assert!(matches!(app.updater_state, UpdaterState::UpToDate { .. }));
+
+        // 2. Downloading state displays Cancel and sets cancel flag.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        app.updater_state = UpdaterState::Downloading {
+            update: sample_update.clone(),
+            downloaded: 512 * 1024,
+            total: 1024 * 1024,
+            cancel: Arc::clone(&cancel_flag),
+        };
+        let dl_out = render(&mut app, idle());
+        let cancel_pos = collect_shape_text_rects(&dl_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t.trim() == "Cancel")
+            .map(|(_, r)| r.center())
+            .expect("Cancel button");
+        let _ = render(&mut app, click_at(cancel_pos, true));
+        let _ = render(&mut app, click_at(cancel_pos, false));
+        assert!(cancel_flag.load(Ordering::Relaxed));
+
+        // 3. ManualFallback renders Open Download Folder + reason.
+        app.updater_state = UpdaterState::ManualFallback {
+            update: sample_update.clone(),
+            asset_path: Some(dir.join("rpg-atelier-0.2.0-macos-aarch64.tar.gz")),
+            reason: String::from("Read-only folder"),
+        };
+        let fb_out = render(&mut app, idle());
+        let fb_texts = collect_rendered_texts(&fb_out);
+        assert!(fb_texts.iter().any(|t| t.contains("Manual update required for v0.2.0")));
+        assert!(fb_texts.iter().any(|t| t.contains("Open Download Folder")));
+
+        // 4. Active session hides updater UI completely.
+        app.updater_state = UpdaterState::Available(sample_update);
+        app.snapshot = Some(CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Active Table"),
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                created_at: 1,
+                ddb_campaign_id: None,
+            },
+            active_scene_id: None,
+            maps: vec![],
+            scenes: vec![],
+            tokens: vec![],
+            actors: vec![],
+            log_entries: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        });
+        let session_out = render(&mut app, idle());
+        let session_texts = collect_rendered_texts(&session_out);
+        assert!(!session_texts.iter().any(|t| t.contains("Update v0.2.0 available")));
+        assert!(!session_texts.iter().any(|t| t.contains("Check for Updates")));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_version_mismatch_surfaces_client_and_host_notices() {
+        let mut app = AtelierApp::default();
+
+        app.handle_net_event(NetEvent::VersionMismatch {
+            local_version: String::from("0.1.0"),
+            remote_version: String::from("0.2.0"),
+            peer_nickname: None,
+            remote_is_host: true,
+        });
+        let client_msg = app.session_version_warning.clone().unwrap();
+        assert!(client_msg.contains("Host is running v0.2.0"));
+        assert!(client_msg.contains("v0.1.0"));
+        assert!(app
+            .notifications
+            .iter()
+            .any(|n| n.title == "Version mismatch" && n.body == client_msg));
+
+        app.handle_net_event(NetEvent::VersionMismatch {
+            local_version: String::from("0.2.0"),
+            remote_version: String::from("0.1.0"),
+            peer_nickname: Some(String::from("Lyra")),
+            remote_is_host: false,
+        });
+        let host_msg = app.session_version_warning.clone().unwrap();
+        assert!(host_msg.contains("Lyra is running v0.1.0"));
+        assert!(host_msg.contains("host is on v0.2.0"));
+
+        app.leave_lobby();
+        assert!(app.session_version_warning.is_none());
     }
 }

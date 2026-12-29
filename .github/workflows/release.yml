@@ -163,6 +163,48 @@ jobs:
           rm -f SHA256SUMS-*.txt
           cat SHA256SUMS.txt
 
+      - name: Check release signing configuration
+        id: sign_check
+        if: inputs.feature_profile == 'default'
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY != '' }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          if [[ "${HAS_SIGNING_KEY}" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${PUBLISH_RELEASE}" == "true" ]]; then
+            echo "::error::RELEASE_SIGNING_KEY secret is required when publish_release=true"
+            exit 1
+          else
+            echo "::notice::RELEASE_SIGNING_KEY not set; skipping latest.json signing on dry-run"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable toolchain (signing)
+        if: steps.sign_check.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (signing)
+        if: steps.sign_check.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sign-release
+
+      - name: Generate signed latest.json manifest
+        if: steps.sign_check.outputs.enabled == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          VER="${{ inputs.version }}"
+          if [[ -z "${VER}" ]]; then
+            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          cargo run --release -p atelier-net --no-default-features --example sign_release -- \
+            manifest \
+            --bundle-dir release-bundle \
+            --version "${VER}" \
+            --out-dir release-bundle
+
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v4
         with:
