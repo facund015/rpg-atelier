@@ -77,7 +77,7 @@ When not connected to a remote lobby or hosting, the application SHALL display p
 - **THEN** the application uses the currently active profile and the saved Lobby ID, disables all join controls while connecting, and initiates connection to the Game Master's lobby
 
 ### Requirement: Present a unified campaign and lobby Launcher view
-When no local campaign is open and no remote lobby is connected, the application SHALL render a centered Launcher workspace presenting either the startup role selector (`GM` vs. `Player / Co-GM`) or the role-scoped menus (`Campaign Workspace` and `Saved Campaigns` for `GM`; `Active Profile`, `Join P2P Session`, and `Saved Lobbies` for `Player / Co-GM`) with a `Change Role` action.
+When no campaign is open or remote lobby connected, the application SHALL render a centered Launcher showing either the role selector (`GM` vs. `Player / Co-GM`) or the role-scoped menus (`GM Character Vault` + `Saved Campaigns` or inline `Campaign Workspace`; `Active Profile`, `Local Characters`, and `Saved Lobbies` or inline `Join P2P Session`) with a `Change Role` action.
 
 #### Scenario: Returning to Launcher on idle or close
 - **WHEN** the application starts with no active campaign or the user clicks `Main Menu`, leaves a lobby, or closes the window while a campaign or remote session is open
@@ -88,11 +88,11 @@ When the application starts with no role selected, the Launcher SHALL prompt the
 
 #### Scenario: Choosing GM displays only campaign workspace and saved campaigns
 - **WHEN** the user starts on the role selector and selects Game Master (`GM`)
-- **THEN** the Launcher displays `Campaign Workspace` and `Saved Campaigns` while hiding player profile and lobby join cards, and shows a `Change Role` action to return to the role selector
+- **THEN** the Launcher displays `GM Character Vault` and either `Saved Campaigns` with its `+` (`New Campaign`) modal trigger (when saved campaigns exist) or inline `Campaign Workspace` (when empty), hides player profile and lobby join cards, and shows a `Change Role` action to return to the role selector
 
 #### Scenario: Choosing Player/Co-GM displays only profile and lobby join menus
 - **WHEN** the user returns to the role selector via `Change Role` and selects `Player / Co-GM`
-- **THEN** the Launcher displays Host-granted Co-GM delegation text alongside the `Active Profile` bar, `Join P2P Session`, and `Saved Lobbies` while hiding GM campaign creation and saved campaign cards
+- **THEN** the Launcher displays Host-granted Co-GM delegation text alongside the `Active Profile` bar, `Local Characters`, and either `Saved Lobbies` with its `+` (`Join Lobby`) modal trigger (when saved lobbies exist) or inline `Join P2P Session` (when empty), while hiding GM campaign creation and saved campaign cards
 
 ### Requirement: Manage and switch active user profile from the Launcher
 When on the Launcher, the application SHALL display a compact Active Profile bar showing the current profile's display name and accent color swatch alongside a one-click switcher and a quick Create / Edit / Remove modal (exposing each profile's persistent P2P ID only via a persistent selectable `Copy ID` hover popup inside the Manage modal, hidden from the main menu), and shall surface peer accent colors in the active session HUD and `Lobby Peers` list.
@@ -301,16 +301,49 @@ The release workflow SHALL generate and upload an Ed25519-signed `latest.json` m
 - **THEN** the client rejects the update immediately, deletes any partial `.part` file, never executes or replaces the installed binary, and displays a clear error message in the Launcher
 
 ### Requirement: Provide Launcher-only one-click self-update with per-OS atomic apply and safe fallback
-The desktop shell SHALL check for updates asynchronously only on the Launcher (never interrupting an active campaign or lobby), exposing a manual `Check for Updates` control, non-blocking update banner, progress/cancel download controls, `Skip`, and persisted auto-check preference. Verified updates SHALL apply atomically per OS and relaunch, or fall back to opening the downloaded installer or release page on read-only or development builds.
+The desktop shell SHALL check for updates asynchronously only on the Launcher, placing update controls inside `General Settings -> Updates` rather than a permanently anchored Launcher bar. When an update is available, downloading, or requires manual fallback on the Launcher, a subtle clickable notification indicator SHALL appear beside the gear button to open `Updates`. Active campaigns and lobbies SHALL hide that indicator and never download, restart, or auto-apply updates in-session.
 
 #### Scenario: Checking, skipping, downloading, and cancelling updates from the Launcher
-- **WHEN** the user starts on the Launcher with auto-check enabled (or clicks `Check for Updates`), clicks `Skip`, or starts and cancels a download while no campaign or lobby is active
-- **THEN** update status updates asynchronously without blocking UI rendering, skipping persists across restarts for that version without suppressing newer versions, cancelling removes temporary `.part` data, and active campaigns or hosted lobbies never display restart prompts or close automatically
+- **WHEN** the user starts on the Launcher with auto-check enabled, opens `General Settings -> Updates` (directly or via the subtle update notification indicator beside the gear button), clicks `Check for Updates`, clicks `Skip`, or starts and cancels a download while no campaign or lobby is active
+- **THEN** no permanently anchored update bar appears across Launcher menus, the notification indicator shows only when an update is available, downloading, or requires manual fallback, skipping persists across restarts for that version without suppressing newer versions, cancelling removes temporary `.part` data, and active campaigns or hosted lobbies hide the notification indicator and disable update download/apply controls
 
 #### Scenario: Applying a verified update atomically across macOS ARM, Windows 11, and Linux
-- **WHEN** the user clicks `Update & Restart` on a writable installed build after download verification succeeds
+- **WHEN** the user clicks `Update & Restart` inside `General Settings -> Updates` on a writable installed build after download verification succeeds
 - **THEN** macOS ARM replaces `RPG Atelier.app` from the verified `.tar.gz` via a detached helper with rollback protection and relaunches without quarantine flags, Windows 11 runs `-setup.exe /S /RELAUNCH` for NSIS installs or swaps `.exe.old` for portable `.zip` installs (cleaning `.old` on next startup), and Linux atomically replaces `$APPIMAGE` or the portable executable and relaunches
 
 #### Scenario: Falling back safely on development builds or read-only install directories
 - **WHEN** the running binary resides under a development `target/` directory or a non-writable installation folder (such as `Program Files` or a read-only `/Applications`)
-- **THEN** the updater skips in-place binary replacement and offers a button to reveal/open the verified installer or release page in the browser instead of failing with a permission error
+- **THEN** the updater skips in-place binary replacement and offers a button inside `General Settings -> Updates` to reveal/open the verified installer or release page in the browser instead of failing with a permission error
+
+### Requirement: Provide General Settings modal with persisted appearance and control preferences
+The desktop shell SHALL provide a compact gear icon button on the Launcher and in the active tabletop HUD that opens a dismissible `General Settings` modal. The modal SHALL let users switch curated theme presets, accent color presets, and canvas input mode (`Auto`, `Trackpad`, `Mouse`) with immediate visual updates and reset-to-defaults, persisting all settings in `DATA_DIR/settings.json` (migrating legacy `update_prefs.json` and falling back cleanly on corrupt JSON).
+
+#### Scenario: Opening General Settings and switching theme, accent, and input mode
+- **WHEN** a user clicks the gear icon button on the Launcher or tabletop HUD and selects a different theme preset, accent color preset, or canvas input mode
+- **THEN** the `General Settings` modal opens with `Appearance`, `Controls`, and `Updates` sections, the UI repaints immediately with the selected palette and input mode, clicking `Reset Defaults` restores `Dark Atelier`, `Brass`, and `Auto`, and pressing `Escape` or `Close` dismisses the modal
+
+#### Scenario: Persisting preferences and migrating legacy update_prefs.json
+- **WHEN** the application starts with an existing `DATA_DIR/update_prefs.json` and no `DATA_DIR/settings.json`, or with a corrupt `settings.json`
+- **THEN** legacy `auto_check_updates` and `skipped_version` values migrate cleanly into the loaded settings, corrupt JSON falls back to defaults without blocking startup, and subsequent changes save atomically to `DATA_DIR/settings.json`
+
+### Requirement: Collapse Launcher campaign creation and lobby join forms behind saved-list headers
+When saved campaigns exist, the `GM` Launcher SHALL hide `Campaign Workspace` behind a `Saved Campaigns` header `+` button opening a dismissible modal, rendering it inline when empty. When saved lobbies exist, the `Player / Co-GM` Launcher SHALL hide `Join P2P Session` behind a `Saved Lobbies` header `+` button opening a dismissible modal, rendering it inline when empty. In-flight joins SHALL show an inline `Cancel` banner regardless of modal state.
+
+#### Scenario: GM creates or opens a campaign from the Saved Campaigns header modal and falls back inline when empty
+- **WHEN** a user opens the `GM` Launcher with one or more saved campaigns, clicks the `+` (`New Campaign`) button in the `Saved Campaigns` header to open the modal, selects a system or module option, creates a campaign or opens a custom path, or removes the last saved campaign
+- **THEN** `Campaign Workspace` is not pinned alongside `Saved Campaigns` while saved entries exist, the modal accepts system/module dropdown selections without dismissing prematurely, valid create or open actions close the modal and start the campaign flow (while validation errors keep the modal open with feedback), pressing `Escape` or clicking outside/`Close` dismisses the modal, and removing the last saved campaign restores `Campaign Workspace` inline
+
+#### Scenario: Player joins a lobby from the Saved Lobbies header modal, cancels in-flight join, and falls back inline when empty
+- **WHEN** a user opens the `Player / Co-GM` Launcher with one or more saved lobbies, clicks the `+` (`Join Lobby`) button in the `Saved Lobbies` header to open the modal, submits a Lobby ID or initiates a join from a saved lobby card, or removes the last saved lobby
+- **THEN** `Join P2P Session` is not pinned above `Saved Lobbies` while saved entries exist, submitting a valid join closes the modal and displays an inline `Joining lobby...` banner with a `Cancel` button that aborts the connection attempt regardless of modal state, pressing `Escape` or clicking outside/`Close` dismisses the modal, and removing the last saved lobby restores `Join P2P Session` inline
+
+### Requirement: Render Offline Sheet drafts with the unified Character Vault sheet interface
+The Launcher `Offline Sheet` editor SHALL render cached campaign characters with the same unified header, two-column responsive layout, checks and rolls, actions, spellcasting, rests, defenses, inventory, passive bonuses, and currency controls as the Character Vault, while keeping `Back`, `Character`, draft status, and `Discard Draft`. Opening the Compendium Browser during offline editing SHALL target compatible offline draft characters.
+
+#### Scenario: Editing, rolling, resting, and discarding in the unified Offline Sheet UI
+- **WHEN** a disconnected player opens `Offline Sheet` on a Saved Lobby, edits sheet fields, spends a spell slot or use, executes an action, triggers a check roll, takes a rest, or clicks `Discard Draft`
+- **THEN** the editor displays the unified header (without duplicate raw identity or spellcasting pack sections on D&D 5e), uses a two-column layout on wide viewports, persists edits and action/rest mutations as a dirty offline draft with live status feedback, and `Discard Draft` reverts the draft to base state and refreshes cached derived values immediately
+
+#### Scenario: Applying a Compendium Browser entry to an open Offline Sheet draft
+- **WHEN** a player opens `Browser` from the Launcher top bar while editing an Offline Sheet and clicks `Add to <Name>` on a compatible entry
+- **THEN** the target selector lists compatible owned offline characters from that lobby defaulting to the active character, applies the entry directly to that offline draft, marks it dirty, and refreshes the rendered sheet immediately
