@@ -1137,7 +1137,10 @@ enum UpdaterState {
 }
 
 enum UpdateWorkerMsg {
-    CheckDone(Result<UpdateCheckOutcome, String>),
+    CheckDone {
+        result: Result<UpdateCheckOutcome, String>,
+        manual: bool,
+    },
     DownloadProgress { downloaded: u64, total: u64 },
     DownloadDone {
         update: VerifiedUpdate,
@@ -12951,7 +12954,10 @@ impl AtelierApp {
         std::thread::spawn(move || {
             let res = check_for_update_blocking(&config, &current_version, target)
                 .map_err(|e| e.to_string());
-            let _ = tx.send(UpdateWorkerMsg::CheckDone(res));
+            let _ = tx.send(UpdateWorkerMsg::CheckDone {
+                result: res,
+                manual,
+            });
             (repaint)();
         });
     }
@@ -13003,27 +13009,39 @@ impl AtelierApp {
         let mut keep_rx = true;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                UpdateWorkerMsg::CheckDone(res) => {
+                UpdateWorkerMsg::CheckDone { result, manual } => {
                     keep_rx = false;
-                    match res {
+                    match result {
                         Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
-                            self.updater_state = UpdaterState::UpToDate {
-                                latest: latest_version,
+                            self.updater_state = if manual {
+                                UpdaterState::UpToDate {
+                                    latest: latest_version,
+                                }
+                            } else {
+                                UpdaterState::Idle
                             };
                         }
                         Ok(UpdateCheckOutcome::UpdateAvailable(update)) => {
                             if self.update_prefs.skipped_version.as_deref()
                                 == Some(update.version.as_str())
                             {
-                                self.updater_state = UpdaterState::UpToDate {
-                                    latest: update.version,
+                                self.updater_state = if manual {
+                                    UpdaterState::UpToDate {
+                                        latest: update.version,
+                                    }
+                                } else {
+                                    UpdaterState::Idle
                                 };
                             } else {
                                 self.updater_state = UpdaterState::Available(update);
                             }
                         }
                         Err(err) => {
-                            self.updater_state = UpdaterState::Error(err);
+                            self.updater_state = if manual {
+                                UpdaterState::Error(err)
+                            } else {
+                                UpdaterState::Idle
+                            };
                         }
                     }
                 }
@@ -50031,6 +50049,35 @@ mod tests {
         assert_eq!(UpdatePrefs::load(&path), UpdatePrefs::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_update_check_errors_stay_silent_while_manual_errors_surface() {
+        let mut app = AtelierApp::default();
+
+        let (tx_bg, rx_bg) = std::sync::mpsc::channel();
+        app.updater_state = UpdaterState::Checking;
+        app.updater_rx = Some(rx_bg);
+        tx_bg
+            .send(UpdateWorkerMsg::CheckDone {
+                result: Err(String::from("404")),
+                manual: false,
+            })
+            .unwrap();
+        app.poll_updater_events();
+        assert!(matches!(app.updater_state, UpdaterState::Idle));
+
+        let (tx_manual, rx_manual) = std::sync::mpsc::channel();
+        app.updater_state = UpdaterState::Checking;
+        app.updater_rx = Some(rx_manual);
+        tx_manual
+            .send(UpdateWorkerMsg::CheckDone {
+                result: Err(String::from("404")),
+                manual: true,
+            })
+            .unwrap();
+        app.poll_updater_events();
+        assert!(matches!(&app.updater_state, UpdaterState::Error(msg) if msg == "404"));
     }
 
     #[test]
