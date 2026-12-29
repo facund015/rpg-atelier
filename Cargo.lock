@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "atelier-core",
  "atelier-net",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "atelier-core",
  "base64 0.22.1",
