@@ -4,6 +4,7 @@ pub mod campaigns;
 pub mod character_vault;
 pub mod combat;
 pub mod compendium;
+pub mod ddb_accounts;
 pub mod dice;
 pub mod grid;
 pub mod importers;

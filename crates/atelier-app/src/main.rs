@@ -39,6 +39,8 @@ use atelier_core::compendium::{
     CompendiumEntry, CompendiumImportReport, CompendiumItemStatus, CompendiumQuery,
     CompendiumRegistry, CHARACTER_DERIVED_PACK_ID,
 };
+#[cfg(feature = "ddb-auth")]
+use atelier_core::ddb_accounts::{DdbAccountsStore, SavedDdbAccount};
 use atelier_core::dice;
 use atelier_core::grid::{snap_to_cell_center, GridKind, MapKind};
 use atelier_core::importers::ddb_gamelog::{
@@ -704,13 +706,14 @@ struct DdbAccountUiState {
 
 #[cfg(feature = "ddb-auth")]
 struct DdbLoginTask {
-    profile_id: String,
+    account_id: String,
+    bind_scope: Option<String>,
     rx: std::sync::mpsc::Receiver<ddb_webview::DdbLoginOutcome>,
 }
 
 #[cfg(feature = "ddb-auth")]
 struct DdbVerifyTask {
-    profile_id: String,
+    account_id: String,
     rx: std::sync::mpsc::Receiver<Result<DdbUserIdentity, String>>,
 }
 
@@ -963,6 +966,8 @@ struct AtelierApp {
     #[cfg(feature = "ddb-auth")]
     ddb_auth: Arc<DdbAuthManager>,
     #[cfg(feature = "ddb-auth")]
+    ddb_accounts: DdbAccountsStore,
+    #[cfg(feature = "ddb-auth")]
     ddb_sync: Option<DdbOutboundSyncWorker>,
     #[cfg(feature = "ddb-auth")]
     ddb_sync_statuses: HashMap<u64, DdbSyncStatus>,
@@ -970,6 +975,16 @@ struct AtelierApp {
     ddb_account_states: HashMap<String, DdbAccountUiState>,
     #[cfg(feature = "ddb-auth")]
     ddb_account_modal_open: bool,
+    #[cfg(feature = "ddb-auth")]
+    ddb_add_account_open: bool,
+    #[cfg(feature = "ddb-auth")]
+    ddb_add_account_error: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_reauth_account_id: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_renaming_account_id: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    ddb_rename_input: String,
     #[cfg(feature = "ddb-auth")]
     ddb_cookie_input: String,
     #[cfg(feature = "ddb-auth")]
@@ -1007,7 +1022,7 @@ struct AtelierApp {
     #[cfg(feature = "ddb-auth")]
     pending_ddb_characters_fetch: Option<DdbUserCharactersTask>,
     #[cfg(feature = "ddb-auth")]
-    ddb_characters_profile_id: Option<String>,
+    ddb_characters_account_id: Option<String>,
     #[cfg(all(test, feature = "ddb-auth"))]
     recorded_ddb_gamelog_events: Vec<GameLogEvent>,
     #[cfg(test)]
@@ -1045,6 +1060,8 @@ struct AtelierApp {
     launcher_join_modal_open: bool,
     launcher_join_modal_error: Option<String>,
     profile_editing_id: Option<String>,
+    #[cfg(feature = "ddb-auth")]
+    profile_new_ddb_account_id: Option<String>,
     profile_name_input: String,
     profile_color_input: String,
     profile_id_popup: Option<String>,
@@ -1510,6 +1527,20 @@ impl AtelierApp {
         } else {
             default_compendiums_dir()
         };
+        #[cfg(feature = "ddb-auth")]
+        let ddb_accounts_path = if cfg!(test) {
+            static TEST_DDB_ACCOUNTS_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let n = TEST_DDB_ACCOUNTS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "rpg_atelier_test_ddb_accounts_{}_{n}.json",
+                std::process::id()
+            ))
+        } else {
+            DdbAccountsStore::default_path()
+        };
+        #[cfg(feature = "ddb-auth")]
+        let ddb_accounts = DdbAccountsStore::open(&ddb_accounts_path);
         let settings_path = if cfg!(test) {
             std::env::temp_dir().join(format!(
                 "rpg_atelier_test_settings_{}.json",
@@ -1676,6 +1707,8 @@ impl AtelierApp {
             #[cfg(feature = "ddb-auth")]
             ddb_auth: Arc::new(DdbAuthManager::new(ddb_store)),
             #[cfg(feature = "ddb-auth")]
+            ddb_accounts,
+            #[cfg(feature = "ddb-auth")]
             ddb_sync: None,
             #[cfg(feature = "ddb-auth")]
             ddb_sync_statuses: HashMap::new(),
@@ -1683,6 +1716,16 @@ impl AtelierApp {
             ddb_account_states: HashMap::new(),
             #[cfg(feature = "ddb-auth")]
             ddb_account_modal_open: false,
+            #[cfg(feature = "ddb-auth")]
+            ddb_add_account_open: false,
+            #[cfg(feature = "ddb-auth")]
+            ddb_add_account_error: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_reauth_account_id: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_renaming_account_id: None,
+            #[cfg(feature = "ddb-auth")]
+            ddb_rename_input: String::new(),
             #[cfg(feature = "ddb-auth")]
             ddb_cookie_input: String::new(),
             #[cfg(feature = "ddb-auth")]
@@ -1720,7 +1763,7 @@ impl AtelierApp {
             #[cfg(feature = "ddb-auth")]
             pending_ddb_characters_fetch: None,
             #[cfg(feature = "ddb-auth")]
-            ddb_characters_profile_id: None,
+            ddb_characters_account_id: None,
             #[cfg(all(test, feature = "ddb-auth"))]
             recorded_ddb_gamelog_events: Vec::new(),
             #[cfg(test)]
@@ -1758,6 +1801,8 @@ impl AtelierApp {
             launcher_join_modal_open: false,
             launcher_join_modal_error: None,
             profile_editing_id: None,
+            #[cfg(feature = "ddb-auth")]
+            profile_new_ddb_account_id: None,
             profile_name_input: String::new(),
             profile_color_input: String::from(DEFAULT_PROFILE_COLOR),
             profile_id_popup: None,
@@ -2422,16 +2467,17 @@ impl AtelierApp {
         let repaint = Arc::clone(&self.repaint);
         #[cfg(feature = "ddb-auth")]
         {
-            let profile_id = self.active_vault_profile_id();
-            if self.ddb_auth.has_saved_session(&profile_id) {
-                self.pending_dndbeyond_fetch = Some(spawn_authenticated_dndbeyond_fetch(
-                    gen,
-                    input,
-                    Arc::clone(&self.ddb_auth),
-                    profile_id,
-                    repaint,
-                ));
-                return;
+            if let Some(account_id) = self.resolve_active_ddb_account_id() {
+                if self.ddb_auth.has_saved_session(&account_id) {
+                    self.pending_dndbeyond_fetch = Some(spawn_authenticated_dndbeyond_fetch(
+                        gen,
+                        input,
+                        Arc::clone(&self.ddb_auth),
+                        account_id,
+                        repaint,
+                    ));
+                    return;
+                }
             }
         }
         self.pending_dndbeyond_fetch = Some(spawn_public_dndbeyond_fetch(gen, input, repaint));
@@ -2444,7 +2490,7 @@ impl AtelierApp {
         match msg.outcome {
             Ok(imported) => {
                 #[cfg(feature = "ddb-auth")]
-                let source_label = if self.ddb_auth.has_saved_session(&self.active_vault_profile_id()) {
+                let source_label = if self.has_active_ddb_session() {
                     "D&D Beyond Account"
                 } else {
                     "Public D&D Beyond URL"
@@ -2502,15 +2548,17 @@ impl AtelierApp {
         if self.pending_ddb_characters_fetch.is_some() {
             return;
         }
-        let profile_id = self.active_vault_profile_id();
-        if !self.ddb_auth.has_saved_session(&profile_id) {
+        let Some(account_id) = self.resolve_active_ddb_account_id() else {
+            return;
+        };
+        if !self.ddb_auth.has_saved_session(&account_id) {
             return;
         }
-        self.ddb_characters_profile_id = Some(profile_id.clone());
+        self.ddb_characters_account_id = Some(account_id.clone());
         self.ddb_characters_error = None;
         self.pending_ddb_characters_fetch = Some(spawn_fetch_user_characters(
             Arc::clone(&self.ddb_auth),
-            profile_id,
+            account_id,
             Arc::clone(&self.repaint),
         ));
     }
@@ -2547,9 +2595,138 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
+    fn bound_ddb_account_id_for_scope(&self, scope_id: &str) -> Option<String> {
+        self.ddb_accounts.binding_for(scope_id).map(str::to_string)
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn ensure_legacy_ddb_scope_migrated(&mut self, scope_id: &str) {
+        if self.ddb_accounts.binding_for(scope_id).is_some()
+            || self.ddb_accounts.has_account(scope_id)
+            || self.ddb_accounts.is_scope_migrated(scope_id)
+        {
+            return;
+        }
+        // Single-read cached check: only register if a legacy session actually exists.
+        // Absent or errored checks remain unmarked so Retry Keychain recovery stays intact.
+        if self.ddb_auth.has_saved_session(scope_id) {
+            let _ = self
+                .ddb_accounts
+                .register_legacy_account(scope_id, current_unix_seconds());
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn discover_legacy_ddb_accounts(&mut self) {
+        let mut scopes = Vec::with_capacity(1 + self.user_profiles.list().len());
+        scopes.push(String::from(GM_VAULT_PROFILE_ID));
+        for profile in self.user_profiles.list() {
+            scopes.push(profile.id.clone());
+        }
+        for scope_id in scopes {
+            self.ensure_legacy_ddb_scope_migrated(&scope_id);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn resolve_ddb_account_id_for_scope(&mut self, scope_id: &str) -> Option<String> {
+        self.ensure_legacy_ddb_scope_migrated(scope_id);
+        self.bound_ddb_account_id_for_scope(scope_id)
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn resolve_active_ddb_account_id(&mut self) -> Option<String> {
+        let scope_id = self.active_vault_profile_id();
+        self.resolve_ddb_account_id_for_scope(&scope_id)
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn has_active_ddb_session(&mut self) -> bool {
+        self.resolve_active_ddb_account_id()
+            .is_some_and(|account_id| self.ddb_auth.has_saved_session(&account_id))
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn ddb_scope_display_label(&self, scope_id: &str) -> String {
+        if scope_id == GM_VAULT_PROFILE_ID {
+            return String::from("GM");
+        }
+        self.user_profiles
+            .list()
+            .iter()
+            .find(|p| p.id == scope_id)
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| scope_id.to_string())
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn on_active_ddb_scope_changed(&mut self) {
+        self.ddb_active_campaigns.clear();
+        self.ddb_campaigns_loaded = false;
+        self.ddb_campaigns_error = None;
+        self.pending_ddb_campaigns_fetch = None;
+        self.clear_ddb_user_characters_cache();
+        self.ddb_characters_account_id = None;
+        self.ddb_gamelog_status = None;
+        self.ddb_sync_statuses.clear();
+        self.ddb_add_account_open = false;
+        self.ddb_add_account_error = None;
+        self.ddb_reauth_account_id = None;
+        self.ddb_renaming_account_id = None;
+        self.ddb_rename_input.clear();
+        self.ddb_cookie_input.clear();
+        self.sync_ddb_inbound_worker_config();
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn bind_scope_to_ddb_account(&mut self, scope_id: &str, account_id: Option<&str>) {
+        let active_scope = self.active_vault_profile_id();
+        let prev = self.ddb_accounts.binding_for(scope_id).map(str::to_string);
+        if prev.as_deref() == account_id {
+            return;
+        }
+        match account_id {
+            Some(aid) => {
+                if let Err(err) = self.ddb_accounts.bind_scope(scope_id, aid) {
+                    self.status_message = format!("D&D Beyond account error: {err}");
+                    return;
+                }
+                let acct_name = self
+                    .ddb_accounts
+                    .get(aid)
+                    .map(SavedDdbAccount::effective_name)
+                    .unwrap_or_else(|| String::from("D&D Beyond Account"));
+                let scope_name = self.ddb_scope_display_label(scope_id);
+                self.status_message = format!("Connected {scope_name} to {acct_name}.");
+            }
+            None => {
+                let _ = self.ddb_accounts.unbind_scope(scope_id);
+                let scope_name = self.ddb_scope_display_label(scope_id);
+                self.status_message = format!("Disconnected D&D Beyond from {scope_name}.");
+            }
+        }
+        if scope_id == active_scope {
+            self.on_active_ddb_scope_changed();
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn open_ddb_account_modal(&mut self) {
+        self.close_launcher_action_modals();
+        self.discover_legacy_ddb_accounts();
+        self.ddb_add_account_error = None;
+        self.ddb_reauth_account_id = None;
+        self.ddb_renaming_account_id = None;
+        self.ddb_rename_input.clear();
+        self.ddb_cookie_input.clear();
+        self.ddb_account_modal_open = true;
+    }
+
+    #[cfg(feature = "ddb-auth")]
     fn desired_ddb_inbound_config(&self) -> Option<DdbInboundConfig> {
-        let profile_id = self.active_vault_profile_id();
-        if !self.ddb_auth.has_saved_session(&profile_id) {
+        let scope_id = self.active_vault_profile_id();
+        let account_id = self.bound_ddb_account_id_for_scope(&scope_id)?;
+        if !self.ddb_auth.has_saved_session(&account_id) {
             return None;
         }
         let open_system = self.snapshot.as_ref().map(|s| s.metadata.system_id.as_str());
@@ -2565,7 +2742,7 @@ impl AtelierApp {
             .and_then(|s| s.metadata.ddb_campaign_id);
         let mut tracked_characters: Vec<u64> = self
             .character_vault
-            .list_for_profile(&profile_id)
+            .list_for_profile(&scope_id)
             .into_iter()
             .filter(|c| c.system_id == DEFAULT_SYSTEM_ID)
             .filter_map(|c| {
@@ -2581,7 +2758,7 @@ impl AtelierApp {
             return None;
         }
         Some(DdbInboundConfig {
-            profile_id,
+            profile_id: account_id,
             game_id,
             tracked_characters,
         })
@@ -2589,6 +2766,31 @@ impl AtelierApp {
 
     #[cfg(feature = "ddb-auth")]
     fn sync_ddb_inbound_worker_config(&mut self) {
+        let should_probe = if self.snapshot.is_some() {
+            self.snapshot
+                .as_ref()
+                .is_some_and(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID)
+        } else if self.launcher_role.is_some() {
+            let scope_id = self.active_vault_profile_id();
+            self.character_vault
+                .list_for_profile(&scope_id)
+                .into_iter()
+                .any(|c| {
+                    c.system_id == DEFAULT_SYSTEM_ID
+                        && c.dndbeyond_source.as_ref().is_some_and(|s| s.sync_inbound)
+                })
+        } else {
+            false
+        };
+        if !should_probe {
+            self.ddb_inbound_last_config = None;
+            if let Some(worker) = self.ddb_inbound.as_ref() {
+                worker.configure(None);
+            }
+            self.ddb_inbound_status = DdbInboundStatus::Offline;
+            return;
+        }
+        let _ = self.resolve_active_ddb_account_id();
         let desired = self.desired_ddb_inbound_config();
         if desired == self.ddb_inbound_last_config {
             return;
@@ -2932,9 +3134,11 @@ impl AtelierApp {
         #[cfg(feature = "ddb-auth")]
         let mut open_account = false;
         #[cfg(feature = "ddb-auth")]
-        let profile_id = self.active_vault_profile_id();
+        let account_id = self.resolve_active_ddb_account_id();
         #[cfg(feature = "ddb-auth")]
-        let signed_in = self.ddb_auth.has_saved_session(&profile_id);
+        let signed_in = account_id
+            .as_deref()
+            .is_some_and(|aid| self.ddb_auth.has_saved_session(aid));
         #[cfg(feature = "ddb-auth")]
         let is_loading_campaigns = self.pending_ddb_campaigns_fetch.is_some();
 
@@ -3128,16 +3332,18 @@ impl AtelierApp {
         #[cfg(feature = "ddb-auth")]
         {
             if load_campaigns && self.pending_ddb_campaigns_fetch.is_none() {
-                self.ddb_campaigns_loaded = true;
-                self.ddb_campaigns_error = None;
-                self.pending_ddb_campaigns_fetch = Some(spawn_fetch_active_campaigns(
-                    Arc::clone(&self.ddb_auth),
-                    profile_id,
-                    Arc::clone(&self.repaint),
-                ));
+                if let Some(aid) = account_id {
+                    self.ddb_campaigns_loaded = true;
+                    self.ddb_campaigns_error = None;
+                    self.pending_ddb_campaigns_fetch = Some(spawn_fetch_active_campaigns(
+                        Arc::clone(&self.ddb_auth),
+                        aid,
+                        Arc::clone(&self.repaint),
+                    ));
+                }
             }
             if open_account {
-                self.ddb_account_modal_open = true;
+                self.open_ddb_account_modal();
             }
         }
 
@@ -3276,8 +3482,10 @@ impl AtelierApp {
 
         #[cfg(feature = "ddb-auth")]
         {
-            let profile_id = self.active_vault_profile_id();
-            if !self.ddb_auth.has_saved_session(&profile_id) {
+            let Some(account_id) = self.resolve_active_ddb_account_id() else {
+                return;
+            };
+            if !self.ddb_auth.has_saved_session(&account_id) {
                 return;
             }
             let scope = if !self.is_remote_player
@@ -3304,7 +3512,7 @@ impl AtelierApp {
                 }
             }
             self.ensure_ddb_gamelog_dispatcher()
-                .enqueue(profile_id, event);
+                .enqueue(account_id, event);
         }
         #[cfg(not(feature = "ddb-auth"))]
         {
@@ -3319,40 +3527,56 @@ impl AtelierApp {
             match task.rx.try_recv() {
                 Ok(outcome) => {
                     changed = true;
-                    let profile_id = task.profile_id.clone();
+                    let account_id = task.account_id.clone();
+                    let bind_scope = task.bind_scope.clone();
                     self.pending_ddb_login = None;
                     match outcome {
                         ddb_webview::DdbLoginOutcome::SignedIn => {
-                            self.ddb_auth.invalidate_cached_session(&profile_id);
+                            self.ddb_auth.invalidate_cached_session(&account_id);
+                            let _ = self
+                                .ddb_accounts
+                                .ensure_account(&account_id, current_unix_seconds());
                             let state = self
                                 .ddb_account_states
-                                .entry(profile_id.clone())
+                                .entry(account_id.clone())
                                 .or_default();
                             state.error = None;
-                            self.ddb_campaigns_loaded = false;
-                            self.ddb_active_campaigns.clear();
-                            self.ddb_campaigns_error = None;
-                            self.pending_ddb_campaigns_fetch = None;
-                            self.clear_ddb_user_characters_cache();
+                            self.ddb_add_account_open = false;
+                            self.ddb_add_account_error = None;
+                            self.ddb_reauth_account_id = None;
+                            if let Some(scope) = bind_scope.as_deref() {
+                                self.bind_scope_to_ddb_account(scope, Some(&account_id));
+                            } else {
+                                self.on_active_ddb_scope_changed();
+                            }
                             self.status_message =
                                 String::from("Signed in to D&D Beyond. Verifying session...");
-                            self.start_ddb_verify_session(&profile_id);
+                            self.start_ddb_verify_session(&account_id);
                         }
                         ddb_webview::DdbLoginOutcome::Cancelled => {
                             self.status_message = String::from("D&D Beyond sign-in cancelled.");
                         }
                         ddb_webview::DdbLoginOutcome::Error(err) => {
-                            let state = self.ddb_account_states.entry(profile_id).or_default();
-                            state.error = Some(err.clone());
+                            if self.ddb_accounts.has_account(&account_id) {
+                                let state = self.ddb_account_states.entry(account_id).or_default();
+                                state.error = Some(err.clone());
+                            } else {
+                                self.ddb_add_account_error = Some(err.clone());
+                            }
                             self.status_message = format!("D&D Beyond sign-in failed: {err}");
                         }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let profile_id = task.profile_id.clone();
+                    let account_id = task.account_id.clone();
                     self.pending_ddb_login = None;
-                    let state = self.ddb_account_states.entry(profile_id).or_default();
-                    state.error = Some(String::from("Sign-in helper exited unexpectedly."));
+                    let msg = String::from("Sign-in helper exited unexpectedly.");
+                    if self.ddb_accounts.has_account(&account_id) {
+                        let state = self.ddb_account_states.entry(account_id).or_default();
+                        state.error = Some(msg);
+                    } else {
+                        self.ddb_add_account_error = Some(msg);
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -3360,30 +3584,15 @@ impl AtelierApp {
         if let Some(task) = self.pending_ddb_verify.as_ref() {
             match task.rx.try_recv() {
                 Ok(res) => {
-                    let profile_id = task.profile_id.clone();
+                    let account_id = task.account_id.clone();
                     self.pending_ddb_verify = None;
-                    let state = self.ddb_account_states.entry(profile_id).or_default();
-                    state.verifying = false;
-                    match res {
-                        Ok(identity) => {
-                            state.display_name = identity.display_name.or(identity.username);
-                            state.error = None;
-                            self.status_message = match state.display_name.as_deref() {
-                                Some(name) => format!("Connected to D&D Beyond as {name}."),
-                                None => String::from("Connected to D&D Beyond."),
-                            };
-                        }
-                        Err(err) => {
-                            state.error = Some(err.clone());
-                            self.status_message =
-                                format!("D&D Beyond session verification failed: {err}");
-                        }
-                    }
+                    self.handle_ddb_verify_result(&account_id, res);
+                    changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let profile_id = task.profile_id.clone();
+                    let account_id = task.account_id.clone();
                     self.pending_ddb_verify = None;
-                    if let Some(state) = self.ddb_account_states.get_mut(&profile_id) {
+                    if let Some(state) = self.ddb_account_states.get_mut(&account_id) {
                         state.verifying = false;
                     }
                 }
@@ -3489,19 +3698,84 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn start_ddb_webview_login(&mut self, profile_id: &str) {
+    fn handle_ddb_verify_result(
+        &mut self,
+        account_id: &str,
+        res: Result<DdbUserIdentity, String>,
+    ) {
+        let state = self
+            .ddb_account_states
+            .entry(account_id.to_string())
+            .or_default();
+        state.verifying = false;
+        match res {
+            Ok(identity) => {
+                let superseded = self
+                    .ddb_accounts
+                    .update_identity_and_dedup(
+                        account_id,
+                        identity.user_id.clone(),
+                        identity.username.clone(),
+                        identity.display_name.clone(),
+                        current_unix_seconds(),
+                    )
+                    .unwrap_or_default();
+                let display_name = identity.display_name.or(identity.username);
+                if let Some(state) = self.ddb_account_states.get_mut(account_id) {
+                    state.display_name = display_name.clone();
+                    state.error = None;
+                }
+                for old_id in superseded {
+                    let _ = self.ddb_auth.sign_out(&old_id);
+                    self.ddb_account_states.remove(&old_id);
+                    if self.ddb_characters_account_id.as_deref() == Some(old_id.as_str()) {
+                        self.ddb_characters_account_id = Some(account_id.to_string());
+                    }
+                }
+                let effective = self
+                    .ddb_accounts
+                    .get(account_id)
+                    .map(SavedDdbAccount::effective_name)
+                    .or(display_name);
+                self.status_message = match effective.as_deref() {
+                    Some(name) => format!("Connected to D&D Beyond as {name}."),
+                    None => String::from("Connected to D&D Beyond."),
+                };
+            }
+            Err(err) => {
+                state.error = Some(err.clone());
+                self.status_message = format!("D&D Beyond session verification failed: {err}");
+            }
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn start_ddb_webview_login_for_account(
+        &mut self,
+        account_id: Option<&str>,
+        bind_scope: Option<&str>,
+    ) {
         if self.pending_ddb_login.is_some() {
             return;
         }
+        let target_id = account_id
+            .map(str::to_string)
+            .unwrap_or_else(DdbAccountsStore::generate_account_id);
+        let is_existing = self.ddb_accounts.has_account(&target_id);
         #[cfg(not(feature = "ddb-webview"))]
         {
-            let state = self
-                .ddb_account_states
-                .entry(profile_id.to_string())
-                .or_default();
-            state.error = Some(String::from(
+            let _ = bind_scope;
+            let msg = String::from(
                 "Native WebView sign-in is disabled in this build. Use Advanced: Paste Session Cookie.",
-            ));
+            );
+            if is_existing {
+                self.ddb_account_states
+                    .entry(target_id)
+                    .or_default()
+                    .error = Some(msg);
+            } else {
+                self.ddb_add_account_error = Some(msg);
+            }
             return;
         }
         #[cfg(feature = "ddb-webview")]
@@ -3509,23 +3783,32 @@ impl AtelierApp {
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(err) => {
-                    let state = self
-                        .ddb_account_states
-                        .entry(profile_id.to_string())
-                        .or_default();
-                    state.error = Some(format!("Could not locate app binary: {err}"));
+                    let msg = format!("Could not locate app binary: {err}");
+                    if is_existing {
+                        self.ddb_account_states
+                            .entry(target_id)
+                            .or_default()
+                            .error = Some(msg);
+                    } else {
+                        self.ddb_add_account_error = Some(msg);
+                    }
                     return;
                 }
             };
-            let pid = profile_id.to_string();
             let (tx, rx) = std::sync::mpsc::channel();
             let repaint = Arc::clone(&self.repaint);
-            self.ddb_account_states
-                .entry(pid.clone())
-                .or_default()
-                .error = None;
+            if is_existing {
+                self.ddb_account_states
+                    .entry(target_id.clone())
+                    .or_default()
+                    .error = None;
+            } else {
+                self.ddb_add_account_error = None;
+            }
+            let pid = target_id.clone();
             self.pending_ddb_login = Some(DdbLoginTask {
-                profile_id: pid.clone(),
+                account_id: target_id,
+                bind_scope: bind_scope.map(str::to_string),
                 rx,
             });
             std::thread::spawn(move || {
@@ -3553,21 +3836,21 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn start_ddb_verify_session(&mut self, profile_id: &str) {
+    fn start_ddb_verify_session(&mut self, account_id: &str) {
         let auth = Arc::clone(&self.ddb_auth);
-        let pid = profile_id.to_string();
+        let aid = account_id.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = Arc::clone(&self.repaint);
-        let state = self.ddb_account_states.entry(pid.clone()).or_default();
+        let state = self.ddb_account_states.entry(aid.clone()).or_default();
         state.verifying = true;
         state.error = None;
         self.pending_ddb_verify = Some(DdbVerifyTask {
-            profile_id: pid.clone(),
+            account_id: aid.clone(),
             rx,
         });
         std::thread::spawn(move || {
             let res = auth
-                .verify_and_identity_blocking(&pid)
+                .verify_and_identity_blocking(&aid)
                 .map_err(|e| e.to_string());
             let _ = tx.send(res);
             (repaint)();
@@ -3575,62 +3858,88 @@ impl AtelierApp {
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn save_ddb_cookie_fallback(&mut self, profile_id: &str) -> bool {
+    fn save_ddb_cookie_fallback_for_account(
+        &mut self,
+        existing_account_id: Option<&str>,
+        bind_scope: Option<&str>,
+    ) -> Option<String> {
         let raw = std::mem::take(&mut self.ddb_cookie_input);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            let state = self
-                .ddb_account_states
-                .entry(profile_id.to_string())
-                .or_default();
-            state.error = Some(String::from("Session cookie must not be empty."));
-            return false;
+            let msg = String::from("Session cookie must not be empty.");
+            if let Some(aid) = existing_account_id {
+                self.ddb_account_states
+                    .entry(aid.to_string())
+                    .or_default()
+                    .error = Some(msg);
+            } else {
+                self.ddb_add_account_error = Some(msg);
+            }
+            return None;
         }
-        match self.ddb_auth.save_session(profile_id, trimmed) {
+        let target_id = existing_account_id
+            .map(str::to_string)
+            .unwrap_or_else(DdbAccountsStore::generate_account_id);
+        match self.ddb_auth.save_session(&target_id, trimmed) {
             Ok(()) => {
-                let state = self
-                    .ddb_account_states
-                    .entry(profile_id.to_string())
-                    .or_default();
-                state.error = None;
-                self.ddb_campaigns_loaded = false;
-                self.ddb_active_campaigns.clear();
-                self.ddb_campaigns_error = None;
-                self.pending_ddb_campaigns_fetch = None;
-                self.clear_ddb_user_characters_cache();
+                let _ = self
+                    .ddb_accounts
+                    .ensure_account(&target_id, current_unix_seconds());
+                self.ddb_account_states
+                    .entry(target_id.clone())
+                    .or_default()
+                    .error = None;
+                self.ddb_add_account_open = false;
+                self.ddb_add_account_error = None;
+                self.ddb_reauth_account_id = None;
+                if let Some(scope) = bind_scope {
+                    self.bind_scope_to_ddb_account(scope, Some(&target_id));
+                } else {
+                    self.on_active_ddb_scope_changed();
+                }
                 self.status_message =
                     String::from("Saved D&D Beyond session cookie to OS keychain.");
-                self.start_ddb_verify_session(profile_id);
-                true
+                self.start_ddb_verify_session(&target_id);
+                Some(target_id)
             }
             Err(err) => {
-                let state = self
-                    .ddb_account_states
-                    .entry(profile_id.to_string())
-                    .or_default();
-                state.error = Some(err.to_string());
-                false
+                let msg = err.to_string();
+                if existing_account_id.is_some() {
+                    self.ddb_account_states
+                        .entry(target_id)
+                        .or_default()
+                        .error = Some(msg);
+                } else {
+                    self.ddb_add_account_error = Some(msg);
+                }
+                None
             }
         }
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn sign_out_ddb_account(&mut self, profile_id: &str) {
-        let _ = self.ddb_auth.sign_out(profile_id);
-        self.ddb_account_states.remove(profile_id);
+    fn sign_out_ddb_account(&mut self, account_id: &str) {
+        let _ = self.ddb_auth.sign_out(account_id);
+        self.ddb_account_states.remove(account_id);
         self.ddb_cookie_input.clear();
-        self.ddb_active_campaigns.clear();
-        self.ddb_campaigns_loaded = false;
-        self.ddb_campaigns_error = None;
-        self.pending_ddb_campaigns_fetch = None;
-        self.clear_ddb_user_characters_cache();
-        self.ddb_characters_profile_id = None;
-        self.ddb_inbound_last_config = None;
-        if let Some(worker) = self.ddb_inbound.as_ref() {
-            worker.configure(None);
+        if self.ddb_renaming_account_id.as_deref() == Some(account_id) {
+            self.ddb_renaming_account_id = None;
+            self.ddb_rename_input.clear();
         }
-        self.ddb_inbound_status = DdbInboundStatus::Offline;
-        self.status_message = String::from("Signed out of D&D Beyond for this profile.");
+        if self.ddb_reauth_account_id.as_deref() == Some(account_id) {
+            self.ddb_reauth_account_id = None;
+        }
+        let unbound_scopes = self
+            .ddb_accounts
+            .remove_account(account_id)
+            .unwrap_or_default();
+        let active_scope = self.active_vault_profile_id();
+        if unbound_scopes.iter().any(|s| s == &active_scope)
+            || self.ddb_characters_account_id.as_deref() == Some(account_id)
+        {
+            self.on_active_ddb_scope_changed();
+        }
+        self.status_message = String::from("Signed out and removed D&D Beyond account.");
     }
 
     #[cfg(feature = "ddb-auth")]
@@ -3640,26 +3949,33 @@ impl AtelierApp {
         prev_sheet_json: Option<&str>,
         sheet_json: &str,
     ) {
-        let profile_id = self.active_vault_profile_id();
+        let scope_id = self.active_vault_profile_id();
         let Some(local) = self.character_vault.get(local_char_id) else {
             return;
         };
-        if local.profile_id != profile_id {
+        if local.profile_id != scope_id {
             return;
         }
         let Some(src) = local.dndbeyond_source.as_ref() else {
             return;
         };
-        if !src.sync_outbound || !self.ddb_auth.has_saved_session(&profile_id) {
+        if !src.sync_outbound {
             return;
         }
-        let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(src.character_id, sheet_json) else {
+        let ddb_char_id = src.character_id;
+        let Some(account_id) = self.resolve_ddb_account_id_for_scope(&scope_id) else {
+            return;
+        };
+        if !self.ddb_auth.has_saved_session(&account_id) {
+            return;
+        }
+        let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(ddb_char_id, sheet_json) else {
             return;
         };
         let prev_snapshot =
-            prev_sheet_json.and_then(|j| DdbSyncSnapshot::from_sheet_json(src.character_id, j));
+            prev_sheet_json.and_then(|j| DdbSyncSnapshot::from_sheet_json(ddb_char_id, j));
         let worker = self.ensure_ddb_sync_worker();
-        worker.enqueue_update_with_baseline(profile_id, prev_snapshot, snapshot);
+        worker.enqueue_update_with_baseline(account_id, prev_snapshot, snapshot);
     }
 
     #[cfg(feature = "ddb-auth")]
@@ -3682,191 +3998,596 @@ impl AtelierApp {
 
     #[cfg(feature = "ddb-auth")]
     fn render_ddb_account_modal(&mut self, ctx: &egui::Context) {
+        let popup_open = egui::Popup::is_any_open(ctx);
         let mut open = self.ddb_account_modal_open;
-        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !popup_open && self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
-        let screen_rect = ctx.content_rect();
-        let modal_w = (screen_rect.width() - 64.0).clamp(380.0, 520.0);
-        let modal_rect =
-            egui::Rect::from_center_size(screen_rect.center(), egui::vec2(modal_w, 290.0));
-        let inner_w = (modal_w - f32::from(theme::MARGIN_CARD) * 2.0).max(240.0);
+        let is_main_menu = self.snapshot.is_none() && self.launcher_role.is_none();
+        let modal_title = if is_main_menu {
+            "D&D Beyond Account Manager"
+        } else {
+            "D&D Beyond Account"
+        };
 
-        egui::Area::new(egui::Id::new("ddb_account_modal_overlay"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 32.0).clamp(320.0, 560.0);
+        let modal_max_h = (content.height() - 48.0).clamp(260.0, 620.0);
+        let modal_pos = egui::pos2(
+            (content.left() + (content.width() - modal_w) * 0.5).floor(),
+            (content.top() + (content.height() - modal_max_h) * 0.5).floor(),
+        );
+        let modal_id = egui::Id::new("ddb_account_modal");
+        let modal_area = egui::Modal::default_area(modal_id)
+            .fixed_pos(modal_pos)
+            .fade_in(false);
+        let backdrop = if theme::palette().is_light {
+            egui::Color32::from_rgba_unmultiplied(15, 19, 27, 120)
+        } else {
+            egui::Color32::from_rgba_premultiplied(8, 10, 14, 175)
+        };
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(modal_area)
+            .backdrop_color(backdrop)
+            .frame(theme::card_frame().fill(theme::bg_panel()))
             .show(ctx, |ui| {
-                ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-                ui.set_clip_rect(screen_rect);
-                let backdrop = ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
-                ui.painter().rect_filled(
-                    screen_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
-                );
-                if backdrop.clicked()
-                    && backdrop
-                        .interact_pointer_pos()
-                        .is_some_and(|p| !modal_rect.contains(p))
-                {
-                    open = false;
-                }
-
-                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
-                    theme::card_frame().fill(theme::bg_panel()).show(ui, |ui| {
-                        ui.set_min_width(inner_w);
-                        ui.set_max_width(inner_w);
-
-                        ui.horizontal(|ui| {
-                            ui.label(theme::section_icon_title(
-                                icons::SIGN_IN,
-                                "D&D Beyond Account",
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .button(theme::icon_text(icons::X, "Close"))
-                                        .on_hover_text("Close (Esc)")
-                                        .clicked()
-                                    {
-                                        open = false;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(8.0);
-
-                        let profile_id = self.active_vault_profile_id();
-                        let scope_label = if self.is_gm_vault_context() {
-                            String::from("GM Vault")
-                        } else {
-                            self.user_profiles.active().display_name.clone()
-                        };
-                        self.render_ddb_account_card(ui, &profile_id, &scope_label);
-                        if let Some(snap) = self.snapshot.as_ref() {
-                            if snap.metadata.system_id == DEFAULT_SYSTEM_ID {
-                                ui.add_space(6.0);
-                                let status = match snap.metadata.ddb_campaign_id {
-                                    Some(cid) => format!("Campaign Game Log: Linked (#{cid})"),
-                                    None => String::from("Campaign Game Log: Not linked"),
-                                };
-                                ui.label(theme::muted(status));
-                                if snap.metadata.ddb_campaign_id.is_some()
-                                    && self.ddb_auth.has_saved_session(&profile_id)
-                                {
-                                    let (in_text, in_color, _) = self.ddb_inbound_pill();
-                                    ui.label(
-                                        egui::RichText::new(format!("Inbound status: {in_text}"))
-                                            .color(in_color),
-                                    );
-                                }
-                            }
+                ui.set_width(modal_w);
+                ui.set_max_height(modal_max_h);
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_icon_title(icons::SIGN_IN, modal_title));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(theme::icon_text(icons::X, "Close"))
+                            .on_hover_text("Close (Esc)")
+                            .clicked()
+                        {
+                            open = false;
                         }
                     });
                 });
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("ddb_account_modal_scroll")
+                    .auto_shrink([false, true])
+                    .max_height((modal_max_h - 68.0).max(160.0))
+                    .show(ui, |ui| {
+                        if is_main_menu {
+                            self.render_ddb_saved_accounts_manager(ui, None, None);
+                        } else {
+                            let scope_id = self.active_vault_profile_id();
+                            let scope_label = if self.is_gm_vault_context() {
+                                String::from("GM Vault")
+                            } else {
+                                self.user_profiles.active().display_name.clone()
+                            };
+                            let bound_id = self.resolve_ddb_account_id_for_scope(&scope_id);
+                            let bound_name = bound_id
+                                .as_deref()
+                                .and_then(|aid| self.ddb_accounts.get(aid))
+                                .map(SavedDdbAccount::effective_name);
+                            let bound_signed_in = bound_id
+                                .as_deref()
+                                .is_some_and(|aid| self.ddb_auth.has_saved_session(aid));
+                            let bound_verifying = bound_id.as_deref().is_some_and(|aid| {
+                                self.ddb_account_states
+                                    .get(aid)
+                                    .is_some_and(|s| s.verifying)
+                            });
+                            let bound_keychain_err = bound_id
+                                .as_deref()
+                                .and_then(|aid| self.ddb_auth.keychain_error(aid));
+                            let (status_text, status_color) = match (
+                                bound_id.as_deref(),
+                                bound_signed_in,
+                                bound_verifying,
+                            ) {
+                                (Some(_), true, true) => (
+                                    format!(
+                                        "{} — verifying session...",
+                                        bound_name.as_deref().unwrap_or("D&D Beyond Account")
+                                    ),
+                                    theme::accent(),
+                                ),
+                                (Some(_), true, false) => (
+                                    format!(
+                                        "Connected to {}",
+                                        bound_name.as_deref().unwrap_or("D&D Beyond Account")
+                                    ),
+                                    theme::status_ok(),
+                                ),
+                                (Some(_), false, _) => (
+                                    if bound_keychain_err.is_some() {
+                                        format!(
+                                            "{} — keychain error or denied",
+                                            bound_name.as_deref().unwrap_or("D&D Beyond Account")
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} — session missing in OS keychain",
+                                            bound_name.as_deref().unwrap_or("D&D Beyond Account")
+                                        )
+                                    },
+                                    theme::status_danger(),
+                                ),
+                                (None, _, _) => (
+                                    String::from("Not connected (public URLs still work)."),
+                                    theme::text_muted(),
+                                ),
+                            };
+
+                            theme::show_full_width_subcard(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(theme::section_title(&format!(
+                                        "Active for {scope_label}"
+                                    )));
+                                    ui.label(
+                                        egui::RichText::new(status_text).color(status_color),
+                                    );
+                                });
+                                if let Some(snap) = self.snapshot.as_ref() {
+                                    if snap.metadata.system_id == DEFAULT_SYSTEM_ID {
+                                        ui.add_space(4.0);
+                                        let status = match snap.metadata.ddb_campaign_id {
+                                            Some(cid) => {
+                                                format!("Campaign Game Log: Linked (#{cid})")
+                                            }
+                                            None => String::from("Campaign Game Log: Not linked"),
+                                        };
+                                        ui.label(theme::muted(status));
+                                        if snap.metadata.ddb_campaign_id.is_some()
+                                            && bound_signed_in
+                                        {
+                                            let (in_text, in_color, _) = self.ddb_inbound_pill();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Inbound status: {in_text}"
+                                                ))
+                                                .color(in_color),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            self.render_ddb_saved_accounts_manager(
+                                ui,
+                                Some(&scope_id),
+                                Some(&scope_label),
+                            );
+                        }
+                    });
             });
 
+        if modal_resp.should_close() && !popup_open && !egui::Popup::is_any_open(ctx) {
+            open = false;
+        }
         self.ddb_account_modal_open = open;
         if !self.ddb_account_modal_open {
             self.ddb_cookie_input.clear();
+            self.ddb_add_account_open = false;
+            self.ddb_add_account_error = None;
+            self.ddb_reauth_account_id = None;
+            self.ddb_renaming_account_id = None;
+            self.ddb_rename_input.clear();
         }
     }
 
     #[cfg(feature = "ddb-auth")]
-    fn render_ddb_account_card(&mut self, ui: &mut egui::Ui, profile_id: &str, scope_label: &str) {
-        let signed_in = self.ddb_auth.has_saved_session(profile_id);
-        let keychain_err = self.ddb_auth.keychain_error(profile_id);
-        let acct = self
-            .ddb_account_states
-            .get(profile_id)
-            .cloned()
-            .unwrap_or_default();
-        let is_logging_in = self
-            .pending_ddb_login
-            .as_ref()
-            .is_some_and(|t| t.profile_id == profile_id);
-
+    fn render_ddb_add_account_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        bind_scope: Option<&str>,
+        reauth_account_id: Option<&str>,
+    ) {
+        let is_logging_in = self.pending_ddb_login.is_some();
         let mut start_login = false;
-        let mut sign_out = false;
         let mut save_cookie = false;
-        let mut retry_keychain = false;
+
+        ui.push_id(
+            ("ddb_add_account", reauth_account_id.unwrap_or("new")),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(feature = "ddb-webview")]
+                    {
+                        let btn_label = if is_logging_in {
+                            "Signing in..."
+                        } else if reauth_account_id.is_some() {
+                            "Re-sign in with D&D Beyond"
+                        } else {
+                            "Sign in with D&D Beyond"
+                        };
+                        if ui
+                            .add_enabled(
+                                !is_logging_in,
+                                theme::secondary_accent_button(icons::SIGN_IN, btn_label),
+                            )
+                            .clicked()
+                        {
+                            start_login = true;
+                        }
+                    }
+                    if is_logging_in {
+                        ui.add(egui::Spinner::new());
+                    } else if reauth_account_id.is_none() {
+                        ui.label(theme::muted("Not signed in (public URLs still work)."));
+                    }
+                });
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(theme::muted(
+                        "macOS WebView does not support third-party passkeys; use password + device prompt or Wizards email.",
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Advanced: Paste Session Cookie")
+                    .id_salt(("ddb_cookie_fallback", reauth_account_id.unwrap_or("new")))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(theme::muted(
+                            "Stored only in the OS keychain for this account. Never saved to JSON or SQLite.",
+                        ));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ddb_cookie_input)
+                                    .password(true)
+                                    .hint_text("CobaltSession cookie value")
+                                    .desired_width((ui.available_width() - 108.0).max(120.0)),
+                            );
+                            if ui.add(theme::small_button("Save Session")).clicked() {
+                                save_cookie = true;
+                            }
+                        });
+                    });
+                if let Some(err) = self.ddb_add_account_error.as_deref() {
+                    if reauth_account_id.is_none() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(err).color(theme::status_danger()))
+                                .wrap(),
+                        );
+                    }
+                }
+            },
+        );
+
+        if start_login {
+            self.start_ddb_webview_login_for_account(reauth_account_id, bind_scope);
+        }
+        if save_cookie {
+            self.save_ddb_cookie_fallback_for_account(reauth_account_id, bind_scope);
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn render_ddb_saved_accounts_manager(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_scope_id: Option<&str>,
+        current_scope_label: Option<&str>,
+    ) {
+        let accounts: Vec<SavedDdbAccount> = self.ddb_accounts.accounts().to_vec();
+        let active_bound_id =
+            current_scope_id.and_then(|sid| self.bound_ddb_account_id_for_scope(sid));
+
+        let mut use_account_id: Option<String> = None;
+        let mut disconnect_scope = false;
+        let mut verify_account_id: Option<String> = None;
+        let mut retry_keychain_id: Option<String> = None;
+        let mut remove_account_id: Option<String> = None;
+        let mut start_rename: Option<(String, String)> = None;
+        let mut save_rename: Option<String> = None;
+        let mut cancel_rename = false;
+        let mut toggle_reauth: Option<String> = None;
+
+        if accounts.is_empty() {
+            ui.label(theme::muted(
+                "No saved D&D Beyond accounts yet. Sign in once and reuse it across GM mode and player profiles.",
+            ));
+            if let Some(sid) = current_scope_id {
+                if let Some(kerr) = self.ddb_auth.keychain_error(sid) {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Keychain access failed or denied: {kerr}"
+                            ))
+                            .color(theme::status_danger()),
+                        );
+                        if ui.add(theme::small_button("Retry Keychain")).clicked() {
+                            retry_keychain_id = Some(sid.to_string());
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+        } else {
+            for acct in &accounts {
+                let signed_in = self.ddb_auth.has_saved_session(&acct.id);
+                let keychain_err = self.ddb_auth.keychain_error(&acct.id);
+                let state = self
+                    .ddb_account_states
+                    .get(&acct.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let is_active_here = active_bound_id.as_deref() == Some(acct.id.as_str());
+                let used_by: Vec<String> = self
+                    .ddb_accounts
+                    .scopes_for_account(&acct.id)
+                    .into_iter()
+                    .map(|sid| self.ddb_scope_display_label(&sid))
+                    .collect();
+                let used_by_text = if used_by.is_empty() {
+                    String::from("Not assigned to any role or profile")
+                } else {
+                    format!("Used by: {}", used_by.join(", "))
+                };
+                let is_renaming = self.ddb_renaming_account_id.as_deref() == Some(acct.id.as_str());
+                let is_reauthing = self.ddb_reauth_account_id.as_deref() == Some(acct.id.as_str());
+
+                theme::show_full_width_subcard(ui, |ui| {
+                    ui.push_id(("ddb_saved_acct_row", &acct.id), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(acct.effective_name());
+                            if let Some(sub) = acct.identity_subtitle() {
+                                ui.label(theme::muted(format!("({sub})")));
+                            }
+                            if is_active_here {
+                                ui.label(
+                                    egui::RichText::new("Active")
+                                        .size(11.0)
+                                        .color(theme::status_ok())
+                                        .strong(),
+                                );
+                            }
+                        });
+
+                        let (status_text, status_color) = if signed_in {
+                            if state.verifying {
+                                (String::from("Verifying session..."), theme::accent())
+                            } else if let Some(name) = acct
+                                .display_name
+                                .as_deref()
+                                .or(acct.username.as_deref())
+                                .or(state.display_name.as_deref())
+                            {
+                                (format!("Connected as {name}"), theme::status_ok())
+                            } else {
+                                (String::from("Signed in (OS keychain)"), theme::status_ok())
+                            }
+                        } else if keychain_err.is_some() {
+                            (
+                                String::from("Keychain error or denied"),
+                                theme::status_danger(),
+                            )
+                        } else {
+                            (
+                                String::from("Session missing in OS keychain"),
+                                theme::status_danger(),
+                            )
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(status_text).color(status_color));
+                            if state.verifying {
+                                ui.add(egui::Spinner::new());
+                            }
+                        });
+                        ui.label(theme::muted(used_by_text));
+
+                        if !signed_in {
+                            if let Some(kerr) = keychain_err.as_deref() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("Keychain: {kerr}"))
+                                            .color(theme::status_danger()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        if let Some(err) = state.error.as_deref() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).color(theme::status_danger()),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if current_scope_id.is_some() {
+                                if is_active_here {
+                                    let tip = match current_scope_label {
+                                        Some(lbl) => format!(
+                                            "Disconnect only from {lbl}; keeps account saved for other profiles"
+                                        ),
+                                        None => String::from(
+                                            "Disconnect from this role or profile; keeps account saved",
+                                        ),
+                                    };
+                                    if ui
+                                        .add(theme::small_button("Disconnect"))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        disconnect_scope = true;
+                                    }
+                                } else if ui.add(theme::small_button("Use")).clicked() {
+                                    use_account_id = Some(acct.id.clone());
+                                }
+                            }
+                            if signed_in {
+                                if ui
+                                    .add_enabled(!state.verifying, theme::small_button("Verify"))
+                                    .clicked()
+                                {
+                                    verify_account_id = Some(acct.id.clone());
+                                }
+                            } else {
+                                if keychain_err.is_some()
+                                    && ui.add(theme::small_button("Retry Keychain")).clicked()
+                                {
+                                    retry_keychain_id = Some(acct.id.clone());
+                                }
+                                let reauth_lbl = if is_reauthing {
+                                    "Cancel Re-sign in"
+                                } else {
+                                    "Re-sign in"
+                                };
+                                if ui.add(theme::small_button(reauth_lbl)).clicked() {
+                                    toggle_reauth = Some(acct.id.clone());
+                                }
+                            }
+                            if ui.add(theme::small_button("Rename")).clicked() {
+                                start_rename = Some((
+                                    acct.id.clone(),
+                                    acct.label.clone().unwrap_or_default(),
+                                ));
+                            }
+                            if ui
+                                .add(theme::danger_button(icons::TRASH, "Sign Out & Remove"))
+                                .on_hover_text(
+                                    "Deletes OS keychain session and disconnects all roles/profiles using this account",
+                                )
+                                .clicked()
+                            {
+                                remove_account_id = Some(acct.id.clone());
+                            }
+                        });
+
+                        if is_renaming {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.ddb_rename_input)
+                                        .hint_text("Custom label (leave blank to reset)")
+                                        .desired_width((ui.available_width() - 120.0).max(120.0)),
+                                );
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    save_rename = Some(acct.id.clone());
+                                }
+                                if ui.add(theme::small_button("Save")).clicked() {
+                                    save_rename = Some(acct.id.clone());
+                                }
+                                if ui.add(theme::small_button("Cancel")).clicked() {
+                                    cancel_rename = true;
+                                }
+                            });
+                        }
+
+                        if is_reauthing {
+                            ui.add_space(6.0);
+                            self.render_ddb_add_account_controls(
+                                ui,
+                                current_scope_id,
+                                Some(&acct.id),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        if let Some(aid) = use_account_id {
+            if let Some(sid) = current_scope_id {
+                self.bind_scope_to_ddb_account(sid, Some(&aid));
+            }
+        } else if disconnect_scope {
+            if let Some(sid) = current_scope_id {
+                self.bind_scope_to_ddb_account(sid, None);
+            }
+        }
+        if let Some(aid) = verify_account_id {
+            self.start_ddb_verify_session(&aid);
+        }
+        if let Some(aid) = retry_keychain_id {
+            self.ddb_auth.invalidate_cached_session(&aid);
+            if self.ddb_auth.has_saved_session(&aid) {
+                self.start_ddb_verify_session(&aid);
+            }
+        }
+        if let Some((aid, current_label)) = start_rename {
+            self.ddb_renaming_account_id = Some(aid);
+            self.ddb_rename_input = current_label;
+        }
+        if let Some(aid) = save_rename {
+            let new_label = std::mem::take(&mut self.ddb_rename_input);
+            let _ = self
+                .ddb_accounts
+                .set_label(&aid, Some(&new_label), current_unix_seconds());
+            self.ddb_renaming_account_id = None;
+        } else if cancel_rename {
+            self.ddb_renaming_account_id = None;
+            self.ddb_rename_input.clear();
+        }
+        if let Some(aid) = toggle_reauth {
+            if self.ddb_reauth_account_id.as_deref() == Some(aid.as_str()) {
+                self.ddb_reauth_account_id = None;
+            } else {
+                self.ddb_reauth_account_id = Some(aid);
+                self.ddb_add_account_open = false;
+                self.ddb_cookie_input.clear();
+            }
+        }
+        if let Some(aid) = remove_account_id {
+            self.sign_out_ddb_account(&aid);
+        }
+
+        // Auto-expand add-account controls when there are no saved accounts yet.
+        let show_add = accounts.is_empty() || self.ddb_add_account_open;
+        if !accounts.is_empty() {
+            ui.add_space(4.0);
+            let add_lbl = if self.ddb_add_account_open {
+                "Cancel Adding Account"
+            } else {
+                "+ Add Account"
+            };
+            if ui.add(theme::small_button(add_lbl)).clicked() {
+                self.ddb_add_account_open = !self.ddb_add_account_open;
+                self.ddb_reauth_account_id = None;
+                self.ddb_add_account_error = None;
+                self.ddb_cookie_input.clear();
+            }
+        }
+        if show_add && self.ddb_reauth_account_id.is_none() {
+            ui.add_space(6.0);
+            theme::show_full_width_subcard(ui, |ui| {
+                ui.label(theme::section_title("Add D&D Beyond Account"));
+                ui.add_space(4.0);
+                self.render_ddb_add_account_controls(ui, current_scope_id, None);
+            });
+        }
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    fn render_ddb_account_card(&mut self, ui: &mut egui::Ui, scope_id: &str, scope_label: &str) {
+        let bound_id = self.resolve_ddb_account_id_for_scope(scope_id);
+        let saved_accounts: Vec<SavedDdbAccount> = self.ddb_accounts.accounts().to_vec();
+
+        let mut selection_change: Option<Option<String>> = None;
+        let mut disconnect_clicked = false;
+        let mut verify_clicked = false;
+        let mut retry_keychain_key: Option<String> = None;
+        let mut toggle_add = false;
+        let mut reauth_id: Option<String> = None;
 
         theme::show_full_width_subcard(ui, |ui| {
-            ui.push_id(("ddb_account_card", profile_id), |ui| {
-                ui.horizontal(|ui| {
+            ui.push_id(("ddb_account_card", scope_id), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(theme::section_title("D&D Beyond Account"));
                     ui.label(theme::muted(format!("({scope_label})")));
                 });
                 ui.add_space(4.0);
-                if signed_in {
-                    ui.horizontal_wrapped(|ui| {
-                        let status_text = match (acct.verifying, acct.display_name.as_deref()) {
-                            (true, _) => String::from("Verifying session..."),
-                            (false, Some(name)) => format!("Connected as {name}"),
-                            (false, None) => String::from("Signed in (OS keychain)"),
-                        };
-                        ui.label(egui::RichText::new(status_text).color(theme::status_ok()));
-                        if ui.add(theme::small_button("Sign out")).clicked() {
-                            sign_out = true;
-                        }
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        #[cfg(feature = "ddb-webview")]
-                        {
-                            let btn_label = if is_logging_in {
-                                "Signing in..."
-                            } else {
-                                "Sign in with D&D Beyond"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !is_logging_in,
-                                    theme::secondary_accent_button(icons::SIGN_IN, btn_label),
-                                )
-                                .clicked()
-                            {
-                                start_login = true;
-                            }
-                        }
-                        if is_logging_in {
-                            ui.add(egui::Spinner::new());
-                        } else {
-                            ui.label(theme::muted("Not signed in (public URLs still work)."));
-                        }
-                    });
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Label::new(theme::muted(
-                            "macOS WebView does not support third-party passkeys; use password + device prompt or Wizards email.",
-                        ))
-                        .wrap(),
-                    );
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new("Advanced: Paste Session Cookie")
-                        .id_salt(("ddb_cookie_fallback", profile_id))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.label(theme::muted(
-                                "Stored only in the OS keychain for this profile. Never saved to JSON or SQLite.",
-                            ));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.ddb_cookie_input)
-                                        .password(true)
-                                        .hint_text("CobaltSession cookie value")
-                                        .desired_width((ui.available_width() - 108.0).max(120.0)),
-                                );
-                                if ui.add(theme::small_button("Save Session")).clicked() {
-                                    save_cookie = true;
-                                }
-                            });
-                        });
-                }
-                if !signed_in {
-                    if let Some(kerr) = keychain_err.as_deref() {
+
+                if saved_accounts.is_empty() {
+                    let legacy_err = self.ddb_auth.keychain_error(scope_id);
+                    self.render_ddb_add_account_controls(ui, Some(scope_id), None);
+                    if let Some(kerr) = legacy_err.as_deref() {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -3876,41 +4597,161 @@ impl AtelierApp {
                                 .color(theme::status_danger()),
                             );
                             if ui.add(theme::small_button("Retry Keychain")).clicked() {
-                                retry_keychain = true;
+                                retry_keychain_key = Some(scope_id.to_string());
                             }
                         });
                     }
+                    return;
                 }
-                if let Some(err) = acct.error.as_deref() {
+
+                let selected_label = bound_id
+                    .as_deref()
+                    .and_then(|aid| saved_accounts.iter().find(|a| a.id == aid))
+                    .map(SavedDdbAccount::effective_name)
+                    .unwrap_or_else(|| String::from("None (Signed out)"));
+
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt(("ddb_scope_picker", scope_id))
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(bound_id.is_none(), "None (Signed out)")
+                                .clicked()
+                                && bound_id.is_some()
+                            {
+                                selection_change = Some(None);
+                            }
+                            for acct in &saved_accounts {
+                                let is_sel = bound_id.as_deref() == Some(acct.id.as_str());
+                                if ui
+                                    .selectable_label(is_sel, acct.effective_name())
+                                    .clicked()
+                                    && !is_sel
+                                {
+                                    selection_change = Some(Some(acct.id.clone()));
+                                }
+                            }
+                        });
+
+                    if bound_id.is_some() {
+                        if ui.add(theme::small_button("Disconnect")).clicked() {
+                            disconnect_clicked = true;
+                        }
+                    }
+                    let add_lbl = if self.ddb_add_account_open {
+                        "Cancel"
+                    } else {
+                        "+ Add Account"
+                    };
+                    if ui.add(theme::small_button(add_lbl)).clicked() {
+                        toggle_add = true;
+                    }
+                });
+
+                if let Some(aid) = bound_id.as_deref() {
+                    let signed_in = self.ddb_auth.has_saved_session(aid);
+                    let keychain_err = self.ddb_auth.keychain_error(aid);
+                    let acct_state = self
+                        .ddb_account_states
+                        .get(aid)
+                        .cloned()
+                        .unwrap_or_default();
+                    let meta = saved_accounts.iter().find(|a| a.id == aid);
+
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(err).color(theme::status_danger()))
+                    if signed_in {
+                        ui.horizontal_wrapped(|ui| {
+                            let status_text = if acct_state.verifying {
+                                String::from("Verifying session...")
+                            } else if let Some(name) = meta
+                                .and_then(|m| {
+                                    m.display_name.as_deref().or(m.username.as_deref())
+                                })
+                                .or(acct_state.display_name.as_deref())
+                            {
+                                format!("Connected as {name}")
+                            } else {
+                                String::from("Signed in (OS keychain)")
+                            };
+                            ui.label(egui::RichText::new(status_text).color(theme::status_ok()));
+                            if ui
+                                .add_enabled(!acct_state.verifying, theme::small_button("Verify"))
+                                .clicked()
+                            {
+                                verify_clicked = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let msg = if let Some(kerr) = keychain_err.as_deref() {
+                                format!("Keychain access failed or denied: {kerr}")
+                            } else {
+                                String::from("Session missing in OS keychain.")
+                            };
+                            ui.label(egui::RichText::new(msg).color(theme::status_danger()));
+                            if keychain_err.is_some()
+                                && ui.add(theme::small_button("Retry Keychain")).clicked()
+                            {
+                                retry_keychain_key = Some(aid.to_string());
+                            }
+                            if ui.add(theme::small_button("Re-sign in")).clicked() {
+                                reauth_id = Some(aid.to_string());
+                            }
+                        });
+                    }
+                    if let Some(err) = acct_state.error.as_deref() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(err).color(theme::status_danger()),
+                            )
                             .wrap(),
-                    );
+                        );
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(theme::muted(
+                        "Not signed in (public URLs still work). Select an account above or add one.",
+                    ));
+                }
+
+                if self.ddb_add_account_open {
+                    ui.add_space(6.0);
+                    self.render_ddb_add_account_controls(ui, Some(scope_id), None);
                 }
             });
         });
 
-        if retry_keychain {
-            self.ddb_auth.invalidate_cached_session(profile_id);
-            if self.ddb_auth.has_saved_session(profile_id) {
-                self.start_ddb_verify_session(profile_id);
+        if let Some(new_binding) = selection_change {
+            self.bind_scope_to_ddb_account(scope_id, new_binding.as_deref());
+        } else if disconnect_clicked {
+            self.bind_scope_to_ddb_account(scope_id, None);
+        }
+        if verify_clicked {
+            if let Some(aid) = bound_id.as_deref() {
+                self.start_ddb_verify_session(aid);
             }
         }
-        if start_login {
-            self.start_ddb_webview_login(profile_id);
+        if let Some(key) = retry_keychain_key {
+            self.ddb_auth.invalidate_cached_session(&key);
+            if self.ddb_auth.has_saved_session(&key) {
+                self.start_ddb_verify_session(&key);
+            }
         }
-        if save_cookie {
-            self.save_ddb_cookie_fallback(profile_id);
+        if let Some(aid) = reauth_id {
+            self.start_ddb_webview_login_for_account(Some(&aid), Some(scope_id));
         }
-        if sign_out {
-            self.sign_out_ddb_account(profile_id);
+        if toggle_add {
+            self.ddb_add_account_open = !self.ddb_add_account_open;
+            self.ddb_reauth_account_id = None;
+            self.ddb_add_account_error = None;
+            self.ddb_cookie_input.clear();
         }
     }
 
     #[cfg(feature = "ddb-auth")]
     fn render_ddb_sync_bar(&mut self, ui: &mut egui::Ui, local_id: &str, id_scope: &str) {
-        let profile_id = self.active_vault_profile_id();
+        let scope_id = self.active_vault_profile_id();
         let Some((char_id, mut sync_outbound, mut sync_inbound, sheet_json)) = self
             .character_vault
             .get(local_id)
@@ -3927,7 +4768,10 @@ impl AtelierApp {
         else {
             return;
         };
-        let signed_in = self.ddb_auth.has_saved_session(&profile_id);
+        let account_id = self.resolve_ddb_account_id_for_scope(&scope_id);
+        let signed_in = account_id
+            .as_deref()
+            .is_some_and(|aid| self.ddb_auth.has_saved_session(aid));
         let status = self
             .ddb_sync_statuses
             .get(&char_id)
@@ -4013,19 +4857,25 @@ impl AtelierApp {
                 current_unix_seconds(),
             );
             if sync_outbound {
-                if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
+                if let (Some(aid), Some(snapshot)) = (
+                    account_id.as_ref(),
+                    DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json),
+                ) {
                     let worker = self.ensure_ddb_sync_worker();
-                    worker.seed_baseline(profile_id.clone(), snapshot);
+                    worker.seed_baseline(aid.clone(), snapshot);
                 }
             }
             self.sync_ddb_inbound_worker_config();
         }
         if sync_now_clicked {
             if sync_outbound {
-                if let Some(snapshot) = DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json) {
+                if let (Some(aid), Some(snapshot)) = (
+                    account_id.as_ref(),
+                    DdbSyncSnapshot::from_sheet_json(char_id, &sheet_json),
+                ) {
                     let worker = self.ensure_ddb_sync_worker();
-                    worker.enqueue_update(profile_id.clone(), snapshot);
-                    worker.sync_now(profile_id.clone(), char_id);
+                    worker.enqueue_update(aid.clone(), snapshot);
+                    worker.sync_now(aid.clone(), char_id);
                 }
             }
             if sync_inbound {
@@ -4034,7 +4884,11 @@ impl AtelierApp {
             }
         }
         if reauth_clicked {
-            self.start_ddb_webview_login(&profile_id);
+            if let Some(aid) = account_id.as_deref() {
+                self.start_ddb_webview_login_for_account(Some(aid), Some(&scope_id));
+            } else {
+                self.open_ddb_account_modal();
+            }
         }
     }
 
@@ -4135,7 +4989,7 @@ impl AtelierApp {
                     let default_sync_outbound = {
                         #[cfg(feature = "ddb-auth")]
                         {
-                            self.ddb_auth.has_saved_session(&self.active_vault_profile_id())
+                            self.has_active_ddb_session()
                         }
                         #[cfg(not(feature = "ddb-auth"))]
                         {
@@ -4178,7 +5032,7 @@ impl AtelierApp {
         let default_sync_outbound = {
             #[cfg(feature = "ddb-auth")]
             {
-                self.ddb_auth.has_saved_session(&self.active_vault_profile_id())
+                self.has_active_ddb_session()
             }
             #[cfg(not(feature = "ddb-auth"))]
             {
@@ -4575,6 +5429,10 @@ impl AtelierApp {
         self.close_launcher_action_modals();
         self.profile_modal_open = true;
         self.profile_editing_id = None;
+        #[cfg(feature = "ddb-auth")]
+        {
+            self.profile_new_ddb_account_id = None;
+        }
         self.profile_name_input.clear();
         self.profile_color_input = String::from(DEFAULT_PROFILE_COLOR);
     }
@@ -4583,6 +5441,10 @@ impl AtelierApp {
         self.close_launcher_action_modals();
         self.profile_modal_open = true;
         self.profile_editing_id = Some(profile.id.clone());
+        #[cfg(feature = "ddb-auth")]
+        {
+            self.profile_new_ddb_account_id = None;
+        }
         self.profile_name_input = profile.display_name.clone();
         self.profile_color_input = profile.accent_color.clone();
     }
@@ -4622,9 +5484,13 @@ impl AtelierApp {
                     return false;
                 }
             };
-            let _ = self.user_profiles.set_active(&new_id);
+            #[cfg(feature = "ddb-auth")]
+            if let Some(aid) = self.profile_new_ddb_account_id.take() {
+                let _ = self.ddb_accounts.bind_scope(&new_id, &aid);
+            }
             self.profile_modal_open = false;
             self.profile_editing_id = None;
+            self.switch_active_profile(&new_id);
             self.status_message = format!(
                 "Created and switched to profile '{}'.",
                 self.user_profiles.active().display_name
@@ -4639,6 +5505,8 @@ impl AtelierApp {
                 self.local_vault_selected_id = None;
                 self.local_vault_system_filter.clear();
                 self.vault_link_picker_id = None;
+                #[cfg(feature = "ddb-auth")]
+                self.on_active_ddb_scope_changed();
                 self.status_message = format!(
                     "Switched active profile to '{}'.",
                     self.user_profiles.active().display_name
@@ -4655,8 +5523,8 @@ impl AtelierApp {
             Ok(true) => {
                 #[cfg(feature = "ddb-auth")]
                 {
-                    let _ = self.ddb_auth.sign_out(id);
-                    self.ddb_account_states.remove(id);
+                    let _ = self.ddb_accounts.unbind_scope(id);
+                    self.on_active_ddb_scope_changed();
                 }
                 if self.profile_editing_id.as_deref() == Some(id) {
                     self.profile_editing_id = None;
@@ -12902,6 +13770,32 @@ impl AtelierApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     self.draw_launcher_settings_controls_rtl(ui);
+                                    #[cfg(feature = "ddb-auth")]
+                                    {
+                                        ui.separator();
+                                        let count = self.ddb_accounts.accounts().len();
+                                        let (label, hover): (egui::WidgetText, &str) = match count {
+                                            0 => (
+                                                theme::icon_text(icons::SIGN_IN, "D&D Beyond"),
+                                                "Manage saved D&D Beyond accounts",
+                                            ),
+                                            1 => (
+                                                egui::RichText::new("● D&D Beyond")
+                                                    .color(theme::status_ok())
+                                                    .into(),
+                                                "1 saved D&D Beyond account — click to manage",
+                                            ),
+                                            n => (
+                                                egui::RichText::new(format!("● D&D Beyond ({n})"))
+                                                    .color(theme::status_ok())
+                                                    .into(),
+                                                "Manage saved D&D Beyond accounts",
+                                            ),
+                                        };
+                                        if ui.button(label).on_hover_text(hover).clicked() {
+                                            self.open_ddb_account_modal();
+                                        }
+                                    }
                                 },
                             );
                         });
@@ -13060,6 +13954,10 @@ impl AtelierApp {
         }
         self.render_compendium_modals(&ctx);
         self.render_delete_confirm_modal(&ctx);
+        #[cfg(feature = "ddb-auth")]
+        if self.ddb_account_modal_open {
+            self.render_ddb_account_modal(&ctx);
+        }
         if self.settings_modal_open {
             self.render_settings_modal(&ctx);
         }
@@ -13073,7 +13971,8 @@ impl AtelierApp {
     }
 
     fn select_launcher_role(&mut self, role: LauncherRole) {
-        if self.launcher_role != Some(role) {
+        let role_changed = self.launcher_role != Some(role);
+        if role_changed {
             self.close_launcher_action_modals();
             self.compendium_browser_target_offline_actor_id = None;
             self.local_vault_view_open = false;
@@ -13092,6 +13991,10 @@ impl AtelierApp {
             self.saved_lobby_id_popup = None;
             self.offline_draft_lobby_id = None;
             self.offline_selected_actor_id = None;
+        }
+        #[cfg(feature = "ddb-auth")]
+        if role_changed {
+            self.on_active_ddb_scope_changed();
         }
     }
 
@@ -13117,7 +14020,13 @@ impl AtelierApp {
         #[cfg(feature = "ddb-auth")]
         {
             self.ddb_account_modal_open = false;
+            self.ddb_add_account_open = false;
+            self.ddb_add_account_error = None;
+            self.ddb_reauth_account_id = None;
+            self.ddb_renaming_account_id = None;
+            self.ddb_rename_input.clear();
             self.ddb_cookie_input.clear();
+            self.on_active_ddb_scope_changed();
         }
     }
 
@@ -13953,26 +14862,53 @@ impl AtelierApp {
         #[cfg(feature = "ddb-auth")]
         let mut open_ddb_account = false;
         #[cfg(feature = "ddb-auth")]
-        let ddb_signed_in = self
-            .ddb_auth
-            .has_saved_session(&self.active_vault_profile_id());
+        let ddb_account_id = self.resolve_active_ddb_account_id();
+        #[cfg(feature = "ddb-auth")]
+        let ddb_signed_in = ddb_account_id
+            .as_deref()
+            .is_some_and(|aid| self.ddb_auth.has_saved_session(aid));
+        #[cfg(feature = "ddb-auth")]
+        let ddb_acct_name = if ddb_signed_in {
+            ddb_account_id
+                .as_deref()
+                .and_then(|aid| self.ddb_accounts.get(aid))
+                .map(SavedDdbAccount::effective_name)
+        } else {
+            None
+        };
+        #[cfg(feature = "ddb-auth")]
+        let ddb_hover = if ddb_signed_in {
+            let acct_name = ddb_acct_name
+                .as_deref()
+                .unwrap_or("D&D Beyond");
+            format!("Connected to {acct_name} — click to switch or manage")
+        } else {
+            String::from("Sign in or select a D&D Beyond account")
+        };
+        #[cfg(feature = "ddb-auth")]
+        let ddb_show_name = ui.available_width() >= 860.0;
 
         #[cfg(feature = "ddb-auth")]
         let draw_ddb_btn = |ui: &mut egui::Ui, open_ddb_account: &mut bool| {
-            let (label, hover): (egui::WidgetText, &str) = if ddb_signed_in {
-                (
-                    egui::RichText::new("● D&D Beyond")
-                        .color(theme::status_ok())
-                        .into(),
-                    "Connected to D&D Beyond — click to manage",
-                )
+            let label: egui::WidgetText = if ddb_signed_in {
+                let text = match (ddb_show_name, ddb_acct_name.as_deref()) {
+                    (true, Some(name)) if name != "D&D Beyond Account" => {
+                        let short: String = name.chars().take(16).collect();
+                        if name.chars().count() > 16 {
+                            format!("● D&D Beyond: {short}…")
+                        } else {
+                            format!("● D&D Beyond: {short}")
+                        }
+                    }
+                    _ => String::from("● D&D Beyond"),
+                };
+                egui::RichText::new(text)
+                    .color(theme::status_ok())
+                    .into()
             } else {
-                (
-                    theme::icon_text(icons::SIGN_IN, "D&D Beyond"),
-                    "Sign in to D&D Beyond for private imports and sync",
-                )
+                theme::icon_text(icons::SIGN_IN, "D&D Beyond")
             };
-            if ui.button(label).on_hover_text(hover).clicked() {
+            if ui.button(label).on_hover_text(&ddb_hover).clicked() {
                 *open_ddb_account = true;
             }
         };
@@ -14067,7 +15003,7 @@ impl AtelierApp {
         }
         #[cfg(feature = "ddb-auth")]
         if open_ddb_account {
-            self.ddb_account_modal_open = true;
+            self.open_ddb_account_modal();
         }
     }
 
@@ -17208,8 +18144,9 @@ impl AtelierApp {
     }
 
     fn render_dndbeyond_import_modal(&mut self, ctx: &egui::Context) {
+        let popup_open = egui::Popup::is_any_open(ctx);
         let mut open = self.dndbeyond_modal_open;
-        if self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !popup_open && self.pending_delete.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             open = false;
         }
 
@@ -17264,7 +18201,7 @@ impl AtelierApp {
         let inner_h = (modal_h - f32::from(theme::MARGIN_CARD) * 2.0).max(200.0);
 
         egui::Area::new(egui::Id::new("dndbeyond_import_modal_overlay"))
-            .order(egui::Order::Tooltip)
+            .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
@@ -17277,6 +18214,8 @@ impl AtelierApp {
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, 185),
                 );
                 if backdrop.clicked()
+                    && !popup_open
+                    && !egui::Popup::is_any_open(ctx)
                     && backdrop
                         .interact_pointer_pos()
                         .is_some_and(|p| !modal_rect.contains(p))
@@ -17331,13 +18270,14 @@ impl AtelierApp {
                                     #[cfg(feature = "ddb-auth")]
                                     let acct_profile_id = self.active_vault_profile_id();
                                     #[cfg(feature = "ddb-auth")]
+                                    let ddb_account_id =
+                                        self.resolve_ddb_account_id_for_scope(&acct_profile_id);
+                                    #[cfg(feature = "ddb-auth")]
                                     {
-                                        if self.ddb_characters_profile_id.as_deref()
-                                            != Some(acct_profile_id.as_str())
-                                        {
+                                        if self.ddb_characters_account_id != ddb_account_id {
                                             self.clear_ddb_user_characters_cache();
-                                            self.ddb_characters_profile_id =
-                                                Some(acct_profile_id.clone());
+                                            self.ddb_characters_account_id =
+                                                ddb_account_id.clone();
                                         }
                                         let scope_label = if self.is_gm_vault_context() {
                                             "GM Vault"
@@ -17352,8 +18292,9 @@ impl AtelierApp {
                                         ui.add_space(8.0);
                                     }
                                     #[cfg(feature = "ddb-auth")]
-                                    let signed_in_ddb =
-                                        self.ddb_auth.has_saved_session(&acct_profile_id);
+                                    let signed_in_ddb = ddb_account_id
+                                        .as_deref()
+                                        .is_some_and(|aid| self.ddb_auth.has_saved_session(aid));
                                     #[cfg(not(feature = "ddb-auth"))]
                                     let signed_in_ddb = false;
 
@@ -17902,6 +18843,12 @@ impl AtelierApp {
         let active = self.user_profiles.active().clone();
         let active_color = canvas::parse_hex_color(&active.accent_color);
         let profiles: Vec<UserProfile> = self.user_profiles.list().to_vec();
+        #[cfg(feature = "ddb-auth")]
+        let active_ddb_badge = self
+            .resolve_ddb_account_id_for_scope(&active.id)
+            .filter(|aid| self.ddb_auth.has_saved_session(aid))
+            .and_then(|aid| self.ddb_accounts.get(&aid))
+            .map(SavedDdbAccount::effective_name);
 
         let mut switch_to_id: Option<String> = None;
         let mut open_new = false;
@@ -17932,6 +18879,10 @@ impl AtelierApp {
                     ui.separator();
                     ui.label(egui::RichText::new("●").size(12.0).color(active_color));
                     ui.strong(&active.display_name);
+                    #[cfg(feature = "ddb-auth")]
+                    if let Some(ddb_name) = active_ddb_badge.as_deref() {
+                        ui.label(theme::muted(format!("· DDB: {ddb_name}")));
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -17957,6 +18908,10 @@ impl AtelierApp {
                     ui.separator();
                     ui.label(egui::RichText::new("●").size(12.0).color(active_color));
                     ui.strong(&active.display_name);
+                    #[cfg(feature = "ddb-auth")]
+                    if let Some(ddb_name) = active_ddb_badge.as_deref() {
+                        ui.label(theme::muted(format!("· DDB: {ddb_name}")));
+                    }
                 });
                 ui.add_space(6.0);
                 let combo_w = (ui.available_width() * 0.45).clamp(110.0, 160.0);
@@ -18008,9 +18963,15 @@ impl AtelierApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size(egui::vec2(520.0, 520.0))
+            .default_width(520.0)
             .frame(theme::card_frame().fill(theme::bg_panel()))
             .show(ctx, |ui| {
+                ui.set_width(500.0);
+                ui.set_max_height((ctx.content_rect().height() - 64.0).clamp(320.0, 620.0));
+                egui::ScrollArea::vertical()
+                    .id_salt("profile_modal_body_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.label(theme::muted(
                     "Each profile carries its own display name, accent color, and persistent P2P identity.",
                 ));
@@ -18033,6 +18994,17 @@ impl AtelierApp {
                                                 .size(11.0)
                                                 .color(theme::status_ok())
                                                 .strong(),
+                                        );
+                                    }
+                                    #[cfg(feature = "ddb-auth")]
+                                    if let Some(ddb_name) = self
+                                        .ddb_accounts
+                                        .binding_for(&profile.id)
+                                        .and_then(|aid| self.ddb_accounts.get(aid))
+                                        .map(SavedDdbAccount::effective_name)
+                                    {
+                                        ui.label(
+                                            theme::muted(format!("DDB: {ddb_name}")).small(),
                                         );
                                     }
                                     ui.with_layout(
@@ -18133,8 +19105,57 @@ impl AtelierApp {
 
                 #[cfg(feature = "ddb-auth")]
                 {
-                    let active_scope_name = self.user_profiles.active().display_name.clone();
-                    self.render_ddb_account_card(ui, &active_id, &active_scope_name);
+                    if let Some(edit_id) = self.profile_editing_id.clone() {
+                        let edit_name = profiles
+                            .iter()
+                            .find(|p| p.id == edit_id)
+                            .map(|p| p.display_name.clone())
+                            .unwrap_or_else(|| self.user_profiles.active().display_name.clone());
+                        self.render_ddb_account_card(ui, &edit_id, &edit_name);
+                    } else {
+                        let saved_accounts: Vec<SavedDdbAccount> =
+                            self.ddb_accounts.accounts().to_vec();
+                        theme::show_full_width_subcard(ui, |ui| {
+                            ui.label(theme::section_title("D&D Beyond Account (New Profile)"));
+                            ui.add_space(4.0);
+                            if saved_accounts.is_empty() {
+                                ui.label(theme::muted(
+                                    "No saved D&D Beyond accounts yet. Create the profile first or add one from the Main Menu.",
+                                ));
+                            } else {
+                                let selected_label = self
+                                    .profile_new_ddb_account_id
+                                    .as_deref()
+                                    .and_then(|aid| saved_accounts.iter().find(|a| a.id == aid))
+                                    .map(SavedDdbAccount::effective_name)
+                                    .unwrap_or_else(|| String::from("None (Signed out)"));
+                                egui::ComboBox::from_id_salt("new_profile_ddb_picker")
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.profile_new_ddb_account_id.is_none(),
+                                                "None (Signed out)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.profile_new_ddb_account_id = None;
+                                        }
+                                        for acct in &saved_accounts {
+                                            let is_sel = self.profile_new_ddb_account_id.as_deref()
+                                                == Some(acct.id.as_str());
+                                            if ui
+                                                .selectable_label(is_sel, acct.effective_name())
+                                                .clicked()
+                                            {
+                                                self.profile_new_ddb_account_id =
+                                                    Some(acct.id.clone());
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                    }
                     ui.add_space(8.0);
                 }
 
@@ -18154,11 +19175,16 @@ impl AtelierApp {
                         cancel_clicked = true;
                     }
                 });
+                });
             });
 
         self.profile_modal_open = open;
         if !self.profile_modal_open {
             self.profile_id_popup = None;
+            #[cfg(feature = "ddb-auth")]
+            {
+                self.profile_new_ddb_account_id = None;
+            }
         } else if let Some((id, peer_id, btn_rect, hovered)) = id_popup_anchor {
             if hovered {
                 self.profile_id_popup = Some(id.clone());
@@ -18182,6 +19208,10 @@ impl AtelierApp {
         }
         if let Some(id) = switch_id {
             self.switch_active_profile(&id);
+            if self.profile_editing_id.is_some() {
+                let active_profile = self.user_profiles.active().clone();
+                self.open_edit_profile_modal(&active_profile);
+            }
         }
         if let Some(profile) = edit_target {
             self.open_edit_profile_modal(&profile);
@@ -44597,10 +45627,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let profiles_path = dir.join("user_profiles.json");
         let vault_path = dir.join("character_vault.json");
+        let ddb_accounts_path = dir.join("ddb_accounts.json");
 
         let mut app = AtelierApp {
             user_profiles: UserProfilesStore::open(&profiles_path).unwrap(),
             character_vault: CharacterVaultStore::open(&vault_path).unwrap(),
+            ddb_accounts: DdbAccountsStore::open(&ddb_accounts_path),
             launcher_role: Some(LauncherRole::Player),
             dndbeyond_modal_open: true,
             ..Default::default()
@@ -44626,15 +45658,21 @@ mod tests {
             .iter()
             .any(|t| t.contains("Advanced: Paste Session Cookie")));
 
-        // 2. Cookie fallback stores in MemoryCredentialStore and clears input buffer immediately.
+        // 2. Cookie fallback creates a saved account bound to p1 and clears input buffer immediately.
         let secret = "synthetic-secret-cobalt-12345";
         app.ddb_cookie_input = String::from(secret);
-        assert!(app.save_ddb_cookie_fallback(&p1));
+        let acct_id = app
+            .save_ddb_cookie_fallback_for_account(None, Some(&p1))
+            .expect("expected cookie fallback to save new account");
+        assert!(acct_id.starts_with("ddb_"));
         assert!(app.ddb_cookie_input.is_empty());
-        assert!(app.ddb_auth.has_saved_session(&p1));
-        assert!(!app.save_ddb_cookie_fallback(&p1)); // empty rejected
+        assert!(app.ddb_auth.has_saved_session(&acct_id));
+        assert_eq!(app.resolve_ddb_account_id_for_scope(&p1), Some(acct_id.clone()));
+        assert!(app
+            .save_ddb_cookie_fallback_for_account(Some(&acct_id), Some(&p1))
+            .is_none()); // empty rejected
 
-        // 3. Profile isolation and cleanup on profile removal.
+        // 3. Profile isolation, sharing across p2 and GM, and safe profile removal.
         let p2 = app
             .user_profiles
             .create("Tala", "#22c55e", 100)
@@ -44642,15 +45680,34 @@ mod tests {
             .id
             .clone();
         app.switch_active_profile(&p2);
-        assert!(!app.ddb_auth.has_saved_session(&p2));
+        assert_eq!(app.resolve_ddb_account_id_for_scope(&p2), None);
+        app.bind_scope_to_ddb_account(&p2, Some(&acct_id));
+        app.bind_scope_to_ddb_account(GM_VAULT_PROFILE_ID, Some(&acct_id));
+        // Removing p1 unbinds only p1; shared account stays active for p2 and GM.
         app.remove_profile(&p1);
-        assert!(!app.ddb_auth.has_saved_session(&p1));
+        assert_eq!(app.ddb_accounts.binding_for(&p1), None);
+        assert!(app.ddb_auth.has_saved_session(&acct_id));
+        assert_eq!(
+            app.resolve_ddb_account_id_for_scope(&p2),
+            Some(acct_id.clone())
+        );
+        assert_eq!(
+            app.resolve_ddb_account_id_for_scope(GM_VAULT_PROFILE_ID),
+            Some(acct_id.clone())
+        );
+        // Global removal deletes the keychain entry and clears all remaining bindings.
+        app.sign_out_ddb_account(&acct_id);
+        assert!(!app.ddb_auth.has_saved_session(&acct_id));
+        assert_eq!(app.ddb_accounts.binding_for(&p2), None);
+        assert_eq!(app.ddb_accounts.binding_for(GM_VAULT_PROFILE_ID), None);
 
-        // 4. Zero credentials persisted in user_profiles.json or character_vault.json.
+        // 4. Zero credentials persisted in user_profiles.json, character_vault.json, or ddb_accounts.json.
         let profiles_raw = fs::read_to_string(&profiles_path).unwrap_or_default();
         let vault_raw = fs::read_to_string(&vault_path).unwrap_or_default();
+        let accounts_raw = fs::read_to_string(&ddb_accounts_path).unwrap_or_default();
         assert!(!profiles_raw.contains(secret));
         assert!(!vault_raw.contains(secret));
+        assert!(!accounts_raw.contains(secret));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -45980,7 +47037,7 @@ mod tests {
             .save_session(&profile_id, "synthetic-cookie")
             .unwrap();
         assert!(app.should_auto_load_ddb_characters(true, false));
-        app.ddb_characters_profile_id = Some(profile_id.clone());
+        app.ddb_characters_account_id = Some(profile_id.clone());
         app.ddb_characters_loaded = true;
         app.ddb_user_characters.clear();
         let empty_texts = render_texts(&mut app);
@@ -46058,15 +47115,427 @@ mod tests {
             .iter()
             .any(|t| t.contains("Character URL or ID (Public or Private)")));
 
-        // 5. Switching active profile clears cached character list.
+        // 5. Switching active account clears cached character list.
         app.dndbeyond_update_target_id = None;
-        app.ddb_characters_profile_id = Some(String::from("other-profile"));
+        app.ddb_characters_account_id = Some(String::from("other-account"));
         let _ = render_texts(&mut app);
         assert_eq!(
-            app.ddb_characters_profile_id.as_deref(),
+            app.ddb_characters_account_id.as_deref(),
             Some(profile_id.as_str())
         );
         assert!(app.ddb_user_characters.is_empty());
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_shared_accounts_switch_disconnect_dedup_and_main_menu_manager() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        struct CountingStore {
+            entries: StdMutex<HashMap<String, String>>,
+            reads: AtomicUsize,
+        }
+        impl CredentialStore for CountingStore {
+            fn get_cobalt_session(
+                &self,
+                id: &str,
+            ) -> Result<Option<String>, atelier_net::ddb_auth::DdbAuthError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.entries.lock().unwrap().get(id).cloned())
+            }
+            fn set_cobalt_session(
+                &self,
+                id: &str,
+                cobalt: &str,
+            ) -> Result<(), atelier_net::ddb_auth::DdbAuthError> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), cobalt.to_string());
+                Ok(())
+            }
+            fn delete_cobalt_session(
+                &self,
+                id: &str,
+            ) -> Result<(), atelier_net::ddb_auth::DdbAuthError> {
+                self.entries.lock().unwrap().remove(id);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_shared_mgr_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(CountingStore {
+            entries: StdMutex::new(HashMap::new()),
+            reads: AtomicUsize::new(0),
+        });
+        // Preload legacy GM session to verify zero eager reads on Main Menu idle frames.
+        store
+            .set_cobalt_session(GM_VAULT_PROFILE_ID, "legacy-gm-cookie")
+            .unwrap();
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("user_profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("character_vault.json")).unwrap(),
+            ddb_accounts: DdbAccountsStore::open(&dir.join("ddb_accounts.json")),
+            ddb_auth: Arc::new(DdbAuthManager::with_auth_url(
+                store.clone(),
+                String::from("http://127.0.0.1:9/v1/cobalt-token"),
+            )),
+            ..Default::default()
+        };
+        let p1 = app.user_profiles.active().id.clone();
+
+        // 1. Main Menu top bar renders D&D Beyond button with zero keychain reads and matches role height.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let main_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert_eq!(
+            store.reads.load(Ordering::SeqCst),
+            0,
+            "idle Main Menu frames must not probe the OS keychain"
+        );
+        let main_rects = collect_shape_text_rects(&main_out.shapes);
+        let main_ddb = main_rects
+            .iter()
+            .find(|(t, _)| t.contains("D&D Beyond"))
+            .map(|(_, r)| *r)
+            .expect("missing Main Menu D&D Beyond button");
+        let main_hero_y = main_rects
+            .iter()
+            .find(|(t, _)| t.contains("RPG Atelier"))
+            .map(|(_, r)| r.min.y)
+            .expect("missing Main Menu hero");
+        assert!(main_ddb.max.y < main_hero_y);
+
+        // 2. Opening Account Manager lazily migrates legacy gm_vault session once and displays Used by: GM.
+        app.open_ddb_account_modal();
+        assert_eq!(
+            app.ddb_accounts.binding_for(GM_VAULT_PROFILE_ID),
+            Some(GM_VAULT_PROFILE_ID)
+        );
+        let reads_after_open = store.reads.load(Ordering::SeqCst);
+        assert!(reads_after_open >= 1);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let mgr_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        assert_eq!(store.reads.load(Ordering::SeqCst), reads_after_open);
+        let mgr_texts = collect_rendered_texts(&mgr_out);
+        assert!(mgr_texts
+            .iter()
+            .any(|t| t.contains("D&D Beyond Account Manager")));
+        assert!(mgr_texts.iter().any(|t| t.contains("Used by: GM")));
+        app.ddb_account_modal_open = false;
+
+        // Entering GM role preserves exact hero vertical position.
+        app.select_launcher_role(LauncherRole::Gm);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let gm_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let gm_hero_y = collect_shape_text_rects(&gm_out.shapes)
+            .iter()
+            .find(|(t, _)| t.contains("RPG Atelier"))
+            .map(|(_, r)| r.min.y)
+            .expect("missing GM hero");
+        assert!(
+            (gm_hero_y - main_hero_y).abs() < 1.0,
+            "Main Menu hero Y ({main_hero_y}) should match GM hero Y ({gm_hero_y})"
+        );
+
+        // 3. Share Account A between GM and Player 1, add Account B, switch Player 1, verify caches reset & inbound updates.
+        app.ddb_accounts
+            .set_label(GM_VAULT_PROFILE_ID, Some("Main Table"), 10)
+            .unwrap();
+        let acct_b = DdbAccountsStore::generate_account_id();
+        app.ddb_auth
+            .save_session(&acct_b, "account-b-cookie")
+            .unwrap();
+        app.ddb_accounts.ensure_account(&acct_b, 20).unwrap();
+
+        app.select_launcher_role(LauncherRole::Player);
+        app.bind_scope_to_ddb_account(&p1, Some(GM_VAULT_PROFILE_ID));
+        assert_eq!(
+            app.resolve_active_ddb_account_id().as_deref(),
+            Some(GM_VAULT_PROFILE_ID)
+        );
+
+        // Seed campaign snapshot & ephemeral caches so switching accounts verifies reset + inbound config update.
+        let db_path = dir.join("shared.sqlite");
+        let camp_store = CampaignStore::create(&db_path, "Shared Keep", DEFAULT_SYSTEM_ID).unwrap();
+        let mut snap = camp_store.load_snapshot().unwrap();
+        snap.metadata.ddb_campaign_id = Some(884201);
+        app.snapshot = Some(snap);
+        app.is_remote_player = true;
+        app.ddb_active_campaigns.push(DdbCampaignSummary {
+            id: 884201,
+            name: String::from("Shared Keep"),
+            dm_id: None,
+            dm_username: None,
+            player_count: None,
+        });
+        app.ddb_user_characters.push(DdbCharacterSummary {
+            id: 99,
+            name: String::from("Aria"),
+            level: Some(3),
+            race_name: None,
+            class_description: None,
+            campaign_id: Some(884201),
+            campaign_name: None,
+            avatar_url: None,
+            is_ready: true,
+        });
+        app.ddb_gamelog_status = Some(DdbGameLogStatus::Sent {
+            action: String::from("Attack"),
+            at_unix: 1,
+        });
+        app.ddb_sync_statuses
+            .insert(99, DdbSyncStatus::Synced { at_unix: 1 });
+        assert_eq!(
+            app.desired_ddb_inbound_config()
+                .map(|c| c.profile_id),
+            Some(String::from(GM_VAULT_PROFILE_ID))
+        );
+
+        // Switch Player 1 to Account B.
+        app.bind_scope_to_ddb_account(&p1, Some(&acct_b));
+        assert!(app.ddb_active_campaigns.is_empty());
+        assert!(app.ddb_user_characters.is_empty());
+        assert!(app.ddb_gamelog_status.is_none());
+        assert!(app.ddb_sync_statuses.is_empty());
+        assert_eq!(
+            app.desired_ddb_inbound_config()
+                .map(|c| c.profile_id),
+            Some(acct_b.clone())
+        );
+        assert_eq!(
+            app.ddb_accounts.binding_for(GM_VAULT_PROFILE_ID),
+            Some(GM_VAULT_PROFILE_ID)
+        );
+
+        // Active tabletop session renders the D&D Beyond Account modal.
+        app.ddb_account_modal_open = true;
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let sess_out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        let sess_texts = collect_rendered_texts(&sess_out);
+        assert!(sess_texts
+            .iter()
+            .any(|t| t.contains("Campaign Game Log: Linked (#884201)")));
+        assert!(sess_texts.iter().any(|t| t.contains("Active for")));
+        assert!(sess_texts.iter().any(|t| t == "Disconnect"));
+
+        // Scope-only disconnect unbinds Player 1 while GM keeps legacy account.
+        app.bind_scope_to_ddb_account(&p1, None);
+        assert_eq!(app.ddb_accounts.binding_for(&p1), None);
+        assert_eq!(
+            app.ddb_accounts.binding_for(GM_VAULT_PROFILE_ID),
+            Some(GM_VAULT_PROFILE_ID)
+        );
+        assert!(app.ddb_auth.has_saved_session(GM_VAULT_PROFILE_ID));
+
+        // 4. Duplicate user_id merge inherits custom label, repoints bindings, and deletes superseded keychain entry.
+        app.bind_scope_to_ddb_account(&p1, Some(&acct_b));
+        app.handle_ddb_verify_result(
+            GM_VAULT_PROFILE_ID,
+            Ok(DdbUserIdentity {
+                user_id: Some(String::from("777")),
+                username: Some(String::from("kestrel_dm")),
+                display_name: Some(String::from("Kestrel")),
+                exp: None,
+                nbf: None,
+                iat: None,
+            }),
+        );
+        app.handle_ddb_verify_result(
+            &acct_b,
+            Ok(DdbUserIdentity {
+                user_id: Some(String::from("777")),
+                username: Some(String::from("kestrel_dm")),
+                display_name: Some(String::from("Kestrel")),
+                exp: None,
+                nbf: None,
+                iat: None,
+            }),
+        );
+        assert!(!app.ddb_accounts.has_account(GM_VAULT_PROFILE_ID));
+        assert!(!app.ddb_auth.has_saved_session(GM_VAULT_PROFILE_ID));
+        assert_eq!(
+            app.ddb_accounts.get(&acct_b).unwrap().label.as_deref(),
+            Some("Main Table")
+        );
+        assert_eq!(
+            app.ddb_accounts.binding_for(GM_VAULT_PROFILE_ID),
+            Some(acct_b.as_str())
+        );
+        assert_eq!(app.ddb_accounts.binding_for(&p1), Some(acct_b.as_str()));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ddb-auth")]
+    #[test]
+    fn ddb_role_modal_has_no_duplicate_controls_and_profiles_switch_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_ddb_dedup_switch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("user_profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("character_vault.json")).unwrap(),
+            ddb_accounts: DdbAccountsStore::open(&dir.join("ddb_accounts.json")),
+            ..Default::default()
+        };
+
+        let acct_a = DdbAccountsStore::generate_account_id();
+        let acct_b = DdbAccountsStore::generate_account_id();
+        app.ddb_auth.save_session(&acct_a, "cookie-a").unwrap();
+        app.ddb_auth.save_session(&acct_b, "cookie-b").unwrap();
+        app.ddb_accounts.ensure_account(&acct_a, 10).unwrap();
+        app.ddb_accounts.set_label(&acct_a, Some("Main"), 11).unwrap();
+        app.ddb_accounts.ensure_account(&acct_b, 12).unwrap();
+        app.ddb_accounts.set_label(&acct_b, Some("Alt"), 13).unwrap();
+
+        // Prepare profiles: Aria -> Main, Kael -> Alt, Vex -> unbound.
+        let aria_id = app.user_profiles.active().id.clone();
+        app.user_profiles
+            .update(&aria_id, "Aria", "#3b82f6", 14)
+            .unwrap();
+        let kael = app
+            .user_profiles
+            .create("Kael", "#22c55e", 15)
+            .unwrap()
+            .clone();
+        let vex = app
+            .user_profiles
+            .create("Vex", "#ef4444", 16)
+            .unwrap()
+            .clone();
+        app.bind_scope_to_ddb_account(GM_VAULT_PROFILE_ID, Some(&acct_a));
+        app.bind_scope_to_ddb_account(&aria_id, Some(&acct_a));
+        app.bind_scope_to_ddb_account(&kael.id, Some(&acct_b));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. GM and Player modals contain exactly one Add Account, Disconnect, Use, Sign in, and Cookie fallback.
+        for role in [LauncherRole::Gm, LauncherRole::Player] {
+            app.select_launcher_role(role);
+            app.ddb_account_modal_open = true;
+            app.ddb_add_account_open = false;
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ddb_account_modal(ui.ctx()));
+            let out = ctx.run_ui(input.clone(), |ui| app.render_ddb_account_modal(ui.ctx()));
+            let texts = collect_rendered_texts(&out);
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == "+ Add Account").count(),
+                1,
+                "expected single + Add Account in {role:?} modal, got: {texts:?}"
+            );
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == "Disconnect").count(),
+                1,
+                "expected single Disconnect in {role:?} modal, got: {texts:?}"
+            );
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == "Use").count(),
+                1,
+                "expected single Use in {role:?} modal, got: {texts:?}"
+            );
+
+            app.ddb_add_account_open = true;
+            let _ = ctx.run_ui(input.clone(), |ui| app.render_ddb_account_modal(ui.ctx()));
+            let add_out = ctx.run_ui(input.clone(), |ui| app.render_ddb_account_modal(ui.ctx()));
+            let add_texts = collect_rendered_texts(&add_out);
+            #[cfg(feature = "ddb-webview")]
+            assert_eq!(
+                add_texts
+                    .iter()
+                    .filter(|t| t.contains("Sign in with D&D Beyond"))
+                    .count(),
+                1,
+                "expected single Sign in button when expanded in {role:?} modal"
+            );
+            assert_eq!(
+                add_texts
+                    .iter()
+                    .filter(|t| t.contains("Advanced: Paste Session Cookie"))
+                    .count(),
+                1,
+                "expected single cookie fallback when expanded in {role:?} modal"
+            );
+            app.ddb_account_modal_open = false;
+            app.ddb_add_account_open = false;
+        }
+
+        // 2. Switching profiles automatically switches the active D&D Beyond account and UI badges.
+        app.select_launcher_role(LauncherRole::Player);
+        assert_eq!(app.resolve_active_ddb_account_id().as_deref(), Some(acct_a.as_str()));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let aria_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let aria_texts = collect_rendered_texts(&aria_out);
+        assert!(aria_texts.iter().any(|t| t.contains("DDB: Main")));
+        assert!(aria_texts.iter().any(|t| t.contains("● D&D Beyond: Main")));
+
+        app.switch_active_profile(&kael.id);
+        assert_eq!(app.resolve_active_ddb_account_id().as_deref(), Some(acct_b.as_str()));
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let kael_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let kael_texts = collect_rendered_texts(&kael_out);
+        assert!(kael_texts.iter().any(|t| t.contains("DDB: Alt")));
+        assert!(kael_texts.iter().any(|t| t.contains("● D&D Beyond: Alt")));
+
+        app.switch_active_profile(&vex.id);
+        assert_eq!(app.resolve_active_ddb_account_id(), None);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let vex_out = ctx.run_ui(input.clone(), |ui| app.render_ui(ui));
+        let vex_texts = collect_rendered_texts(&vex_out);
+        assert!(!vex_texts.iter().any(|t| t.contains("● D&D Beyond")));
+
+        app.switch_active_profile(&aria_id);
+        assert_eq!(app.resolve_active_ddb_account_id().as_deref(), Some(acct_a.as_str()));
+
+        // 3. Editing non-active profile Kael shows Kael's account card, not active Aria's.
+        app.open_edit_profile_modal(&kael);
+        let _ = ctx.run_ui(input.clone(), |ui| app.render_profile_modal(ui.ctx()));
+        let edit_out = ctx.run_ui(input.clone(), |ui| app.render_profile_modal(ui.ctx()));
+        let edit_texts = collect_rendered_texts(&edit_out);
+        assert!(edit_texts.iter().any(|t| t.contains("(Kael)")));
+        assert!(!edit_texts.iter().any(|t| t.contains("(Aria)")));
+
+        // 4. Creating a new profile binds only the new profile without altering Aria's binding.
+        app.open_create_profile_modal();
+        app.profile_name_input = String::from("Rowan");
+        app.profile_new_ddb_account_id = Some(acct_b.clone());
+        assert!(app.save_profile_modal());
+        let rowan_id = app.user_profiles.active().id.clone();
+        assert_ne!(rowan_id, aria_id);
+        assert_eq!(app.ddb_accounts.binding_for(&rowan_id), Some(acct_b.as_str()));
+        assert_eq!(app.ddb_accounts.binding_for(&aria_id), Some(acct_a.as_str()));
+        assert_eq!(app.resolve_active_ddb_account_id().as_deref(), Some(acct_b.as_str()));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "ddb-auth")]
