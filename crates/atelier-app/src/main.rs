@@ -116,7 +116,6 @@ use atelier_net::session::{
 };
 use canvas::{
     CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, FogToolShape,
-    RulerSnapMode,
 };
 use eframe::egui;
 use egui_phosphor::regular as icons;
@@ -21767,6 +21766,9 @@ impl AtelierApp {
                             &mut self.canvas.tool,
                             CanvasTool::Ruler,
                             theme::icon_text(icons::RULER, "Ruler"),
+                        )
+                        .on_hover_text(
+                            "Measure distance (auto-snaps to nearest cell center or grid vertex when Snap is on; hold Alt for free measure)",
                         );
                         if self.has_gm_access() {
                             let fog_enabled = self
@@ -21792,24 +21794,6 @@ impl AtelierApp {
                             &mut self.canvas.snap_to_grid,
                             theme::icon_text(icons::MAGNET, "Snap"),
                         );
-                        if self.canvas.tool == CanvasTool::Ruler && self.canvas.snap_to_grid {
-                            let target_label = match self.canvas.ruler_snap_mode {
-                                RulerSnapMode::Center => "Center",
-                                RulerSnapMode::Vertex => "Vertex",
-                            };
-                            if ui
-                                .button(target_label)
-                                .on_hover_text(
-                                    "Ruler snap target: Center or Vertex (hold Shift to toggle temporarily, Alt for free measure).",
-                                )
-                                .clicked()
-                            {
-                                self.canvas.ruler_snap_mode = match self.canvas.ruler_snap_mode {
-                                    RulerSnapMode::Center => RulerSnapMode::Vertex,
-                                    RulerSnapMode::Vertex => RulerSnapMode::Center,
-                                };
-                            }
-                        }
                         ui.separator();
                         let detected_label = match self.canvas.effective_input_device() {
                             DetectedInputDevice::Trackpad => "Trackpad",

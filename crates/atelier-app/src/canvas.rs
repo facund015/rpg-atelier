@@ -3,7 +3,10 @@ use atelier_core::campaign::{
     FogMode, FogOp, FogShape, MapRecord, SceneFogOfWar, SceneRecord, TokenRecord, MAX_MAP_SCALE,
     MIN_MAP_SCALE, MIN_TOKEN_SIZE,
 };
-use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
+use atelier_core::grid::{
+    measure_distance, snap_to_cell_center, snap_to_nearest_center_or_vertex, snap_to_vertex,
+    GridKind,
+};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::collections::HashMap;
 
@@ -31,13 +34,6 @@ pub enum FogToolShape {
     Rect,
     Polygon,
     Brush,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RulerSnapMode {
-    #[default]
-    Center,
-    Vertex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,7 +114,6 @@ pub struct CanvasState {
     pub detected_input_device: DetectedInputDevice,
     last_scroll_gesture_time: f64,
     pub snap_to_grid: bool,
-    pub ruler_snap_mode: RulerSnapMode,
     pub selected_token_id: Option<i64>,
     pub selected_token_ids: Vec<i64>,
     pub active_turn_token_id: Option<i64>,
@@ -167,7 +162,6 @@ impl Default for CanvasState {
             detected_input_device: DetectedInputDevice::default(),
             last_scroll_gesture_time: -1.0,
             snap_to_grid: true,
-            ruler_snap_mode: RulerSnapMode::default(),
             selected_token_id: None,
             selected_token_ids: Vec::new(),
             active_turn_token_id: None,
@@ -637,20 +631,28 @@ impl CanvasState {
                     }
                 }
                 CanvasTool::Ruler => {
-                    let (alt_held, shift_held) =
-                        ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
+                    let alt_held = ui.input(|i| i.modifiers.alt);
+                    let start_world = press_origin
+                        .or_else(|| response.interact_pointer_pos())
+                        .map(|pos| self.camera.screen_to_world(pos, rect))
+                        .map(|world| self.snap_ruler_world(world, scene, maps, alt_held));
                     let pointer_world = response
                         .interact_pointer_pos()
                         .map(|pos| self.camera.screen_to_world(pos, rect))
-                        .map(|world| {
-                            self.snap_ruler_world(world, scene, maps, alt_held, shift_held)
-                        });
-                    self.update_ruler_state(
-                        primary_down,
-                        response.drag_started_by(egui::PointerButton::Primary),
-                        response.drag_stopped_by(egui::PointerButton::Primary),
-                        pointer_world,
-                    );
+                        .map(|world| self.snap_ruler_world(world, scene, maps, alt_held));
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        self.update_ruler_state(primary_down, true, false, start_world);
+                        if let Some(end) = pointer_world {
+                            self.ruler_end = Some(end);
+                        }
+                    } else {
+                        self.update_ruler_state(
+                            primary_down,
+                            false,
+                            response.drag_stopped_by(egui::PointerButton::Primary),
+                            pointer_world,
+                        );
+                    }
                 }
                 CanvasTool::Fog => {
                     let (alt_held, enter_pressed, esc_pressed) = ui.input(|i| {
@@ -778,6 +780,28 @@ impl CanvasState {
 
         if let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end) {
             draw_ruler(&painter, rect, &self.camera, scene, maps, a, b);
+        } else if self.tool == CanvasTool::Ruler
+            && !space_held
+            && self.snap_to_grid
+            && !ui.input(|i| i.modifiers.alt)
+        {
+            if let Some(hp) = response.hover_pos() {
+                let world = self.camera.screen_to_world(hp, rect);
+                if scene
+                    .topmost_placement_at(maps, world.x, world.y)
+                    .is_some_and(|(p, _)| !p.is_gridless())
+                {
+                    let snapped = self.snap_ruler_world(world, scene, maps, false);
+                    let sp = self.camera.world_to_screen(snapped, rect);
+                    let gold = theme::ruler_gold();
+                    painter.circle_filled(
+                        sp,
+                        4.5,
+                        Color32::from_rgba_unmultiplied(gold.r(), gold.g(), gold.b(), 120),
+                    );
+                    painter.circle_stroke(sp, 4.5, Stroke::new(1.5_f32, gold));
+                }
+            }
         }
 
         actions
@@ -852,7 +876,6 @@ impl CanvasState {
         scene: &SceneRecord,
         maps: &[MapRecord],
         free_measure: bool,
-        flip_target: bool,
     ) -> Pos2 {
         if free_measure || !self.snap_to_grid {
             return world;
@@ -867,28 +890,14 @@ impl CanvasState {
         let eff_size = (placement.grid_size * eff_scale).max(8.0);
         let eff_ox = placement.x + placement.grid_offset_x * eff_scale;
         let eff_oy = placement.y + placement.grid_offset_y * eff_scale;
-        let target = match (self.ruler_snap_mode, flip_target) {
-            (RulerSnapMode::Center, false) | (RulerSnapMode::Vertex, true) => RulerSnapMode::Center,
-            (RulerSnapMode::Vertex, false) | (RulerSnapMode::Center, true) => RulerSnapMode::Vertex,
-        };
-        let (sx, sy) = match target {
-            RulerSnapMode::Center => snap_to_cell_center(
-                world.x,
-                world.y,
-                placement.grid_kind,
-                eff_size,
-                eff_ox,
-                eff_oy,
-            ),
-            RulerSnapMode::Vertex => snap_to_vertex(
-                world.x,
-                world.y,
-                placement.grid_kind,
-                eff_size,
-                eff_ox,
-                eff_oy,
-            ),
-        };
+        let (sx, sy) = snap_to_nearest_center_or_vertex(
+            world.x,
+            world.y,
+            placement.grid_kind,
+            eff_size,
+            eff_ox,
+            eff_oy,
+        );
         Pos2::new(sx, sy)
     }
 
@@ -2877,50 +2886,44 @@ mod tests {
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
             snap_to_grid: true,
-            ruler_snap_mode: RulerSnapMode::Center,
             ..Default::default()
         };
 
-        // Square cell center (`(71, 132)` sits inside col=0, row=1 with center `(42, 101)`).
+        // Near square cell center (`(42, 101)`) snaps to center.
         let c = state.snap_ruler_world(
-            Pos2::new(71.0, 132.0),
+            Pos2::new(45.0, 104.0),
             &scene,
             std::slice::from_ref(&map),
-            false,
             false,
         );
         assert!((c.x - 42.0).abs() < 1e-4 && (c.y - 101.0).abs() < 1e-4);
 
-        // Holding Shift temporarily flips Center -> Vertex.
-        let v_shift = state.snap_ruler_world(
-            Pos2::new(71.0, 132.0),
-            &scene,
-            std::slice::from_ref(&map),
-            false,
-            true,
-        );
-        assert!((v_shift.x - 74.0).abs() < 1e-4 && (v_shift.y - 133.0).abs() < 1e-4);
-
-        // Explicit Vertex mode snaps square and hex corners.
-        state.ruler_snap_mode = RulerSnapMode::Vertex;
+        // Near square corner (`(71, 132)`) automatically snaps to vertex (`(74, 133)`).
         let v = state.snap_ruler_world(
             Pos2::new(71.0, 132.0),
             &scene,
             std::slice::from_ref(&map),
             false,
-            false,
         );
         assert!((v.x - 74.0).abs() < 1e-4 && (v.y - 133.0).abs() < 1e-4);
 
+        // Hex center vs corner automatically chosen by proximity.
         scene.placements[0].grid_kind = GridKind::Hex;
         scene.placements[0].grid_offset_x = 0.0;
         scene.placements[0].grid_offset_y = 0.0;
+        let hc = state.snap_ruler_world(
+            Pos2::new(4.0, 2.0),
+            &scene,
+            std::slice::from_ref(&map),
+            false,
+        );
+        assert!(hc.x.abs() < 1e-3 && hc.y.abs() < 1e-3);
+
         let radius = 64.0 / 3.0_f32.sqrt();
         let hv = state.snap_ruler_world(
             Pos2::new(30.0, radius * 0.5 - 1.0),
             &scene,
             std::slice::from_ref(&map),
-            false,
             false,
         );
         assert!((hv.x - 32.0).abs() < 1e-3 && (hv.y - radius * 0.5).abs() < 1e-3);
@@ -2932,7 +2935,6 @@ mod tests {
                 &scene,
                 std::slice::from_ref(&map),
                 true,
-                false
             ),
             Pos2::new(19.5, 42.25)
         );
@@ -2943,7 +2945,6 @@ mod tests {
                 &scene,
                 std::slice::from_ref(&map),
                 false,
-                false
             ),
             Pos2::new(19.5, 42.25)
         );
@@ -2955,7 +2956,6 @@ mod tests {
                 &scene,
                 std::slice::from_ref(&map),
                 false,
-                false
             ),
             Pos2::new(19.5, 42.25)
         );
@@ -2967,12 +2967,11 @@ mod tests {
                 &scene,
                 std::slice::from_ref(&map),
                 false,
-                false
             ),
             Pos2::new(19.5, 42.25)
         );
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(900.0, 900.0), &scene, &[map], false, false),
+            state.snap_ruler_world(Pos2::new(900.0, 900.0), &scene, &[map], false),
             Pos2::new(900.0, 900.0)
         );
     }
@@ -3543,18 +3542,20 @@ mod tests {
             snap_to_grid: true,
             ..Default::default()
         };
-        let snapped_top = state.snap_ruler_world(Pos2::new(160.0, 160.0), &scene, &maps, false, false);
+        let snapped_top = state.snap_ruler_world(Pos2::new(160.0, 160.0), &scene, &maps, false);
         assert!((snapped_top.x - 160.0).abs() < 1e-4 && (snapped_top.y - 160.0).abs() < 1e-4);
-        let snapped_top2 = state.snap_ruler_world(Pos2::new(130.0, 140.0), &scene, &maps, false, false);
+        let snapped_top2 = state.snap_ruler_world(Pos2::new(130.0, 140.0), &scene, &maps, false);
         assert!((snapped_top2.x - 160.0).abs() < 1e-4 && (snapped_top2.y - 160.0).abs() < 1e-4);
+        let snapped_vertex = state.snap_ruler_world(Pos2::new(120.0, 120.0), &scene, &maps, false);
+        assert!((snapped_vertex.x - 110.0).abs() < 1e-4 && (snapped_vertex.y - 110.0).abs() < 1e-4);
 
         // World map and empty canvas remain free-form.
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(633.5, 41.25), &scene, &maps, false, false),
+            state.snap_ruler_world(Pos2::new(633.5, 41.25), &scene, &maps, false),
             Pos2::new(633.5, 41.25)
         );
         assert_eq!(
-            state.snap_ruler_world(Pos2::new(999.5, 888.25), &scene, &maps, false, false),
+            state.snap_ruler_world(Pos2::new(999.5, 888.25), &scene, &maps, false),
             Pos2::new(999.5, 888.25)
         );
     }
@@ -4239,5 +4240,127 @@ mod tests {
             state.fog_brush_preview_tex.is_none(),
             "expected brush preview texture to clear on release"
         );
+    }
+
+    #[test]
+    fn ruler_hover_previews_dynamic_snap_and_drags_center_to_vertex() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let map = MapRecord {
+            id: 1,
+            name: String::from("Arena"),
+            map_kind: MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: String::from("h"),
+            width: 512,
+            height: 512,
+        };
+        let mut scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
+                1, 1, &map, 0.0, 0.0, 1.0, 0,
+            )],
+            fog: SceneFogOfWar::default(),
+        };
+        let mut state = CanvasState {
+            tool: CanvasTool::Ruler,
+            snap_to_grid: true,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let frame = |st: &mut CanvasState, sc: &mut SceneRecord, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show_inside(ui, |ui| {
+                            let _ = st.show(ui, sc, std::slice::from_ref(&map), &mut [], true);
+                        });
+                },
+            )
+        };
+        let find_snap_dot = |out: &egui::FullOutput, expected: Pos2| {
+            out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::epaint::Shape::Circle(c)
+                    if (c.radius - 4.5).abs() < 0.1
+                        && (c.center - expected).length() < 0.5)
+            })
+        };
+
+        // Warm up widget rect registration so egui populates hover_pos().
+        let _ = frame(&mut state, &mut scene, vec![]);
+
+        // Hover near center (32, 32) -> golden dot appears at snapped center.
+        let center_world = Pos2::new(32.0, 32.0);
+        let center_screen = state.camera.world_to_screen(center_world, screen);
+        let hover_c = state.camera.world_to_screen(Pos2::new(36.0, 30.0), screen);
+        let out_c = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_c)]);
+        assert!(find_snap_dot(&out_c, center_screen));
+
+        // Hover near vertex (128, 64) -> dot moves to snapped vertex.
+        let vertex_world = Pos2::new(128.0, 64.0);
+        let vertex_screen = state.camera.world_to_screen(vertex_world, screen);
+        let hover_v = state.camera.world_to_screen(Pos2::new(125.0, 66.0), screen);
+        let out_v = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_v)]);
+        assert!(find_snap_dot(&out_v, vertex_screen));
+
+        // Alt held or snap off hides preview marker.
+        let alt_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                modifiers: egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                events: vec![egui::Event::PointerMoved(hover_v)],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let _ = state.show(ui, &mut scene, std::slice::from_ref(&map), &mut [], true);
+                    });
+            },
+        );
+        assert!(!find_snap_dot(&alt_out, vertex_screen));
+
+        state.snap_to_grid = false;
+        let nosnap_out = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_v)]);
+        assert!(!find_snap_dot(&nosnap_out, vertex_screen));
+        state.snap_to_grid = true;
+
+        // Dragging from near center (32, 32) to near vertex (128, 64) snaps each independently.
+        let _ = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_c)]);
+        let _ = frame(
+            &mut state,
+            &mut scene,
+            vec![egui::Event::PointerButton {
+                pos: hover_c,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_v)]);
+        assert_eq!(state.ruler_start, Some(center_world));
+        assert_eq!(state.ruler_end, Some(vertex_world));
     }
 }
