@@ -365,6 +365,8 @@ pub enum ClientRequest {
         actor_id: i64,
         action_label: String,
         expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
         #[serde(default)]
         challenge_id: Option<i64>,
         #[serde(default)]
@@ -773,6 +775,22 @@ mod tests {
             serde_json::from_str(r#"{"ok":false,"message":"denied"}"#).unwrap();
         assert!(!legacy_ack.ok);
         assert!(legacy_ack.asset_hash.is_none());
+
+        let legacy_check: ClientRequest = serde_json::from_str(
+            r#"{"RollActorCheck":{"actor_id":7,"action_label":"Stealth","expression":"1d20+3"}}"#,
+        )
+        .unwrap();
+        match legacy_check {
+            ClientRequest::RollActorCheck {
+                actor_id,
+                action_id,
+                ..
+            } => {
+                assert_eq!(actor_id, 7);
+                assert!(action_id.is_none());
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 
     #[tokio::test]
