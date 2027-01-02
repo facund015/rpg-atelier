@@ -1,7 +1,7 @@
 use atelier_core::campaign::{
     ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, DraftResolution,
     InitiativeState, LogEntry, MapKind, MapRecord, OppositionChallenge, PendingDraftConflict,
-    SceneMapPlacement, SceneRecord, TokenRecord,
+    SceneFogOfWar, SceneMapPlacement, SceneRecord, TokenRecord,
 };
 use atelier_core::importers::ddb_gamelog::DdbRollRequest;
 use atelier_core::inventory::CurrencyWallet;
@@ -201,6 +201,10 @@ pub enum GmActionRequest {
     UpdatePlacement {
         scene_id: i64,
         placement: SceneMapPlacement,
+    },
+    UpdateSceneFog {
+        scene_id: i64,
+        fog: SceneFogOfWar,
     },
     RenameMap {
         map_id: i64,
@@ -791,6 +795,14 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+
+        let legacy_scene: SceneRecord = serde_json::from_str(
+            r#"{"id":3,"name":"Old Hall","default_grid_size":64.0,"default_unit_per_cell":5.0,"default_unit_label":"ft"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_scene.fog.enabled);
+        assert!(legacy_scene.fog.default_hidden);
+        assert!(legacy_scene.fog.ops.is_empty());
     }
 
     #[tokio::test]

@@ -12,10 +12,10 @@ use atelier_core::assets::{
 use atelier_core::campaign::{
     actor_accessible_to, apply_hp_delta, compute_public_targets, compute_token_health_bar,
     creature_size_to_token_cells, extract_actor_hp, extract_actor_kind, set_actor_temp_hp,
-    ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore, CoGmRecord, CompendiumSnapshot,
-    DraftResolution, InitiativeEntry, InitiativeState, MapRecord, OppositionChallenge,
-    PendingDraftConflict, SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID,
-    MAX_MAP_SCALE, MIN_MAP_SCALE,
+    token_visible_to_player, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
+    CoGmRecord, CompendiumSnapshot, DraftResolution, FogMode, FogOp, InitiativeEntry,
+    InitiativeState, MapRecord, OppositionChallenge, PendingDraftConflict, SceneFogOfWar,
+    SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID, MAX_MAP_SCALE, MIN_MAP_SCALE,
 };
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
@@ -115,7 +115,8 @@ use atelier_net::session::{
     ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn, UploadAckSender,
 };
 use canvas::{
-    CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, RulerSnapMode,
+    CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, FogToolShape,
+    RulerSnapMode,
 };
 use eframe::egui;
 use egui_phosphor::regular as icons;
@@ -1081,6 +1082,7 @@ struct AtelierApp {
     failed_token_image_hashes: std::collections::HashSet<String>,
     camera_dirty_since: Option<f64>,
     last_synced_camera: Option<(i64, egui::Vec2, f32)>,
+    fog_undo_stacks: HashMap<i64, Vec<SceneFogOfWar>>,
     canvas: CanvasState,
     net: NetBridge,
     host_activity_guard: Option<host_activity::HostActivityGuard>,
@@ -1822,6 +1824,7 @@ impl AtelierApp {
             failed_token_image_hashes: std::collections::HashSet::new(),
             camera_dirty_since: None,
             last_synced_camera: None,
+            fog_undo_stacks: HashMap::new(),
             canvas,
             net,
             host_activity_guard: None,
@@ -1877,6 +1880,9 @@ impl AtelierApp {
         self.map_rename_drafts.clear();
         self.editing_map_defaults = None;
         self.canvas.clear_placement_selection();
+        self.canvas.clear_fog_draft();
+        self.canvas.fog_preview_as_player = false;
+        self.fog_undo_stacks.clear();
         self.camera_dirty_since = None;
         self.last_synced_camera = None;
     }
@@ -11099,6 +11105,7 @@ impl AtelierApp {
             .collect();
         self.canvas.set_selected_tokens(retained);
         self.canvas.clear_placement_selection();
+        self.canvas.clear_fog_draft();
         self.canvas.clear_ruler();
         self.map_decode_gen += 1;
         self.pending_map_decodes.clear();
@@ -11106,6 +11113,97 @@ impl AtelierApp {
         self.restore_active_scene_camera();
         self.status_message = format!("Displayed scene '{scene_name}'");
         self.sync_active_scene_to_net();
+    }
+
+    fn apply_scene_fog(&mut self, scene_id: i64, next_fog: SceneFogOfWar, push_undo: bool) {
+        if !self.has_gm_access() {
+            return;
+        }
+        let sanitized = next_fog.sanitize();
+        if push_undo {
+            if let Some(prev) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.scenes.iter().find(|sc| sc.id == scene_id))
+                .map(|sc| sc.fog.clone())
+            {
+                let stack = self.fog_undo_stacks.entry(scene_id).or_default();
+                stack.push(prev);
+                if stack.len() > 32 {
+                    let drain = stack.len() - 32;
+                    stack.drain(0..drain);
+                }
+            }
+        }
+        if self.is_remote_co_gm() {
+            if let Some(snap) = &mut self.snapshot {
+                if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                    sc.fog = sanitized.clone();
+                }
+            }
+            self.send_gm_action(GmActionRequest::UpdateSceneFog {
+                scene_id,
+                fog: sanitized,
+            });
+            return;
+        }
+        if self.is_remote_player {
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let saved = match store.update_scene_fog(scene_id, &sanitized) {
+            Ok(f) => f,
+            Err(err) => {
+                self.status_message = format!("Fog save error: {err}");
+                return;
+            }
+        };
+        let mut updated_scene = None;
+        if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+            sc.fog = saved;
+            updated_scene = Some(sc.clone());
+        }
+        let is_active = snap.active_scene_id == Some(scene_id);
+        if self.net.is_hosting() {
+            if is_active {
+                if let Some(scene) = updated_scene {
+                    // Send only SceneUpdated so session.rs diffs old vs new fog and reconciles tokens/targets/initiative.
+                    self.net
+                        .send_host(HostCommand::Broadcast(ServerBroadcast::SceneUpdated {
+                            scene,
+                            active_assets: Vec::new(),
+                        }));
+                }
+            } else {
+                self.net
+                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+            }
+        }
+    }
+
+    fn undo_scene_fog(&mut self, scene_id: i64) {
+        if !self.has_gm_access() {
+            return;
+        }
+        if let Some(prev) = self.fog_undo_stacks.get_mut(&scene_id).and_then(Vec::pop) {
+            self.apply_scene_fog(scene_id, prev, false);
+            return;
+        }
+        let popped = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.scenes.iter().find(|sc| sc.id == scene_id))
+            .filter(|sc| !sc.fog.ops.is_empty())
+            .map(|sc| {
+                let mut f = sc.fog.clone();
+                f.undo();
+                f
+            });
+        if let Some(prev) = popped {
+            self.apply_scene_fog(scene_id, prev, false);
+        }
     }
 
     fn rename_scene(&mut self, scene_id: i64, new_name: &str) {
@@ -12253,6 +12351,9 @@ impl AtelierApp {
                     self.sync_active_scene_to_net();
                 }
             }
+            GmActionRequest::UpdateSceneFog { scene_id, fog } => {
+                self.apply_scene_fog(scene_id, fog, false);
+            }
             GmActionRequest::RenameMap { map_id, name } => self.rename_map(map_id, &name),
             GmActionRequest::UpdateMapDefaults { map } => self.update_map_defaults(map),
             GmActionRequest::DeleteMap { map_id } => self.delete_map(map_id),
@@ -12726,19 +12827,29 @@ impl AtelierApp {
                 let is_co_gm = self.is_co_gm_peer(&peer_id);
                 if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
                     let active_scene_id = snap.active_scene().map(|s| s.id);
-                    if let Some(token) = snap.tokens.iter_mut().find(|t| {
-                        t.id == token_id
-                            && Some(t.scene_id) == active_scene_id
-                            && (t.visible_to_players || is_co_gm)
-                    }) {
-                        if store.move_token(token_id, x, y).is_ok() {
-                            token.x = x;
-                            token.y = y;
-                            self.net
-                                .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
-                            self.net.send_host(HostCommand::Broadcast(
-                                ServerBroadcast::TokenMoved { token_id, x, y },
-                            ));
+                    let can_move = is_co_gm
+                        || snap
+                            .tokens
+                            .iter()
+                            .find(|t| t.id == token_id && Some(t.scene_id) == active_scene_id)
+                            .is_some_and(|t| {
+                                token_visible_to_player(t, &snap.scenes, &snap.actors, &peer_id)
+                            });
+                    if can_move {
+                        if let Some(token) = snap
+                            .tokens
+                            .iter_mut()
+                            .find(|t| t.id == token_id && Some(t.scene_id) == active_scene_id)
+                        {
+                            if store.move_token(token_id, x, y).is_ok() {
+                                token.x = x;
+                                token.y = y;
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::TokenMoved { token_id, x, y },
+                                ));
+                            }
                         }
                     }
                 }
@@ -13517,6 +13628,7 @@ impl AtelierApp {
                             self.canvas.set_selected_tokens(retained);
                             if prev_active_id != Some(active_id) {
                                 self.canvas.clear_placement_selection();
+                                self.canvas.clear_fog_draft();
                             }
                             should_restore_camera =
                                 prev_active_id != Some(active_id) || prev_hashes != new_hashes;
@@ -14267,6 +14379,14 @@ impl AtelierApp {
         let local_peer = self.local_peer_id();
         let mut pending_remote_placement: Option<(i64, atelier_core::campaign::SceneMapPlacement)> =
             None;
+        let mut pending_fog_op: Option<(i64, FogOp)> = None;
+        if !has_gm {
+            self.canvas.fog_preview_as_player = false;
+            if self.canvas.tool == CanvasTool::Fog {
+                self.canvas.tool = CanvasTool::Select;
+            }
+        }
+        self.canvas.fog_viewer_is_gm = has_gm;
         let canvas_rect = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::bg_canvas()))
             .show_inside(ui, |ui| {
@@ -14278,6 +14398,24 @@ impl AtelierApp {
                     return ui.max_rect();
                 };
                 let scene_id = snap.scenes[active_idx].id;
+                self.canvas.fog_owned_token_ids = snap
+                    .tokens
+                    .iter()
+                    .filter(|t| {
+                        t.scene_id == scene_id
+                            && t.actor_id.is_some_and(|aid| {
+                                snap.actors.iter().any(|a| {
+                                    a.id == aid
+                                        && if has_gm {
+                                            a.owner_peer_id.is_some()
+                                        } else {
+                                            actor_accessible_to(a, &local_peer)
+                                        }
+                                })
+                            })
+                    })
+                    .map(|t| t.id)
+                    .collect();
                 self.canvas.active_turn_token_id = snap
                     .initiative
                     .active_token_id(&snap.tokens, Some(scene_id));
@@ -14331,6 +14469,11 @@ impl AtelierApp {
                                 }
                             }
                         }
+                        CanvasAction::FogOpCommitted(op) => {
+                            if has_gm {
+                                pending_fog_op = Some((scene_id, op));
+                            }
+                        }
                     }
                 }
                 if placement_dirty {
@@ -14345,6 +14488,17 @@ impl AtelierApp {
                 scene_id,
                 placement,
             });
+        }
+        if let Some((scene_id, op)) = pending_fog_op {
+            if let Some(mut next_fog) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.scenes.iter().find(|sc| sc.id == scene_id))
+                .map(|sc| sc.fog.clone())
+            {
+                next_fog.push_op(op);
+                self.apply_scene_fog(scene_id, next_fog, true);
+            }
         }
         self.render_hud_overlays(&ctx, canvas_rect);
         self.sync_active_camera_persistence(&ctx);
@@ -21614,6 +21768,26 @@ impl AtelierApp {
                             CanvasTool::Ruler,
                             theme::icon_text(icons::RULER, "Ruler"),
                         );
+                        if self.has_gm_access() {
+                            let fog_enabled = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.active_scene())
+                                .is_some_and(|sc| sc.fog.enabled);
+                            let fog_label = if fog_enabled { "Fog ●" } else { "Fog" };
+                            if ui
+                                .selectable_label(
+                                    self.canvas.tool == CanvasTool::Fog,
+                                    theme::icon_text(icons::EYE_SLASH, fog_label),
+                                )
+                                .on_hover_text("Edit per-scene Fog of War")
+                                .clicked()
+                            {
+                                self.canvas.tool = CanvasTool::Fog;
+                                self.canvas.clear_token_selection();
+                                self.canvas.clear_placement_selection();
+                            }
+                        }
                         ui.checkbox(
                             &mut self.canvas.snap_to_grid,
                             theme::icon_text(icons::MAGNET, "Snap"),
@@ -21702,7 +21876,172 @@ impl AtelierApp {
             dice_rect,
             bottom_tools_area.response.rect,
         );
+        self.render_fog_tool_menu(
+            ctx,
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_area.response.rect,
+        );
+        if self.has_gm_access()
+            && self.canvas.fog_preview_as_player
+            && self.canvas.tool != CanvasTool::Fog
+        {
+            let banner_pos = egui::pos2(canvas_rect.center().x.floor(), (top_hud_bottom + 8.0).floor());
+            egui::Area::new(egui::Id::new("hud_fog_preview_banner"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::CENTER_TOP)
+                .fixed_pos(banner_pos)
+                .show(ctx, |ui| {
+                    theme::hud_pill_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::accent_icon(icons::EYE));
+                            ui.label(
+                                egui::RichText::new("Player Fog Preview")
+                                    .color(theme::accent())
+                                    .strong(),
+                            );
+                            if ui.button("Exit").clicked() {
+                                self.canvas.fog_preview_as_player = false;
+                            }
+                        });
+                    });
+                });
+        }
         self.render_notifications_overlay(ctx, canvas_rect);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_fog_tool_menu(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+    ) {
+        if !self.has_gm_access() || self.canvas.tool != CanvasTool::Fog {
+            return;
+        }
+        let Some((scene_id, cur_fog)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .map(|sc| (sc.id, sc.fog.clone()))
+        else {
+            return;
+        };
+        let can_undo = self
+            .fog_undo_stacks
+            .get(&scene_id)
+            .is_some_and(|st| !st.is_empty())
+            || !cur_fog.ops.is_empty();
+
+        let mut next_fog_action: Option<(SceneFogOfWar, bool)> = None;
+        let mut do_undo = false;
+        let mut do_done = false;
+
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_fog_tool_menu",
+            "hud_fog_tool_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_title("Fog of War"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Done").clicked() {
+                            do_done = true;
+                        }
+                    });
+                });
+                let mut enabled = cur_fog.enabled;
+                if ui.checkbox(&mut enabled, "Enable Fog of War").changed() {
+                    let mut updated = cur_fog.clone();
+                    updated.enabled = enabled;
+                    next_fog_action = Some((updated, true));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Mode"));
+                    ui.selectable_value(&mut self.canvas.fog_mode, FogMode::Reveal, "Reveal");
+                    ui.selectable_value(&mut self.canvas.fog_mode, FogMode::Hide, "Hide");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Shape"));
+                    ui.selectable_value(&mut self.canvas.fog_shape, FogToolShape::Rect, "Rect");
+                    ui.selectable_value(
+                        &mut self.canvas.fog_shape,
+                        FogToolShape::Polygon,
+                        "Polygon",
+                    );
+                    ui.selectable_value(&mut self.canvas.fog_shape, FogToolShape::Brush, "Brush");
+                });
+                if self.canvas.fog_shape == FogToolShape::Polygon {
+                    ui.label(
+                        egui::RichText::new("Click vertices · Enter/close · Esc cancel")
+                            .size(11.0)
+                            .color(theme::text_muted()),
+                    );
+                } else if self.canvas.fog_shape == FogToolShape::Brush {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Brush Size"));
+                        ui.add(
+                            egui::Slider::new(&mut self.canvas.fog_brush_radius, 16.0..=256.0)
+                                .suffix(" px"),
+                        );
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        do_undo = true;
+                    }
+                    if ui.button("Hide All").clicked() {
+                        let mut updated = cur_fog.clone();
+                        updated.hide_all();
+                        next_fog_action = Some((updated, true));
+                    }
+                    if ui.button("Reveal All").clicked() {
+                        let mut updated = cur_fog.clone();
+                        updated.reveal_all();
+                        next_fog_action = Some((updated, true));
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("GM Opacity"));
+                    let mut pct = (self.canvas.fog_gm_opacity * 100.0).round();
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 15.0..=90.0).suffix("%"))
+                        .changed()
+                    {
+                        self.canvas.fog_gm_opacity = (pct / 100.0).clamp(0.15, 0.90);
+                    }
+                });
+                ui.checkbox(&mut self.canvas.fog_preview_as_player, "Preview as Player");
+            },
+        );
+
+        if do_undo {
+            self.canvas.clear_fog_draft();
+            self.undo_scene_fog(scene_id);
+        } else if let Some((updated, push_undo)) = next_fog_action {
+            self.canvas.clear_fog_draft();
+            self.apply_scene_fog(scene_id, updated, push_undo);
+        }
+        if do_done {
+            self.canvas.clear_fog_draft();
+            self.canvas.tool = CanvasTool::Select;
+        }
     }
 
     fn selected_canvas_menu_layout(
@@ -35868,6 +36207,7 @@ mod tests {
                 camera_center_y: None,
                 camera_zoom: None,
                 placements: vec![],
+                fog: SceneFogOfWar::default(),
             }],
             tokens: vec![TokenRecord {
                 id: 10,
@@ -42162,6 +42502,7 @@ mod tests {
             camera_center_y: Some(420.0),
             camera_zoom: Some(1.75),
             placements: vec![],
+            fog: SceneFogOfWar::default(),
         };
         let scene2 = SceneRecord {
             id: 2,
@@ -42173,6 +42514,7 @@ mod tests {
             camera_center_y: Some(90.0),
             camera_zoom: Some(0.6),
             placements: vec![],
+            fog: SceneFogOfWar::default(),
         };
         let snap = CampaignSnapshot {
             metadata: CampaignMetadata {
@@ -42288,6 +42630,7 @@ mod tests {
                     1.0,
                     0,
                 )],
+                fog: SceneFogOfWar::default(),
             }],
             tokens: vec![],
             actors: vec![],
@@ -50376,6 +50719,7 @@ mod tests {
                                     app.store.as_ref().unwrap().update_token(t).unwrap();
                                 }
                             }
+                            canvas::CanvasAction::FogOpCommitted(_) => {}
                         }
                     }
                 },
@@ -55090,6 +55434,237 @@ mod tests {
         assert!(sheet_map.get("concentration_spell").is_none());
 
         drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fog_of_war_hud_controls_preview_banner_undo_persist_and_remote_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_fog_app_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let store = CampaignStore::create(&db_path, "Sun Vault", DEFAULT_SYSTEM_ID).unwrap();
+        let scene_id = store.load_snapshot().unwrap().active_scene_id.unwrap();
+
+        let pc = store
+            .create_actor("Kestrel", Some("peer-player"), r#"{"actor_kind":"pc"}"#)
+            .unwrap();
+        let mon = store
+            .create_actor("Cave Stalker", None, r#"{"actor_kind":"monster"}"#)
+            .unwrap();
+        let mut pc_tok = store
+            .create_token(scene_id, "Kestrel", 20.0, 20.0, 1.0, "#3b82f6")
+            .unwrap();
+        pc_tok.actor_id = Some(pc.id);
+        store.update_token(&pc_tok).unwrap();
+        let mut mon_tok = store
+            .create_token(scene_id, "Cave Stalker", 300.0, 300.0, 1.0, "#ef4444")
+            .unwrap();
+        mon_tok.actor_id = Some(mon.id);
+        store.update_token(&mon_tok).unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            saved_lobbies: SavedLobbiesStore::open(&dir.join("lobbies.json")).unwrap(),
+            ..Default::default()
+        };
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_active_pack(builtin_pack(DEFAULT_SYSTEM_ID).ok());
+        app.drawer_open = false;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let render = |a: &mut AtelierApp, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| a.render_ui(ui),
+            )
+        };
+
+        // 1. GM sees Fog tool button and Fog of War panel controls when active.
+        app.canvas.tool = CanvasTool::Fog;
+        let _ = render(&mut app, vec![]);
+        let gm_out = render(&mut app, vec![]);
+        let gm_texts = collect_rendered_texts(&gm_out);
+        for expected in [
+            "Fog",
+            "Fog of War",
+            "Enable Fog of War",
+            "Reveal",
+            "Hide",
+            "Rect",
+            "Polygon",
+            "Brush",
+            "Undo",
+            "Hide All",
+            "Reveal All",
+            "GM Opacity",
+            "Preview as Player",
+        ] {
+            assert!(
+                gm_texts.iter().any(|t| t.contains(expected)),
+                "expected GM Fog UI text '{expected}', got: {gm_texts:?}"
+            );
+        }
+
+        // 2. Preview as Player outside Fog tool shows banner and Exit clears it.
+        app.canvas.fog_preview_as_player = true;
+        app.canvas.tool = CanvasTool::Select;
+        let _ = render(&mut app, vec![]);
+        let preview_out = render(&mut app, vec![]);
+        let preview_texts = collect_rendered_texts(&preview_out);
+        assert!(
+            preview_texts.iter().any(|t| t.contains("Player Fog Preview")),
+            "expected Player Fog Preview banner, got: {preview_texts:?}"
+        );
+        let exit_pos = collect_shape_text_rects(&preview_out.shapes)
+            .into_iter()
+            .find(|(t, _)| t == "Exit")
+            .map(|(_, r)| r.center())
+            .expect("expected Exit button on fog preview banner");
+        let _ = render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(exit_pos),
+                egui::Event::PointerButton {
+                    pos: exit_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: exit_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!app.canvas.fog_preview_as_player);
+
+        // 3. Standard player HUD hides all Fog controls.
+        app.is_remote_player = true;
+        app.canvas.tool = CanvasTool::Fog; // must auto-reset to Select
+        let player_out = render(&mut app, vec![]);
+        let player_texts = collect_rendered_texts(&player_out);
+        assert!(!player_texts.iter().any(|t| t.contains("Fog of War")));
+        assert!(!player_texts.iter().any(|t| t == "Fog" || t == "Fog ●"));
+        assert_eq!(app.canvas.tool, CanvasTool::Select);
+        app.is_remote_player = false;
+
+        // 4. apply_scene_fog / Undo / Hide All / Reveal All persist across SQLite reopen.
+        let mut f1 = SceneFogOfWar::default();
+        f1.enabled = true;
+        f1.push_op(FogOp {
+            mode: FogMode::Reveal,
+            shape: atelier_core::campaign::FogShape::Rect {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 100.0,
+                max_y: 100.0,
+            },
+        });
+        app.apply_scene_fog(scene_id, f1.clone(), true);
+        let mut f2 = f1.clone();
+        f2.hide_all();
+        app.apply_scene_fog(scene_id, f2, true);
+        app.undo_scene_fog(scene_id);
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].fog.ops.len(),
+            1,
+            "undo should restore prior rect op"
+        );
+        let mut f3 = app.snapshot.as_ref().unwrap().scenes[0].fog.clone();
+        f3.hide_all();
+        app.apply_scene_fog(scene_id, f3, true);
+        assert!(app.snapshot.as_ref().unwrap().scenes[0].fog.default_hidden);
+        assert!(app.snapshot.as_ref().unwrap().scenes[0].fog.ops.is_empty());
+
+        // 5. RemoteMoveToken blocks blind moves of fogged non-owned token, allows owned PC & Co-GM.
+        app.store
+            .as_ref()
+            .unwrap()
+            .grant_co_gm("peer-cogm", "CoGM")
+            .unwrap();
+        app.persisted_co_gms = app.store.as_ref().unwrap().list_co_gms().unwrap();
+        app.handle_net_event(NetEvent::RemoteMoveToken {
+            peer_id: String::from("peer-player"),
+            token_id: mon_tok.id,
+            x: 55.0,
+            y: 66.0,
+        });
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .find(|t| t.id == mon_tok.id)
+                .unwrap()
+                .x,
+            300.0
+        );
+        app.handle_net_event(NetEvent::RemoteMoveToken {
+            peer_id: String::from("peer-player"),
+            token_id: pc_tok.id,
+            x: 45.0,
+            y: 50.0,
+        });
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .find(|t| t.id == pc_tok.id)
+                .unwrap()
+                .x,
+            45.0
+        );
+        app.handle_net_event(NetEvent::RemoteMoveToken {
+            peer_id: String::from("peer-cogm"),
+            token_id: mon_tok.id,
+            x: 120.0,
+            y: 130.0,
+        });
+        assert_eq!(
+            app.snapshot
+                .as_ref()
+                .unwrap()
+                .tokens
+                .iter()
+                .find(|t| t.id == mon_tok.id)
+                .unwrap()
+                .x,
+            120.0
+        );
+
+        // 6. RemoteGmAction(UpdateSceneFog) from Co-GM persists reveal_all across SQLite reopen.
+        let mut revealed = app.snapshot.as_ref().unwrap().scenes[0].fog.clone();
+        revealed.reveal_all();
+        app.handle_net_event(NetEvent::RemoteGmAction {
+            peer_id: String::from("peer-cogm"),
+            nickname: String::from("CoGM"),
+            action: Box::new(GmActionRequest::UpdateSceneFog {
+                scene_id,
+                fog: revealed.clone(),
+            }),
+        });
+        drop(app);
+        let reopened = CampaignStore::open(&db_path).unwrap().load_snapshot().unwrap();
+        assert_eq!(reopened.scenes[0].fog, revealed);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
