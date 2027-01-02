@@ -1,7 +1,7 @@
 use atelier_core::campaign::{
     ActorRecord, CampaignMetadata, CampaignSnapshot, CompendiumSnapshot, DraftResolution,
     InitiativeState, LogEntry, MapKind, MapRecord, OppositionChallenge, PendingDraftConflict,
-    SceneFogOfWar, SceneMapPlacement, SceneRecord, TokenRecord,
+    SceneFogOfWar, SceneMapPlacement, SceneOverlayOp, SceneOverlays, SceneRecord, TokenRecord,
 };
 use atelier_core::importers::ddb_gamelog::DdbRollRequest;
 use atelier_core::inventory::CurrencyWallet;
@@ -411,6 +411,17 @@ pub enum ClientRequest {
     UpsertCompendiumSnapshot {
         snapshot: CompendiumSnapshot,
     },
+    MutateSceneOverlay {
+        scene_id: i64,
+        op: SceneOverlayOp,
+    },
+    SendPing {
+        scene_id: i64,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        pull_camera: bool,
+    },
     GmAction(Box<GmActionRequest>),
 }
 
@@ -426,6 +437,20 @@ pub enum ServerBroadcast {
         scene: SceneRecord,
         #[serde(default)]
         active_assets: Vec<AssetRef>,
+    },
+    SceneOverlaysUpdated {
+        scene_id: i64,
+        overlays: SceneOverlays,
+    },
+    PingEmitted {
+        scene_id: i64,
+        peer_id: String,
+        nickname: String,
+        color: String,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        pull_camera: bool,
     },
     SceneDeleted {
         scene_id: i64,
@@ -803,6 +828,60 @@ mod tests {
         assert!(!legacy_scene.fog.enabled);
         assert!(legacy_scene.fog.default_hidden);
         assert!(legacy_scene.fog.ops.is_empty());
+        assert!(legacy_scene.overlays.is_empty());
+        assert_eq!(legacy_scene.overlays.next_id, 1);
+
+        let mutate_msg = WireMessage::Request(ClientRequest::MutateSceneOverlay {
+            scene_id: 2,
+            op: SceneOverlayOp::AddTemplate {
+                shape: atelier_core::campaign::AoeShape::Circle {
+                    origin: [10.0, 20.0],
+                    radius: 30.0,
+                },
+                color: String::from("#4F8CF5"),
+            },
+        });
+        let mutate_back: WireMessage =
+            serde_json::from_str(&serde_json::to_string(&mutate_msg).unwrap()).unwrap();
+        assert!(matches!(
+            mutate_back,
+            WireMessage::Request(ClientRequest::MutateSceneOverlay { scene_id: 2, .. })
+        ));
+
+        let legacy_ping: ClientRequest =
+            serde_json::from_str(r#"{"SendPing":{"scene_id":1,"x":50.0,"y":60.0}}"#).unwrap();
+        assert!(matches!(
+            legacy_ping,
+            ClientRequest::SendPing {
+                scene_id: 1,
+                pull_camera: false,
+                ..
+            }
+        ));
+
+        let legacy_ping_bcast: ServerBroadcast = serde_json::from_str(
+            r##"{"PingEmitted":{"scene_id":1,"peer_id":"p1","nickname":"Aria","color":"#4F8CF5","x":5.0,"y":6.0}}"##,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_ping_bcast,
+            ServerBroadcast::PingEmitted {
+                scene_id: 1,
+                pull_camera: false,
+                ..
+            }
+        ));
+
+        let overlays_bcast = WireMessage::Broadcast(ServerBroadcast::SceneOverlaysUpdated {
+            scene_id: 2,
+            overlays: SceneOverlays::default(),
+        });
+        let overlays_back: WireMessage =
+            serde_json::from_str(&serde_json::to_string(&overlays_bcast).unwrap()).unwrap();
+        assert!(matches!(
+            overlays_back,
+            WireMessage::Broadcast(ServerBroadcast::SceneOverlaysUpdated { scene_id: 2, .. })
+        ));
     }
 
     #[tokio::test]

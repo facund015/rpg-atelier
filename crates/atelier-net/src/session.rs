@@ -9,7 +9,7 @@ use crate::ALPN_PROTOCOL;
 use atelier_core::assets::{prepare_map_image, prepare_token_image, PreparedImage};
 use atelier_core::campaign::{
     ActorRecord, CampaignSnapshot, CompendiumSnapshot, MapRecord, OppositionChallenge,
-    PendingDraftConflict, PublicTarget, SceneRecord,
+    PendingDraftConflict, PublicTarget, SceneOverlayOp, SceneRecord,
 };
 use atelier_core::combat::SheetAction;
 use iroh::endpoint::{presets, Connection};
@@ -168,6 +168,20 @@ pub enum NetEvent {
     RemoteUpsertCompendiumSnapshot {
         peer_id: String,
         snapshot: CompendiumSnapshot,
+    },
+    RemoteMutateSceneOverlay {
+        peer_id: String,
+        scene_id: i64,
+        op: SceneOverlayOp,
+    },
+    RemoteSendPing {
+        peer_id: String,
+        nickname: String,
+        color: String,
+        scene_id: i64,
+        x: f32,
+        y: f32,
+        pull_camera: bool,
     },
     RemoteGmAction {
         peer_id: String,
@@ -466,12 +480,15 @@ struct ConnectedPeer {
     tx: tokio_mpsc::UnboundedSender<WireMessage>,
 }
 
+const PING_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(300);
+
 struct HostShared {
     snapshot: RwLock<CampaignSnapshot>,
     active_assets: RwLock<Vec<AssetRef>>,
     published_assets: RwLock<HashMap<String, AssetRef>>,
     co_gm_ids: RwLock<HashSet<String>>,
     draft_conflicts: RwLock<Vec<PendingDraftConflict>>,
+    ping_last_seen: Mutex<HashMap<String, tokio::time::Instant>>,
     blobs: MemStore,
     peers: Mutex<HashMap<String, ConnectedPeer>>,
     events_tx: EventSink,
@@ -867,6 +884,18 @@ impl HostShared {
                         },
                     ));
                 }
+            }
+            ServerBroadcast::SceneOverlaysUpdated { scene_id, overlays } => {
+                {
+                    let mut snap = self.snapshot.write().await;
+                    if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                        sc.overlays = overlays.clone();
+                    }
+                }
+                self.broadcast_all(WireMessage::Broadcast(
+                    ServerBroadcast::SceneOverlaysUpdated { scene_id, overlays },
+                ))
+                .await;
             }
             ServerBroadcast::Notification {
                 target_peer_id,
@@ -1528,6 +1557,81 @@ impl ProtocolHandler for AtelierProtocol {
                             });
                         }
                     }
+                    ClientRequest::MutateSceneOverlay { scene_id, op } => {
+                        let scene_exists = self
+                            .shared
+                            .snapshot
+                            .read()
+                            .await
+                            .scenes
+                            .iter()
+                            .any(|s| s.id == scene_id);
+                        if !scene_exists {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("overlay target scene does not exist"),
+                            }));
+                        } else {
+                            self.shared.emit(NetEvent::RemoteMutateSceneOverlay {
+                                peer_id: peer_id.clone(),
+                                scene_id,
+                                op,
+                            });
+                        }
+                    }
+                    ClientRequest::SendPing {
+                        scene_id,
+                        x,
+                        y,
+                        pull_camera,
+                    } => {
+                        if !x.is_finite() || !y.is_finite() {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("invalid ping coordinates"),
+                            }));
+                            continue;
+                        }
+                        let is_active = self
+                            .shared
+                            .snapshot
+                            .read()
+                            .await
+                            .active_scene_id
+                            == Some(scene_id);
+                        if !is_active {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("ping scene is not active"),
+                            }));
+                            continue;
+                        }
+                        if pull_camera && !self.shared.is_co_gm(&peer_id).await {
+                            let _ = peer_tx.send(WireMessage::Broadcast(ServerBroadcast::Rejected {
+                                reason: String::from("only GM or Co-GM can pull cameras"),
+                            }));
+                            continue;
+                        }
+                        let now = tokio::time::Instant::now();
+                        let allowed = {
+                            let mut seen = self.shared.ping_last_seen.lock().await;
+                            match seen.get(&peer_id) {
+                                Some(last) if now.duration_since(*last) < PING_COOLDOWN => false,
+                                _ => {
+                                    seen.insert(peer_id.clone(), now);
+                                    true
+                                }
+                            }
+                        };
+                        if allowed {
+                            self.shared.emit(NetEvent::RemoteSendPing {
+                                peer_id: peer_id.clone(),
+                                nickname: clean_nick.clone(),
+                                color: info.accent_color.clone(),
+                                scene_id,
+                                x,
+                                y,
+                                pull_camera,
+                            });
+                        }
+                    }
                     ClientRequest::GmAction(action) => {
                         if self.shared.is_co_gm(&peer_id).await {
                             self.shared.emit(NetEvent::RemoteGmAction {
@@ -1557,6 +1661,7 @@ impl ProtocolHandler for AtelierProtocol {
             let mut peers = self.shared.peers.lock().await;
             peers.remove(&peer_id);
         }
+        self.shared.ping_last_seen.lock().await.remove(&peer_id);
         let peers_after = self.shared.peer_list().await;
         self.shared
             .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PeerListUpdated {
@@ -1816,6 +1921,7 @@ async fn bind_host_with_preset_and_co_gms(
         published_assets: RwLock::new(HashMap::new()),
         co_gm_ids: RwLock::new(initial_co_gm_ids),
         draft_conflicts: RwLock::new(Vec::new()),
+        ping_last_seen: Mutex::new(HashMap::new()),
         blobs: blobs.clone(),
         peers: Mutex::new(HashMap::new()),
         events_tx,
@@ -2791,6 +2897,7 @@ mod tests {
                     0,
                 )],
                 fog: atelier_core::campaign::SceneFogOfWar::default(),
+                overlays: atelier_core::campaign::SceneOverlays::default(),
             }],
             tokens: vec![TokenRecord {
                 id: 1,
@@ -4866,6 +4973,7 @@ mod tests {
                 camera_zoom: None,
                 placements: Vec::new(),
                 fog: atelier_core::campaign::SceneFogOfWar::default(),
+                overlays: atelier_core::campaign::SceneOverlays::default(),
             }],
             tokens: vec![
                 atelier_core::campaign::TokenRecord {
@@ -5142,6 +5250,7 @@ mod tests {
                 camera_zoom: None,
                 placements: Vec::new(),
                 fog: atelier_core::campaign::SceneFogOfWar::default(),
+                overlays: atelier_core::campaign::SceneOverlays::default(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -6028,6 +6137,7 @@ mod tests {
                 ),
             ],
             fog: atelier_core::campaign::SceneFogOfWar::default(),
+            overlays: atelier_core::campaign::SceneOverlays::default(),
         };
         let scene2 = SceneRecord {
             id: 20,
@@ -6040,6 +6150,7 @@ mod tests {
             camera_zoom: None,
             placements: vec![],
             fog: atelier_core::campaign::SceneFogOfWar::default(),
+            overlays: atelier_core::campaign::SceneOverlays::default(),
         };
         let snapshot = CampaignSnapshot {
             metadata: CampaignMetadata {
@@ -6231,6 +6342,7 @@ mod tests {
             camera_zoom: None,
             placements: vec![],
             fog: atelier_core::campaign::SceneFogOfWar::default(),
+            overlays: atelier_core::campaign::SceneOverlays::default(),
         }
     }
 
@@ -7236,6 +7348,266 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(saw_cogm_fog);
+
+        let _ = pl_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_mutations_and_rate_limited_pings_enforce_gm_pull_and_sync() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "atelier_overlay_ping_test_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let host_key = [42u8; 32];
+        let player_key = [43u8; 32];
+        let player_peer_id = crate::protocol::peer_id_for_secret_key(&player_key);
+
+        let snap = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Overlay Lobby"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(1),
+            maps: vec![],
+            scenes: vec![sample_scene(1, "Hall")],
+            tokens: vec![],
+            log_entries: vec![],
+            actors: vec![],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState::default(),
+        };
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (host, host_addr) = bind_host_with_preset_and_co_gms(
+            host_key,
+            snap,
+            Vec::new(),
+            HashSet::new(),
+            host_ev_tx,
+            Arc::new(|| {}),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (pl_cmd_tx, mut pl_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (pl_ev_tx, pl_ev_rx) = std_mpsc::channel();
+        let target = InviteTarget::Addr(host_addr);
+        let cache_for_client = cache_dir.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Scout"),
+                String::from("#4F8CF5"),
+                player_key,
+                target,
+                cache_for_client,
+                1024 * 1024,
+                &mut pl_cmd_rx,
+                pl_ev_tx,
+                Arc::new(|| {}),
+                false,
+            )
+            .await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut connected = false;
+        while !connected && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientConnected { .. }) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                connected = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(connected);
+
+        // 1. MutateSceneOverlay for valid scene forwards; invalid scene rejects.
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::MutateSceneOverlay {
+                scene_id: 999,
+                op: SceneOverlayOp::ClearTemplates { all: false },
+            },
+        ));
+        let mut rejected_scene = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !rejected_scene && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                rejected_scene = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(rejected_scene);
+
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(
+            ClientRequest::MutateSceneOverlay {
+                scene_id: 1,
+                op: SceneOverlayOp::AddTemplate {
+                    shape: atelier_core::campaign::AoeShape::Circle {
+                        origin: [10.0, 20.0],
+                        radius: 40.0,
+                    },
+                    color: "#4F8CF5".into(),
+                },
+            },
+        ));
+        let mut saw_mutate = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !saw_mutate && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteMutateSceneOverlay {
+                peer_id,
+                scene_id: 1,
+                ..
+            }) = host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(peer_id, player_peer_id);
+                saw_mutate = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_mutate);
+
+        // Broadcast SceneOverlaysUpdated updates HostShared snapshot and reaches client.
+        let mut updated_overlays = atelier_core::campaign::SceneOverlays::default();
+        updated_overlays
+            .apply_op(
+                SceneOverlayOp::AddTemplate {
+                    shape: atelier_core::campaign::AoeShape::Circle {
+                        origin: [10.0, 20.0],
+                        radius: 40.0,
+                    },
+                    color: "#4F8CF5".into(),
+                },
+                &player_peer_id,
+                false,
+            )
+            .unwrap();
+        host.shared
+            .broadcast_server_message(ServerBroadcast::SceneOverlaysUpdated {
+                scene_id: 1,
+                overlays: updated_overlays.clone(),
+            })
+            .await;
+        assert_eq!(
+            host.shared.snapshot.read().await.scenes[0].overlays,
+            updated_overlays
+        );
+        let mut saw_overlay_bcast = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !saw_overlay_bcast && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::SceneOverlaysUpdated {
+                scene_id: 1,
+                overlays,
+            })) = pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(overlays.templates.len(), 1);
+                saw_overlay_bcast = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_overlay_bcast);
+
+        // 2. Standard player pull_camera=true and non-finite coords are rejected.
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SendPing {
+            scene_id: 1,
+            x: 50.0,
+            y: 60.0,
+            pull_camera: true,
+        }));
+        let mut rejected_pull = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !rejected_pull && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::Rejected { reason })) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                if reason.contains("pull cameras") {
+                    rejected_pull = true;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(rejected_pull);
+
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SendPing {
+            scene_id: 999,
+            x: 10.0,
+            y: 20.0,
+            pull_camera: false,
+        }));
+        let mut rejected_inactive = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !rejected_inactive && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::Rejected { reason })) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                if reason.contains("not active") {
+                    rejected_inactive = true;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(rejected_inactive);
+
+        // 3. Valid pings rate-limit within 300ms; promoted Co-GM pull_camera=true succeeds after cooldown.
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SendPing {
+            scene_id: 1,
+            x: 100.0,
+            y: 200.0,
+            pull_camera: false,
+        }));
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SendPing {
+            scene_id: 1,
+            x: 110.0,
+            y: 210.0,
+            pull_camera: false,
+        }));
+        let mut ping_count = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(220);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteSendPing { .. }) =
+                host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                ping_count += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ping_count, 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(340)).await;
+        apply_set_co_gm(&host.shared, player_peer_id.clone(), true).await;
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::SendPing {
+            scene_id: 1,
+            x: 300.0,
+            y: 400.0,
+            pull_camera: true,
+        }));
+        let mut saw_cogm_pull = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !saw_cogm_pull && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteSendPing {
+                pull_camera: true,
+                x,
+                y,
+                ..
+            }) = host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert!((x - 300.0).abs() < 1e-4 && (y - 400.0).abs() < 1e-4);
+                saw_cogm_pull = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_cogm_pull);
 
         let _ = pl_cmd_tx.send(ClientCommand::Disconnect);
         let _ = client_task.await;
