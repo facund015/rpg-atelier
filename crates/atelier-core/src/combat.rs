@@ -26,6 +26,29 @@ pub struct PendingSaveEffect {
     pub damage_packets: Vec<DamagePacket>,
     #[serde(default)]
     pub healing_amount: i64,
+    #[serde(default)]
+    pub concentration_check: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeathSaveResult {
+    pub natural_roll: Option<i32>,
+    pub total: i32,
+    pub successes: i64,
+    pub failures: i64,
+    pub regained_hp: bool,
+    pub stabilized: bool,
+    pub dead: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitDieRecoveryResult {
+    pub rolled_total: i64,
+    pub actual_healed: i64,
+    pub new_hp: i64,
+    pub max_hp: i64,
+    pub hit_dice_remaining: i64,
+    pub death_saves_cleared: bool,
 }
 
 pub const DAMAGE_TYPES: &[(&str, &str)] = &[
@@ -2158,6 +2181,7 @@ pub fn apply_dnd5e_rest(
         if sheet.contains_key("death_save_failures") {
             sheet.insert(String::from("death_save_failures"), Value::from(0));
         }
+        sheet.remove("concentration_spell");
 
         for lvl in 1..=9 {
             let used_key = format!("spell_slot_{lvl}_used");
@@ -2201,6 +2225,180 @@ pub fn apply_dnd5e_rest(
     }
 
     serde_json::to_string(&sheet).ok().map(|s| (s, summary))
+}
+
+/// Applies a `"dnd5e"` death saving throw roll outcome to `sheet_json`.
+pub fn apply_dnd5e_death_save_roll(
+    sheet_json: &str,
+    outcome: &crate::dice::RollOutcome,
+) -> Option<(String, DeathSaveResult)> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let mut successes = sheet
+        .get("death_save_successes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 3);
+    let mut failures = sheet
+        .get("death_save_failures")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 3);
+    let natural_roll = outcome
+        .rolls
+        .iter()
+        .find(|r| r.kept && r.sides == 20)
+        .map(|r| r.value);
+
+    let current_hp = sheet.get("hp").and_then(Value::as_i64).unwrap_or(0);
+    let mut regained_hp = false;
+    if natural_roll == Some(20) {
+        successes = 0;
+        failures = 0;
+        if current_hp <= 0 {
+            regained_hp = true;
+            let max_hp = sheet
+                .get("max_hp")
+                .or_else(|| sheet.get("effective_max_hp"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            sheet.insert(String::from("hp"), Value::from(1_i64.min(max_hp)));
+        }
+    } else if natural_roll == Some(1) {
+        failures = (failures + 2).min(3);
+    } else if outcome.total >= 10 {
+        successes = (successes + 1).min(3);
+    } else {
+        failures = (failures + 1).min(3);
+    }
+
+    sheet.insert(String::from("death_save_successes"), Value::from(successes));
+    sheet.insert(String::from("death_save_failures"), Value::from(failures));
+    let stabilized = !regained_hp && successes >= 3;
+    let dead = failures >= 3;
+    let updated = serde_json::to_string(&sheet).ok()?;
+    Some((
+        updated,
+        DeathSaveResult {
+            natural_roll,
+            total: outcome.total,
+            successes,
+            failures,
+            regained_hp,
+            stabilized,
+            dead,
+        },
+    ))
+}
+
+/// Spends one hit die and applies the rolled healing clamped to `max_hp`.
+pub fn apply_dnd5e_hit_die_recovery(
+    sheet_json: &str,
+    rolled_total: i32,
+) -> Result<(String, HitDieRecoveryResult), &'static str> {
+    let mut sheet =
+        serde_json::from_str::<Map<String, Value>>(sheet_json).map_err(|_| "Invalid sheet JSON.")?;
+    let remaining = sheet
+        .get("hit_dice_remaining")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if remaining <= 0 {
+        return Err("No hit dice remaining.");
+    }
+    let old_hp = sheet.get("hp").and_then(Value::as_i64).unwrap_or(0);
+    let had_death_saves = sheet
+        .get("death_save_successes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0
+        || sheet
+            .get("death_save_failures")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0;
+    let next_remaining = remaining - 1;
+    sheet.insert(String::from("hit_dice_remaining"), Value::from(next_remaining));
+    let pre_heal = serde_json::to_string(&sheet).map_err(|_| "Invalid sheet JSON.")?;
+    let heal_amt = i64::from(rolled_total).max(0);
+    let (updated, new_hp, max_hp, _) = if heal_amt > 0 {
+        apply_hp_delta(&pre_heal, heal_amt).ok_or("Sheet has no valid HP fields.")?
+    } else {
+        let (hp, max_hp, temp_hp) =
+            extract_actor_hp(&pre_heal).ok_or("Sheet has no valid HP fields.")?;
+        (pre_heal, hp, max_hp, temp_hp)
+    };
+    let death_saves_cleared = old_hp == 0 && new_hp > 0 && had_death_saves;
+    Ok((
+        updated,
+        HitDieRecoveryResult {
+            rolled_total: heal_amt,
+            actual_healed: (new_hp - old_hp).max(0),
+            new_hp,
+            max_hp,
+            hit_dice_remaining: next_remaining,
+            death_saves_cleared,
+        },
+    ))
+}
+
+/// Adds death save failure(s) when taking effective HP damage past `temp_hp` while already at `0 HP`.
+/// Skips monsters unless `death_save_failures` is explicitly tracked, and skips non-`"dnd5e"` sheets.
+pub fn apply_dnd5e_zero_hp_damage_failure(
+    sheet_json: &str,
+    old_hp: i64,
+    damage_past_temp: i64,
+    is_crit: bool,
+) -> Option<(String, i64)> {
+    if old_hp != 0 || damage_past_temp <= 0 {
+        return None;
+    }
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    let tracks_death_saves = sheet.contains_key("death_save_failures");
+    if crate::campaign::extract_actor_kind(sheet_json) == "monster" && !tracks_death_saves {
+        return None;
+    }
+    let looks_dnd5e = tracks_death_saves
+        || sheet.contains_key("death_save_successes")
+        || sheet.contains_key("hit_dice_max");
+    if !looks_dnd5e {
+        return None;
+    }
+    let prev = sheet
+        .get("death_save_failures")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 3);
+    let next = (prev + if is_crit { 2 } else { 1 }).min(3);
+    sheet.insert(String::from("death_save_failures"), Value::from(next));
+    let updated = serde_json::to_string(&sheet).ok()?;
+    Some((updated, next))
+}
+
+pub fn extract_concentration_spell(sheet_json: &str) -> Option<String> {
+    let sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    sheet
+        .get("concentration_spell")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn set_concentration_spell(sheet_json: &str, spell: Option<&str>) -> Option<String> {
+    let mut sheet = serde_json::from_str::<Map<String, Value>>(sheet_json).ok()?;
+    match spell.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            sheet.insert(String::from("concentration_spell"), Value::from(name));
+        }
+        None => {
+            sheet.remove("concentration_spell");
+        }
+    }
+    serde_json::to_string(&sheet).ok()
+}
+
+pub fn concentration_save_dc(damage_taken: i64) -> i32 {
+    10.max((damage_taken.max(0) / 2) as i32)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3487,5 +3685,122 @@ mod tests {
         assert_eq!(acts[2].save_ability.as_deref(), Some("str"));
         assert_eq!(acts[2].save_dc, Some(14));
         assert!(!acts[2].save_half_on_success);
+    }
+
+    #[test]
+    fn dnd5e_death_saves_hit_dice_zero_hp_damage_and_concentration_helpers_work() {
+        let base_outcome = |nat: i32, total: i32| crate::dice::RollOutcome {
+            expression: String::from("1d20"),
+            rolls: vec![crate::dice::DieRoll {
+                sides: 20,
+                value: nat,
+                kept: true,
+                excluded: false,
+                sign: 1,
+            }],
+            extra_rolls: vec![],
+            modifier: total - nat,
+            total,
+            effect_sides: None,
+            effect_dice: vec![],
+            effect_overflow: 0,
+            all_excluded: false,
+            target: None,
+            beat_target: None,
+            margin_steps: 0,
+            degree_step: None,
+            nat_shift: false,
+            degree: None,
+            excluded_face: None,
+            excluded_max: None,
+            excluded_count: 0,
+        };
+
+        let sheet = json!({
+            "hp": 0,
+            "max_hp": 18,
+            "temp_hp": 0,
+            "death_save_successes": 1,
+            "death_save_failures": 1,
+            "hit_dice_max": 3,
+            "hit_dice_remaining": 2,
+            "concentration_spell": "Ember Ward"
+        })
+        .to_string();
+
+        // Success (>= 10), failure (< 10), nat 1 (+2 clamped), nat 20 (1 HP + clear).
+        let (s_ok, r_ok) = apply_dnd5e_death_save_roll(&sheet, &base_outcome(12, 12)).unwrap();
+        assert_eq!((r_ok.successes, r_ok.failures, r_ok.regained_hp), (2, 1, false));
+        let (_, r_fail) = apply_dnd5e_death_save_roll(&s_ok, &base_outcome(8, 8)).unwrap();
+        assert_eq!((r_fail.successes, r_fail.failures), (2, 2));
+        let (_, r_nat1) = apply_dnd5e_death_save_roll(&s_ok, &base_outcome(1, 1)).unwrap();
+        assert_eq!((r_nat1.failures, r_nat1.dead), (3, true));
+        let (s_20, r_nat20) = apply_dnd5e_death_save_roll(&s_ok, &base_outcome(20, 20)).unwrap();
+        assert_eq!(
+            (r_nat20.successes, r_nat20.failures, r_nat20.regained_hp),
+            (0, 0, true)
+        );
+        assert_eq!(extract_actor_hp(&s_20), Some((1, 18, 0)));
+        let healthy_sheet = json!({
+            "hp": 12,
+            "max_hp": 18,
+            "temp_hp": 0,
+            "death_save_successes": 0,
+            "death_save_failures": 1
+        })
+        .to_string();
+        let (h_20, h_res) =
+            apply_dnd5e_death_save_roll(&healthy_sheet, &base_outcome(20, 20)).unwrap();
+        assert_eq!(
+            (h_res.successes, h_res.failures, h_res.regained_hp),
+            (0, 0, false)
+        );
+        assert_eq!(extract_actor_hp(&h_20), Some((12, 18, 0)));
+
+        // Hit die recovery decrements remaining, clears death saves from 0 HP, clamps max, rejects when empty.
+        let (hd_json, hd_res) = apply_dnd5e_hit_die_recovery(&sheet, 7).unwrap();
+        assert_eq!(
+            (
+                hd_res.actual_healed,
+                hd_res.new_hp,
+                hd_res.hit_dice_remaining,
+                hd_res.death_saves_cleared
+            ),
+            (7, 7, 1, true)
+        );
+        let (hd_json2, hd_res2) = apply_dnd5e_hit_die_recovery(&hd_json, 50).unwrap();
+        assert_eq!((hd_res2.new_hp, hd_res2.hit_dice_remaining), (18, 0));
+        assert!(apply_dnd5e_hit_die_recovery(&hd_json2, 5).is_err());
+
+        // Zero-HP damage failures add +1 or +2 on crit, skip temp-HP absorbed, untracked monsters, and non-dnd5e.
+        let (z1, f1) = apply_dnd5e_zero_hp_damage_failure(&sheet, 0, 5, false).unwrap();
+        assert_eq!(f1, 2);
+        let (_, f2) = apply_dnd5e_zero_hp_damage_failure(&z1, 0, 5, true).unwrap();
+        assert_eq!(f2, 3);
+        assert!(apply_dnd5e_zero_hp_damage_failure(&sheet, 0, 0, false).is_none());
+        let monster = json!({ "actor_kind": "monster", "hp": 0, "max_hp": 20 }).to_string();
+        assert!(apply_dnd5e_zero_hp_damage_failure(&monster, 0, 5, false).is_none());
+        let plain = json!({ "hp": 0, "max_hp": 20 }).to_string();
+        assert!(apply_dnd5e_zero_hp_damage_failure(&plain, 0, 5, false).is_none());
+
+        // Concentration helpers, DC formula, Long Rest clearing, and legacy PendingSaveEffect deserialization.
+        assert_eq!(
+            extract_concentration_spell(&sheet).as_deref(),
+            Some("Ember Ward")
+        );
+        let cleared = set_concentration_spell(&sheet, None).unwrap();
+        assert_eq!(extract_concentration_spell(&cleared), None);
+        assert_eq!(concentration_save_dc(6), 10);
+        assert_eq!(concentration_save_dc(26), 13);
+        let (after_long, _) = apply_dnd5e_rest(&sheet, RestKind::Long, "2024").unwrap();
+        assert_eq!(extract_concentration_spell(&after_long), None);
+        let legacy_save: PendingSaveEffect = serde_json::from_value(json!({
+            "action_name": "Ember Burst",
+            "save_ability": "dex",
+            "save_half_on_success": true,
+            "damage_packets": []
+        }))
+        .unwrap();
+        assert!(!legacy_save.concentration_check);
     }
 }

@@ -22,15 +22,18 @@ use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
 };
 use atelier_core::combat::{
-    action_requires_spell_slot, apply_dnd5e_rest, available_cast_slots, available_upcast_slots,
-    damage_type_label, decrement_action_use, double_damage_dice_formula, extract_actor_ac,
-    extract_actor_actions, extract_defense_profile, format_combat_log_entry, is_active_activation,
-    parse_combat_log_content, plan_spell_slot_spend, remove_sheet_action, reset_action_uses,
-    resolve_action_for_cast_level, resolve_damage_against_sheet, resolve_healing_against_sheet,
-    set_defense_profile, sheet_has_any_spell_slots, spend_spell_slot, upsert_custom_sheet_action,
-    CombatLogRow, DamagePacket, DamagePartSpec, ParsedCombatLog, PendingSaveEffect, RestKind,
-    RestSummary, SheetAction, SpellSlotPlan, SpellSlotSpend, SpellUpcastScaling, UpcastMode,
-    UpcastTarget, DAMAGE_TYPES, SAVE_ABILITIES,
+    action_requires_spell_slot, apply_dnd5e_death_save_roll, apply_dnd5e_hit_die_recovery,
+    apply_dnd5e_rest, apply_dnd5e_zero_hp_damage_failure, available_cast_slots,
+    available_upcast_slots, concentration_save_dc, damage_type_label, decrement_action_use,
+    double_damage_dice_formula, extract_actor_ac, extract_actor_actions,
+    extract_concentration_spell, extract_defense_profile, format_combat_log_entry,
+    is_active_activation, parse_combat_log_content, plan_spell_slot_spend, remove_sheet_action,
+    reset_action_uses, resolve_action_for_cast_level, resolve_damage_against_sheet,
+    resolve_healing_against_sheet, set_concentration_spell, set_defense_profile,
+    sheet_has_any_spell_slots, spend_spell_slot, upsert_custom_sheet_action, CombatLogRow,
+    DamagePacket, DamagePartSpec, ParsedCombatLog, PendingSaveEffect, RestKind, RestSummary,
+    SheetAction, SpellSlotPlan, SpellSlotSpend, SpellUpcastScaling, UpcastMode, UpcastTarget,
+    DAMAGE_TYPES, SAVE_ABILITIES,
 };
 use atelier_core::compendium::{
     apply_entry_to_sheet, build_creature_sheet_from_compendium, default_compendiums_dir,
@@ -7860,11 +7863,161 @@ impl AtelierApp {
         self.push_challenge(challenge);
     }
 
+    fn dnd5e_hit_dice_remaining(sheet_json: &str) -> i64 {
+        serde_json::from_str::<serde_json::Value>(sheet_json)
+            .ok()
+            .and_then(|v| v.get("hit_dice_remaining").and_then(serde_json::Value::as_i64))
+            .unwrap_or(0)
+    }
+
+    fn apply_dnd5e_check_roll_effect_on_sheet(
+        sheet_json: &str,
+        action_id: &str,
+        outcome: &dice::RollOutcome,
+    ) -> Result<Option<(String, String)>, &'static str> {
+        match action_id {
+            "death_save" => {
+                let Some((updated, res)) = apply_dnd5e_death_save_roll(sheet_json, outcome) else {
+                    return Ok(None);
+                };
+                let note = if res.regained_hp {
+                    String::from("Nat 20 -> Regained 1 HP (death saves cleared)")
+                } else if res.natural_roll == Some(20) {
+                    String::from("Nat 20 -> Death saves cleared")
+                } else if res.natural_roll == Some(1) {
+                    if res.dead {
+                        format!("Nat 1 -> +2 failures ({}/3, Dead)", res.failures)
+                    } else {
+                        format!("Nat 1 -> +2 failures ({}/3)", res.failures)
+                    }
+                } else if res.total >= 10 {
+                    if res.stabilized {
+                        format!("Success ({}/3, Stabilized)", res.successes)
+                    } else {
+                        format!("Success ({}/3)", res.successes)
+                    }
+                } else if res.dead {
+                    format!("Failure ({}/3, Dead)", res.failures)
+                } else {
+                    format!("Failure ({}/3)", res.failures)
+                };
+                Ok(Some((updated, note)))
+            }
+            "hit_die_recovery" => {
+                let (updated, res) = apply_dnd5e_hit_die_recovery(sheet_json, outcome.total)?;
+                let mut note = format!(
+                    "+{} HP ({}/{} HP, {} hit dice left)",
+                    res.actual_healed, res.new_hp, res.max_hp, res.hit_dice_remaining
+                );
+                if res.death_saves_cleared {
+                    note.push_str(" · death saves cleared");
+                }
+                Ok(Some((updated, note)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_dnd5e_post_damage_effects(
+        &mut self,
+        actor_id: i64,
+        old_hp: i64,
+        new_hp: i64,
+        effective_total: i64,
+        temp_hp_absorbed: i64,
+        is_crit: bool,
+        notes: &mut Vec<String>,
+        queue_changed: &mut bool,
+    ) {
+        if self.is_remote_player {
+            return;
+        }
+        let is_dnd5e = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID);
+        if !is_dnd5e {
+            return;
+        }
+        let Some(mut actor) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.actors.iter().find(|a| a.id == actor_id).cloned())
+        else {
+            return;
+        };
+
+        let mut actor_dirty = false;
+        let damage_past_temp = (effective_total - temp_hp_absorbed).max(0);
+        if let Some((updated, failures)) =
+            apply_dnd5e_zero_hp_damage_failure(&actor.sheet_json, old_hp, damage_past_temp, is_crit)
+        {
+            actor.sheet_json = updated;
+            actor_dirty = true;
+            notes.push(if is_crit {
+                format!("Death save failures +2 crit ({failures}/3)")
+            } else {
+                format!("Death save failure ({failures}/3)")
+            });
+        }
+
+        if let Some(spell) = extract_concentration_spell(&actor.sheet_json) {
+            if new_hp <= 0 {
+                if let Some(updated) = set_concentration_spell(&actor.sheet_json, None) {
+                    actor.sheet_json = updated;
+                    actor_dirty = true;
+                }
+                notes.push(format!("Concentration broken ({spell})"));
+            } else if effective_total > 0 {
+                let dc = concentration_save_dc(effective_total);
+                let ch = OppositionChallenge {
+                    id: self.next_challenge_id,
+                    target_actor_id: Some(actor.id),
+                    source_actor_id: None,
+                    target_is_gm: false,
+                    label: format!("Concentration ({spell})"),
+                    target: dc,
+                    summary: format!("DC {dc} CON save ({spell})"),
+                    pending_save: Some(PendingSaveEffect {
+                        action_name: format!("Concentration ({spell})"),
+                        save_ability: String::from("con"),
+                        save_half_on_success: false,
+                        damage_packets: Vec::new(),
+                        healing_amount: 0,
+                        concentration_check: true,
+                    }),
+                };
+                self.next_challenge_id += 1;
+                if let Some(snap) = &mut self.snapshot {
+                    snap.opposition_queue.push(ch);
+                    *queue_changed = true;
+                }
+                notes.push(format!("Concentration CON save DC {dc} queued"));
+            }
+        }
+
+        if actor_dirty {
+            let _ = self.save_and_broadcast_actor_update(&actor);
+        }
+    }
+
     fn trigger_actor_check(&mut self, actor: &ActorRecord, action_id: &str, action_label: &str) {
         let Some(pack) = &self.active_pack else {
             self.status_message = String::from("No system pack loaded.");
             return;
         };
+        let is_dnd5e = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID);
+        if is_dnd5e
+            && action_id == "hit_die_recovery"
+            && Self::dnd5e_hit_dice_remaining(&actor.sheet_json) <= 0
+        {
+            self.status_message = format!("No hit dice remaining for '{}'.", actor.name);
+            return;
+        }
         let active_challenge = if self.apply_queued_challenge {
             self.visible_challenges_for_actor(actor.id)
                 .into_iter()
@@ -7910,6 +8063,7 @@ impl AtelierApp {
                     actor_id: actor.id,
                     action_label: label,
                     expression,
+                    action_id: Some(action_id.to_string()),
                     challenge_id: active_challenge.map(|c| c.id),
                     push_as_contest: self.push_roll_as_contest,
                     contest_target_actor_id: self.contest_target_actor_id,
@@ -7925,36 +8079,59 @@ impl AtelierApp {
         let push_contest = self.push_roll_as_contest && !is_save_challenge;
         let contest_target_hint = self.contest_target_actor_id;
         let mut queue_changed = false;
-        let mut evaluated_outcome = None;
-        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-            match dice::evaluate(&expression) {
-                Ok(outcome) => {
-                    if let Some(ch) = &matched_challenge {
-                        snap.opposition_queue.retain(|c| c.id != ch.id);
-                        queue_changed = true;
-                    }
-                    if !is_save_challenge {
-                        let fallback_target = matched_challenge.as_ref().map(|ch| ch.target);
-                        let content =
-                            format!("[{label}] {}", outcome.summary_with_target(fallback_target));
-                        if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
-                            snap.log_entries.push(entry.clone());
-                            self.status_message = format!("{} rolled {content}", actor.name);
-                            if self.net.is_hosting() {
-                                self.net
-                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
-                                self.net.send_host(HostCommand::Broadcast(
-                                    ServerBroadcast::LogAppended { entry },
-                                ));
-                            }
-                        }
-                    }
-                    evaluated_outcome = Some(outcome);
+        let outcome = match self.evaluate_dice(&expression) {
+            Ok(out) => out,
+            Err(err) => {
+                self.status_message = format!("Check roll error: {err}");
+                return;
+            }
+        };
+        let mut sheet_effect_update: Option<(String, String)> = None;
+        if is_dnd5e && !is_save_challenge {
+            match Self::apply_dnd5e_check_roll_effect_on_sheet(
+                &actor.sheet_json,
+                action_id,
+                &outcome,
+            ) {
+                Ok(res) => sheet_effect_update = res,
+                Err(err) => {
+                    self.status_message = err.to_string();
+                    return;
                 }
-                Err(err) => self.status_message = format!("Check roll error: {err}"),
             }
         }
-        if let Some(outcome) = evaluated_outcome {
+        let effect_note_opt = sheet_effect_update.as_ref().map(|(_, n)| n.clone());
+        if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+            if let Some(ch) = &matched_challenge {
+                snap.opposition_queue.retain(|c| c.id != ch.id);
+                queue_changed = true;
+            }
+            if !is_save_challenge {
+                let fallback_target = matched_challenge.as_ref().map(|ch| ch.target);
+                let mut content =
+                    format!("[{label}] {}", outcome.summary_with_target(fallback_target));
+                if let Some(note) = &effect_note_opt {
+                    content.push_str(&format!(" — {note}"));
+                }
+                if let Ok(entry) = store.append_log("roll", &actor.name, &content) {
+                    snap.log_entries.push(entry.clone());
+                    self.status_message = format!("{} rolled {content}", actor.name);
+                    if self.net.is_hosting() {
+                        self.net
+                            .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                        self.net.send_host(HostCommand::Broadcast(
+                            ServerBroadcast::LogAppended { entry },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((updated_json, _)) = sheet_effect_update {
+            let mut updated_actor = actor.clone();
+            updated_actor.sheet_json = updated_json;
+            let _ = self.save_and_broadcast_actor_update(&updated_actor);
+        }
+        {
             let roll_type = if is_save_challenge
                 || action_id.starts_with("save_")
                 || label.to_ascii_lowercase().contains("save")
@@ -7992,10 +8169,17 @@ impl AtelierApp {
             }
             if action_id == "initiative" && !self.is_remote_player {
                 let should_sync = self.snapshot.as_ref().is_some_and(|s| {
-                    s.initiative.active || s.initiative.entries.iter().any(|e| e.actor_id == Some(actor.id))
+                    s.initiative.active
+                        || s.initiative.entries.iter().any(|e| e.actor_id == Some(actor.id))
                 });
                 if should_sync {
-                    let tiebreaker = outcome.total - outcome.rolls.iter().filter(|r| r.kept).map(|r| r.value).sum::<i32>();
+                    let tiebreaker = outcome.total
+                        - outcome
+                            .rolls
+                            .iter()
+                            .filter(|r| r.kept)
+                            .map(|r| r.value)
+                            .sum::<i32>();
                     self.sync_rolled_actor_initiative(actor, outcome.total, tiebreaker, None, false);
                 }
             }
@@ -8808,6 +8992,7 @@ impl AtelierApp {
                     actor_id: actor.id,
                     action_label: save_label,
                     expression,
+                    action_id: None,
                     challenge_id: Some(challenge.id),
                     push_as_contest: false,
                     contest_target_actor_id: None,
@@ -8871,10 +9056,34 @@ impl AtelierApp {
             return;
         };
         let saved = save_outcome.total >= challenge.target;
-        let outcome_tag = if saved { "SAVED" } else { "FAILED" };
         let roll_detail = format!("{} vs DC {}", save_outcome.total, challenge.target);
         let dice_note = Self::format_compact_dice_note(save_outcome);
 
+        if pending.concentration_check {
+            let outcome_tag = if saved { "MAINTAINED" } else { "BROKEN" };
+            if !saved {
+                if let Some(updated) = set_concentration_spell(&actor.sheet_json, None) {
+                    actor.sheet_json = updated;
+                    let _ = self.save_and_broadcast_actor_update(&actor);
+                }
+            }
+            let row = CombatLogRow {
+                subject: actor.name.clone(),
+                badge: String::from(outcome_tag),
+                roll_detail: Some(roll_detail.clone()),
+                headline: None,
+                notes: vec![dice_note],
+            };
+            let entry_text = format_combat_log_entry(&pending.action_name, &[row]);
+            self.status_message = format!(
+                "{}: {} {outcome_tag} ({roll_detail})",
+                pending.action_name, actor.name
+            );
+            self.append_combat_log("combat", &actor.name, &entry_text);
+            return;
+        }
+
+        let outcome_tag = if saved { "SAVED" } else { "FAILED" };
         if saved && !pending.save_half_on_success {
             let row = CombatLogRow {
                 subject: actor.name.clone(),
@@ -8892,6 +9101,7 @@ impl AtelierApp {
             return;
         }
         let half_from_save = saved && pending.save_half_on_success;
+        let old_hp = extract_actor_hp(&actor.sheet_json).map(|(hp, _, _)| hp).unwrap_or(-1);
         if let Some((updated_json, res)) = resolve_damage_against_sheet(
             &actor.sheet_json,
             &pending.damage_packets,
@@ -8905,6 +9115,20 @@ impl AtelierApp {
             }
             if !res.breakdown.is_empty() {
                 notes.push(res.breakdown.join(", "));
+            }
+            let mut queue_changed = false;
+            self.handle_dnd5e_post_damage_effects(
+                actor.id,
+                old_hp,
+                res.new_hp,
+                res.effective_total,
+                res.temp_hp_absorbed,
+                false,
+                &mut notes,
+                &mut queue_changed,
+            );
+            if queue_changed {
+                self.broadcast_challenge_queue();
             }
             let row = CombatLogRow {
                 subject: actor.name.clone(),
@@ -8972,6 +9196,7 @@ impl AtelierApp {
         action: &SheetAction,
         preferred_slot_level: Option<u8>,
         preferred_slot_is_pact: bool,
+        is_dnd5e: bool,
     ) -> Option<(String, bool)> {
         let mut normalized_action = action.clone();
         normalized_action.normalize_resolution();
@@ -9052,6 +9277,13 @@ impl AtelierApp {
             _ => normalized_action,
         };
         let action = &resolved_action;
+        if is_dnd5e && action.concentration {
+            if let Some(updated) = set_concentration_spell(&sheet_json, Some(&action.name)) {
+                sheet_json = updated;
+                mutated = true;
+                status_parts.push(format!("Concentration: {}", action.name));
+            }
+        }
         if spent_upcast_label.is_some() {
             if let Some(note) = action
                 .upcast_note
@@ -9147,7 +9379,22 @@ impl AtelierApp {
             if let Some(hf) = action.healing_formula.as_deref() {
                 let (heal_amt, _) = self.evaluate_formula_outcome(hf);
                 if heal_amt > 0 {
-                    status_parts.push(format!("+{heal_amt} HP"));
+                    if is_dnd5e {
+                        if let Some((updated, hres)) =
+                            resolve_healing_against_sheet(&sheet_json, heal_amt)
+                        {
+                            sheet_json = updated;
+                            mutated = true;
+                            status_parts.push(format!(
+                                "+{} HP ({}/{})",
+                                hres.actual_healed, hres.new_hp, hres.max_hp
+                            ));
+                        } else {
+                            status_parts.push(format!("+{heal_amt} HP"));
+                        }
+                    } else {
+                        status_parts.push(format!("+{heal_amt} HP"));
+                    }
                 }
             }
             if status_parts.is_empty() {
@@ -9173,12 +9420,17 @@ impl AtelierApp {
             .character_vault
             .get(id)
             .map(|c| c.sheet_json.clone());
+        let is_dnd5e = self
+            .character_vault
+            .get(id)
+            .is_some_and(|c| c.system_id == DEFAULT_SYSTEM_ID);
         let Some((updated_json, mutated)) = self.execute_standalone_sheet_action(
             name,
             sheet_json,
             action,
             preferred_slot_level,
             preferred_slot_is_pact,
+            is_dnd5e,
         ) else {
             return;
         };
@@ -9207,12 +9459,19 @@ impl AtelierApp {
         preferred_slot_level: Option<u8>,
         preferred_slot_is_pact: bool,
     ) {
+        let is_dnd5e = self
+            .saved_lobbies
+            .list()
+            .iter()
+            .find(|l| l.lobby_id == lobby_id)
+            .is_some_and(|l| l.system_id == DEFAULT_SYSTEM_ID);
         let Some((updated_json, mutated)) = self.execute_standalone_sheet_action(
             name,
             sheet_json,
             action,
             preferred_slot_level,
             preferred_slot_is_pact,
+            is_dnd5e,
         ) else {
             return;
         };
@@ -9336,6 +9595,20 @@ impl AtelierApp {
             _ => normalized_action,
         };
         let action = &resolved_action;
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID)
+            && action.concentration
+        {
+            if let Some(updated) = set_concentration_spell(&actor.sheet_json, Some(&action.name)) {
+                actor.sheet_json = updated;
+                if let Some(saved) = self.save_and_broadcast_actor_update(&actor) {
+                    actor = saved;
+                }
+                status_parts.push(format!("Concentration: {}", action.name));
+            }
+        }
         let log_action_title = match &spent_upcast_label {
             Some(lbl) => format!("{} ({lbl})", action.name),
             None => action.name.clone(),
@@ -9442,6 +9715,7 @@ impl AtelierApp {
                         save_half_on_success: action.save_half_on_success,
                         damage_packets: packets.clone(),
                         healing_amount: 0,
+                        concentration_check: false,
                     }),
                 };
                 self.next_challenge_id += 1;
@@ -9632,29 +9906,44 @@ impl AtelierApp {
                             headline: None,
                             notes: vec![dice_note],
                         });
-                    } else if let Some((updated_json, res)) =
-                        resolve_damage_against_sheet(&tgt.sheet_json, &packets, false)
-                    {
-                        tgt.sheet_json = updated_json;
-                        let _ = self.save_and_broadcast_actor_update(&tgt);
-                        let mut notes = vec![dice_note];
-                        if res.temp_hp_absorbed > 0 {
-                            notes.push(format!("{} temp absorbed", res.temp_hp_absorbed));
+                    } else {
+                        let old_hp = extract_actor_hp(&tgt.sheet_json)
+                            .map(|(hp, _, _)| hp)
+                            .unwrap_or(-1);
+                        if let Some((updated_json, res)) =
+                            resolve_damage_against_sheet(&tgt.sheet_json, &packets, false)
+                        {
+                            tgt.sheet_json = updated_json;
+                            let _ = self.save_and_broadcast_actor_update(&tgt);
+                            let mut notes = vec![dice_note];
+                            if res.temp_hp_absorbed > 0 {
+                                notes.push(format!("{} temp absorbed", res.temp_hp_absorbed));
+                            }
+                            if !res.breakdown.is_empty() {
+                                notes.push(res.breakdown.join(", "));
+                            }
+                            self.handle_dnd5e_post_damage_effects(
+                                tgt.id,
+                                old_hp,
+                                res.new_hp,
+                                res.effective_total,
+                                res.temp_hp_absorbed,
+                                is_crit,
+                                &mut notes,
+                                &mut queue_changed,
+                            );
+                            status_parts.push(format!(
+                                "{}: {hit_tag} -> {} dmg",
+                                tgt.name, res.effective_total
+                            ));
+                            log_rows.push(CombatLogRow {
+                                subject: tgt.name,
+                                badge: String::from(hit_tag),
+                                roll_detail: Some(roll_detail),
+                                headline: Some(format!("{} dmg", res.effective_total)),
+                                notes,
+                            });
                         }
-                        if !res.breakdown.is_empty() {
-                            notes.push(res.breakdown.join(", "));
-                        }
-                        status_parts.push(format!(
-                            "{}: {hit_tag} -> {} dmg",
-                            tgt.name, res.effective_total
-                        ));
-                        log_rows.push(CombatLogRow {
-                            subject: tgt.name,
-                            badge: String::from(hit_tag),
-                            roll_detail: Some(roll_detail),
-                            headline: Some(format!("{} dmg", res.effective_total)),
-                            notes,
-                        });
                     }
                 }
             }
@@ -9743,6 +10032,9 @@ impl AtelierApp {
                         continue;
                     };
                     if !dmg_packets.is_empty() {
+                        let old_hp = extract_actor_hp(&tgt.sheet_json)
+                            .map(|(hp, _, _)| hp)
+                            .unwrap_or(-1);
                         if let Some((updated_json, res)) =
                             resolve_damage_against_sheet(&tgt.sheet_json, &dmg_packets, false)
                         {
@@ -9755,6 +10047,16 @@ impl AtelierApp {
                             if !res.breakdown.is_empty() {
                                 notes.push(res.breakdown.join(", "));
                             }
+                            self.handle_dnd5e_post_damage_effects(
+                                tgt.id,
+                                old_hp,
+                                res.new_hp,
+                                res.effective_total,
+                                res.temp_hp_absorbed,
+                                false,
+                                &mut notes,
+                                &mut queue_changed,
+                            );
                             status_parts.push(format!("{}: {} dmg", tgt.name, res.effective_total));
                             log_rows.push(CombatLogRow {
                                 subject: tgt.name.clone(),
@@ -9766,6 +10068,15 @@ impl AtelierApp {
                         }
                     }
                     if heal_amt > 0 {
+                        if !dmg_packets.is_empty() {
+                            if let Some(latest) = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.actors.iter().find(|a| a.id == tid).cloned())
+                            {
+                                tgt = latest;
+                            }
+                        }
                         if let Some((updated_json, hres)) =
                             resolve_healing_against_sheet(&tgt.sheet_json, heal_amt)
                         {
@@ -11686,17 +11997,43 @@ impl AtelierApp {
         if !self.can_edit_actor(&actor) {
             return false;
         }
+        let prev_hp_state = extract_actor_hp(&actor.sheet_json);
         let Some((updated_json, hp, max_hp, temp_hp)) = apply_hp_delta(&actor.sheet_json, delta)
         else {
             return false;
         };
         actor.sheet_json = updated_json;
         if self.save_and_broadcast_actor_update(&actor).is_some() {
-            if temp_hp > 0 {
-                self.status_message = format!("{}: {hp}/{max_hp} HP (+{temp_hp} temp)", actor.name);
-            } else {
-                self.status_message = format!("{}: {hp}/{max_hp} HP", actor.name);
+            let mut extra_notes = Vec::new();
+            if delta < 0 && !self.is_remote_player {
+                if let Some((old_hp, _, old_temp)) = prev_hp_state {
+                    let temp_absorbed = (old_temp - temp_hp).max(0);
+                    let mut queue_changed = false;
+                    self.handle_dnd5e_post_damage_effects(
+                        actor.id,
+                        old_hp,
+                        hp,
+                        delta.saturating_neg(),
+                        temp_absorbed,
+                        false,
+                        &mut extra_notes,
+                        &mut queue_changed,
+                    );
+                    if queue_changed {
+                        self.broadcast_challenge_queue();
+                    }
+                }
             }
+            let base = if temp_hp > 0 {
+                format!("{}: {hp}/{max_hp} HP (+{temp_hp} temp)", actor.name)
+            } else {
+                format!("{}: {hp}/{max_hp} HP", actor.name)
+            };
+            self.status_message = if extra_notes.is_empty() {
+                base
+            } else {
+                format!("{base} · {}", extra_notes.join(" · "))
+            };
             return true;
         }
         false
@@ -12701,6 +13038,7 @@ impl AtelierApp {
                 actor_id,
                 action_label,
                 expression,
+                action_id,
                 challenge_id,
                 push_as_contest,
                 contest_target_actor_id,
@@ -12709,19 +13047,39 @@ impl AtelierApp {
                     return;
                 }
                 let is_co_gm = self.is_co_gm_peer(&peer_id);
+                let is_dnd5e = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.metadata.system_id == DEFAULT_SYSTEM_ID);
                 let mut queue_changed = false;
                 let mut contest_payload = None;
                 let mut save_payload = None;
                 let mut ddb_req: Option<DdbRollRequest> = None;
-                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
-                    if let Some(actor) = snap
-                        .actors
+                let mut sheet_effect_actor: Option<ActorRecord> = None;
+                let mut init_sync_payload: Option<(ActorRecord, i32, i32)> = None;
+
+                let actor_snapshot = self.snapshot.as_ref().and_then(|snap| {
+                    snap.actors
                         .iter()
                         .find(|a| {
                             a.id == actor_id && (is_co_gm || actor_accessible_to(a, &peer_id))
                         })
-                    {
-                        let actor_name = actor.name.clone();
+                        .cloned()
+                });
+                let Some(actor_rec) = actor_snapshot else {
+                    return;
+                };
+                if is_dnd5e
+                    && action_id.as_deref() == Some("hit_die_recovery")
+                    && Self::dnd5e_hit_dice_remaining(&actor_rec.sheet_json) <= 0
+                {
+                    self.status_message = format!("No hit dice remaining for '{}'.", actor_rec.name);
+                    return;
+                }
+                let outcome_opt = self.evaluate_dice(&expression).ok();
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(outcome) = outcome_opt {
+                        let actor_name = actor_rec.name.clone();
                         let matched_challenge = challenge_id.and_then(|cid| {
                             snap.opposition_queue
                                 .iter()
@@ -12740,58 +13098,99 @@ impl AtelierApp {
                         let is_save_challenge = matched_challenge
                             .as_ref()
                             .is_some_and(|c| c.pending_save.is_some());
-                        if let Ok(outcome) = dice::evaluate(&expression) {
-                            let roll_type = if is_save_challenge
-                                || action_label.to_ascii_lowercase().contains("save")
-                            {
-                                DdbRollType::Save
-                            } else {
-                                DdbRollType::Check
-                            };
-                            let ddb_entry = roll_entry_from_outcome(
-                                &outcome,
-                                roll_type,
-                                infer_roll_kind(&outcome, None, false),
-                            );
-                            ddb_req = Some(DdbRollRequest::new(
-                                action_label.clone(),
-                                vec![ddb_entry],
-                                DdbRollContext::default(),
-                            ));
-                            if let Some(ch) = &matched_challenge {
-                                snap.opposition_queue.retain(|c| c.id != ch.id);
-                                queue_changed = true;
-                            }
-                            if is_save_challenge {
-                                if let Some(ch) = matched_challenge.clone() {
-                                    save_payload = Some((ch, outcome.clone()));
+                        let mut effect_note_opt: Option<String> = None;
+                        if is_dnd5e && !is_save_challenge {
+                            if let Some(aid) = action_id.as_deref() {
+                                if let Ok(Some((updated_json, note))) =
+                                    Self::apply_dnd5e_check_roll_effect_on_sheet(
+                                        &actor_rec.sheet_json,
+                                        aid,
+                                        &outcome,
+                                    )
+                                {
+                                    let mut updated = actor_rec.clone();
+                                    updated.sheet_json = updated_json;
+                                    sheet_effect_actor = Some(updated);
+                                    effect_note_opt = Some(note);
                                 }
-                            } else {
-                                let fallback_target = matched_challenge.as_ref().map(|c| c.target);
-                                let content = format!(
-                                    "[{action_label}] {}",
-                                    outcome.summary_with_target(fallback_target)
-                                );
-                                if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
-                                    snap.log_entries.push(entry.clone());
-                                    self.net
-                                        .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
-                                    self.net.send_host(HostCommand::Broadcast(
-                                        ServerBroadcast::LogAppended { entry },
+                            }
+                        }
+                        if action_id.as_deref() == Some("initiative") {
+                            let should_sync = snap.initiative.active
+                                || snap
+                                    .initiative
+                                    .entries
+                                    .iter()
+                                    .any(|e| e.actor_id == Some(actor_id));
+                            if should_sync {
+                                let tiebreaker = outcome.total
+                                    - outcome
+                                        .rolls
+                                        .iter()
+                                        .filter(|r| r.kept)
+                                        .map(|r| r.value)
+                                        .sum::<i32>();
+                                init_sync_payload =
+                                    Some((actor_rec.clone(), outcome.total, tiebreaker));
+                            }
+                        }
+                        let roll_type = if is_save_challenge
+                            || action_id.as_deref().is_some_and(|a| a.starts_with("save_"))
+                            || action_label.to_ascii_lowercase().contains("save")
+                        {
+                            DdbRollType::Save
+                        } else {
+                            DdbRollType::Check
+                        };
+                        let ddb_entry = roll_entry_from_outcome(
+                            &outcome,
+                            roll_type,
+                            infer_roll_kind(&outcome, None, false),
+                        );
+                        ddb_req = Some(DdbRollRequest::new(
+                            action_label.clone(),
+                            vec![ddb_entry],
+                            DdbRollContext::default(),
+                        ));
+                        if let Some(ch) = &matched_challenge {
+                            snap.opposition_queue.retain(|c| c.id != ch.id);
+                            queue_changed = true;
+                        }
+                        if is_save_challenge {
+                            if let Some(ch) = matched_challenge.clone() {
+                                save_payload = Some((ch, outcome.clone()));
+                            }
+                        } else {
+                            let fallback_target = matched_challenge.as_ref().map(|c| c.target);
+                            let mut content = format!(
+                                "[{action_label}] {}",
+                                outcome.summary_with_target(fallback_target)
+                            );
+                            if let Some(note) = &effect_note_opt {
+                                content.push_str(&format!(" — {note}"));
+                            }
+                            if let Ok(entry) = store.append_log("roll", &actor_name, &content) {
+                                snap.log_entries.push(entry.clone());
+                                self.net
+                                    .send_host(HostCommand::UpdateSnapshot(Box::new(snap.clone())));
+                                self.net.send_host(HostCommand::Broadcast(
+                                    ServerBroadcast::LogAppended { entry },
+                                ));
+                                self.status_message = format!("{actor_name} rolled {content}");
+                                if push_as_contest {
+                                    contest_payload = Some((
+                                        actor_name,
+                                        outcome,
+                                        matched_challenge,
+                                        safe_target_hint,
                                     ));
-                                    self.status_message = format!("{actor_name} rolled {content}");
-                                    if push_as_contest {
-                                        contest_payload = Some((
-                                            actor_name,
-                                            outcome,
-                                            matched_challenge,
-                                            safe_target_hint,
-                                        ));
-                                    }
                                 }
                             }
                         }
                     }
+                }
+                if let Some(updated_actor) = sheet_effect_actor {
+                    let _ = self.save_and_broadcast_actor_update(&updated_actor);
                 }
                 if let Some(req) = ddb_req {
                     self.dispatch_ddb_roll_request(Some(&peer_id), Some(actor_id), req);
@@ -12814,6 +13213,9 @@ impl AtelierApp {
                 }
                 if queue_changed {
                     self.broadcast_challenge_queue();
+                }
+                if let Some((init_actor, total, tiebreaker)) = init_sync_payload {
+                    self.sync_rolled_actor_initiative(&init_actor, total, tiebreaker, None, false);
                 }
             }
             NetEvent::RemoteExecuteActorAction {
@@ -16523,36 +16925,67 @@ impl AtelierApp {
                     }
 
                     if let Some((action_id, action_label)) = ops.trigger_check {
-                        let mode_id = if self.actor_roll_mode_id.is_empty() {
-                            cached_pack.pack.default_roll_mode_id()
+                        let is_dnd5e_offline = system_id == DEFAULT_SYSTEM_ID;
+                        if is_dnd5e_offline
+                            && action_id == "hit_die_recovery"
+                            && Self::dnd5e_hit_dice_remaining(&working_actor.sheet_json) <= 0
+                        {
+                            self.status_message =
+                                format!("No hit dice remaining for '{}'.", actor.draft_name);
                         } else {
-                            self.actor_roll_mode_id.clone()
-                        };
-                        match cached_pack.pack.build_roll_expression(
-                            &cached_sheet.parsed_sheet,
-                            &action_id,
-                            &mode_id,
-                        ) {
-                            Ok(expr) => match dice::evaluate(&expr) {
-                                Ok(outcome) => {
-                                    let mode_label = cached_pack.pack.roll_mode_label(&mode_id);
-                                    let label = if mode_label.is_empty() {
-                                        action_label
-                                    } else {
-                                        format!("{action_label} ({mode_label})")
-                                    };
-                                    self.status_message = format!(
-                                        "{} rolled [{label}] {}",
-                                        actor.draft_name,
-                                        outcome.summary_with_target(None)
-                                    );
-                                }
+                            let mode_id = if self.actor_roll_mode_id.is_empty() {
+                                cached_pack.pack.default_roll_mode_id()
+                            } else {
+                                self.actor_roll_mode_id.clone()
+                            };
+                            match cached_pack.pack.build_roll_expression(
+                                &cached_sheet.parsed_sheet,
+                                &action_id,
+                                &mode_id,
+                            ) {
+                                Ok(expr) => match self.evaluate_dice(&expr) {
+                                    Ok(outcome) => {
+                                        let mode_label = cached_pack.pack.roll_mode_label(&mode_id);
+                                        let label = if mode_label.is_empty() {
+                                            action_label
+                                        } else {
+                                            format!("{action_label} ({mode_label})")
+                                        };
+                                        let mut msg = format!(
+                                            "{} rolled [{label}] {}",
+                                            actor.draft_name,
+                                            outcome.summary_with_target(None)
+                                        );
+                                        if is_dnd5e_offline {
+                                            match Self::apply_dnd5e_check_roll_effect_on_sheet(
+                                                &working_actor.sheet_json,
+                                                &action_id,
+                                                &outcome,
+                                            ) {
+                                                Ok(Some((updated_json, note))) => {
+                                                    msg.push_str(&format!(" — {note}"));
+                                                    invalidate_cache = true;
+                                                    action = Some(OfflineAction::UpdateDraft {
+                                                        name: actor.draft_name.clone(),
+                                                        sheet_json: updated_json,
+                                                        preserve_status: true,
+                                                    });
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    msg = err.to_string();
+                                                }
+                                            }
+                                        }
+                                        self.status_message = msg;
+                                    }
+                                    Err(err) => {
+                                        self.status_message = format!("Check roll error: {err}");
+                                    }
+                                },
                                 Err(err) => {
-                                    self.status_message = format!("Check roll error: {err}");
+                                    self.status_message = format!("Check script error: {err}");
                                 }
-                            },
-                            Err(err) => {
-                                self.status_message = format!("Check script error: {err}");
                             }
                         }
                     }
@@ -16809,6 +17242,7 @@ impl AtelierApp {
         }
 
         let mut action: Option<VaultAction> = None;
+        let mut vault_preserve_status = false;
 
         let vault_title = if is_gm_vault {
             "GM Character Vault"
@@ -17631,38 +18065,75 @@ impl AtelierApp {
                             }
 
                             if let Some((action_id, action_label)) = ops.trigger_check {
-                                let mode_id = if self.actor_roll_mode_id.is_empty() {
-                                    cached_pack.pack.default_roll_mode_id()
+                                let is_dnd5e_vault = selected.system_id == DEFAULT_SYSTEM_ID;
+                                if is_dnd5e_vault
+                                    && action_id == "hit_die_recovery"
+                                    && Self::dnd5e_hit_dice_remaining(&working_actor.sheet_json)
+                                        <= 0
+                                {
+                                    self.status_message = format!(
+                                        "No hit dice remaining for '{}'.",
+                                        selected.name
+                                    );
                                 } else {
-                                    self.actor_roll_mode_id.clone()
-                                };
-                                match cached_pack.pack.build_roll_expression(
-                                    &cached_sheet.parsed_sheet,
-                                    &action_id,
-                                    &mode_id,
-                                ) {
-                                    Ok(expr) => match dice::evaluate(&expr) {
-                                        Ok(outcome) => {
-                                            let mode_label =
-                                                cached_pack.pack.roll_mode_label(&mode_id);
-                                            let label = if mode_label.is_empty() {
-                                                action_label
-                                            } else {
-                                                format!("{action_label} ({mode_label})")
-                                            };
-                                            self.status_message = format!(
-                                                "{} rolled [{label}] {}",
-                                                selected.name,
-                                                outcome.summary_with_target(None)
-                                            );
-                                        }
+                                    let mode_id = if self.actor_roll_mode_id.is_empty() {
+                                        cached_pack.pack.default_roll_mode_id()
+                                    } else {
+                                        self.actor_roll_mode_id.clone()
+                                    };
+                                    match cached_pack.pack.build_roll_expression(
+                                        &cached_sheet.parsed_sheet,
+                                        &action_id,
+                                        &mode_id,
+                                    ) {
+                                        Ok(expr) => match self.evaluate_dice(&expr) {
+                                            Ok(outcome) => {
+                                                let mode_label =
+                                                    cached_pack.pack.roll_mode_label(&mode_id);
+                                                let label = if mode_label.is_empty() {
+                                                    action_label
+                                                } else {
+                                                    format!("{action_label} ({mode_label})")
+                                                };
+                                                let mut msg = format!(
+                                                    "{} rolled [{label}] {}",
+                                                    selected.name,
+                                                    outcome.summary_with_target(None)
+                                                );
+                                                if is_dnd5e_vault {
+                                                    match Self::apply_dnd5e_check_roll_effect_on_sheet(
+                                                        &working_actor.sheet_json,
+                                                        &action_id,
+                                                        &outcome,
+                                                    ) {
+                                                        Ok(Some((updated_json, note))) => {
+                                                            msg.push_str(&format!(" — {note}"));
+                                                            invalidate_cache = true;
+                                                            vault_preserve_status = true;
+                                                            action =
+                                                                Some(VaultAction::UpdateSheet {
+                                                                    id: selected.id.clone(),
+                                                                    name: selected.name.clone(),
+                                                                    sheet_json: updated_json,
+                                                                });
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(err) => {
+                                                            msg = err.to_string();
+                                                        }
+                                                    }
+                                                }
+                                                self.status_message = msg;
+                                            }
+                                            Err(err) => {
+                                                self.status_message =
+                                                    format!("Check roll error: {err}");
+                                            }
+                                        },
                                         Err(err) => {
                                             self.status_message =
-                                                format!("Check roll error: {err}");
+                                                format!("Check script error: {err}");
                                         }
-                                    },
-                                    Err(err) => {
-                                        self.status_message = format!("Check script error: {err}");
                                     }
                                 }
                             }
@@ -17794,7 +18265,9 @@ impl AtelierApp {
                         prev_sheet_json.as_deref(),
                         &sheet_json,
                     );
-                    self.status_message = format!("Saved local character '{}'.", name.trim());
+                    if !vault_preserve_status {
+                        self.status_message = format!("Saved local character '{}'.", name.trim());
+                    }
                 }
             }
             Some(VaultAction::RemoveSnapshot {
@@ -26437,6 +26910,32 @@ impl AtelierApp {
                         can_edit,
                         actor_changed,
                     );
+                    let active_conc = sheet
+                        .get("concentration_spell")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(spell_name) = active_conc {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Concentrating: {spell_name}"))
+                                    .color(theme::accent())
+                                    .strong()
+                                    .small(),
+                            );
+                            if can_edit
+                                && ui
+                                    .add(theme::small_button("×"))
+                                    .on_hover_text("Drop concentration")
+                                    .clicked()
+                            {
+                                sheet.remove("concentration_spell");
+                                *actor_changed = true;
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -36511,6 +37010,7 @@ mod tests {
             actor_id: kael.id,
             action_label: String::from("Botched Contest"),
             expression: String::from("pool(2d1+10;keep=2;exclude=1;effect)"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: None,
@@ -36523,6 +37023,7 @@ mod tests {
             actor_id: kael.id,
             action_label: String::from("Roll Selected Pool (Keep 2)"),
             expression: String::from("pool(2d1+10;keep=2;effect)"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: Some(rowan.id),
@@ -36567,6 +37068,7 @@ mod tests {
             actor_id: kael.id,
             action_label: String::from("Escalate"),
             expression: String::from("pool(2d1+17;keep=2;target=16;margin_step=5)"),
+            action_id: None,
             challenge_id: Some(reply_ch.id),
             push_as_contest: true,
             contest_target_actor_id: None,
@@ -43794,6 +44296,7 @@ mod tests {
             actor_id: aria.id,
             action_label: String::from("Athletics"),
             expression: String::from("1d1+12"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: None,
@@ -43819,6 +44322,7 @@ mod tests {
             actor_id: aria.id,
             action_label: String::from("Shove"),
             expression: String::from("1d1+14"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: Some(kael.id),
@@ -43828,6 +44332,7 @@ mod tests {
             actor_id: aria.id,
             action_label: String::from("Feint"),
             expression: String::from("1d1+15"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: Some(brute.id),
@@ -43837,6 +44342,7 @@ mod tests {
             actor_id: aria.id,
             action_label: String::from("Blind Guess"),
             expression: String::from("1d1+16"),
+            action_id: None,
             challenge_id: None,
             push_as_contest: true,
             contest_target_actor_id: Some(stalker.id),
@@ -54026,6 +54532,564 @@ mod tests {
             .iter()
             .any(|t| t.contains("Iron Slash")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dnd5e_death_saves_hit_dice_initiative_concentration_and_self_healing_automate() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_dnd5e_auto_rolls_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("campaign.sqlite");
+        let store = CampaignStore::create(&db_path, "Auto Rolls Keep", DEFAULT_SYSTEM_ID).unwrap();
+
+        let aria_sheet = serde_json::json!({
+            "hp": 0,
+            "max_hp": 30,
+            "temp_hp": 0,
+            "death_save_successes": 0,
+            "death_save_failures": 0,
+            "hit_dice_max": 4,
+            "hit_dice_remaining": 2,
+            "hit_die_size": 8,
+            "con": 14,
+            "dex": 14,
+            "actor_kind": "pc"
+        })
+        .to_string();
+        let mut aria = store.create_actor("Aria", None, &aria_sheet).unwrap();
+        aria.owner_peer_id = Some(String::from("peer_a"));
+        aria.owner_name = Some(String::from("Player A"));
+        let aria = store.update_actor(&aria).unwrap();
+
+        let mut monster = store
+            .create_actor(
+                "Cave Stalker",
+                None,
+                &serde_json::json!({ "actor_kind": "monster", "hp": 0, "max_hp": 25 }).to_string(),
+            )
+            .unwrap();
+        monster.sheet_json = serde_json::json!({
+            "actor_kind": "monster",
+            "hp": 0,
+            "max_hp": 25,
+            "temp_hp": 0
+        })
+        .to_string();
+        let monster = store.update_actor(&monster).unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        let pack = builtin_pack(DEFAULT_SYSTEM_ID).unwrap();
+        let mut app = AtelierApp {
+            user_profiles: UserProfilesStore::open(&dir.join("profiles.json")).unwrap(),
+            character_vault: CharacterVaultStore::open(&dir.join("vault.json")).unwrap(),
+            saved_lobbies: SavedLobbiesStore::open(&dir.join("lobbies.json")).unwrap(),
+            ..Default::default()
+        };
+        app.store = Some(store);
+        app.snapshot = Some(snap);
+        app.set_active_pack(Some(pack));
+
+        // 1. Remote death save roll outcome (success, nat 1 -> +2 failures, nat 20 -> 1 HP & reset).
+        app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Death Saving Throw"),
+            expression: String::from("1d20"),
+            action_id: Some(String::from("death_save")),
+            challenge_id: None,
+            push_as_contest: false,
+            contest_target_actor_id: None,
+        });
+        let after_remote_ds = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let ds_val: serde_json::Value = serde_json::from_str(&after_remote_ds.sheet_json).unwrap();
+        let ds_s = ds_val["death_save_successes"].as_i64().unwrap_or(0);
+        let ds_f = ds_val["death_save_failures"].as_i64().unwrap_or(0);
+        let ds_hp = ds_val["hp"].as_i64().unwrap_or(0);
+        assert!(
+            ds_s > 0 || ds_f > 0 || ds_hp == 1,
+            "remote death_save must mutate counters or HP, got: {ds_val}"
+        );
+
+        // Deterministic nat 20 via RemoteRollActorCheck using test_dice_seed search is unnecessary:
+        // test exact outcomes through apply_dnd5e_check_roll_effect_on_sheet + Host trigger_actor_check.
+        let mut seed_nat20 = None;
+        for seed in 0..200u64 {
+            app.test_dice_seed = Some(seed);
+            if let Ok(out) = app.evaluate_dice("1d20") {
+                if out.total == 20 {
+                    seed_nat20 = Some(seed);
+                    break;
+                }
+            }
+        }
+        let seed_nat20 = seed_nat20.expect("find seed rolling 20 on 1d20");
+        let mut reset_aria = after_remote_ds;
+        reset_aria.sheet_json = aria_sheet.clone();
+        let reset_aria = app.save_and_broadcast_actor_update(&reset_aria).unwrap();
+        app.test_dice_seed = Some(seed_nat20);
+        app.trigger_actor_check(&reset_aria, "death_save", "Death Saving Throw");
+        let after_20 = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let v20: serde_json::Value = serde_json::from_str(&after_20.sheet_json).unwrap();
+        assert_eq!(v20["hp"], 1);
+        assert_eq!(v20["death_save_successes"], 0);
+        assert_eq!(v20["death_save_failures"], 0);
+        app.test_dice_seed = None;
+
+        // 2. Zero-HP damage adds failure on PC, skips untracked monster.
+        assert!(app.adjust_actor_hp(aria.id, -5)); // drops 1 -> 0
+        assert!(app.adjust_actor_hp(aria.id, -4)); // damage at 0 HP -> +1 failure
+        let after_zero_dmg = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let v_zd: serde_json::Value = serde_json::from_str(&after_zero_dmg.sheet_json).unwrap();
+        assert_eq!(v_zd["death_save_failures"], 1);
+        assert!(app.adjust_actor_hp(monster.id, -4));
+        let monster_now = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == monster.id)
+            .unwrap();
+        let m_val: serde_json::Value = serde_json::from_str(&monster_now.sheet_json).unwrap();
+        assert!(m_val.get("death_save_failures").is_none());
+
+        // 3. Hit die recovery decrements hit_dice_remaining, heals HP from 0, clears death saves, refuses when 0.
+        app.trigger_actor_check(&after_zero_dmg, "hit_die_recovery", "Hit Die Recovery");
+        let after_hd = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let v_hd: serde_json::Value = serde_json::from_str(&after_hd.sheet_json).unwrap();
+        assert_eq!(v_hd["hit_dice_remaining"], 1);
+        assert!(v_hd["hp"].as_i64().unwrap() >= 1);
+        assert_eq!(v_hd["death_save_failures"], 0);
+
+        let mut empty_hd = after_hd;
+        let mut obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&empty_hd.sheet_json).unwrap();
+        obj.insert(String::from("hit_dice_remaining"), serde_json::json!(0));
+        empty_hd.sheet_json = serde_json::to_string(&obj).unwrap();
+        let empty_hd = app.save_and_broadcast_actor_update(&empty_hd).unwrap();
+        let logs_before = app.snapshot.as_ref().unwrap().log_entries.len();
+        app.trigger_actor_check(&empty_hd, "hit_die_recovery", "Hit Die Recovery");
+        assert!(app.status_message.contains("No hit dice remaining"));
+        assert_eq!(app.snapshot.as_ref().unwrap().log_entries.len(), logs_before);
+
+        // 4. Remote initiative check syncs into active encounter tracker.
+        app.snapshot.as_mut().unwrap().initiative.active = true;
+        app.handle_net_event(NetEvent::RemoteRollActorCheck {
+            peer_id: String::from("peer_a"),
+            actor_id: aria.id,
+            action_label: String::from("Initiative (DEX)"),
+            expression: String::from("1d1+15"),
+            action_id: Some(String::from("initiative")),
+            challenge_id: None,
+            push_as_contest: false,
+            contest_target_actor_id: None,
+        });
+        let init_entry = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .initiative
+            .entries
+            .iter()
+            .find(|e| e.actor_id == Some(aria.id))
+            .expect("remote initiative check should enroll/sync actor");
+        assert_eq!(init_entry.initiative, 16);
+
+        // 5. Concentration tracking: cast Ember Ward -> take 26 dmg -> DC 13 CON save -> pass (MAINTAINED) / fail (BROKEN) / 0 HP drop.
+        let mut healthy = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        let mut h_obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&healthy.sheet_json).unwrap();
+        h_obj.insert(String::from("hp"), serde_json::json!(30));
+        healthy.sheet_json = serde_json::to_string(&h_obj).unwrap();
+        let healthy = app.save_and_broadcast_actor_update(&healthy).unwrap();
+        let ember_ward = SheetAction {
+            id: String::from("ember_ward"),
+            name: String::from("Ember Ward"),
+            category: String::from("spell"),
+            activation: String::from("Action"),
+            range: String::from("Self"),
+            description: String::new(),
+            attack_type: None,
+            attack_bonus: None,
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![],
+            healing_formula: None,
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            source_array_key: None,
+            external_ref: None,
+            spell_level: Some(0),
+            prepared: Some(true),
+            ritual: false,
+            concentration: true,
+            upcast_scaling: vec![],
+            upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
+        };
+        app.execute_actor_action(&healthy, &ember_ward, &[], None, false);
+        let conc_now = extract_concentration_spell(
+            &app.snapshot
+                .as_ref()
+                .unwrap()
+                .actors
+                .iter()
+                .find(|a| a.id == aria.id)
+                .unwrap()
+                .sheet_json,
+        );
+        assert_eq!(conc_now.as_deref(), Some("Ember Ward"));
+
+        // Taking 26 dmg while at 30 HP leaves 4 HP and queues DC 13 CON save.
+        assert!(app.adjust_actor_hp(aria.id, -26));
+        let conc_ch = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .opposition_queue
+            .iter()
+            .find(|c| c.pending_save.as_ref().is_some_and(|p| p.concentration_check))
+            .cloned()
+            .expect("expected auto-queued concentration save");
+        assert_eq!(conc_ch.target, 13);
+
+        // Passing maintains concentration.
+        let pass_out = dice::evaluate("1d1+15").unwrap();
+        app.resolve_pending_save_for_actor(aria.id, &conc_ch, &pass_out);
+        assert_eq!(
+            extract_concentration_spell(
+                &app.snapshot
+                    .as_ref()
+                    .unwrap()
+                    .actors
+                    .iter()
+                    .find(|a| a.id == aria.id)
+                    .unwrap()
+                    .sheet_json,
+            )
+            .as_deref(),
+            Some("Ember Ward")
+        );
+        assert!(app.status_message.contains("MAINTAINED"));
+
+        // Failing breaks concentration.
+        let fail_out = dice::evaluate("1d1+2").unwrap();
+        app.resolve_pending_save_for_actor(aria.id, &conc_ch, &fail_out);
+        assert_eq!(
+            extract_concentration_spell(
+                &app.snapshot
+                    .as_ref()
+                    .unwrap()
+                    .actors
+                    .iter()
+                    .find(|a| a.id == aria.id)
+                    .unwrap()
+                    .sheet_json,
+            ),
+            None
+        );
+        assert!(app.status_message.contains("BROKEN"));
+
+        // Re-cast and drop to 0 HP: clears concentration immediately without queuing a save.
+        app.clear_challenges();
+        let at_4 = app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.id == aria.id)
+            .unwrap()
+            .clone();
+        app.execute_actor_action(&at_4, &ember_ward, &[], None, false);
+        assert!(app.adjust_actor_hp(aria.id, -10));
+        assert!(app.snapshot.as_ref().unwrap().opposition_queue.is_empty());
+        assert_eq!(
+            extract_concentration_spell(
+                &app.snapshot
+                    .as_ref()
+                    .unwrap()
+                    .actors
+                    .iter()
+                    .find(|a| a.id == aria.id)
+                    .unwrap()
+                    .sheet_json,
+            ),
+            None
+        );
+
+        // 6. Standalone Vault & Offline Sheet self-healing actions update HP.
+        let profile_id = app.active_vault_profile_id();
+        let vault_char = app
+            .character_vault
+            .create(
+                &profile_id,
+                "Tide Healer",
+                DEFAULT_SYSTEM_ID,
+                default_pack_selection(DEFAULT_SYSTEM_ID).unwrap(),
+                10,
+            )
+            .unwrap()
+            .clone();
+        let wounded_json = serde_json::json!({
+            "hp": 0,
+            "max_hp": 20,
+            "temp_hp": 0,
+            "death_save_failures": 2,
+            "death_save_successes": 1
+        })
+        .to_string();
+        app.character_vault
+            .update_sheet(&vault_char.id, "Tide Healer", &wounded_json, 11)
+            .unwrap();
+        let tide_mend = SheetAction {
+            id: String::from("tide_mend"),
+            name: String::from("Tide Mend"),
+            category: String::from("spell"),
+            activation: String::from("Action"),
+            range: String::from("Touch"),
+            description: String::new(),
+            attack_type: None,
+            attack_bonus: None,
+            save_ability: None,
+            save_dc: None,
+            save_half_on_success: false,
+            damage_parts: vec![],
+            healing_formula: Some(String::from("1d1+5")),
+            uses_max: None,
+            uses_remaining: None,
+            recharge: None,
+            source_array_key: None,
+            external_ref: None,
+            spell_level: Some(0),
+            prepared: Some(true),
+            ritual: false,
+            concentration: false,
+            upcast_scaling: vec![],
+            upcast_note: None,
+            attack_ability: None,
+            attack_bonus_misc: None,
+            damage_bonus_misc: None,
+            source_item_id: None,
+        };
+        app.execute_vault_action(
+            &vault_char.id,
+            "Tide Healer",
+            wounded_json.clone(),
+            &tide_mend,
+            None,
+            false,
+        );
+        let vault_after: serde_json::Value = serde_json::from_str(
+            &app.character_vault.get(&vault_char.id).unwrap().sheet_json,
+        )
+        .unwrap();
+        assert_eq!(vault_after["hp"], 6);
+        assert_eq!(vault_after["death_save_failures"], 0);
+        assert_eq!(vault_after["death_save_successes"], 0);
+
+        let local_id = app.local_peer_id();
+        let lobby_id = String::from("lobby-auto-heal");
+        app.saved_lobbies
+            .upsert(&lobby_id, "Auto Keep", "Player", 20)
+            .unwrap();
+        let cached_actor = ActorRecord {
+            id: 77,
+            name: String::from("Tide Draft"),
+            owner_peer_id: Some(local_id.clone()),
+            owner_name: Some(String::from("Player")),
+            sheet_json: wounded_json.clone(),
+            rev: 1,
+            vault_linked: false,
+            created_at: 21,
+            updated_at: 21,
+        };
+        app.saved_lobbies
+            .cache_session_state(
+                &lobby_id,
+                &local_id,
+                DEFAULT_SYSTEM_ID,
+                None,
+                &[cached_actor],
+                21,
+            )
+            .unwrap();
+        app.execute_offline_draft_action(
+            &lobby_id,
+            77,
+            "Tide Draft",
+            wounded_json,
+            &tide_mend,
+            None,
+            false,
+        );
+        let offline_after: serde_json::Value = serde_json::from_str(
+            &app.saved_lobbies
+                .actors_for_peer(&lobby_id, &local_id)[0]
+                .draft_sheet_json,
+        )
+        .unwrap();
+        assert_eq!(offline_after["hp"], 6);
+        assert_eq!(offline_after["death_save_failures"], 0);
+        assert_eq!(offline_after["death_save_successes"], 0);
+
+        // 7. Concentration header chip renders and [×] clears concentration_spell.
+        let mut chip_actor = healthy;
+        chip_actor.sheet_json =
+            set_concentration_spell(&chip_actor.sheet_json, Some("Ember Ward")).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut sheet_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&chip_actor.sheet_json).unwrap();
+        let mut changed = false;
+        let mut ops = CharSheetDeferredOps::default();
+        let header_meta = CharacterHeaderMeta {
+            meta_badge: "D&D 5e",
+            portrait_tex: None,
+            show_gm_controls: false,
+            show_read_only_hint: false,
+            edition: Some("2024"),
+        };
+        let char_ctx = CharSheetContext {
+            id_scope: "conc_chip_test",
+            is_standalone_vault: true,
+            actors: &[],
+            actor_kinds: &[],
+            vault_chars: &[],
+            compatible_vault_chars: &[],
+            lobby_id_opt: None,
+            local_peer_id: "peer_a",
+            actor_challenges: &[],
+            transfer_targets: &[],
+            existing_scene_token_id: None,
+            has_active_scene: false,
+            can_edit: true,
+        };
+        let test_pack = builtin_pack(DEFAULT_SYSTEM_ID).ok();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    app.render_character_header_card(
+                        ui,
+                        &header_meta,
+                        test_pack.as_ref(),
+                        Some(&mut sheet_map),
+                        None,
+                        &char_ctx,
+                        &mut chip_actor,
+                        &mut changed,
+                        &mut ops,
+                    );
+                });
+            },
+        );
+        assert!(collect_rendered_texts(&out)
+            .iter()
+            .any(|t| t.contains("Concentrating: Ember Ward")));
+        let drop_pos = collect_shape_text_rects(&out.shapes)
+            .into_iter()
+            .find(|(t, _)| t == "×")
+            .map(|(_, r)| r.center())
+            .expect("drop concentration button");
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(drop_pos),
+                    egui::Event::PointerButton {
+                        pos: drop_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: drop_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    app.render_character_header_card(
+                        ui,
+                        &header_meta,
+                        test_pack.as_ref(),
+                        Some(&mut sheet_map),
+                        None,
+                        &char_ctx,
+                        &mut chip_actor,
+                        &mut changed,
+                        &mut ops,
+                    );
+                });
+            },
+        );
+        assert!(changed);
+        assert!(sheet_map.get("concentration_spell").is_none());
+
+        drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
 }

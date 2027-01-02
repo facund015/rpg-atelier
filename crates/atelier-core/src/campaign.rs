@@ -405,10 +405,12 @@ pub fn compute_token_health_bar(
 }
 
 /// Applies an HP delta (negative absorbs `temp_hp` first, then `hp`; positive heals up to `max_hp`).
+/// Healing from `0 HP` to `> 0 HP` resets existing `death_save_successes`/`death_save_failures` keys.
 pub fn apply_hp_delta(sheet_json: &str, delta: i64) -> Option<(String, i64, i64, i64)> {
     let mut obj =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sheet_json).ok()?;
     let (mut hp, max_hp, mut temp_hp) = extract_actor_hp(sheet_json)?;
+    let old_hp = hp;
     if delta < 0 {
         let dmg = delta.saturating_neg();
         let absorbed = dmg.min(temp_hp);
@@ -416,6 +418,14 @@ pub fn apply_hp_delta(sheet_json: &str, delta: i64) -> Option<(String, i64, i64,
         hp = (hp - (dmg - absorbed)).max(0);
     } else if delta > 0 {
         hp = hp.saturating_add(delta).min(max_hp);
+        if old_hp == 0 && hp > 0 {
+            if obj.contains_key("death_save_successes") {
+                obj.insert(String::from("death_save_successes"), serde_json::Value::from(0));
+            }
+            if obj.contains_key("death_save_failures") {
+                obj.insert(String::from("death_save_failures"), serde_json::Value::from(0));
+            }
+        }
     }
     obj.insert(String::from("hp"), serde_json::Value::from(hp));
     obj.insert(String::from("temp_hp"), serde_json::Value::from(temp_hp));
@@ -4841,6 +4851,27 @@ mod tests {
         assert_eq!(extract_actor_hp(&tmp_json), Some((30, 30, 7)));
         assert_eq!(extract_actor_kind(&monster.sheet_json), "monster");
         assert_eq!(extract_actor_kind("{}"), "pc");
+
+        // Healing from 0 HP resets existing death save counters without injecting them into other sheets.
+        let dnd_zero = serde_json::json!({
+            "hp": 0,
+            "max_hp": 20,
+            "temp_hp": 0,
+            "death_save_successes": 2,
+            "death_save_failures": 1
+        })
+        .to_string();
+        let (healed_dnd, h_hp, _, _) = apply_hp_delta(&dnd_zero, 4).unwrap();
+        assert_eq!(h_hp, 4);
+        let parsed_dnd: serde_json::Value = serde_json::from_str(&healed_dnd).unwrap();
+        assert_eq!(parsed_dnd["death_save_successes"], 0);
+        assert_eq!(parsed_dnd["death_save_failures"], 0);
+
+        let non_dnd_zero = serde_json::json!({ "hp": 0, "max_hp": 20, "temp_hp": 0 }).to_string();
+        let (healed_plain, _, _, _) = apply_hp_delta(&non_dnd_zero, 4).unwrap();
+        let parsed_plain: serde_json::Value = serde_json::from_str(&healed_plain).unwrap();
+        assert!(parsed_plain.get("death_save_successes").is_none());
+        assert!(parsed_plain.get("death_save_failures").is_none());
 
         assert_eq!(creature_size_to_token_cells("Tiny"), 0.5);
         assert_eq!(creature_size_to_token_cells("Medium"), 1.0);
