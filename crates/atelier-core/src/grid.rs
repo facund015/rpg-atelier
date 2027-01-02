@@ -145,6 +145,30 @@ pub fn snap_to_vertex(
     }
 }
 
+/// Snaps a world coordinate to whichever of the nearest cell center or grid vertex is closest
+/// to `(x, y)` (breaking exact ties toward the cell center).
+pub fn snap_to_nearest_center_or_vertex(
+    x: f32,
+    y: f32,
+    grid: GridKind,
+    cell_size: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (f32, f32) {
+    if grid == GridKind::None {
+        return (x, y);
+    }
+    let (cx, cy) = snap_to_cell_center(x, y, grid, cell_size, offset_x, offset_y);
+    let (vx, vy) = snap_to_vertex(x, y, grid, cell_size, offset_x, offset_y);
+    let c_dist_sq = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+    let v_dist_sq = (vx - x) * (vx - x) + (vy - y) * (vy - y);
+    if c_dist_sq <= v_dist_sq {
+        (cx, cy)
+    } else {
+        (vx, vy)
+    }
+}
+
 /// Computes straight-line distance in grid cells and scaled tabletop units.
 pub fn measure_distance(
     ax: f32,
@@ -243,5 +267,39 @@ mod tests {
         let (nx, ny) = snap_to_vertex(19.5, 42.25, GridKind::None, 64.0, 10.0, 10.0);
         assert!((nx - 19.5).abs() < 1e-5);
         assert!((ny - 42.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn snaps_to_nearest_center_or_vertex_on_square_hex_and_none() {
+        // Square with cell_size 64 and offset (10, 5): cell (0,1) center (42, 101), corner (74, 133).
+        let sc = snap_to_nearest_center_or_vertex(45.0, 104.0, GridKind::Square, 64.0, 10.0, 5.0);
+        assert!((sc.0 - 42.0).abs() < 1e-4 && (sc.1 - 101.0).abs() < 1e-4);
+
+        let sv = snap_to_nearest_center_or_vertex(71.0, 132.0, GridKind::Square, 64.0, 10.0, 5.0);
+        assert!((sv.0 - 74.0).abs() < 1e-4 && (sv.1 - 133.0).abs() < 1e-4);
+
+        // Exact midpoint between (42, 101) and (74, 133) is (58, 117) -> ties break toward center.
+        let tie = snap_to_nearest_center_or_vertex(58.0, 117.0, GridKind::Square, 64.0, 10.0, 5.0);
+        assert!((tie.0 - 42.0).abs() < 1e-4 && (tie.1 - 101.0).abs() < 1e-4);
+
+        // Hex centered at (0, 0) with radius = 64 / sqrt(3).
+        let size = 64.0;
+        let radius = size / 3.0_f32.sqrt();
+        let hc = snap_to_nearest_center_or_vertex(4.0, -3.0, GridKind::Hex, size, 0.0, 0.0);
+        assert!(hc.0.abs() < 1e-3 && hc.1.abs() < 1e-3);
+
+        let hv = snap_to_nearest_center_or_vertex(
+            size * 0.5 - 2.0,
+            radius * 0.5 - 1.0,
+            GridKind::Hex,
+            size,
+            0.0,
+            0.0,
+        );
+        assert!((hv.0 - size * 0.5).abs() < 1e-3 && (hv.1 - radius * 0.5).abs() < 1e-3);
+
+        // GridKind::None passes raw coordinates through unchanged.
+        let none = snap_to_nearest_center_or_vertex(12.5, 48.25, GridKind::None, 64.0, 10.0, 10.0);
+        assert!((none.0 - 12.5).abs() < 1e-5 && (none.1 - 48.25).abs() < 1e-5);
     }
 }
