@@ -1,6 +1,7 @@
 use crate::theme;
 use atelier_core::campaign::{
-    MapRecord, SceneRecord, TokenRecord, MAX_MAP_SCALE, MIN_MAP_SCALE, MIN_TOKEN_SIZE,
+    FogMode, FogOp, FogShape, MapRecord, SceneFogOfWar, SceneRecord, TokenRecord, MAX_MAP_SCALE,
+    MIN_MAP_SCALE, MIN_TOKEN_SIZE,
 };
 use atelier_core::grid::{measure_distance, snap_to_cell_center, snap_to_vertex, GridKind};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
@@ -10,6 +11,10 @@ const MIN_TOKEN_HIT_RADIUS_PX: f32 = 14.0;
 const INPUT_GESTURE_LATCH_SECS: f64 = 0.25;
 pub const MAP_THUMBNAIL_MAX_DIMENSION: u32 = 160;
 pub const TOKEN_TEXTURE_MAX_DIMENSION: u32 = 256;
+pub const FOG_CHUNK_WORLD_SIZE: f32 = 512.0;
+pub const FOG_CHUNK_TEX_SIZE: usize = 512;
+pub const MAX_FOG_CACHED_CHUNKS: usize = 96;
+const FOG_AA_WIDTH: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
@@ -17,6 +22,15 @@ pub enum CanvasTool {
     Select,
     AreaSelect,
     Ruler,
+    Fog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FogToolShape {
+    #[default]
+    Rect,
+    Polygon,
+    Brush,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,6 +140,22 @@ pub struct CanvasState {
     pub map_textures: HashMap<String, CachedMapTexture>,
     pub map_thumbnails: HashMap<String, CachedMapTexture>,
     pub token_textures: HashMap<String, CachedMapTexture>,
+    pub fog_mode: FogMode,
+    pub fog_shape: FogToolShape,
+    pub fog_brush_radius: f32,
+    pub fog_gm_opacity: f32,
+    pub fog_preview_as_player: bool,
+    pub fog_viewer_is_gm: bool,
+    pub fog_owned_token_ids: Vec<i64>,
+    fog_rect_start: Option<Pos2>,
+    fog_rect_end: Option<Pos2>,
+    pub fog_polygon_points: Vec<Pos2>,
+    fog_brush_points: Vec<Pos2>,
+    fog_cache_key: Option<(i64, u64)>,
+    fog_chunk_textures: HashMap<(i32, i32), TextureHandle>,
+    fog_raster_count: u64,
+    fog_brush_preview_key: Option<u64>,
+    fog_brush_preview_tex: Option<(Rect, TextureHandle)>,
 }
 
 impl Default for CanvasState {
@@ -159,6 +189,22 @@ impl Default for CanvasState {
             map_textures: HashMap::new(),
             map_thumbnails: HashMap::new(),
             token_textures: HashMap::new(),
+            fog_mode: FogMode::Reveal,
+            fog_shape: FogToolShape::Rect,
+            fog_brush_radius: 64.0,
+            fog_gm_opacity: 0.55,
+            fog_preview_as_player: false,
+            fog_viewer_is_gm: true,
+            fog_owned_token_ids: Vec::new(),
+            fog_rect_start: None,
+            fog_rect_end: None,
+            fog_polygon_points: Vec::new(),
+            fog_brush_points: Vec::new(),
+            fog_cache_key: None,
+            fog_chunk_textures: HashMap::new(),
+            fog_raster_count: 0,
+            fog_brush_preview_key: None,
+            fog_brush_preview_tex: None,
         }
     }
 }
@@ -166,6 +212,7 @@ impl Default for CanvasState {
 pub enum CanvasAction {
     TokenMoved { token_id: i64, x: f32, y: f32 },
     PlacementMoved { placement_id: i64, x: f32, y: f32 },
+    FogOpCommitted(FogOp),
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +361,25 @@ impl CanvasState {
         self.drag_carried_tokens.clear();
     }
 
+    pub fn clear_fog_draft(&mut self) {
+        self.fog_rect_start = None;
+        self.fog_rect_end = None;
+        self.fog_polygon_points.clear();
+        self.fog_brush_points.clear();
+        self.fog_brush_preview_key = None;
+        self.fog_brush_preview_tex = None;
+    }
+
+    #[cfg(test)]
+    pub fn fog_raster_count(&self) -> u64 {
+        self.fog_raster_count
+    }
+
+    #[cfg(test)]
+    pub fn fog_chunk_cache_len(&self) -> usize {
+        self.fog_chunk_textures.len()
+    }
+
     pub fn retain_map_textures(&mut self, keep_hashes: &[String]) {
         self.map_textures
             .retain(|hash, _| keep_hashes.contains(hash));
@@ -366,6 +432,9 @@ impl CanvasState {
 
         painter.rect_filled(rect, 0.0, theme::bg_canvas());
 
+        if !allow_map_edit && self.tool == CanvasTool::Fog {
+            self.tool = CanvasTool::Select;
+        }
         if !allow_map_edit
             || self.tool != CanvasTool::Select
             || self
@@ -499,6 +568,9 @@ impl CanvasState {
             self.marquee_start = None;
             self.marquee_end = None;
         }
+        if self.tool != CanvasTool::Fog || space_held {
+            self.clear_fog_draft();
+        }
         if space_held || !matches!(self.tool, CanvasTool::Select | CanvasTool::AreaSelect) {
             self.hovered_token_id = None;
         }
@@ -580,22 +652,107 @@ impl CanvasState {
                         pointer_world,
                     );
                 }
+                CanvasTool::Fog => {
+                    let (alt_held, enter_pressed, esc_pressed) = ui.input(|i| {
+                        (
+                            i.modifiers.alt,
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    self.handle_fog_input(
+                        &response,
+                        rect,
+                        scene,
+                        maps,
+                        primary_down,
+                        primary_pressed,
+                        press_origin,
+                        pointer_latest,
+                        alt_held,
+                        enter_pressed,
+                        esc_pressed,
+                        &mut actions,
+                    );
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
             }
         }
 
         let selected_ids = self.effective_selected_token_ids();
-        draw_tokens(
-            &painter,
-            rect,
-            &self.camera,
-            scene,
-            maps,
-            tokens,
-            &selected_ids,
-            self.hovered_token_id,
-            self.active_turn_token_id,
-            &self.token_textures,
-        );
+        let player_like_fog = !self.fog_viewer_is_gm || self.fog_preview_as_player;
+        if scene.fog.enabled && player_like_fog {
+            let mut non_owned_visible: Vec<TokenRecord> = Vec::new();
+            let mut owned_visible: Vec<TokenRecord> = Vec::new();
+            for t in tokens.iter().filter(|t| t.scene_id == scene.id) {
+                if !t.visible_to_players {
+                    continue;
+                }
+                if self.fog_owned_token_ids.contains(&t.id) {
+                    owned_visible.push(t.clone());
+                } else if scene.fog.is_point_revealed(t.x, t.y) {
+                    non_owned_visible.push(t.clone());
+                }
+            }
+            draw_tokens(
+                &painter,
+                rect,
+                &self.camera,
+                scene,
+                maps,
+                &non_owned_visible,
+                &selected_ids,
+                self.hovered_token_id,
+                self.active_turn_token_id,
+                &self.token_textures,
+            );
+            let opaque_tint = Color32::from_rgb(10, 12, 18);
+            self.draw_fog_overlay(ui.ctx(), &painter, rect, scene, opaque_tint);
+            draw_tokens(
+                &painter,
+                rect,
+                &self.camera,
+                scene,
+                maps,
+                &owned_visible,
+                &selected_ids,
+                self.hovered_token_id,
+                self.active_turn_token_id,
+                &self.token_textures,
+            );
+        } else {
+            draw_tokens(
+                &painter,
+                rect,
+                &self.camera,
+                scene,
+                maps,
+                tokens,
+                &selected_ids,
+                self.hovered_token_id,
+                self.active_turn_token_id,
+                &self.token_textures,
+            );
+            if scene.fog.enabled {
+                let alpha = (self.fog_gm_opacity.clamp(0.15, 0.90) * 255.0).round() as u8;
+                let gm_tint = Color32::from_rgba_unmultiplied(10, 12, 18, alpha);
+                self.draw_fog_overlay(ui.ctx(), &painter, rect, scene, gm_tint);
+            }
+        }
+
+        if self.tool == CanvasTool::Fog && !space_held {
+            let alt_held = ui.input(|i| i.modifiers.alt);
+            self.draw_fog_tool_preview(
+                ui.ctx(),
+                &painter,
+                rect,
+                response.hover_pos(),
+                pointer_latest,
+                scene,
+                maps,
+                alt_held,
+            );
+        }
 
         if let (Some(a), Some(b)) = (self.marquee_start, self.marquee_end) {
             let screen_a = self.camera.world_to_screen(a, rect);
@@ -740,6 +897,415 @@ impl CanvasState {
         self.ruler_end = None;
     }
 
+    fn snap_fog_world(
+        &self,
+        world: Pos2,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+        alt_held: bool,
+    ) -> Pos2 {
+        snap_fog_world_with(&self.camera, self.snap_to_grid, world, scene, maps, alt_held)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_fog_input(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+        primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
+        alt_held: bool,
+        enter_pressed: bool,
+        esc_pressed: bool,
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        if esc_pressed {
+            self.clear_fog_draft();
+            return;
+        }
+        if !scene.fog.enabled {
+            self.clear_fog_draft();
+            return;
+        }
+        let snap_to_grid = self.snap_to_grid;
+        let camera = self.camera;
+        let to_world = |spos: Pos2, snap: bool| {
+            let w = camera.screen_to_world(spos, rect);
+            if snap {
+                snap_fog_world_with(&camera, snap_to_grid, w, scene, maps, alt_held)
+            } else {
+                w
+            }
+        };
+        match self.fog_shape {
+            FogToolShape::Rect => {
+                if (primary_pressed && response.hovered())
+                    || (response.drag_started_by(egui::PointerButton::Primary)
+                        && self.fog_rect_start.is_none())
+                {
+                    if let Some(spos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                        let w = to_world(spos, true);
+                        self.fog_rect_start = Some(w);
+                        self.fog_rect_end = Some(w);
+                    }
+                }
+                if primary_down {
+                    if self.fog_rect_start.is_some() {
+                        if let Some(spos) = response.interact_pointer_pos().or(pointer_latest) {
+                            self.fog_rect_end = Some(to_world(spos, true));
+                        }
+                    }
+                } else if let (Some(a), Some(b)) =
+                    (self.fog_rect_start.take(), self.fog_rect_end.take())
+                {
+                    let screen_span = ((b.x - a.x).abs().max((b.y - a.y).abs())) * self.camera.zoom;
+                    if screen_span > 4.0 {
+                        actions.push(CanvasAction::FogOpCommitted(FogOp {
+                            mode: self.fog_mode,
+                            shape: FogShape::Rect {
+                                min_x: a.x.min(b.x),
+                                min_y: a.y.min(b.y),
+                                max_x: a.x.max(b.x),
+                                max_y: a.y.max(b.y),
+                            },
+                        }));
+                    }
+                }
+            }
+            FogToolShape::Polygon => {
+                if enter_pressed && self.fog_polygon_points.len() >= 3 {
+                    let pts = self
+                        .fog_polygon_points
+                        .drain(..)
+                        .map(|p| [p.x, p.y])
+                        .collect();
+                    actions.push(CanvasAction::FogOpCommitted(FogOp {
+                        mode: self.fog_mode,
+                        shape: FogShape::Polygon { points: pts },
+                    }));
+                    return;
+                }
+                if response.double_clicked_by(egui::PointerButton::Primary)
+                    && self.fog_polygon_points.len() >= 3
+                {
+                    let pts = self
+                        .fog_polygon_points
+                        .drain(..)
+                        .map(|p| [p.x, p.y])
+                        .collect();
+                    actions.push(CanvasAction::FogOpCommitted(FogOp {
+                        mode: self.fog_mode,
+                        shape: FogShape::Polygon { points: pts },
+                    }));
+                    return;
+                }
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if let Some(spos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                        let w = to_world(spos, true);
+                        let close_hit = self.fog_polygon_points.len() >= 3 && {
+                            let first_s =
+                                self.camera.world_to_screen(self.fog_polygon_points[0], rect);
+                            (first_s - spos).length() <= 12.0
+                        };
+                        if close_hit {
+                            let pts = self
+                                .fog_polygon_points
+                                .drain(..)
+                                .map(|p| [p.x, p.y])
+                                .collect();
+                            actions.push(CanvasAction::FogOpCommitted(FogOp {
+                                mode: self.fog_mode,
+                                shape: FogShape::Polygon { points: pts },
+                            }));
+                        } else {
+                            self.fog_polygon_points.push(w);
+                        }
+                    }
+                }
+            }
+            FogToolShape::Brush => {
+                let radius = self.fog_brush_radius.clamp(
+                    atelier_core::fog::MIN_BRUSH_RADIUS,
+                    atelier_core::fog::MAX_BRUSH_RADIUS,
+                );
+                let min_step = (radius * 0.12).clamp(2.0, 16.0);
+                let min_step_sq = min_step * min_step;
+                if (primary_pressed && response.hovered())
+                    || (response.drag_started_by(egui::PointerButton::Primary)
+                        && self.fog_brush_points.is_empty())
+                {
+                    if let Some(spos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                        let w = to_world(spos, false);
+                        self.fog_brush_points.clear();
+                        self.fog_brush_points.push(w);
+                    }
+                }
+                if primary_down {
+                    if !self.fog_brush_points.is_empty() {
+                        if let Some(spos) = response.interact_pointer_pos().or(pointer_latest) {
+                            let w = to_world(spos, false);
+                            let last = *self.fog_brush_points.last().unwrap();
+                            if (w - last).length_sq() >= min_step_sq {
+                                self.fog_brush_points.push(w);
+                            }
+                        }
+                    }
+                } else if !self.fog_brush_points.is_empty() {
+                    let pts = self
+                        .fog_brush_points
+                        .drain(..)
+                        .map(|p| [p.x, p.y])
+                        .collect();
+                    actions.push(CanvasAction::FogOpCommitted(FogOp {
+                        mode: self.fog_mode,
+                        shape: FogShape::Brush {
+                            points: pts,
+                            radius,
+                        },
+                    }));
+                }
+            }
+        }
+    }
+
+    fn draw_fog_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneRecord,
+        tint: Color32,
+    ) {
+        let key = (scene.id, scene.fog.cache_hash());
+        if self.fog_cache_key != Some(key) {
+            self.fog_chunk_textures.clear();
+            self.fog_cache_key = Some(key);
+        }
+
+        let op_bounds: Vec<(usize, (f32, f32, f32, f32))> = scene
+            .fog
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| op.shape.bounds().map(|b| (idx, b)))
+            .collect();
+
+        let world_min = self.camera.screen_to_world(rect.min, rect);
+        let world_max = self.camera.screen_to_world(rect.max, rect);
+        let cx_min = (world_min.x / FOG_CHUNK_WORLD_SIZE).floor() as i32;
+        let cx_max = (world_max.x / FOG_CHUNK_WORLD_SIZE).floor() as i32;
+        let cy_min = (world_min.y / FOG_CHUNK_WORLD_SIZE).floor() as i32;
+        let cy_max = (world_max.y / FOG_CHUNK_WORLD_SIZE).floor() as i32;
+        let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+
+        for cy in cy_min..=cy_max {
+            for cx in cx_min..=cx_max {
+                let wx0 = cx as f32 * FOG_CHUNK_WORLD_SIZE;
+                let wy0 = cy as f32 * FOG_CHUNK_WORLD_SIZE;
+                let wx1 = wx0 + FOG_CHUNK_WORLD_SIZE;
+                let wy1 = wy0 + FOG_CHUNK_WORLD_SIZE;
+                let s0 = self.camera.world_to_screen(Pos2::new(wx0, wy0), rect);
+                let s1 = self.camera.world_to_screen(Pos2::new(wx1, wy1), rect);
+                let chunk_rect = Rect::from_min_max(s0, s1);
+
+                let local_op_indices: Vec<usize> = op_bounds
+                    .iter()
+                    .filter(|(_, (bx0, by0, bx1, by1))| {
+                        *bx0 - FOG_AA_WIDTH <= wx1
+                            && *bx1 + FOG_AA_WIDTH >= wx0
+                            && *by0 - FOG_AA_WIDTH <= wy1
+                            && *by1 + FOG_AA_WIDTH >= wy0
+                    })
+                    .map(|(idx, _)| *idx)
+                    .collect();
+
+                if local_op_indices.is_empty() {
+                    if scene.fog.default_hidden {
+                        painter.rect_filled(chunk_rect, 0.0, tint);
+                    }
+                    continue;
+                }
+
+                let chunk_key = (cx, cy);
+                if !self.fog_chunk_textures.contains_key(&chunk_key) {
+                    if self.fog_chunk_textures.len() >= MAX_FOG_CACHED_CHUNKS {
+                        self.fog_chunk_textures.clear();
+                    }
+                    let img = rasterize_fog_chunk(&scene.fog, &local_op_indices, wx0, wy0);
+                    let opts = egui::TextureOptions {
+                        magnification: egui::TextureFilter::Linear,
+                        minification: egui::TextureFilter::Linear,
+                        wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                        mipmap_mode: None,
+                    };
+                    let handle = ctx.load_texture(
+                        format!("fog_{}_{}_{}_{}", scene.id, key.1, cx, cy),
+                        img,
+                        opts,
+                    );
+                    self.fog_chunk_textures.insert(chunk_key, handle);
+                    self.fog_raster_count += 1;
+                }
+                if let Some(tex) = self.fog_chunk_textures.get(&chunk_key) {
+                    painter.image(tex.id(), chunk_rect, full_uv, tint);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fog_tool_preview(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: Rect,
+        hover_pos: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+        alt_held: bool,
+    ) {
+        let accent = match self.fog_mode {
+            FogMode::Reveal => theme::status_ok(),
+            FogMode::Hide => Color32::from_rgb(239, 68, 68),
+        };
+        let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45);
+        let brush_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115);
+        let stroke = Stroke::new(2.0_f32, accent);
+
+        match self.fog_shape {
+            FogToolShape::Rect => {
+                if let (Some(a), Some(b)) = (self.fog_rect_start, self.fog_rect_end) {
+                    let sa = self.camera.world_to_screen(a, rect);
+                    let sb = self.camera.world_to_screen(b, rect);
+                    let r = Rect::from_two_pos(sa, sb);
+                    painter.rect_filled(r, 0.0, fill);
+                    painter.rect_stroke(r, 0.0, stroke, StrokeKind::Inside);
+                }
+            }
+            FogToolShape::Polygon => {
+                if !self.fog_polygon_points.is_empty() {
+                    let screen_pts: Vec<Pos2> = self
+                        .fog_polygon_points
+                        .iter()
+                        .map(|p| self.camera.world_to_screen(*p, rect))
+                        .collect();
+                    for seg in screen_pts.windows(2) {
+                        painter.line_segment([seg[0], seg[1]], stroke);
+                    }
+                    if let Some(hp) = hover_pos {
+                        let snapped = self.snap_fog_world(
+                            self.camera.screen_to_world(hp, rect),
+                            scene,
+                            maps,
+                            alt_held,
+                        );
+                        let shp = self.camera.world_to_screen(snapped, rect);
+                        painter.line_segment([*screen_pts.last().unwrap(), shp], stroke);
+                        if screen_pts.len() >= 3 && (screen_pts[0] - hp).length() <= 12.0 {
+                            painter.circle_stroke(screen_pts[0], 9.0, stroke);
+                        }
+                    }
+                    for sp in &screen_pts {
+                        painter.circle_filled(*sp, 3.5, accent);
+                    }
+                }
+            }
+            FogToolShape::Brush => {
+                let r_world = self.fog_brush_radius.clamp(
+                    atelier_core::fog::MIN_BRUSH_RADIUS,
+                    atelier_core::fog::MAX_BRUSH_RADIUS,
+                );
+                let r_screen = r_world * self.camera.zoom;
+                let cursor_screen = hover_pos.or(pointer_latest);
+                if self.fog_brush_points.is_empty() {
+                    self.fog_brush_preview_key = None;
+                    self.fog_brush_preview_tex = None;
+                    if let Some(hp) = hover_pos {
+                        painter.circle_filled(hp, r_screen, brush_fill);
+                        painter.circle_stroke(hp, r_screen, stroke);
+                    }
+                } else {
+                    let mut preview_pts: Vec<[f32; 2]> =
+                        self.fog_brush_points.iter().map(|p| [p.x, p.y]).collect();
+                    if let Some(cs) = cursor_screen {
+                        let cw = self.camera.screen_to_world(cs, rect);
+                        let last = *preview_pts.last().unwrap();
+                        let dx = cw.x - last[0];
+                        let dy = cw.y - last[1];
+                        if dx * dx + dy * dy > 0.25 {
+                            preview_pts.push([cw.x, cw.y]);
+                        }
+                    }
+                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                        preview_pts[0][0],
+                        preview_pts[0][1],
+                        preview_pts[0][0],
+                        preview_pts[0][1],
+                    );
+                    for p in &preview_pts[1..] {
+                        min_x = min_x.min(p[0]);
+                        min_y = min_y.min(p[1]);
+                        max_x = max_x.max(p[0]);
+                        max_y = max_y.max(p[1]);
+                    }
+                    let pad = r_world + FOG_AA_WIDTH;
+                    let vp_min = self.camera.screen_to_world(rect.min, rect);
+                    let vp_max = self.camera.screen_to_world(rect.max, rect);
+                    let wx0 = (min_x - pad).max(vp_min.x - FOG_AA_WIDTH);
+                    let wy0 = (min_y - pad).max(vp_min.y - FOG_AA_WIDTH);
+                    let wx1 = (max_x + pad).min(vp_max.x + FOG_AA_WIDTH);
+                    let wy1 = (max_y + pad).min(vp_max.y + FOG_AA_WIDTH);
+
+                    if wx1 > wx0 && wy1 > wy0 {
+                        let key = brush_preview_hash(
+                            &preview_pts,
+                            r_world,
+                            wx0,
+                            wy0,
+                            wx1,
+                            wy1,
+                        );
+                        if self.fog_brush_preview_key != Some(key) {
+                            let img = rasterize_brush_preview(&preview_pts, r_world, wx0, wy0, wx1, wy1);
+                            let opts = egui::TextureOptions {
+                                magnification: egui::TextureFilter::Linear,
+                                minification: egui::TextureFilter::Linear,
+                                wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                                mipmap_mode: None,
+                            };
+                            let tex = ctx.load_texture("fog_brush_preview_active", img, opts);
+                            let world_rect = Rect::from_min_max(
+                                Pos2::new(wx0, wy0),
+                                Pos2::new(wx1, wy1),
+                            );
+                            self.fog_brush_preview_tex = Some((world_rect, tex));
+                            self.fog_brush_preview_key = Some(key);
+                        }
+                        if let Some((world_rect, tex)) = &self.fog_brush_preview_tex {
+                            let s0 = self.camera.world_to_screen(world_rect.min, rect);
+                            let s1 = self.camera.world_to_screen(world_rect.max, rect);
+                            let screen_rect = Rect::from_min_max(s0, s1);
+                            painter.image(
+                                tex.id(),
+                                screen_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                brush_fill,
+                            );
+                        }
+                    }
+                    if let Some(hp) = cursor_screen {
+                        painter.circle_stroke(hp, r_screen, stroke);
+                    }
+                }
+            }
+        }
+    }
+
     fn update_ruler_state(
         &mut self,
         primary_down: bool,
@@ -778,10 +1344,12 @@ impl CanvasState {
         pointer_latest: Option<Pos2>,
         actions: &mut Vec<CanvasAction>,
     ) {
+        let fog_player_filter = scene.fog.enabled && !self.fog_viewer_is_gm;
+        let owned_ids = self.fog_owned_token_ids.clone();
         self.hovered_token_id = response.hover_pos().and_then(|pos| {
             let world = self.camera.screen_to_world(pos, rect);
             let cell = token_cell_size(scene, maps, world.x, world.y);
-            hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
+            pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids)
         });
 
         // GM-only double-click on a placed map (when no token is under cursor) selects it for editing.
@@ -789,7 +1357,7 @@ impl CanvasState {
             if let Some(pos) = response.interact_pointer_pos().or(press_origin) {
                 let world = self.camera.screen_to_world(pos, rect);
                 let cell = token_cell_size(scene, maps, world.x, world.y);
-                if hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world).is_none() {
+                if pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids).is_none() {
                     if let Some((p, _)) = scene.topmost_placement_at(maps, world.x, world.y) {
                         self.selected_placement_id = Some(p.id);
                         self.dragging_placement_id = None;
@@ -814,9 +1382,9 @@ impl CanvasState {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
                 let cell = token_cell_size(scene, maps, world.x, world.y);
-                if hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world).is_some() {
+                if let Some(hit_id) = pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids) {
                     self.clear_placement_selection();
-                    self.begin_scene_token_grab(world, scene.id, cell, tokens);
+                    self.latch_token_grab(hit_id, world, tokens);
                 } else if allow_map_edit {
                     if let Some(sel_id) = self.selected_placement_id {
                         let inside_selected = scene
@@ -872,7 +1440,7 @@ impl CanvasState {
             if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(pos, rect);
                 let cell = token_cell_size(scene, maps, world.x, world.y);
-                let hit = hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world);
+                let hit = pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids);
                 if hit.is_some() {
                     self.clear_placement_selection();
                     self.set_single_selected_token(hit);
@@ -999,10 +1567,12 @@ impl CanvasState {
         pointer_latest: Option<Pos2>,
         actions: &mut Vec<CanvasAction>,
     ) {
+        let fog_player_filter = scene.fog.enabled && !self.fog_viewer_is_gm;
+        let owned_ids = self.fog_owned_token_ids.clone();
         self.hovered_token_id = response.hover_pos().and_then(|pos| {
             let world = self.camera.screen_to_world(pos, rect);
             let cell = token_cell_size(scene, maps, world.x, world.y);
-            hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
+            pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids)
         });
 
         if (primary_pressed && response.hovered())
@@ -1013,9 +1583,15 @@ impl CanvasState {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
                 let cell = token_cell_size(scene, maps, world.x, world.y);
-                if let Some(hit_id) =
-                    hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world)
-                {
+                if let Some(hit_id) = pick_visible_scene_token(
+                    tokens,
+                    scene,
+                    cell,
+                    self.camera.zoom,
+                    world,
+                    fog_player_filter,
+                    &owned_ids,
+                ) {
                     if self.is_token_selected(hit_id) {
                         self.latch_token_grab(hit_id, world, tokens);
                     } else {
@@ -1063,13 +1639,38 @@ impl CanvasState {
             let marquee = Rect::from_two_pos(world_a, world_b);
             let ids = tokens
                 .iter()
-                .filter(|t| t.scene_id == scene.id && marquee.contains(Pos2::new(t.x, t.y)))
+                .filter(|t| {
+                    if t.scene_id != scene.id || !marquee.contains(Pos2::new(t.x, t.y)) {
+                        return false;
+                    }
+                    if scene.fog.enabled && !self.fog_viewer_is_gm {
+                        return t.visible_to_players
+                            && (self.fog_owned_token_ids.contains(&t.id)
+                                || scene.fog.is_point_revealed(t.x, t.y));
+                    }
+                    true
+                })
                 .map(|t| t.id)
                 .collect();
             self.set_selected_tokens(ids);
         } else {
             let cell = token_cell_size(scene, maps, world_b.x, world_b.y);
-            let hit = hit_test_scene_token(tokens, scene.id, cell, self.camera.zoom, world_b);
+            let hit = hit_test_filtered_tokens(
+                tokens.iter().filter(|t| {
+                    if t.scene_id != scene.id {
+                        return false;
+                    }
+                    if scene.fog.enabled && !self.fog_viewer_is_gm {
+                        return t.visible_to_players
+                            && (self.fog_owned_token_ids.contains(&t.id)
+                                || scene.fog.is_point_revealed(t.x, t.y));
+                    }
+                    true
+                }),
+                cell,
+                self.camera.zoom,
+                world_b,
+            );
             self.set_single_selected_token(hit);
         }
     }
@@ -1085,6 +1686,7 @@ impl CanvasState {
         self.latch_token_grab(hit_id, world, tokens)
     }
 
+    #[cfg(test)]
     fn begin_scene_token_grab(
         &mut self,
         world: Pos2,
@@ -1233,6 +1835,65 @@ impl CanvasState {
     }
 }
 
+fn snap_fog_world_with(
+    _camera: &Camera2D,
+    snap_to_grid: bool,
+    world: Pos2,
+    scene: &SceneRecord,
+    maps: &[MapRecord],
+    alt_held: bool,
+) -> Pos2 {
+    if alt_held || !snap_to_grid {
+        return world;
+    }
+    let Some((placement, _)) = scene.topmost_placement_at(maps, world.x, world.y) else {
+        return world;
+    };
+    if placement.is_gridless() {
+        return world;
+    }
+    let eff_scale = placement.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+    let eff_size = (placement.grid_size * eff_scale).max(8.0);
+    let eff_ox = placement.x + placement.grid_offset_x * eff_scale;
+    let eff_oy = placement.y + placement.grid_offset_y * eff_scale;
+    let (sx, sy) = snap_to_vertex(
+        world.x,
+        world.y,
+        placement.grid_kind,
+        eff_size,
+        eff_ox,
+        eff_oy,
+    );
+    Pos2::new(sx, sy)
+}
+
+fn pick_visible_scene_token(
+    tokens: &[TokenRecord],
+    scene: &SceneRecord,
+    grid_size: f32,
+    zoom: f32,
+    world: Pos2,
+    fog_player_filter: bool,
+    owned_ids: &[i64],
+) -> Option<i64> {
+    hit_test_filtered_tokens(
+        tokens.iter().filter(|t| {
+            if t.scene_id != scene.id {
+                return false;
+            }
+            if fog_player_filter {
+                return t.visible_to_players
+                    && (owned_ids.contains(&t.id) || scene.fog.is_point_revealed(t.x, t.y));
+            }
+            true
+        }),
+        grid_size,
+        zoom,
+        world,
+    )
+}
+
+#[cfg(test)]
 fn hit_test_scene_token(
     tokens: &[TokenRecord],
     scene_id: i64,
@@ -1596,6 +2257,352 @@ fn draw_tokens(
     }
 }
 
+#[inline]
+fn sdf_coverage_u8(sd: f32, aa_width: f32) -> u8 {
+    let t = ((0.5 * aa_width - sd) / aa_width).clamp(0.0, 1.0);
+    let cov = t * t * (3.0 - 2.0 * t);
+    (cov * 255.0).round() as u8
+}
+
+#[inline]
+fn apply_fog_cov(dst: &mut u8, cov_u8: u8, mode: FogMode) {
+    match mode {
+        FogMode::Reveal => *dst = (*dst).min(255 - cov_u8),
+        FogMode::Hide => *dst = (*dst).max(cov_u8),
+    }
+}
+
+fn brush_preview_hash(
+    points: &[[f32; 2]],
+    radius: f32,
+    wx0: f32,
+    wy0: f32,
+    wx1: f32,
+    wy1: f32,
+) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, v: i64| {
+        for b in v.to_le_bytes() {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(&mut hash, points.len() as i64);
+    feed(&mut hash, (radius * 10.0).round() as i64);
+    feed(&mut hash, wx0.round() as i64);
+    feed(&mut hash, wy0.round() as i64);
+    feed(&mut hash, wx1.round() as i64);
+    feed(&mut hash, wy1.round() as i64);
+    if let Some(&last) = points.last() {
+        feed(&mut hash, (last[0] * 10.0).round() as i64);
+        feed(&mut hash, (last[1] * 10.0).round() as i64);
+    }
+    hash
+}
+
+fn rasterize_brush_preview(
+    points: &[[f32; 2]],
+    radius: f32,
+    wx0: f32,
+    wy0: f32,
+    wx1: f32,
+    wy1: f32,
+) -> ColorImage {
+    let ww = (wx1 - wx0).max(1.0);
+    let wh = (wy1 - wy0).max(1.0);
+    let max_dim = ww.max(wh);
+    let scale = (256.0 / max_dim).min(1.0);
+    let tw = ((ww * scale).ceil() as usize).clamp(8, 256);
+    let th = ((wh * scale).ceil() as usize).clamp(8, 256);
+    let step_x = ww / tw as f32;
+    let step_y = wh / th as f32;
+    let aa = FOG_AA_WIDTH.max(step_x.max(step_y));
+    let mut mask = vec![0u8; tw * th];
+    let max_x_idx = (tw - 1) as i32;
+    let max_y_idx = (th - 1) as i32;
+    let to_range = |lo: f32, hi: f32, origin: f32, inv_step: f32, max_i: i32| -> Option<(usize, usize)> {
+        let p0 = ((lo - origin) * inv_step - 0.5).floor() as i32;
+        let p1 = ((hi - origin) * inv_step - 0.5).ceil() as i32;
+        if p1 < 0 || p0 > max_i {
+            return None;
+        }
+        Some((p0.max(0) as usize, p1.min(max_i) as usize))
+    };
+    let inv_sx = tw as f32 / ww;
+    let inv_sy = th as f32 / wh;
+
+    let pad = radius + aa;
+    if points.len() == 1 {
+        let [cx, cy] = points[0];
+        if let (Some((px0, px1)), Some((py0, py1))) = (
+            to_range(cx - pad, cx + pad, wx0, inv_sx, max_x_idx),
+            to_range(cy - pad, cy + pad, wy0, inv_sy, max_y_idx),
+        ) {
+            for py in py0..=py1 {
+                let dy = wy0 + (py as f32 + 0.5) * step_y - cy;
+                let row = py * tw;
+                for px in px0..=px1 {
+                    let dx = wx0 + (px as f32 + 0.5) * step_x - cx;
+                    let sd = (dx * dx + dy * dy).sqrt() - radius;
+                    let cov = sdf_coverage_u8(sd, aa);
+                    mask[row + px] = mask[row + px].max(cov);
+                }
+            }
+        }
+    } else {
+        for seg in points.windows(2) {
+            let (ax, ay) = (seg[0][0], seg[0][1]);
+            let (bx, by) = (seg[1][0], seg[1][1]);
+            let (Some((px0, px1)), Some((py0, py1))) = (
+                to_range(ax.min(bx) - pad, ax.max(bx) + pad, wx0, inv_sx, max_x_idx),
+                to_range(ay.min(by) - pad, ay.max(by) + pad, wy0, inv_sy, max_y_idx),
+            ) else {
+                continue;
+            };
+            for py in py0..=py1 {
+                let wy = wy0 + (py as f32 + 0.5) * step_y;
+                let row = py * tw;
+                for px in px0..=px1 {
+                    let wx = wx0 + (px as f32 + 0.5) * step_x;
+                    let sd = atelier_core::fog::dist_sq_point_to_segment(wx, wy, ax, ay, bx, by)
+                        .sqrt()
+                        - radius;
+                    let cov = sdf_coverage_u8(sd, aa);
+                    mask[row + px] = mask[row + px].max(cov);
+                }
+            }
+        }
+    }
+
+    let mut pixels = vec![255u8; tw * th * 4];
+    for (i, &alpha) in mask.iter().enumerate() {
+        pixels[i * 4 + 3] = alpha;
+    }
+    ColorImage::from_rgba_unmultiplied([tw, th], &pixels)
+}
+
+fn rasterize_fog_chunk(
+    fog: &SceneFogOfWar,
+    op_indices: &[usize],
+    wx0: f32,
+    wy0: f32,
+) -> ColorImage {
+    let step = FOG_CHUNK_WORLD_SIZE / FOG_CHUNK_TEX_SIZE as f32;
+    let inv_step = FOG_CHUNK_TEX_SIZE as f32 / FOG_CHUNK_WORLD_SIZE;
+    let max_idx = (FOG_CHUNK_TEX_SIZE - 1) as i32;
+    let world_to_px_range = |lo: f32, hi: f32, origin: f32| -> Option<(usize, usize)> {
+        let p0 = ((lo - origin) * inv_step - 0.5).floor() as i32;
+        let p1 = ((hi - origin) * inv_step - 0.5).ceil() as i32;
+        if p1 < 0 || p0 > max_idx {
+            return None;
+        }
+        Some((p0.max(0) as usize, p1.min(max_idx) as usize))
+    };
+
+    let default_alpha: u8 = if fog.default_hidden { 255 } else { 0 };
+    let mut mask = vec![default_alpha; FOG_CHUNK_TEX_SIZE * FOG_CHUNK_TEX_SIZE];
+
+    for &idx in op_indices {
+        let op = &fog.ops[idx];
+        let solid_val: u8 = match op.mode {
+            FogMode::Reveal => 0,
+            FogMode::Hide => 255,
+        };
+        match &op.shape {
+            FogShape::Rect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            } => {
+                let Some((x0, y0, x1, y1)) = op.shape.bounds() else {
+                    let _ = (min_x, min_y, max_x, max_y);
+                    continue;
+                };
+                let (Some((px0, px1)), Some((py0, py1))) = (
+                    world_to_px_range(x0 - FOG_AA_WIDTH, x1 + FOG_AA_WIDTH, wx0),
+                    world_to_px_range(y0 - FOG_AA_WIDTH, y1 + FOG_AA_WIDTH, wy0),
+                ) else {
+                    continue;
+                };
+                let inner_x0 = x0 + FOG_AA_WIDTH;
+                let inner_x1 = x1 - FOG_AA_WIDTH;
+                let inner_y0 = y0 + FOG_AA_WIDTH;
+                let inner_y1 = y1 - FOG_AA_WIDTH;
+                let inner_px = (inner_x1 > inner_x0)
+                    .then(|| world_to_px_range(inner_x0, inner_x1, wx0))
+                    .flatten();
+                for py in py0..=py1 {
+                    let wy = wy0 + (py as f32 + 0.5) * step;
+                    let row = py * FOG_CHUNK_TEX_SIZE;
+                    let in_core_y = inner_y1 > inner_y0 && wy >= inner_y0 && wy <= inner_y1;
+                    if in_core_y {
+                        if let Some((ix0, ix1)) = inner_px {
+                            let c0 = ix0.max(px0);
+                            let c1 = ix1.min(px1);
+                            if c1 >= c0 {
+                                mask[row + c0..=row + c1].fill(solid_val);
+                            }
+                            let dy = (y0 - wy).max(0.0).max(wy - y1);
+                            for px in px0..c0 {
+                                let wx = wx0 + (px as f32 + 0.5) * step;
+                                let dx = (x0 - wx).max(0.0).max(wx - x1);
+                                let sd = if dx == 0.0 && dy == 0.0 {
+                                    -(wx - x0).min(x1 - wx).min(wy - y0).min(y1 - wy)
+                                } else {
+                                    (dx * dx + dy * dy).sqrt()
+                                };
+                                apply_fog_cov(
+                                    &mut mask[row + px],
+                                    sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                                    op.mode,
+                                );
+                            }
+                            for px in (c1 + 1)..=px1 {
+                                let wx = wx0 + (px as f32 + 0.5) * step;
+                                let dx = (x0 - wx).max(0.0).max(wx - x1);
+                                let sd = if dx == 0.0 && dy == 0.0 {
+                                    -(wx - x0).min(x1 - wx).min(wy - y0).min(y1 - wy)
+                                } else {
+                                    (dx * dx + dy * dy).sqrt()
+                                };
+                                apply_fog_cov(
+                                    &mut mask[row + px],
+                                    sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                                    op.mode,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    let dy = (y0 - wy).max(0.0).max(wy - y1);
+                    for px in px0..=px1 {
+                        let wx = wx0 + (px as f32 + 0.5) * step;
+                        let dx = (x0 - wx).max(0.0).max(wx - x1);
+                        let sd = if dx == 0.0 && dy == 0.0 {
+                            -(wx - x0).min(x1 - wx).min(wy - y0).min(y1 - wy)
+                        } else {
+                            (dx * dx + dy * dy).sqrt()
+                        };
+                        apply_fog_cov(
+                            &mut mask[row + px],
+                            sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                            op.mode,
+                        );
+                    }
+                }
+            }
+            FogShape::Polygon { points } => {
+                let Some((x0, y0, x1, y1)) = op.shape.bounds() else {
+                    continue;
+                };
+                let (Some((px0, px1)), Some((py0, py1))) = (
+                    world_to_px_range(x0 - FOG_AA_WIDTH, x1 + FOG_AA_WIDTH, wx0),
+                    world_to_px_range(y0 - FOG_AA_WIDTH, y1 + FOG_AA_WIDTH, wy0),
+                ) else {
+                    continue;
+                };
+                let n = points.len();
+                for py in py0..=py1 {
+                    let wy = wy0 + (py as f32 + 0.5) * step;
+                    let row = py * FOG_CHUNK_TEX_SIZE;
+                    for px in px0..=px1 {
+                        let wx = wx0 + (px as f32 + 0.5) * step;
+                        let mut min_d_sq = f32::MAX;
+                        for i in 0..n {
+                            let a = points[i];
+                            let b = points[(i + 1) % n];
+                            let d_sq = atelier_core::fog::dist_sq_point_to_segment(
+                                wx, wy, a[0], a[1], b[0], b[1],
+                            );
+                            if d_sq < min_d_sq {
+                                min_d_sq = d_sq;
+                            }
+                        }
+                        let dist = min_d_sq.sqrt();
+                        let sd = if atelier_core::fog::point_in_polygon(wx, wy, points) {
+                            -dist
+                        } else {
+                            dist
+                        };
+                        apply_fog_cov(
+                            &mut mask[row + px],
+                            sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                            op.mode,
+                        );
+                    }
+                }
+            }
+            FogShape::Brush { points, radius } => {
+                if points.is_empty() || !radius.is_finite() {
+                    continue;
+                }
+                let r = radius.clamp(
+                    atelier_core::fog::MIN_BRUSH_RADIUS,
+                    atelier_core::fog::MAX_BRUSH_RADIUS,
+                );
+                let pad = r + FOG_AA_WIDTH;
+                if points.len() == 1 {
+                    let [cx, cy] = points[0];
+                    let (Some((px0, px1)), Some((py0, py1))) = (
+                        world_to_px_range(cx - pad, cx + pad, wx0),
+                        world_to_px_range(cy - pad, cy + pad, wy0),
+                    ) else {
+                        continue;
+                    };
+                    for py in py0..=py1 {
+                        let dy = wy0 + (py as f32 + 0.5) * step - cy;
+                        let row = py * FOG_CHUNK_TEX_SIZE;
+                        for px in px0..=px1 {
+                            let dx = wx0 + (px as f32 + 0.5) * step - cx;
+                            let sd = (dx * dx + dy * dy).sqrt() - r;
+                            apply_fog_cov(
+                                &mut mask[row + px],
+                                sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                                op.mode,
+                            );
+                        }
+                    }
+                } else {
+                    for seg in points.windows(2) {
+                        let (ax, ay) = (seg[0][0], seg[0][1]);
+                        let (bx, by) = (seg[1][0], seg[1][1]);
+                        let (Some((px0, px1)), Some((py0, py1))) = (
+                            world_to_px_range(ax.min(bx) - pad, ax.max(bx) + pad, wx0),
+                            world_to_px_range(ay.min(by) - pad, ay.max(by) + pad, wy0),
+                        ) else {
+                            continue;
+                        };
+                        for py in py0..=py1 {
+                            let wy = wy0 + (py as f32 + 0.5) * step;
+                            let row = py * FOG_CHUNK_TEX_SIZE;
+                            for px in px0..=px1 {
+                                let wx = wx0 + (px as f32 + 0.5) * step;
+                                let sd = atelier_core::fog::dist_sq_point_to_segment(
+                                    wx, wy, ax, ay, bx, by,
+                                )
+                                .sqrt()
+                                    - r;
+                                apply_fog_cov(
+                                    &mut mask[row + px],
+                                    sdf_coverage_u8(sd, FOG_AA_WIDTH),
+                                    op.mode,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pixels = vec![255u8; FOG_CHUNK_TEX_SIZE * FOG_CHUNK_TEX_SIZE * 4];
+    for (i, &alpha) in mask.iter().enumerate() {
+        pixels[i * 4 + 3] = alpha;
+    }
+    ColorImage::from_rgba_unmultiplied([FOG_CHUNK_TEX_SIZE, FOG_CHUNK_TEX_SIZE], &pixels)
+}
+
 fn token_initials(label: &str) -> String {
     label
         .split_whitespace()
@@ -1760,6 +2767,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let mut tokens = vec![TokenRecord {
@@ -1864,6 +2872,7 @@ mod tests {
             placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
                 1, 1, &map, 0.0, 0.0, 1.0, 0,
             )],
+            fog: SceneFogOfWar::default(),
         };
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
@@ -2080,6 +3089,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
@@ -2193,6 +3203,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let mk = |id, x, y| TokenRecord {
@@ -2269,6 +3280,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![TokenRecord {
@@ -2356,6 +3368,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
@@ -2518,6 +3531,7 @@ mod tests {
                     3, 1, &maps[2], 600.0, 0.0, 1.0, 2,
                 ),
             ],
+            fog: SceneFogOfWar::default(),
         };
 
         // Topmost map at (160, 160) is scaled 2x Inset Room (effective cell 100, offset 110).
@@ -2573,6 +3587,7 @@ mod tests {
             placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
                 7, 1, &map, 100.0, 100.0, 1.0, 0,
             )],
+            fog: SceneFogOfWar::default(),
         };
         let mut tokens = vec![
             TokenRecord {
@@ -2753,6 +3768,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         };
         let tokens = vec![TokenRecord {
             id: 1,
@@ -2815,5 +3831,413 @@ mod tests {
         assert!(has_light_hp, "expected light-themed HP bar fill");
         assert!(has_dark_label, "expected dark label text on Atelier Light");
         assert_ne!(light_bg, Color32::from_rgba_premultiplied(14, 16, 21, 224));
+    }
+
+    #[test]
+    fn fog_chunk_cache_reuses_textures_across_pan_zoom_opacity_and_preview() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut fog = SceneFogOfWar::default();
+        fog.enabled = true;
+        fog.push_op(FogOp {
+            mode: FogMode::Reveal,
+            shape: FogShape::Rect {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 300.0,
+                max_y: 300.0,
+            },
+        });
+        let mut scene = SceneRecord {
+            id: 42,
+            name: String::from("Sun Vault"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: Vec::new(),
+            fog,
+        };
+        let mut state = CanvasState {
+            fog_viewer_is_gm: true,
+            fog_gm_opacity: 0.5,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let run = |st: &mut CanvasState, sc: &mut SceneRecord| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    st.show(ui, sc, &[], &mut [], true);
+                },
+            );
+        };
+
+        run(&mut state, &mut scene);
+        let initial_rasters = state.fog_raster_count();
+        assert!(initial_rasters >= 1);
+        assert!(state.fog_chunk_cache_len() >= 1);
+
+        // Changing opacity, preview mode, and zooming within same chunks must NOT re-rasterize.
+        state.fog_gm_opacity = 0.85;
+        run(&mut state, &mut scene);
+        state.fog_preview_as_player = true;
+        run(&mut state, &mut scene);
+        state.camera.zoom = 1.4;
+        run(&mut state, &mut scene);
+        assert_eq!(state.fog_raster_count(), initial_rasters);
+
+        // Mutating fog invalidates cache and re-rasterizes.
+        scene.fog.push_op(FogOp {
+            mode: FogMode::Hide,
+            shape: FogShape::Rect {
+                min_x: 50.0,
+                min_y: 50.0,
+                max_x: 120.0,
+                max_y: 120.0,
+            },
+        });
+        run(&mut state, &mut scene);
+        assert!(state.fog_raster_count() > initial_rasters);
+    }
+
+    #[test]
+    fn fog_tool_rect_polygon_brush_and_owned_token_drag_in_fog_work() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut fog = SceneFogOfWar::default();
+        fog.enabled = true;
+        let mut scene = SceneRecord {
+            id: 50,
+            name: String::from("Lower Crypt"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: Vec::new(),
+            fog,
+        };
+        let mut state = CanvasState {
+            tool: CanvasTool::Fog,
+            fog_mode: FogMode::Reveal,
+            fog_shape: FogToolShape::Rect,
+            snap_to_grid: false,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let frame = |st: &mut CanvasState,
+                     sc: &mut SceneRecord,
+                     toks: &mut [TokenRecord],
+                     allow_gm: bool,
+                     events: Vec<egui::Event>| {
+            let mut out_actions = Vec::new();
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    out_actions = st.show(ui, sc, &[], toks, allow_gm);
+                },
+            );
+            (out_actions, out)
+        };
+
+        // Rect drag commit.
+        let p0 = Pos2::new(100.0, 100.0);
+        let p1 = Pos2::new(220.0, 180.0);
+        let _ = frame(&mut state, &mut scene, &mut [], true, vec![egui::Event::PointerMoved(p0)]);
+        let _ = frame(
+            &mut state,
+            &mut scene,
+            &mut [],
+            true,
+            vec![egui::Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = frame(&mut state, &mut scene, &mut [], true, vec![egui::Event::PointerMoved(p1)]);
+        let (rect_actions, _) = frame(
+            &mut state,
+            &mut scene,
+            &mut [],
+            true,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(rect_actions.iter().any(|a| matches!(
+            a,
+            CanvasAction::FogOpCommitted(FogOp {
+                mode: FogMode::Reveal,
+                shape: FogShape::Rect { .. }
+            })
+        )));
+
+        // Polygon commit via Enter.
+        state.fog_shape = FogToolShape::Polygon;
+        state.fog_polygon_points = vec![
+            Pos2::new(0.0, 0.0),
+            Pos2::new(100.0, 0.0),
+            Pos2::new(50.0, 80.0),
+        ];
+        let (poly_actions, _) = frame(
+            &mut state,
+            &mut scene,
+            &mut [],
+            true,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(poly_actions.iter().any(|a| matches!(
+            a,
+            CanvasAction::FogOpCommitted(FogOp {
+                shape: FogShape::Polygon { .. },
+                ..
+            })
+        )));
+
+        // Brush dab commit.
+        state.fog_shape = FogToolShape::Brush;
+        state.fog_brush_radius = 40.0;
+        let bp = Pos2::new(300.0, 200.0);
+        let _ = frame(&mut state, &mut scene, &mut [], true, vec![egui::Event::PointerMoved(bp)]);
+        let _ = frame(
+            &mut state,
+            &mut scene,
+            &mut [],
+            true,
+            vec![egui::Event::PointerButton {
+                pos: bp,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (brush_actions, _) = frame(
+            &mut state,
+            &mut scene,
+            &mut [],
+            true,
+            vec![egui::Event::PointerButton {
+                pos: bp,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(brush_actions.iter().any(|a| matches!(
+            a,
+            CanvasAction::FogOpCommitted(FogOp {
+                shape: FogShape::Brush { .. },
+                ..
+            })
+        )));
+
+        // Player view renders owned token above fog and hides non-owned fogged token, allowing drag.
+        let mut tokens = vec![
+            TokenRecord {
+                id: 1,
+                scene_id: 50,
+                label: String::from("Kestrel"),
+                x: 0.0,
+                y: 0.0,
+                size: 1.0,
+                color: String::from("#3b82f6"),
+                actor_id: Some(1),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+            TokenRecord {
+                id: 2,
+                scene_id: 50,
+                label: String::from("Cave Stalker"),
+                x: 120.0,
+                y: 0.0,
+                size: 1.0,
+                color: String::from("#ef4444"),
+                actor_id: Some(2),
+                image_asset_hash: None,
+                visible_to_players: true,
+                health_bar: None,
+            },
+        ];
+        state.tool = CanvasTool::Select;
+        state.fog_viewer_is_gm = false;
+        state.fog_owned_token_ids = vec![1];
+        let (_, player_out) = frame(&mut state, &mut scene, &mut tokens, false, vec![]);
+        let texts: Vec<String> = player_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Kestrel"));
+        assert!(!texts.iter().any(|t| t == "Cave Stalker"));
+
+        // Drag owned token inside fog.
+        let t_start = state.camera.world_to_screen(Pos2::new(0.0, 0.0), screen);
+        let t_end = state.camera.world_to_screen(Pos2::new(80.0, 40.0), screen);
+        let _ = frame(&mut state, &mut scene, &mut tokens, false, vec![egui::Event::PointerMoved(t_start)]);
+        let _ = frame(
+            &mut state,
+            &mut scene,
+            &mut tokens,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: t_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = frame(&mut state, &mut scene, &mut tokens, false, vec![egui::Event::PointerMoved(t_end)]);
+        let (drag_actions, _) = frame(
+            &mut state,
+            &mut scene,
+            &mut tokens,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: t_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(drag_actions
+            .iter()
+            .any(|a| matches!(a, CanvasAction::TokenMoved { token_id: 1, .. })));
+    }
+
+    #[test]
+    fn fog_edges_are_antialiased_and_curved_brush_preview_uses_single_texture() {
+        // 1. Diagonal polygon and curved brush produce intermediate AA alpha values.
+        let mut fog = SceneFogOfWar {
+            enabled: true,
+            default_hidden: true,
+            ops: vec![
+                FogOp {
+                    mode: FogMode::Reveal,
+                    shape: FogShape::Polygon {
+                        points: vec![[50.0, 50.0], [200.0, 120.0], [100.0, 220.0]],
+                    },
+                },
+                FogOp {
+                    mode: FogMode::Reveal,
+                    shape: FogShape::Brush {
+                        points: vec![[300.0, 120.0], [360.0, 160.0], [340.0, 240.0]],
+                        radius: 40.0,
+                    },
+                },
+            ],
+        };
+        let img = rasterize_fog_chunk(&fog, &[0, 1], 0.0, 0.0);
+        let mut saw_aa = false;
+        let mut saw_revealed = false;
+        let mut saw_hidden = false;
+        for px in &img.pixels {
+            let a = px.a();
+            if a == 0 {
+                saw_revealed = true;
+            } else if a == 255 {
+                saw_hidden = true;
+            } else {
+                saw_aa = true;
+            }
+        }
+        assert!(saw_revealed && saw_hidden && saw_aa, "expected SDF antialiased fog edges");
+
+        // 2. Curved multi-point brush drag populates continuous textured preview and clears on release.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        fog.ops.clear();
+        let mut scene = SceneRecord {
+            id: 77,
+            name: String::from("Smooth Fog"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: Vec::new(),
+            fog,
+        };
+        let mut state = CanvasState {
+            tool: CanvasTool::Fog,
+            fog_shape: FogToolShape::Brush,
+            fog_mode: FogMode::Reveal,
+            fog_brush_radius: 48.0,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let step_ui = |st: &mut CanvasState, sc: &mut SceneRecord, events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = st.show(ui, sc, &[], &mut [], true);
+                },
+            );
+        };
+        let p0 = Pos2::new(150.0, 150.0);
+        let p1 = Pos2::new(220.0, 175.0);
+        let p2 = Pos2::new(260.0, 240.0);
+        step_ui(&mut state, &mut scene, vec![egui::Event::PointerMoved(p0)]);
+        step_ui(
+            &mut state,
+            &mut scene,
+            vec![egui::Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        step_ui(&mut state, &mut scene, vec![egui::Event::PointerMoved(p1)]);
+        step_ui(&mut state, &mut scene, vec![egui::Event::PointerMoved(p2)]);
+        assert!(
+            state.fog_brush_preview_tex.is_some(),
+            "expected continuous brush preview texture during curved drag"
+        );
+        step_ui(
+            &mut state,
+            &mut scene,
+            vec![egui::Event::PointerButton {
+                pos: p2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            state.fog_brush_preview_tex.is_none(),
+            "expected brush preview texture to clear on release"
+        );
     }
 }

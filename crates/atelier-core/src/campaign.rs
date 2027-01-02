@@ -1,5 +1,6 @@
 use crate::assets::PreparedImage;
 use crate::compendium::CompendiumEntry;
+pub use crate::fog::{FogMode, FogOp, FogShape, SceneFogOfWar};
 pub use crate::grid::MapKind;
 use crate::grid::GridKind;
 use crate::system_pack::{
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 pub const MIN_MAP_SCALE: f32 = 0.1;
 pub const MAX_MAP_SCALE: f32 = 8.0;
@@ -237,6 +238,8 @@ pub struct SceneRecord {
     pub camera_zoom: Option<f32>,
     #[serde(default)]
     pub placements: Vec<SceneMapPlacement>,
+    #[serde(default)]
+    pub fog: SceneFogOfWar,
 }
 
 impl SceneRecord {
@@ -509,8 +512,34 @@ pub struct OppositionChallenge {
 
 /// Computes campaign actors visible to players as Contest or action targets:
 /// all owned/shared characters plus any actor represented by a player-visible token on the active scene.
+/// Returns whether `token` is visible to player peer `viewer_peer_id` under both
+/// manual `visible_to_players` toggles and per-scene Fog of War.
+pub fn token_visible_to_player(
+    token: &TokenRecord,
+    scenes: &[SceneRecord],
+    actors: &[ActorRecord],
+    viewer_peer_id: &str,
+) -> bool {
+    if !token.visible_to_players {
+        return false;
+    }
+    if let Some(actor_id) = token.actor_id {
+        if actors
+            .iter()
+            .any(|a| a.id == actor_id && actor_accessible_to(a, viewer_peer_id))
+        {
+            return true;
+        }
+    }
+    scenes
+        .iter()
+        .find(|s| s.id == token.scene_id)
+        .is_none_or(|s| s.fog.is_point_revealed(token.x, token.y))
+}
+
 pub fn compute_public_targets(snap: &CampaignSnapshot) -> Vec<PublicTarget> {
-    let active_scene_id = snap.active_scene().map(|s| s.id);
+    let active_scene = snap.active_scene();
+    let active_scene_id = active_scene.map(|s| s.id);
     snap.actors
         .iter()
         .filter(|actor| {
@@ -520,6 +549,7 @@ pub fn compute_public_targets(snap: &CampaignSnapshot) -> Vec<PublicTarget> {
                         t.scene_id == sid
                             && t.actor_id == Some(actor.id)
                             && t.visible_to_players
+                            && active_scene.is_none_or(|sc| sc.fog.is_point_revealed(t.x, t.y))
                     })
                 })
         })
@@ -743,6 +773,37 @@ impl InitiativeState {
         tokens: &[TokenRecord],
         active_scene_id: Option<i64>,
     ) -> InitiativeState {
+        self.sanitize_for_players_with_fog(tokens, &[], &[], active_scene_id)
+    }
+
+    /// Returns a player-safe copy omitting hidden combatants as well as unowned/non-PC
+    /// active-scene tokens occluded by Fog of War.
+    pub fn sanitize_for_players_with_fog(
+        &self,
+        tokens: &[TokenRecord],
+        scenes: &[SceneRecord],
+        actors: &[ActorRecord],
+        active_scene_id: Option<i64>,
+    ) -> InitiativeState {
+        let active_fog = active_scene_id
+            .and_then(|sid| scenes.iter().find(|s| s.id == sid))
+            .map(|s| &s.fog)
+            .filter(|f| f.enabled);
+        let is_token_fog_hidden = |t: &TokenRecord| -> bool {
+            let Some(fog) = active_fog else {
+                return false;
+            };
+            if fog.is_point_revealed(t.x, t.y) {
+                return false;
+            }
+            // Owned PC actors stay in turn order even while inside fog.
+            let is_owned_pc = t.actor_id.is_some_and(|aid| {
+                actors
+                    .iter()
+                    .any(|a| a.id == aid && a.owner_peer_id.is_some())
+            });
+            !is_owned_pc
+        };
         let filtered_entries: Vec<InitiativeEntry> = self
             .entries
             .iter()
@@ -751,19 +812,19 @@ impl InitiativeState {
                     return false;
                 }
                 if let Some(tid) = entry.token_id {
-                    if tokens
-                        .iter()
-                        .find(|t| t.id == tid)
-                        .is_some_and(|t| !t.visible_to_players)
-                    {
+                    if tokens.iter().find(|t| t.id == tid).is_some_and(|t| {
+                        !t.visible_to_players
+                            || (Some(t.scene_id) == active_scene_id && is_token_fog_hidden(t))
+                    }) {
                         return false;
                     }
                 }
                 if let (Some(aid), Some(sid)) = (entry.actor_id, active_scene_id) {
-                    if tokens
-                        .iter()
-                        .any(|t| t.scene_id == sid && t.actor_id == Some(aid) && !t.visible_to_players)
-                    {
+                    if tokens.iter().any(|t| {
+                        t.scene_id == sid
+                            && t.actor_id == Some(aid)
+                            && (!t.visible_to_players || is_token_fog_hidden(t))
+                    }) {
                         return false;
                     }
                 }
@@ -942,7 +1003,8 @@ impl CampaignStore {
                 default_unit_label TEXT NOT NULL DEFAULT 'cell',
                 camera_center_x REAL,
                 camera_center_y REAL,
-                camera_zoom REAL
+                camera_zoom REAL,
+                fog_json TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS scene_maps (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1160,6 +1222,9 @@ impl CampaignStore {
         if version < 16 {
             migrate_v15_to_v16(&mut conn)?;
         }
+        if version < 17 {
+            migrate_v16_to_v17(&mut conn)?;
+        }
         ensure_scene_maps_grid_columns(&mut conn)?;
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
@@ -1304,10 +1369,18 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut scene_stmt = self.conn.prepare(
-            "SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom FROM scenes ORDER BY id ASC",
+            "SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom, fog_json FROM scenes ORDER BY id ASC",
         )?;
         let mut scenes = scene_stmt
             .query_map([], |r| {
+                let fog_raw: String = r.get(8)?;
+                let fog = if fog_raw.trim().is_empty() {
+                    SceneFogOfWar::default()
+                } else {
+                    serde_json::from_str::<SceneFogOfWar>(&fog_raw)
+                        .map(|f| f.sanitize())
+                        .unwrap_or_default()
+                };
                 Ok(SceneRecord {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -1318,6 +1391,7 @@ impl CampaignStore {
                     camera_center_y: r.get(6)?,
                     camera_zoom: r.get(7)?,
                     placements: Vec::new(),
+                    fog,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1863,7 +1937,32 @@ impl CampaignStore {
             camera_center_y: None,
             camera_zoom: None,
             placements: Vec::new(),
+            fog: SceneFogOfWar::default(),
         })
+    }
+
+    pub fn update_scene_fog(
+        &self,
+        scene_id: i64,
+        fog: &SceneFogOfWar,
+    ) -> Result<SceneFogOfWar, StorageError> {
+        let sanitized = fog.sanitize();
+        let fog_json = if !sanitized.enabled && sanitized.default_hidden && sanitized.ops.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&sanitized)
+                .map_err(|e| StorageError::Validation(format!("failed to serialize fog: {e}")))?
+        };
+        let rows = self.conn.execute(
+            "UPDATE scenes SET fog_json = ?1 WHERE id = ?2",
+            params![fog_json, scene_id],
+        )?;
+        if rows == 0 {
+            return Err(StorageError::Validation(format!(
+                "scene {scene_id} does not exist"
+            )));
+        }
+        Ok(sanitized)
     }
 
     pub fn set_active_scene(&self, scene_id: i64) -> Result<(), StorageError> {
@@ -3139,6 +3238,30 @@ fn migrate_v15_to_v16(conn: &mut Connection) -> Result<(), StorageError> {
         );
         DELETE FROM schema_meta;
         INSERT INTO schema_meta (version) VALUES (16);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageError> {
+    let has_fog_json = {
+        let mut stmt = conn.prepare("PRAGMA table_info(scenes)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "fog_json")
+    };
+    let tx = conn.transaction()?;
+    if !has_fog_json {
+        tx.execute_batch(
+            "ALTER TABLE scenes ADD COLUMN fog_json TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    tx.execute_batch(
+        "
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (17);
         ",
     )?;
     tx.commit()?;
@@ -5006,6 +5129,7 @@ mod tests {
                 camera_center_y: None,
                 camera_zoom: None,
                 placements: Vec::new(),
+                fog: SceneFogOfWar::default(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -6211,5 +6335,200 @@ mod tests {
 
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fog_of_war_persists_migrates_v16_to_v17_and_filters_tokens_targets_initiative() {
+        let path = temp_db_path("fog_v17");
+        let store = CampaignStore::create(&path, "Sun Vault", DEFAULT_SYSTEM_ID).unwrap();
+        let scene_id = store.load_snapshot().unwrap().active_scene_id.unwrap();
+        let pc = store
+            .create_actor("Kestrel", Some("peer-1"), r#"{"actor_kind":"pc"}"#)
+            .unwrap();
+        let mon = store
+            .create_actor("Cave Stalker", None, r#"{"actor_kind":"monster"}"#)
+            .unwrap();
+        let pc_tok = store
+            .create_token(scene_id, "Kestrel", 10.0, 10.0, 1.0, "#3b82f6")
+            .unwrap();
+        let mon_tok = store
+            .create_token(scene_id, "Cave Stalker", 200.0, 200.0, 1.0, "#ef4444")
+            .unwrap();
+        let mut pc_tok_linked = pc_tok;
+        pc_tok_linked.actor_id = Some(pc.id);
+        store.update_token(&pc_tok_linked).unwrap();
+        let mut mon_tok_linked = mon_tok;
+        mon_tok_linked.actor_id = Some(mon.id);
+        store.update_token(&mon_tok_linked).unwrap();
+
+        let fog = SceneFogOfWar {
+            enabled: true,
+            default_hidden: true,
+            ops: vec![
+                FogOp {
+                    mode: FogMode::Reveal,
+                    shape: FogShape::Rect {
+                        min_x: 100.0,
+                        min_y: 100.0,
+                        max_x: 50.0,
+                        max_y: 50.0,
+                    },
+                },
+                FogOp {
+                    mode: FogMode::Reveal,
+                    shape: FogShape::Polygon {
+                        points: vec![[0.0, 0.0], [20.0, 0.0], [10.0, 20.0]],
+                    },
+                },
+                FogOp {
+                    mode: FogMode::Hide,
+                    shape: FogShape::Brush {
+                        points: vec![[300.0, 300.0]],
+                        radius: 999.0,
+                    },
+                },
+            ],
+        };
+        let saved = store.update_scene_fog(scene_id, &fog).unwrap();
+        assert_eq!(saved.ops.len(), 3);
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let mut snap = reopened.load_snapshot().unwrap();
+        let scene = snap.active_scene().unwrap();
+        assert_eq!(scene.fog, saved);
+
+        // Token visibility under fog: PC owned in fog = true, monster in fog = false.
+        let pc_t = snap.tokens.iter().find(|t| t.actor_id == Some(pc.id)).unwrap();
+        let mon_t = snap.tokens.iter().find(|t| t.actor_id == Some(mon.id)).unwrap();
+        assert!(token_visible_to_player(pc_t, &snap.scenes, &snap.actors, "peer-1"));
+        assert!(!token_visible_to_player(mon_t, &snap.scenes, &snap.actors, "peer-1"));
+        assert!(!compute_public_targets(&snap)
+            .iter()
+            .any(|t| t.actor_id == mon.id));
+
+        // Initiative hides fogged monster (showing None active_entry_id) while keeping PC.
+        snap.initiative = InitiativeState {
+            active: true,
+            round: 1,
+            active_entry_id: Some(2),
+            entries: vec![
+                InitiativeEntry {
+                    id: 1,
+                    name: String::from("Kestrel"),
+                    actor_id: Some(pc.id),
+                    token_id: Some(pc_t.id),
+                    initiative: 15,
+                    tiebreaker: 2,
+                    actor_kind: String::from("pc"),
+                    sort_order: 0,
+                    hidden_from_players: false,
+                },
+                InitiativeEntry {
+                    id: 2,
+                    name: String::from("Cave Stalker"),
+                    actor_id: Some(mon.id),
+                    token_id: Some(mon_t.id),
+                    initiative: 12,
+                    tiebreaker: 1,
+                    actor_kind: String::from("monster"),
+                    sort_order: 1,
+                    hidden_from_players: false,
+                },
+            ],
+        };
+        let sanitized = snap.initiative.sanitize_for_players_with_fog(
+            &snap.tokens,
+            &snap.scenes,
+            &snap.actors,
+            Some(scene_id),
+        );
+        assert_eq!(sanitized.entries.len(), 1);
+        assert_eq!(sanitized.entries[0].name, "Kestrel");
+        assert_eq!(sanitized.active_entry_id, None);
+
+        // Revealing monster coordinates makes it visible to players, targeting, and initiative.
+        let mut revealed_fog = saved;
+        revealed_fog.push_op(FogOp {
+            mode: FogMode::Reveal,
+            shape: FogShape::Rect {
+                min_x: 150.0,
+                min_y: 150.0,
+                max_x: 250.0,
+                max_y: 250.0,
+            },
+        });
+        snap.scenes[0].fog = revealed_fog;
+        assert!(token_visible_to_player(mon_t, &snap.scenes, &snap.actors, "peer-1"));
+        assert!(compute_public_targets(&snap)
+            .iter()
+            .any(|t| t.actor_id == mon.id));
+        let sanitized_after = snap.initiative.sanitize_for_players_with_fog(
+            &snap.tokens,
+            &snap.scenes,
+            &snap.actors,
+            Some(scene_id),
+        );
+        assert_eq!(sanitized_after.entries.len(), 2);
+        assert_eq!(sanitized_after.active_entry_id, Some(2));
+
+        // Manual !visible_to_players always overrides revealed fog.
+        let mut manually_hidden = mon_t.clone();
+        manually_hidden.visible_to_players = false;
+        assert!(!token_visible_to_player(
+            &manually_hidden,
+            &snap.scenes,
+            &snap.actors,
+            "peer-1"
+        ));
+
+        // Simulate v16 DB (no fog_json column) and confirm migration to v17.
+        drop(reopened);
+        let path_v16 = temp_db_path("migrate_v16_v17");
+        let s16 = CampaignStore::create(&path_v16, "Legacy Crypt", DEFAULT_SYSTEM_ID).unwrap();
+        let sid16 = s16.load_snapshot().unwrap().active_scene_id.unwrap();
+        let _ = s16.create_token(sid16, "Scout", 5.0, 5.0, 1.0, "#3b82f6").unwrap();
+        drop(s16);
+
+        let conn = Connection::open(&path_v16).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE scenes_v16 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                default_grid_size REAL NOT NULL DEFAULT 64.0,
+                default_unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                default_unit_label TEXT NOT NULL DEFAULT 'cell',
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL
+            );
+            INSERT INTO scenes_v16 (id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom)
+                SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom FROM scenes;
+            PRAGMA foreign_keys = OFF;
+            DROP TABLE scenes;
+            ALTER TABLE scenes_v16 RENAME TO scenes;
+            PRAGMA foreign_keys = ON;
+            DELETE FROM schema_meta;
+            INSERT INTO schema_meta (version) VALUES (16);
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mig = CampaignStore::open(&path_v16).unwrap();
+        let ver: i64 = mig
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let mig_snap = mig.load_snapshot().unwrap();
+        assert_eq!(mig_snap.scenes.len(), 1);
+        assert!(!mig_snap.scenes[0].fog.enabled);
+        assert_eq!(mig_snap.tokens.len(), 1);
+
+        drop(mig);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path_v16);
     }
 }

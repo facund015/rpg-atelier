@@ -592,7 +592,17 @@ impl HostShared {
                     };
                     let _ = peer.tx.send(WireMessage::Broadcast(msg));
                     for tok in &linked_tokens {
-                        if !is_co_gm && !tok.visible_to_players {
+                        if !is_co_gm
+                            && !atelier_core::campaign::token_visible_to_player(
+                                tok,
+                                &snap.scenes,
+                                &merged_actors,
+                                peer_id,
+                            )
+                        {
+                            let _ = peer.tx.send(WireMessage::Broadcast(
+                                ServerBroadcast::TokenDeleted { token_id: tok.id },
+                            ));
                             continue;
                         }
                         let mut peer_tok = tok.clone();
@@ -618,7 +628,14 @@ impl HostShared {
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
                     let is_co_gm = co_gms.contains(peer_id);
-                    if !is_co_gm && !token.visible_to_players {
+                    if !is_co_gm
+                        && !atelier_core::campaign::token_visible_to_player(
+                            &token,
+                            &snap.scenes,
+                            &snap.actors,
+                            peer_id,
+                        )
+                    {
                         continue;
                     }
                     if let Some(asset_ref) = &asset {
@@ -650,7 +667,14 @@ impl HostShared {
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
                     let is_co_gm = co_gms.contains(peer_id);
-                    if !is_co_gm && !token.visible_to_players {
+                    if !is_co_gm
+                        && !atelier_core::campaign::token_visible_to_player(
+                            &token,
+                            &snap.scenes,
+                            &snap.actors,
+                            peer_id,
+                        )
+                    {
                         let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenDeleted {
                             token_id: token.id,
                         }));
@@ -676,18 +700,65 @@ impl HostShared {
                 }
             }
             ServerBroadcast::TokenMoved { token_id, x, y } => {
-                let is_visible = self
-                    .snapshot
-                    .read()
-                    .await
-                    .tokens
+                let snap = self.snapshot.read().await;
+                let Some(base_tok) = snap.tokens.iter().find(|t| t.id == token_id) else {
+                    return;
+                };
+                let mut moved_tok = base_tok.clone();
+                moved_tok.x = x;
+                moved_tok.y = y;
+                let fog_enabled = snap
+                    .scenes
                     .iter()
-                    .find(|t| t.id == token_id)
-                    .is_some_and(|t| t.visible_to_players);
+                    .find(|s| s.id == moved_tok.scene_id)
+                    .is_some_and(|s| s.fog.enabled);
+                let asset = if fog_enabled {
+                    match moved_tok.image_asset_hash.as_deref() {
+                        Some(hash) => self.published_assets.read().await.get(hash).cloned(),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let co_gms = self.co_gm_ids.read().await;
                 let peers = self.peers.lock().await;
                 for (peer_id, peer) in peers.iter() {
-                    if is_visible || co_gms.contains(peer_id) {
+                    let is_co_gm = co_gms.contains(peer_id);
+                    if is_co_gm {
+                        let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenMoved {
+                            token_id,
+                            x,
+                            y,
+                        }));
+                    } else if fog_enabled {
+                        if atelier_core::campaign::token_visible_to_player(
+                            &moved_tok,
+                            &snap.scenes,
+                            &snap.actors,
+                            peer_id,
+                        ) {
+                            if let Some(asset_ref) = &asset {
+                                let _ = peer.tx.send(WireMessage::Broadcast(
+                                    ServerBroadcast::AssetAvailable {
+                                        asset: asset_ref.clone(),
+                                    },
+                                ));
+                            }
+                            let mut peer_tok = moved_tok.clone();
+                            peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
+                                &peer_tok,
+                                &snap.actors,
+                                Some(peer_id.as_str()),
+                            );
+                            let _ = peer.tx.send(WireMessage::Broadcast(
+                                ServerBroadcast::TokenUpdated { token: peer_tok },
+                            ));
+                        } else {
+                            let _ = peer.tx.send(WireMessage::Broadcast(
+                                ServerBroadcast::TokenDeleted { token_id },
+                            ));
+                        }
+                    } else if moved_tok.visible_to_players {
                         let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenMoved {
                             token_id,
                             x,
@@ -774,9 +845,12 @@ impl HostShared {
                 let (full_init, player_init) = {
                     let mut snap = self.snapshot.write().await;
                     snap.initiative = initiative.clone();
-                    let sanitized = snap
-                        .initiative
-                        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id));
+                    let sanitized = snap.initiative.sanitize_for_players_with_fog(
+                        &snap.tokens,
+                        &snap.scenes,
+                        &snap.actors,
+                        snap.active_scene().map(|s| s.id),
+                    );
                     (initiative, sanitized)
                 };
                 let co_gms = self.co_gm_ids.read().await;
@@ -823,6 +897,90 @@ impl HostShared {
     fn emit(&self, ev: NetEvent) {
         self.events_tx.send(ev);
         (self.repaint)();
+    }
+
+    async fn reconcile_fog_visibility(
+        &self,
+        old_snap: &CampaignSnapshot,
+        new_snap: &CampaignSnapshot,
+    ) {
+        let any_fog = old_snap.scenes.iter().any(|s| s.fog.enabled)
+            || new_snap.scenes.iter().any(|s| s.fog.enabled);
+        if !any_fog {
+            return;
+        }
+        let published = self.published_assets.read().await;
+        let co_gms = self.co_gm_ids.read().await;
+        let peers = self.peers.lock().await;
+        let old_init = old_snap.initiative.sanitize_for_players_with_fog(
+            &old_snap.tokens,
+            &old_snap.scenes,
+            &old_snap.actors,
+            old_snap.active_scene().map(|s| s.id),
+        );
+        let new_init = new_snap.initiative.sanitize_for_players_with_fog(
+            &new_snap.tokens,
+            &new_snap.scenes,
+            &new_snap.actors,
+            new_snap.active_scene().map(|s| s.id),
+        );
+        let init_changed = old_init != new_init;
+        for (peer_id, peer) in peers.iter() {
+            if co_gms.contains(peer_id) {
+                continue;
+            }
+            for tok in &new_snap.tokens {
+                let Some(old_tok) = old_snap.tokens.iter().find(|t| t.id == tok.id) else {
+                    continue;
+                };
+                if !old_tok.visible_to_players || !tok.visible_to_players {
+                    continue;
+                }
+                let was_vis = atelier_core::campaign::token_visible_to_player(
+                    old_tok,
+                    &old_snap.scenes,
+                    &old_snap.actors,
+                    peer_id,
+                );
+                let now_vis = atelier_core::campaign::token_visible_to_player(
+                    tok,
+                    &new_snap.scenes,
+                    &new_snap.actors,
+                    peer_id,
+                );
+                if !was_vis && now_vis {
+                    if let Some(hash) = tok.image_asset_hash.as_deref() {
+                        if let Some(asset_ref) = published.get(hash) {
+                            let _ = peer.tx.send(WireMessage::Broadcast(
+                                ServerBroadcast::AssetAvailable {
+                                    asset: asset_ref.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    let mut peer_tok = tok.clone();
+                    peer_tok.health_bar = atelier_core::campaign::compute_token_health_bar(
+                        &peer_tok,
+                        &new_snap.actors,
+                        Some(peer_id.as_str()),
+                    );
+                    let _ = peer.tx.send(WireMessage::Broadcast(
+                        ServerBroadcast::TokenUpdated { token: peer_tok },
+                    ));
+                } else if was_vis && !now_vis {
+                    let _ = peer.tx.send(WireMessage::Broadcast(ServerBroadcast::TokenDeleted {
+                        token_id: tok.id,
+                    }));
+                }
+            }
+            if init_changed {
+                let _ = peer.tx.send(WireMessage::Broadcast(
+                    ServerBroadcast::InitiativeUpdated {
+                        initiative: new_init.clone(),
+                    },
+                ));
+            }
+        }
     }
 
     async fn is_actor_owner(&self, actor_id: i64, peer_id: &str) -> bool {
@@ -897,7 +1055,9 @@ fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str, is_co_gm: bool) -> 
         }
         return filtered;
     }
-    filtered.tokens.retain(|t| t.visible_to_players);
+    filtered.tokens.retain(|t| {
+        atelier_core::campaign::token_visible_to_player(t, &snap.scenes, &snap.actors, peer_id)
+    });
     for token in &mut filtered.tokens {
         token.health_bar =
             atelier_core::campaign::compute_token_health_bar(token, &snap.actors, Some(peer_id));
@@ -906,9 +1066,12 @@ fn snapshot_for_peer(snap: &CampaignSnapshot, peer_id: &str, is_co_gm: bool) -> 
         .actors
         .retain(|a| atelier_core::campaign::actor_accessible_to(a, peer_id));
     filtered.opposition_queue.retain(|c| challenge_visible_to(c, &filtered.actors, peer_id));
-    filtered.initiative = snap
-        .initiative
-        .sanitize_for_players(&snap.tokens, snap.active_scene().map(|s| s.id));
+    filtered.initiative = snap.initiative.sanitize_for_players_with_fog(
+        &snap.tokens,
+        &snap.scenes,
+        &snap.actors,
+        snap.active_scene().map(|s| s.id),
+    );
     filtered
 }
 
@@ -1767,11 +1930,13 @@ async fn run_host(
         match cmd {
             HostCommand::UpdateSnapshot(snap) => {
                 let new_targets = atelier_core::campaign::compute_public_targets(&snap);
-                let targets_changed = {
+                let (old_snap, new_snap, targets_changed) = {
                     let mut guard = handle.shared.snapshot.write().await;
                     let old_targets = atelier_core::campaign::compute_public_targets(&guard);
+                    let old_snap = guard.clone();
+                    let next_snap = (*snap).clone();
                     *guard = *snap;
-                    old_targets != new_targets
+                    (old_snap, next_snap, old_targets != new_targets)
                 };
                 if targets_changed {
                     handle
@@ -1783,6 +1948,10 @@ async fn run_host(
                         ))
                         .await;
                 }
+                handle
+                    .shared
+                    .reconcile_fog_visibility(&old_snap, &new_snap)
+                    .await;
             }
             HostCommand::PublishAsset { asset_hash, data } => {
                 if let Err(err) = handle.shared.publish_asset_blob(asset_hash, data).await {
@@ -1800,12 +1969,13 @@ async fn run_host(
                 if let Some(err) = publish_err {
                     handle.shared.emit(NetEvent::Error(err));
                 } else {
-                    let targets_update = {
+                    let (old_snap, new_snap, targets_update) = {
                         let mut snap = handle.shared.snapshot.write().await;
+                        let old_snap = snap.clone();
                         let old_targets = atelier_core::campaign::compute_public_targets(&snap);
                         upsert_active_scene(&mut snap, scene.clone());
                         let new_targets = atelier_core::campaign::compute_public_targets(&snap);
-                        (old_targets != new_targets).then_some(new_targets)
+                        (old_snap, snap.clone(), (old_targets != new_targets).then_some(new_targets))
                     };
                     let active_assets = handle.shared.refresh_active_assets().await;
                     handle
@@ -1823,6 +1993,10 @@ async fn run_host(
                             ))
                             .await;
                     }
+                    handle
+                        .shared
+                        .reconcile_fog_visibility(&old_snap, &new_snap)
+                        .await;
                 }
             }
             HostCommand::PublishMap { map, data } => {
@@ -1919,6 +2093,7 @@ async fn run_host(
             }
             HostCommand::Broadcast(mut broadcast) => {
                 let mut targets_update: Option<Vec<PublicTarget>> = None;
+                let mut fog_reconcile: Option<(CampaignSnapshot, CampaignSnapshot)> = None;
                 match &mut broadcast {
                     ServerBroadcast::SceneUpdated {
                         scene,
@@ -1926,6 +2101,7 @@ async fn run_host(
                     } => {
                         {
                             let mut snap = handle.shared.snapshot.write().await;
+                            let old_snap = snap.clone();
                             let old_targets =
                                 atelier_core::campaign::compute_public_targets(&snap);
                             upsert_active_scene(&mut snap, scene.clone());
@@ -1934,6 +2110,7 @@ async fn run_host(
                             if old_targets != new_targets {
                                 targets_update = Some(new_targets);
                             }
+                            fog_reconcile = Some((old_snap, snap.clone()));
                         }
                         let refreshed = handle.shared.refresh_active_assets().await;
                         if active_assets.is_empty() {
@@ -1989,6 +2166,12 @@ async fn run_host(
                         .broadcast_all(WireMessage::Broadcast(
                             ServerBroadcast::PublicTargetsUpdated { targets },
                         ))
+                        .await;
+                }
+                if let Some((old_snap, new_snap)) = fog_reconcile {
+                    handle
+                        .shared
+                        .reconcile_fog_visibility(&old_snap, &new_snap)
                         .await;
                 }
             }
@@ -2607,6 +2790,7 @@ mod tests {
                     1.0,
                     0,
                 )],
+                fog: atelier_core::campaign::SceneFogOfWar::default(),
             }],
             tokens: vec![TokenRecord {
                 id: 1,
@@ -4681,6 +4865,7 @@ mod tests {
                 camera_center_y: None,
                 camera_zoom: None,
                 placements: Vec::new(),
+                fog: atelier_core::campaign::SceneFogOfWar::default(),
             }],
             tokens: vec![
                 atelier_core::campaign::TokenRecord {
@@ -4956,6 +5141,7 @@ mod tests {
                 camera_center_y: None,
                 camera_zoom: None,
                 placements: Vec::new(),
+                fog: atelier_core::campaign::SceneFogOfWar::default(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -5841,6 +6027,7 @@ mod tests {
                     102, 10, &map2, 848.0, 0.0, 1.0, 1,
                 ),
             ],
+            fog: atelier_core::campaign::SceneFogOfWar::default(),
         };
         let scene2 = SceneRecord {
             id: 20,
@@ -5852,6 +6039,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: vec![],
+            fog: atelier_core::campaign::SceneFogOfWar::default(),
         };
         let snapshot = CampaignSnapshot {
             metadata: CampaignMetadata {
@@ -6042,6 +6230,7 @@ mod tests {
             camera_center_y: None,
             camera_zoom: None,
             placements: vec![],
+            fog: atelier_core::campaign::SceneFogOfWar::default(),
         }
     }
 
@@ -6760,5 +6949,297 @@ mod tests {
         let _ = task_a.await;
         let _ = task_b.await;
         let _ = host.router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fog_of_war_sync_filters_welcome_reveal_hide_move_and_auth() {
+        let n = NET_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_fog_net_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let host_key = [42u8; 32];
+        let player_key = [7u8; 32];
+        let player_peer_id = crate::protocol::peer_id_for_secret_key(&player_key);
+
+        let mut fog = atelier_core::campaign::SceneFogOfWar::default();
+        fog.enabled = true;
+        fog.default_hidden = true;
+        let mut scene = sample_scene(1, "Sun Vault");
+        scene.fog = fog;
+
+        let pc = ActorRecord {
+            id: 1,
+            name: String::from("Kestrel"),
+            owner_peer_id: Some(player_peer_id.clone()),
+            owner_name: Some(String::from("Player")),
+            sheet_json: String::from(r#"{"actor_kind":"pc"}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mon = ActorRecord {
+            id: 2,
+            name: String::from("Cave Stalker"),
+            owner_peer_id: None,
+            owner_name: None,
+            sheet_json: String::from(r#"{"actor_kind":"monster"}"#),
+            rev: 1,
+            vault_linked: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let snapshot = CampaignSnapshot {
+            metadata: CampaignMetadata {
+                id: 1,
+                name: String::from("Fog Lobby"),
+                created_at: 1,
+                system_id: String::from(DEFAULT_SYSTEM_ID),
+                ddb_campaign_id: None,
+            },
+            active_scene_id: Some(1),
+            maps: vec![],
+            scenes: vec![scene.clone()],
+            tokens: vec![
+                TokenRecord {
+                    id: 10,
+                    scene_id: 1,
+                    label: String::from("Kestrel"),
+                    x: 10.0,
+                    y: 10.0,
+                    size: 1.0,
+                    color: String::from("#3b82f6"),
+                    actor_id: Some(1),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+                TokenRecord {
+                    id: 11,
+                    scene_id: 1,
+                    label: String::from("Cave Stalker"),
+                    x: 200.0,
+                    y: 200.0,
+                    size: 1.0,
+                    color: String::from("#ef4444"),
+                    actor_id: Some(2),
+                    image_asset_hash: None,
+                    visible_to_players: true,
+                    health_bar: None,
+                },
+            ],
+            log_entries: vec![],
+            actors: vec![pc, mon],
+            system_config: None,
+            opposition_queue: vec![],
+            compendium_snapshots: vec![],
+            public_targets: vec![],
+            initiative: InitiativeState {
+                active: true,
+                round: 1,
+                active_entry_id: Some(2),
+                entries: vec![
+                    atelier_core::campaign::InitiativeEntry {
+                        id: 1,
+                        name: String::from("Kestrel"),
+                        actor_id: Some(1),
+                        token_id: Some(10),
+                        initiative: 14,
+                        tiebreaker: 2,
+                        actor_kind: String::from("pc"),
+                        sort_order: 0,
+                        hidden_from_players: false,
+                    },
+                    atelier_core::campaign::InitiativeEntry {
+                        id: 2,
+                        name: String::from("Cave Stalker"),
+                        actor_id: Some(2),
+                        token_id: Some(11),
+                        initiative: 10,
+                        tiebreaker: 1,
+                        actor_kind: String::from("monster"),
+                        sort_order: 1,
+                        hidden_from_players: false,
+                    },
+                ],
+            },
+        };
+
+        let (host_ev_tx, host_ev_rx) = std_mpsc::channel();
+        let (host, host_addr) = bind_host_with_preset_and_co_gms(
+            host_key,
+            snapshot,
+            vec![],
+            HashSet::new(),
+            host_ev_tx,
+            Arc::new(|| {}),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (pl_cmd_tx, mut pl_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (pl_ev_tx, pl_ev_rx) = std_mpsc::channel();
+        let target = InviteTarget::Addr(host_addr);
+        let cache_for_client = cache_dir.clone();
+        let client_task = tokio::spawn(async move {
+            run_client_with_preset(
+                String::from("Player"),
+                String::from("#3b82f6"),
+                player_key,
+                target,
+                cache_for_client,
+                1024 * 1024,
+                &mut pl_cmd_rx,
+                pl_ev_tx,
+                Arc::new(|| {}),
+                false,
+            )
+            .await
+        });
+
+        // 1. Welcome keeps owned token in fog, hides unowned monster from tokens/targets/initiative.
+        let mut welcomed = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !welcomed && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientConnected { snapshot, .. }) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                assert_eq!(snapshot.tokens.len(), 1);
+                assert_eq!(snapshot.tokens[0].id, 10);
+                assert!(!snapshot.public_targets.iter().any(|t| t.actor_id == 2));
+                assert_eq!(snapshot.initiative.entries.len(), 1);
+                assert_eq!(snapshot.initiative.active_entry_id, None);
+                welcomed = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(welcomed);
+
+        // 2. Standard player sending UpdateSceneFog is rejected.
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::GmAction(
+            Box::new(GmActionRequest::UpdateSceneFog {
+                scene_id: 1,
+                fog: atelier_core::campaign::SceneFogOfWar::default(),
+            }),
+        )));
+        let mut saw_reject = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_reject && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::Rejected { .. })) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                saw_reject = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_reject);
+
+        // 3. GM reveals monster region -> player sees TokenUpdated, PublicTargetsUpdated, InitiativeUpdated.
+        let mut revealed_scene = scene.clone();
+        revealed_scene.fog.push_op(atelier_core::campaign::FogOp {
+            mode: atelier_core::campaign::FogMode::Reveal,
+            shape: atelier_core::campaign::FogShape::Rect {
+                min_x: 150.0,
+                min_y: 150.0,
+                max_x: 250.0,
+                max_y: 250.0,
+            },
+        });
+        let old_snap = host.shared.snapshot.read().await.clone();
+        let new_targets = {
+            let mut guard = host.shared.snapshot.write().await;
+            upsert_active_scene(&mut guard, revealed_scene.clone());
+            atelier_core::campaign::compute_public_targets(&guard)
+        };
+        let new_snap = host.shared.snapshot.read().await.clone();
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::SceneUpdated {
+                scene: revealed_scene.clone(),
+                active_assets: vec![],
+            }))
+            .await;
+        host.shared
+            .broadcast_all(WireMessage::Broadcast(ServerBroadcast::PublicTargetsUpdated {
+                targets: new_targets,
+            }))
+            .await;
+        host.shared.reconcile_fog_visibility(&old_snap, &new_snap).await;
+
+        let (mut saw_tok_up, mut saw_tgt, mut saw_init) = (false, false, false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(saw_tok_up && saw_tgt && saw_init) && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(msg)) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                match msg {
+                    ServerBroadcast::TokenUpdated { token } if token.id == 11 => saw_tok_up = true,
+                    ServerBroadcast::PublicTargetsUpdated { targets }
+                        if targets.iter().any(|t| t.actor_id == 2) =>
+                    {
+                        saw_tgt = true;
+                    }
+                    ServerBroadcast::InitiativeUpdated { initiative }
+                        if initiative.entries.len() == 2 =>
+                    {
+                        saw_init = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_tok_up && saw_tgt && saw_init);
+
+        // 4. Moving monster back into fog sends TokenDeleted to player.
+        host.shared
+            .broadcast_server_message(ServerBroadcast::TokenMoved {
+                token_id: 11,
+                x: 900.0,
+                y: 900.0,
+            })
+            .await;
+        let mut saw_del = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_del && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::ClientBroadcast(ServerBroadcast::TokenDeleted { token_id })) =
+                pl_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                if token_id == 11 {
+                    saw_del = true;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_del);
+
+        // 5. Promoted Co-GM sending UpdateSceneFog is forwarded as RemoteGmAction.
+        apply_set_co_gm(&host.shared, player_peer_id, true).await;
+        let _ = pl_cmd_tx.send(ClientCommand::SendRequest(ClientRequest::GmAction(
+            Box::new(GmActionRequest::UpdateSceneFog {
+                scene_id: 1,
+                fog: atelier_core::campaign::SceneFogOfWar::default(),
+            }),
+        )));
+        let mut saw_cogm_fog = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_cogm_fog && tokio::time::Instant::now() < deadline {
+            if let Ok(NetEvent::RemoteGmAction { action, .. }) =
+                host_ev_rx.recv_timeout(std::time::Duration::from_millis(25))
+            {
+                if matches!(*action, GmActionRequest::UpdateSceneFog { scene_id: 1, .. }) {
+                    saw_cogm_fog = true;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_cogm_fog);
+
+        let _ = pl_cmd_tx.send(ClientCommand::Disconnect);
+        let _ = client_task.await;
+        let _ = host.router.shutdown().await;
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

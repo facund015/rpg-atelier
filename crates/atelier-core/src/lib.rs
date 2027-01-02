@@ -6,6 +6,7 @@ pub mod combat;
 pub mod compendium;
 pub mod ddb_accounts;
 pub mod dice;
+pub mod fog;
 pub mod grid;
 pub mod importers;
 pub mod inventory;
