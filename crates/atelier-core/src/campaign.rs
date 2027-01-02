@@ -2,6 +2,9 @@ use crate::assets::PreparedImage;
 use crate::compendium::CompendiumEntry;
 pub use crate::fog::{FogMode, FogOp, FogShape, SceneFogOfWar};
 pub use crate::grid::MapKind;
+pub use crate::overlays::{
+    AoeShape, AoeTemplate, FreehandStroke, SceneOverlayOp, SceneOverlays,
+};
 use crate::grid::GridKind;
 use crate::system_pack::{
     assemble_pack, builtin_pack, default_pack_selection, FieldKind, PackError, PackManifest,
@@ -15,7 +18,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 pub const MIN_TOKEN_SIZE: f32 = 0.05;
 pub const MIN_MAP_SCALE: f32 = 0.1;
 pub const MAX_MAP_SCALE: f32 = 8.0;
@@ -240,6 +243,8 @@ pub struct SceneRecord {
     pub placements: Vec<SceneMapPlacement>,
     #[serde(default)]
     pub fog: SceneFogOfWar,
+    #[serde(default)]
+    pub overlays: SceneOverlays,
 }
 
 impl SceneRecord {
@@ -1004,7 +1009,8 @@ impl CampaignStore {
                 camera_center_x REAL,
                 camera_center_y REAL,
                 camera_zoom REAL,
-                fog_json TEXT NOT NULL DEFAULT ''
+                fog_json TEXT NOT NULL DEFAULT '',
+                overlays_json TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS scene_maps (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1225,6 +1231,9 @@ impl CampaignStore {
         if version < 17 {
             migrate_v16_to_v17(&mut conn)?;
         }
+        if version < 18 {
+            migrate_v17_to_v18(&mut conn)?;
+        }
         ensure_scene_maps_grid_columns(&mut conn)?;
         refresh_builtin_dnd5e_pack(&mut conn)?;
 
@@ -1369,7 +1378,7 @@ impl CampaignStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut scene_stmt = self.conn.prepare(
-            "SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom, fog_json FROM scenes ORDER BY id ASC",
+            "SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom, fog_json, overlays_json FROM scenes ORDER BY id ASC",
         )?;
         let mut scenes = scene_stmt
             .query_map([], |r| {
@@ -1379,6 +1388,14 @@ impl CampaignStore {
                 } else {
                     serde_json::from_str::<SceneFogOfWar>(&fog_raw)
                         .map(|f| f.sanitize())
+                        .unwrap_or_default()
+                };
+                let overlays_raw: String = r.get(9)?;
+                let overlays = if overlays_raw.trim().is_empty() {
+                    SceneOverlays::default()
+                } else {
+                    serde_json::from_str::<SceneOverlays>(&overlays_raw)
+                        .map(|o| o.sanitize())
                         .unwrap_or_default()
                 };
                 Ok(SceneRecord {
@@ -1392,6 +1409,7 @@ impl CampaignStore {
                     camera_zoom: r.get(7)?,
                     placements: Vec::new(),
                     fog,
+                    overlays,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1938,7 +1956,33 @@ impl CampaignStore {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         })
+    }
+
+    pub fn update_scene_overlays(
+        &self,
+        scene_id: i64,
+        overlays: &SceneOverlays,
+    ) -> Result<SceneOverlays, StorageError> {
+        let sanitized = overlays.sanitize();
+        let overlays_json = if sanitized.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&sanitized).map_err(|e| {
+                StorageError::Validation(format!("failed to serialize overlays: {e}"))
+            })?
+        };
+        let rows = self.conn.execute(
+            "UPDATE scenes SET overlays_json = ?1 WHERE id = ?2",
+            params![overlays_json, scene_id],
+        )?;
+        if rows == 0 {
+            return Err(StorageError::Validation(format!(
+                "scene {scene_id} does not exist"
+            )));
+        }
+        Ok(sanitized)
     }
 
     pub fn update_scene_fog(
@@ -3262,6 +3306,30 @@ fn migrate_v16_to_v17(conn: &mut Connection) -> Result<(), StorageError> {
         "
         DELETE FROM schema_meta;
         INSERT INTO schema_meta (version) VALUES (17);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v17_to_v18(conn: &mut Connection) -> Result<(), StorageError> {
+    let has_overlays_json = {
+        let mut stmt = conn.prepare("PRAGMA table_info(scenes)")?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "overlays_json")
+    };
+    let tx = conn.transaction()?;
+    if !has_overlays_json {
+        tx.execute_batch(
+            "ALTER TABLE scenes ADD COLUMN overlays_json TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    tx.execute_batch(
+        "
+        DELETE FROM schema_meta;
+        INSERT INTO schema_meta (version) VALUES (18);
         ",
     )?;
     tx.commit()?;
@@ -5130,6 +5198,7 @@ mod tests {
                 camera_zoom: None,
                 placements: Vec::new(),
                 fog: SceneFogOfWar::default(),
+                overlays: SceneOverlays::default(),
             }],
             tokens: vec![
                 TokenRecord {
@@ -6530,5 +6599,132 @@ mod tests {
         drop(mig);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&path_v16);
+    }
+
+    #[test]
+    fn persists_scene_overlays_and_migrates_v17_to_v18() {
+        let path = temp_db_path("overlays_v18");
+        let store = CampaignStore::create(&path, "Overlay Vault", DEFAULT_SYSTEM_ID).unwrap();
+        let scene_id = store.load_snapshot().unwrap().active_scene_id.unwrap();
+
+        let overlays = SceneOverlays {
+            next_id: 1,
+            templates: vec![
+                AoeTemplate {
+                    id: 0,
+                    owner_peer_id: String::from("peer-a"),
+                    color: String::from("#4f8cf5"),
+                    shape: AoeShape::Circle {
+                        origin: [100.0, 120.0],
+                        radius: 64.0,
+                    },
+                },
+                AoeTemplate {
+                    id: 0,
+                    owner_peer_id: String::from("gm"),
+                    color: String::from("invalid"),
+                    shape: AoeShape::Cone {
+                        origin: [0.0, 0.0],
+                        target: [128.0, 0.0],
+                        angle_deg: 90.0,
+                    },
+                },
+                AoeTemplate {
+                    id: 0,
+                    owner_peer_id: String::from("peer-b"),
+                    color: String::from("#48B884"),
+                    shape: AoeShape::Line {
+                        origin: [0.0, 0.0],
+                        target: [200.0, 0.0],
+                        width: 24.0,
+                    },
+                },
+                AoeTemplate {
+                    id: 0,
+                    owner_peer_id: String::from("gm"),
+                    color: String::from("#E56B6F"),
+                    shape: AoeShape::Square {
+                        min_x: 50.0,
+                        min_y: 60.0,
+                        max_x: 114.0,
+                        max_y: 124.0,
+                    },
+                },
+            ],
+            drawings: vec![FreehandStroke {
+                id: 0,
+                owner_peer_id: String::from("peer-a"),
+                color: String::from("#d9824c"),
+                width: 99.0,
+                points: vec![[0.0, 0.0], [1.0, 0.0], [30.0, 20.0], [f32::NAN, 0.0], [60.0, 20.0]],
+            }],
+        };
+
+        let saved = store.update_scene_overlays(scene_id, &overlays).unwrap();
+        assert_eq!(saved.templates.len(), 4);
+        assert_eq!(saved.drawings.len(), 1);
+        assert_eq!(saved.templates[1].color, "#D4A34F");
+        assert_eq!(saved.drawings[0].width, crate::overlays::MAX_STROKE_WIDTH);
+        drop(store);
+
+        let reopened = CampaignStore::open(&path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert_eq!(snap.scenes[0].overlays, saved);
+        assert!(snap.scenes[0].overlays.next_id > 5);
+        drop(reopened);
+
+        // Simulate a schema v17 DB (no overlays_json column) and verify v17 -> v18 migration.
+        let path_v17 = temp_db_path("migrate_v17_v18");
+        let s17 = CampaignStore::create(&path_v17, "Legacy v17", DEFAULT_SYSTEM_ID).unwrap();
+        let sid17 = s17.load_snapshot().unwrap().active_scene_id.unwrap();
+        let mut fog = SceneFogOfWar::default();
+        fog.enabled = true;
+        s17.update_scene_fog(sid17, &fog).unwrap();
+        s17.create_token(sid17, "Warden", 10.0, 20.0, 1.0, "#3b82f6").unwrap();
+        s17.grant_co_gm("peer-co", "Co").unwrap();
+        drop(s17);
+
+        let conn = Connection::open(&path_v17).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE scenes_v17 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                default_grid_size REAL NOT NULL DEFAULT 64.0,
+                default_unit_per_cell REAL NOT NULL DEFAULT 1.0,
+                default_unit_label TEXT NOT NULL DEFAULT 'cell',
+                camera_center_x REAL,
+                camera_center_y REAL,
+                camera_zoom REAL,
+                fog_json TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO scenes_v17 (id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom, fog_json)
+                SELECT id, name, default_grid_size, default_unit_per_cell, default_unit_label, camera_center_x, camera_center_y, camera_zoom, fog_json FROM scenes;
+            PRAGMA foreign_keys = OFF;
+            DROP TABLE scenes;
+            ALTER TABLE scenes_v17 RENAME TO scenes;
+            PRAGMA foreign_keys = ON;
+            DELETE FROM schema_meta;
+            INSERT INTO schema_meta (version) VALUES (17);
+            ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mig = CampaignStore::open(&path_v17).unwrap();
+        let ver: i64 = mig
+            .conn
+            .query_row("SELECT version FROM schema_meta LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let mig_snap = mig.load_snapshot().unwrap();
+        assert!(mig_snap.scenes[0].fog.enabled);
+        assert!(mig_snap.scenes[0].overlays.is_empty());
+        assert_eq!(mig_snap.tokens.len(), 1);
+        assert_eq!(mig.list_co_gms().unwrap().len(), 1);
+        drop(mig);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path_v17);
     }
 }

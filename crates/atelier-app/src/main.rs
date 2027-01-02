@@ -15,8 +15,10 @@ use atelier_core::campaign::{
     token_visible_to_player, ActorRecord, AssetRecord, CampaignSnapshot, CampaignStore,
     CoGmRecord, CompendiumSnapshot, DraftResolution, FogMode, FogOp, InitiativeEntry,
     InitiativeState, MapRecord, OppositionChallenge, PendingDraftConflict, SceneFogOfWar,
-    SceneRecord, SystemConfigRecord, TokenRecord, EVERYONE_OWNER_ID, MAX_MAP_SCALE, MIN_MAP_SCALE,
+    SceneOverlayOp, SceneOverlays, SceneRecord, SystemConfigRecord, TokenRecord,
+    EVERYONE_OWNER_ID, MAX_MAP_SCALE, MIN_MAP_SCALE,
 };
+use atelier_core::overlays::{AoeShape, MAX_TEMPLATE_SPAN, MIN_TEMPLATE_SPAN};
 use atelier_core::campaigns::{SavedCampaign, SavedCampaignsStore};
 use atelier_core::character_vault::{
     CharacterVaultStore, LocalCharacter, VaultSyncStatus, GM_VAULT_PROFILE_ID,
@@ -115,7 +117,8 @@ use atelier_net::session::{
     ClientCommand, HostCommand, NetBridge, NetEvent, RepaintFn, UploadAckSender,
 };
 use canvas::{
-    CanvasAction, CanvasInputMode, CanvasState, CanvasTool, DetectedInputDevice, FogToolShape,
+    ActivePing, AoeToolKind, CanvasAction, CanvasInputMode, CanvasState, CanvasTool,
+    DetectedInputDevice, DrawToolMode, FogToolShape, OVERLAY_COLOR_SWATCHES,
 };
 use eframe::egui;
 use egui_phosphor::regular as icons;
@@ -1098,11 +1101,74 @@ struct AtelierApp {
     session_version_warning: Option<String>,
 }
 
+fn keybind_groups(
+    is_macos: bool,
+) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+    if is_macos {
+        &[
+            (
+                "Map Pings",
+                &[
+                    ("Shift + Click", "Ping map location (any tool)"),
+                    ("Hold Click (Select)", "Stationary press (0.35 s) pings map location"),
+                    ("Shift + Option + Click", "Ping and pull peers' cameras (GM / Co-GM)"),
+                ],
+            ),
+            (
+                "Canvas Navigation",
+                &[
+                    ("Space / Middle / Right Drag", "Pan battlemap camera"),
+                    ("Cmd + Scroll / Pinch", "Zoom around cursor"),
+                ],
+            ),
+            (
+                "Tools & Editing",
+                &[
+                    ("Hold Option", "Bypass grid snapping (Ruler, AoE, Fog)"),
+                    ("Double-Click Map", "Select placed map for editing (GM / Co-GM)"),
+                    ("Delete", "Delete selected AoE template"),
+                    ("Return", "Commit Fog of War polygon (3+ vertices)"),
+                    ("Esc", "Cancel active draft, clear selection, or close modal"),
+                ],
+            ),
+        ]
+    } else {
+        &[
+            (
+                "Map Pings",
+                &[
+                    ("Shift + Click", "Ping map location (any tool)"),
+                    ("Hold Click (Select)", "Stationary press (0.35 s) pings map location"),
+                    ("Shift + Alt + Click", "Ping and pull peers' cameras (GM / Co-GM)"),
+                ],
+            ),
+            (
+                "Canvas Navigation",
+                &[
+                    ("Space / Middle / Right Drag", "Pan battlemap camera"),
+                    ("Ctrl + Scroll / Pinch", "Zoom around cursor"),
+                ],
+            ),
+            (
+                "Tools & Editing",
+                &[
+                    ("Hold Alt", "Bypass grid snapping (Ruler, AoE, Fog)"),
+                    ("Double-Click Map", "Select placed map for editing (GM / Co-GM)"),
+                    ("Delete / Backspace", "Delete selected AoE template"),
+                    ("Enter", "Commit Fog of War polygon (3+ vertices)"),
+                    ("Esc", "Cancel active draft, clear selection, or close modal"),
+                ],
+            ),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsTab {
     #[default]
     Appearance,
     Controls,
+    Keybinds,
     Updates,
 }
 
@@ -1880,6 +1946,8 @@ impl AtelierApp {
         self.editing_map_defaults = None;
         self.canvas.clear_placement_selection();
         self.canvas.clear_fog_draft();
+        self.canvas.clear_overlay_drafts();
+        self.canvas.clear_pings();
         self.canvas.fog_preview_as_player = false;
         self.fog_undo_stacks.clear();
         self.camera_dirty_since = None;
@@ -10613,6 +10681,7 @@ impl AtelierApp {
                 (scene.id, scene.union_world_bounds(&snap.maps), saved)
             })
         });
+        self.canvas.cancel_camera_pan();
         if let Some((scene_id, bounds, saved)) = scene_cam {
             if let Some((cx, cy, zoom)) = saved {
                 self.canvas.camera.center = egui::vec2(cx, cy);
@@ -11105,6 +11174,8 @@ impl AtelierApp {
         self.canvas.set_selected_tokens(retained);
         self.canvas.clear_placement_selection();
         self.canvas.clear_fog_draft();
+        self.canvas.clear_overlay_drafts();
+        self.canvas.clear_pings();
         self.canvas.clear_ruler();
         self.map_decode_gen += 1;
         self.pending_map_decodes.clear();
@@ -11202,6 +11273,112 @@ impl AtelierApp {
             });
         if let Some(prev) = popped {
             self.apply_scene_fog(scene_id, prev, false);
+        }
+    }
+
+    fn apply_scene_overlay_op(&mut self, scene_id: i64, op: SceneOverlayOp) {
+        if self.is_remote_player {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::MutateSceneOverlay { scene_id, op },
+            ));
+            return;
+        }
+        let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) else {
+            return;
+        };
+        let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) else {
+            return;
+        };
+        let mut next = sc.overlays.clone();
+        let changed = match next.apply_op(op, "gm", true) {
+            Ok(c) => c,
+            Err(err) => {
+                self.status_message = err;
+                return;
+            }
+        };
+        if !changed {
+            return;
+        }
+        let saved = match store.update_scene_overlays(scene_id, &next) {
+            Ok(o) => o,
+            Err(err) => {
+                self.status_message = format!("Overlay save error: {err}");
+                return;
+            }
+        };
+        sc.overlays = saved.clone();
+        if self.canvas.selected_template_id.is_some_and(|sid| {
+            !saved.templates.iter().any(|t| t.id == sid)
+        }) {
+            self.canvas.selected_template_id = None;
+        }
+        if self.net.is_hosting() {
+            self.net.send_host(HostCommand::Broadcast(
+                ServerBroadcast::SceneOverlaysUpdated {
+                    scene_id,
+                    overlays: saved,
+                },
+            ));
+        }
+    }
+
+    fn emit_local_ping(
+        &mut self,
+        scene_id: i64,
+        x: f32,
+        y: f32,
+        pull_camera: bool,
+        now_secs: f64,
+    ) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let pull = pull_camera && self.has_gm_access();
+        let (peer_id, nickname, color_hex) = if self.is_remote_player {
+            let prof = self.user_profiles.active();
+            (
+                self.local_peer_id(),
+                prof.display_name.clone(),
+                prof.accent_color.clone(),
+            )
+        } else {
+            let c = theme::accent();
+            (
+                String::from("gm"),
+                String::from("GM"),
+                format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()),
+            )
+        };
+        self.canvas.push_ping(ActivePing {
+            scene_id,
+            world: egui::pos2(x, y),
+            color: canvas::parse_hex_color(&color_hex),
+            nickname: nickname.clone(),
+            started_at: now_secs,
+            pull_camera: pull,
+        });
+        if self.is_remote_player {
+            self.net.send_client(ClientCommand::SendRequest(
+                ClientRequest::SendPing {
+                    scene_id,
+                    x,
+                    y,
+                    pull_camera: pull,
+                },
+            ));
+        } else if self.net.is_hosting() {
+            self.net.send_host(HostCommand::Broadcast(
+                ServerBroadcast::PingEmitted {
+                    scene_id,
+                    peer_id,
+                    nickname,
+                    color: color_hex,
+                    x,
+                    y,
+                    pull_camera: pull,
+                },
+            ));
         }
     }
 
@@ -12853,6 +13030,103 @@ impl AtelierApp {
                     }
                 }
             }
+            NetEvent::RemoteMutateSceneOverlay {
+                peer_id,
+                scene_id,
+                op,
+            } => {
+                if !self.is_host() {
+                    return;
+                }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
+                let mut reject_reason: Option<String> = None;
+                let mut broadcast_payload: Option<SceneOverlays> = None;
+                if let (Some(store), Some(snap)) = (&self.store, &mut self.snapshot) {
+                    if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                        let mut next = sc.overlays.clone();
+                        match next.apply_op(op, &peer_id, is_co_gm) {
+                            Ok(true) => match store.update_scene_overlays(scene_id, &next) {
+                                Ok(saved) => {
+                                    sc.overlays = saved.clone();
+                                    broadcast_payload = Some(saved);
+                                }
+                                Err(err) => {
+                                    reject_reason = Some(format!("overlay save error: {err}"));
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(reason) => {
+                                reject_reason = Some(reason);
+                            }
+                        }
+                    } else {
+                        reject_reason = Some(String::from("overlay target scene does not exist"));
+                    }
+                }
+                if let Some(reason) = reject_reason {
+                    self.net
+                        .send_host(HostCommand::RejectPeer { peer_id, reason });
+                } else if let Some(overlays) = broadcast_payload {
+                    if self.canvas.selected_template_id.is_some_and(|sid| {
+                        !overlays.templates.iter().any(|t| t.id == sid)
+                    }) {
+                        self.canvas.selected_template_id = None;
+                    }
+                    self.net.send_host(HostCommand::Broadcast(
+                        ServerBroadcast::SceneOverlaysUpdated { scene_id, overlays },
+                    ));
+                }
+            }
+            NetEvent::RemoteSendPing {
+                peer_id,
+                nickname,
+                color,
+                scene_id,
+                x,
+                y,
+                pull_camera,
+            } => {
+                if !self.is_host() {
+                    return;
+                }
+                let is_co_gm = self.is_co_gm_peer(&peer_id);
+                if pull_camera && !is_co_gm {
+                    self.net.send_host(HostCommand::RejectPeer {
+                        peer_id,
+                        reason: String::from("only GM or Co-GM can pull cameras"),
+                    });
+                    return;
+                }
+                let is_active = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.active_scene_id == Some(scene_id));
+                if !is_active || !x.is_finite() || !y.is_finite() {
+                    return;
+                }
+                self.canvas.push_ping(ActivePing {
+                    scene_id,
+                    world: egui::pos2(x, y),
+                    color: canvas::parse_hex_color(&color),
+                    nickname: nickname.clone(),
+                    started_at: -1.0,
+                    pull_camera,
+                });
+                if pull_camera {
+                    self.canvas.pan_camera_to(egui::vec2(x, y));
+                }
+                self.net.send_host(HostCommand::Broadcast(
+                    ServerBroadcast::PingEmitted {
+                        scene_id,
+                        peer_id,
+                        nickname,
+                        color,
+                        x,
+                        y,
+                        pull_camera,
+                    },
+                ));
+            }
             NetEvent::RemoteSubmitExternalRoll {
                 peer_id,
                 nickname,
@@ -13628,12 +13902,57 @@ impl AtelierApp {
                             if prev_active_id != Some(active_id) {
                                 self.canvas.clear_placement_selection();
                                 self.canvas.clear_fog_draft();
+                                self.canvas.clear_overlay_drafts();
+                                self.canvas.clear_pings();
                             }
                             should_restore_camera =
                                 prev_active_id != Some(active_id) || prev_hashes != new_hashes;
                         }
                         if should_restore_camera {
                             self.restore_active_scene_camera();
+                        }
+                    }
+                    ServerBroadcast::SceneOverlaysUpdated { scene_id, overlays } => {
+                        if let Some(snap) = &mut self.snapshot {
+                            if let Some(sc) = snap.scenes.iter_mut().find(|s| s.id == scene_id) {
+                                sc.overlays = overlays;
+                                if self.canvas.selected_template_id.is_some_and(|sid| {
+                                    !sc.overlays.templates.iter().any(|t| t.id == sid)
+                                }) {
+                                    self.canvas.selected_template_id = None;
+                                }
+                            }
+                        }
+                    }
+                    ServerBroadcast::PingEmitted {
+                        scene_id,
+                        peer_id,
+                        nickname,
+                        color,
+                        x,
+                        y,
+                        pull_camera,
+                    } => {
+                        if peer_id == self.local_peer_id() {
+                            return;
+                        }
+                        let is_active = self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.active_scene_id == Some(scene_id));
+                        if !is_active || !x.is_finite() || !y.is_finite() {
+                            return;
+                        }
+                        self.canvas.push_ping(ActivePing {
+                            scene_id,
+                            world: egui::pos2(x, y),
+                            color: canvas::parse_hex_color(&color),
+                            nickname,
+                            started_at: -1.0,
+                            pull_camera,
+                        });
+                        if pull_camera {
+                            self.canvas.pan_camera_to(egui::vec2(x, y));
                         }
                     }
                     ServerBroadcast::SceneDeleted {
@@ -14379,6 +14698,9 @@ impl AtelierApp {
         let mut pending_remote_placement: Option<(i64, atelier_core::campaign::SceneMapPlacement)> =
             None;
         let mut pending_fog_op: Option<(i64, FogOp)> = None;
+        let mut pending_overlay_op: Option<(i64, SceneOverlayOp)> = None;
+        let mut pending_ping: Option<(i64, f32, f32, bool)> = None;
+        let ui_time = ctx.input(|i| i.time);
         if !has_gm {
             self.canvas.fog_preview_as_player = false;
             if self.canvas.tool == CanvasTool::Fog {
@@ -14386,6 +14708,11 @@ impl AtelierApp {
             }
         }
         self.canvas.fog_viewer_is_gm = has_gm;
+        self.canvas.local_owner_id = if is_remote {
+            local_peer.clone()
+        } else {
+            String::from("gm")
+        };
         let canvas_rect = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::bg_canvas()))
             .show_inside(ui, |ui| {
@@ -14473,6 +14800,12 @@ impl AtelierApp {
                                 pending_fog_op = Some((scene_id, op));
                             }
                         }
+                        CanvasAction::OverlayOpCommitted(op) => {
+                            pending_overlay_op = Some((scene_id, op));
+                        }
+                        CanvasAction::PingRequested { x, y, pull_camera } => {
+                            pending_ping = Some((scene_id, x, y, pull_camera));
+                        }
                     }
                 }
                 if placement_dirty {
@@ -14498,6 +14831,12 @@ impl AtelierApp {
                 next_fog.push_op(op);
                 self.apply_scene_fog(scene_id, next_fog, true);
             }
+        }
+        if let Some((scene_id, op)) = pending_overlay_op {
+            self.apply_scene_overlay_op(scene_id, op);
+        }
+        if let Some((scene_id, x, y, pull_camera)) = pending_ping {
+            self.emit_local_ping(scene_id, x, y, pull_camera, ui_time);
         }
         self.render_hud_overlays(&ctx, canvas_rect);
         self.sync_active_camera_persistence(&ctx);
@@ -14949,6 +15288,7 @@ impl AtelierApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.settings_tab, SettingsTab::Appearance, "Appearance");
                     ui.selectable_value(&mut self.settings_tab, SettingsTab::Controls, "Controls");
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Keybinds, "Keybinds");
                     let updates_label = if has_notice { "Updates ●" } else { "Updates" };
                     ui.selectable_value(&mut self.settings_tab, SettingsTab::Updates, updates_label);
                 });
@@ -15065,7 +15405,11 @@ impl AtelierApp {
                                 (
                                     CanvasInputMode::Trackpad,
                                     "Trackpad",
-                                    "Two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms.",
+                                    if cfg!(target_os = "macos") {
+                                        "Two-finger scroll pans; pinch or Cmd+scroll zooms."
+                                    } else {
+                                        "Two-finger scroll pans; pinch or Ctrl+scroll zooms."
+                                    },
                                 ),
                                 (
                                     CanvasInputMode::Mouse,
@@ -15094,6 +15438,47 @@ impl AtelierApp {
                                 .find(|(m, _, _)| *m == self.app_settings.canvas_input_mode)
                             {
                                 ui.add(egui::Label::new(theme::muted(*desc)).wrap());
+                            }
+                        }
+                        SettingsTab::Keybinds => {
+                            ui.label(theme::section_title("Keybinds"));
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(theme::muted(
+                                    "Read-only shortcut reference. Remappable keybinds are planned.",
+                                ))
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            let groups = keybind_groups(cfg!(target_os = "macos"));
+                            for (idx, (group_title, rows)) in groups.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(10.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(*group_title)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::text_primary()),
+                                );
+                                ui.add_space(4.0);
+                                theme::field_group_frame().show(ui, |ui| {
+                                    egui::Grid::new(("settings_keybinds_grid", idx))
+                                        .num_columns(2)
+                                        .spacing([12.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for (combo, desc) in *rows {
+                                                ui.label(
+                                                    egui::RichText::new(*combo)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(theme::accent()),
+                                                );
+                                                ui.add(egui::Label::new(theme::muted(*desc)).wrap());
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
                             }
                         }
                         SettingsTab::Updates => {
@@ -21740,6 +22125,7 @@ impl AtelierApp {
             }
         }
 
+        let compact_tools = canvas_rect.width() < 920.0;
         let bottom_center_pos = egui::pos2(
             canvas_rect.center().x.floor(),
             (canvas_rect.max.y - 14.0).floor(),
@@ -21751,32 +22137,73 @@ impl AtelierApp {
             .show(ctx, |ui| {
                 theme::hud_pill_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        if compact_tools {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                        }
+                        let tool_label = |icon: &str, text: &str| {
+                            if compact_tools {
+                                theme::icon_text(icon, "")
+                            } else {
+                                theme::icon_text(icon, text)
+                            }
+                        };
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::Select,
-                            theme::icon_text(icons::CURSOR, "Select"),
-                        );
+                            tool_label(icons::CURSOR, "Select"),
+                        )
+                        .on_hover_text("Select and move tokens or AoE templates");
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::AreaSelect,
-                            theme::icon_text(icons::SELECTION, "Area"),
+                            tool_label(icons::SELECTION, "Area"),
                         )
-                        .on_hover_text("Drag a box to select multiple tokens and move them together");
+                        .on_hover_text("Drag a box to select multiple tokens");
                         ui.selectable_value(
                             &mut self.canvas.tool,
                             CanvasTool::Ruler,
-                            theme::icon_text(icons::RULER, "Ruler"),
+                            tool_label(icons::RULER, "Ruler"),
                         )
                         .on_hover_text(
-                            "Measure distance (auto-snaps to nearest cell center or grid vertex when Snap is on; hold Alt for free measure)",
+                            "Measure distance (auto-snaps to cell center or grid vertex when Snap is on)",
                         );
+                        if ui
+                            .selectable_label(
+                                self.canvas.tool == CanvasTool::Template,
+                                tool_label(icons::TARGET, "AoE"),
+                            )
+                            .on_hover_text("Place Circle, Cone, Line, or Square AoE templates")
+                            .clicked()
+                        {
+                            self.canvas.tool = CanvasTool::Template;
+                            self.canvas.clear_token_selection();
+                            self.canvas.clear_placement_selection();
+                        }
+                        if ui
+                            .selectable_label(
+                                self.canvas.tool == CanvasTool::Draw,
+                                tool_label(icons::PENCIL_SIMPLE, "Draw"),
+                            )
+                            .on_hover_text("Draw or erase freehand map annotations")
+                            .clicked()
+                        {
+                            self.canvas.tool = CanvasTool::Draw;
+                            self.canvas.clear_token_selection();
+                            self.canvas.clear_placement_selection();
+                        }
                         if self.has_gm_access() {
                             let fog_enabled = self
                                 .snapshot
                                 .as_ref()
                                 .and_then(|s| s.active_scene())
                                 .is_some_and(|sc| sc.fog.enabled);
-                            let fog_label = if fog_enabled { "Fog ●" } else { "Fog" };
+                            let fog_label = if compact_tools {
+                                if fog_enabled { "●" } else { "" }
+                            } else if fog_enabled {
+                                "Fog ●"
+                            } else {
+                                "Fog"
+                            };
                             if ui
                                 .selectable_label(
                                     self.canvas.tool == CanvasTool::Fog,
@@ -21792,8 +22219,9 @@ impl AtelierApp {
                         }
                         ui.checkbox(
                             &mut self.canvas.snap_to_grid,
-                            theme::icon_text(icons::MAGNET, "Snap"),
-                        );
+                            tool_label(icons::MAGNET, "Snap"),
+                        )
+                        .on_hover_text("Toggle grid snapping");
                         ui.separator();
                         let detected_label = match self.canvas.effective_input_device() {
                             DetectedInputDevice::Trackpad => "Trackpad",
@@ -21801,12 +22229,20 @@ impl AtelierApp {
                         };
                         let (mode_label, mode_hint) = match self.canvas.input_mode {
                             CanvasInputMode::Auto => (
-                                format!("Auto ({detected_label})"),
+                                if compact_tools {
+                                    String::from("Auto")
+                                } else {
+                                    format!("Auto ({detected_label})")
+                                },
                                 "Auto-detects Trackpad pan vs Mouse wheel zoom per gesture. Click to force Trackpad.",
                             ),
                             CanvasInputMode::Trackpad => (
                                 String::from("Trackpad"),
-                                "Trackpad: two-finger scroll pans; pinch or Ctrl/Cmd+scroll zooms. Click to force Mouse.",
+                                if cfg!(target_os = "macos") {
+                                    "Trackpad: two-finger scroll pans; pinch or Cmd+scroll zooms. Click to force Mouse."
+                                } else {
+                                    "Trackpad: two-finger scroll pans; pinch or Ctrl+scroll zooms. Click to force Mouse."
+                                },
                             ),
                             CanvasInputMode::Mouse => (
                                 String::from("Mouse"),
@@ -21829,12 +22265,14 @@ impl AtelierApp {
                         ui.separator();
                         ui.label(theme::mono(format!("{:.0}%", self.canvas.camera.zoom * 100.0)));
                         if ui
-                            .button(theme::icon_text(icons::ARROWS_IN, "Reset"))
+                            .button(tool_label(icons::ARROWS_IN, "Reset"))
+                            .on_hover_text("Reset camera view")
                             .clicked()
                         {
                             let bounds = self.snapshot.as_ref().and_then(|s| {
                                 s.active_scene().and_then(|sc| sc.union_world_bounds(&s.maps))
                             });
+                            self.canvas.cancel_camera_pan();
                             self.canvas.camera.reset_to_bounds(bounds);
                             self.camera_dirty_since = Some(0.0);
                             self.flush_active_scene_camera();
@@ -21853,6 +22291,30 @@ impl AtelierApp {
             bottom_tools_area.response.rect,
         );
         self.render_selected_token_menu(
+            ctx,
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_area.response.rect,
+        );
+        self.render_selected_template_menu(
+            ctx,
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_area.response.rect,
+        );
+        self.render_template_tool_menu(
+            ctx,
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_area.response.rect,
+        );
+        self.render_draw_tool_menu(
             ctx,
             canvas_rect,
             left_x,
@@ -21894,6 +22356,686 @@ impl AtelierApp {
                 });
         }
         self.render_notifications_overlay(ctx, canvas_rect);
+    }
+
+    fn render_color_dot_swatches(
+        ui: &mut egui::Ui,
+        selected_hex: &mut String,
+        swatches: &[(&str, &str)],
+    ) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Color"));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for &(name, hex) in swatches {
+                let col = canvas::parse_hex_color(hex);
+                let is_sel = selected_hex.eq_ignore_ascii_case(hex);
+                let (r, resp) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                let p = ui.painter();
+                p.circle_filled(r.center(), 7.5, col);
+                if is_sel {
+                    p.circle_stroke(
+                        r.center(),
+                        8.5,
+                        egui::Stroke::new(1.8_f32, theme::text_primary()),
+                    );
+                } else if resp.hovered() {
+                    p.circle_stroke(
+                        r.center(),
+                        8.5,
+                        egui::Stroke::new(1.2_f32, theme::border_strong()),
+                    );
+                }
+                if resp.on_hover_text(name).clicked() && !is_sel {
+                    *selected_hex = String::from(hex);
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    fn render_overlay_color_swatches(ui: &mut egui::Ui, selected_hex: &mut String) -> bool {
+        Self::render_color_dot_swatches(ui, selected_hex, &OVERLAY_COLOR_SWATCHES)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_template_tool_menu(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+    ) {
+        if self.canvas.tool != CanvasTool::Template {
+            return;
+        }
+        let Some((scene_id, overlays)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .map(|sc| (sc.id, sc.overlays.clone()))
+        else {
+            return;
+        };
+        let has_gm = self.has_gm_access();
+        let owner_id = if self.is_remote_player {
+            self.local_peer_id()
+        } else {
+            String::from("gm")
+        };
+        let undo_id = overlays
+            .templates
+            .iter()
+            .rev()
+            .find(|t| has_gm || t.owner_peer_id == owner_id)
+            .map(|t| t.id);
+        let has_own = overlays.templates.iter().any(|t| t.owner_peer_id == owner_id);
+        let has_any = !overlays.templates.is_empty();
+
+        let mut pending_op: Option<SceneOverlayOp> = None;
+        let mut do_done = false;
+
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_template_tool_menu",
+            "hud_template_tool_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_title("AoE Templates"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::small_button("Done")).clicked() {
+                            do_done = true;
+                        }
+                    });
+                });
+                ui.label(theme::muted("Shape"));
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_sized(
+                            [cols[0].available_width(), 22.0],
+                            egui::Button::selectable(
+                                self.canvas.aoe_kind == AoeToolKind::Circle,
+                                "Circle",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.canvas.aoe_kind = AoeToolKind::Circle;
+                    }
+                    if cols[1]
+                        .add_sized(
+                            [cols[1].available_width(), 22.0],
+                            egui::Button::selectable(
+                                self.canvas.aoe_kind == AoeToolKind::Cone,
+                                "Cone",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.canvas.aoe_kind = AoeToolKind::Cone;
+                    }
+                });
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_sized(
+                            [cols[0].available_width(), 22.0],
+                            egui::Button::selectable(
+                                self.canvas.aoe_kind == AoeToolKind::Line,
+                                "Line",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.canvas.aoe_kind = AoeToolKind::Line;
+                    }
+                    if cols[1]
+                        .add_sized(
+                            [cols[1].available_width(), 22.0],
+                            egui::Button::selectable(
+                                self.canvas.aoe_kind == AoeToolKind::Square,
+                                "Square",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.canvas.aoe_kind = AoeToolKind::Square;
+                    }
+                });
+                if self.canvas.aoe_kind == AoeToolKind::Cone {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Angle"));
+                        for angle in [53.0_f32, 60.0_f32, 90.0_f32] {
+                            let sel = (self.canvas.aoe_cone_angle_deg - angle).abs() < 0.5;
+                            if ui
+                                .selectable_label(sel, format!("{angle:.0}°"))
+                                .clicked()
+                            {
+                                self.canvas.aoe_cone_angle_deg = angle;
+                            }
+                        }
+                    });
+                } else if self.canvas.aoe_kind == AoeToolKind::Line {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("Width"));
+                        ui.add(
+                            egui::Slider::new(&mut self.canvas.aoe_line_width_cells, 0.25..=10.0)
+                                .suffix(" cells"),
+                        );
+                    });
+                }
+                Self::render_overlay_color_swatches(ui, &mut self.canvas.aoe_color);
+                ui.separator();
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_enabled_ui(undo_id.is_some(), |ui| {
+                            ui.add_sized([ui.available_width(), 22.0], egui::Button::new("Undo"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = undo_id {
+                            pending_op = Some(SceneOverlayOp::DeleteTemplate { id });
+                        }
+                    }
+                    if cols[1]
+                        .add_enabled_ui(has_own, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Clear Mine"),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        pending_op = Some(SceneOverlayOp::ClearTemplates { all: false });
+                    }
+                });
+                if has_gm
+                    && ui
+                        .add_enabled_ui(has_any, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Clear All"),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                {
+                    pending_op = Some(SceneOverlayOp::ClearTemplates { all: true });
+                }
+                let aoe_hint = if cfg!(target_os = "macos") {
+                    "Drag on canvas to place · Hold Option for free-form"
+                } else {
+                    "Drag on canvas to place · Hold Alt for free-form"
+                };
+                ui.label(
+                    egui::RichText::new(aoe_hint)
+                        .size(11.0)
+                        .color(theme::text_muted()),
+                );
+            },
+        );
+
+        if let Some(op) = pending_op {
+            self.apply_scene_overlay_op(scene_id, op);
+        }
+        if do_done {
+            self.canvas.clear_overlay_drafts();
+            self.canvas.tool = CanvasTool::Select;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_selected_template_menu(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+    ) {
+        if self.canvas.tool != CanvasTool::Select
+            || self.canvas.selected_placement_id.is_some()
+            || !self.canvas.effective_selected_token_ids().is_empty()
+        {
+            return;
+        }
+        let Some(sel_id) = self.canvas.selected_template_id else {
+            return;
+        };
+        let has_gm = self.has_gm_access();
+        let owner_id = if self.is_remote_player {
+            self.local_peer_id()
+        } else {
+            String::from("gm")
+        };
+        let Some((scene_id, mut tpl, grid_size, unit_per_cell, unit_label)) =
+            self.snapshot.as_ref().and_then(|s| {
+                let sc = s.active_scene()?;
+                let t = sc.overlays.templates.iter().find(|t| t.id == sel_id)?.clone();
+                if !has_gm && t.owner_peer_id != owner_id {
+                    return None;
+                }
+                let origin = t.shape.origin();
+                let (gs, upc, ul) = sc
+                    .topmost_placement_at(&s.maps, origin[0], origin[1])
+                    .filter(|(p, _)| !p.is_gridless())
+                    .map(|(p, _)| {
+                        let eff_scale = p.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+                        (
+                            (p.grid_size * eff_scale).max(8.0),
+                            p.unit_per_cell.max(0.1),
+                            p.unit_label.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            sc.default_grid_size.max(8.0),
+                            sc.default_unit_per_cell.max(0.1),
+                            sc.default_unit_label.clone(),
+                        )
+                    });
+                Some((sc.id, t, gs, upc, ul))
+            })
+        else {
+            return;
+        };
+
+        let px_per_unit = (grid_size / unit_per_cell.max(0.1)).max(0.1);
+        let min_units = (MIN_TEMPLATE_SPAN / px_per_unit).max(0.1);
+        let max_units = (MAX_TEMPLATE_SPAN / px_per_unit).max(min_units);
+        let unit_suffix = format!(" {unit_label}");
+        let title = match tpl.shape {
+            AoeShape::Circle { .. } => "Circle AoE",
+            AoeShape::Cone { .. } => "Cone AoE",
+            AoeShape::Line { .. } => "Line AoE",
+            AoeShape::Square { .. } => "Square AoE",
+        };
+        let mut changed = false;
+        let mut do_delete = false;
+        let mut do_done = false;
+
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_selected_template_menu",
+            "hud_selected_template_menu_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                theme::action_row(ui, |ui| {
+                    if ui.add(theme::small_button("Done")).clicked() {
+                        do_done = true;
+                    }
+                    let title_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(title_w, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(title_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::accent()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(title);
+                        },
+                    );
+                });
+                match &mut tpl.shape {
+                    AoeShape::Circle { radius, .. } => {
+                        let mut rad_units = (*radius / px_per_unit).clamp(min_units, max_units);
+                        let cells = *radius / grid_size;
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Radius"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rad_units)
+                                        .range(min_units..=max_units)
+                                        .speed(0.5)
+                                        .suffix(&unit_suffix),
+                                )
+                                .changed()
+                            {
+                                *radius = (rad_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                changed = true;
+                            }
+                            ui.label(theme::muted(format!("({cells:.1} cells)")));
+                        });
+                    }
+                    AoeShape::Cone {
+                        origin,
+                        target,
+                        angle_deg,
+                    } => {
+                        let dx = target[0] - origin[0];
+                        let dy = target[1] - origin[1];
+                        let mut len_units =
+                            ((dx * dx + dy * dy).sqrt() / px_per_unit).clamp(min_units, max_units);
+                        let mut rot_deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Length"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut len_units)
+                                        .range(min_units..=max_units)
+                                        .speed(0.5)
+                                        .suffix(&unit_suffix),
+                                )
+                                .changed()
+                            {
+                                let len_px = (len_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                let rad = rot_deg.to_radians();
+                                *target = [origin[0] + len_px * rad.cos(), origin[1] + len_px * rad.sin()];
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Angle"));
+                            for preset in [53.0_f32, 60.0_f32, 90.0_f32] {
+                                let sel = (*angle_deg - preset).abs() < 0.5;
+                                if ui.selectable_label(sel, format!("{preset:.0}°")).clicked() {
+                                    *angle_deg = preset;
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(angle_deg)
+                                        .range(15.0..=170.0)
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Rotation"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rot_deg)
+                                        .range(0.0..=360.0)
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                let len_px = (len_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                let rad = rot_deg.to_radians();
+                                *target = [origin[0] + len_px * rad.cos(), origin[1] + len_px * rad.sin()];
+                                changed = true;
+                            }
+                        });
+                    }
+                    AoeShape::Line {
+                        origin,
+                        target,
+                        width,
+                    } => {
+                        let dx = target[0] - origin[0];
+                        let dy = target[1] - origin[1];
+                        let mut len_units =
+                            ((dx * dx + dy * dy).sqrt() / px_per_unit).clamp(min_units, max_units);
+                        let mut width_units = (*width / px_per_unit).clamp(min_units, max_units);
+                        let mut rot_deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Length"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut len_units)
+                                        .range(min_units..=max_units)
+                                        .speed(0.5)
+                                        .suffix(&unit_suffix),
+                                )
+                                .changed()
+                            {
+                                let len_px = (len_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                let rad = rot_deg.to_radians();
+                                *target = [origin[0] + len_px * rad.cos(), origin[1] + len_px * rad.sin()];
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Width"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut width_units)
+                                        .range(min_units..=max_units)
+                                        .speed(0.5)
+                                        .suffix(&unit_suffix),
+                                )
+                                .changed()
+                            {
+                                *width = (width_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Rotation"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rot_deg)
+                                        .range(0.0..=360.0)
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                )
+                                .changed()
+                            {
+                                let len_px = (len_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                let rad = rot_deg.to_radians();
+                                *target = [origin[0] + len_px * rad.cos(), origin[1] + len_px * rad.sin()];
+                                changed = true;
+                            }
+                        });
+                    }
+                    AoeShape::Square {
+                        min_x,
+                        min_y,
+                        max_x,
+                        max_y,
+                    } => {
+                        let side_px = (*max_x - *min_x).abs();
+                        let mut side_units = (side_px / px_per_unit).clamp(min_units, max_units);
+                        let cells = side_px / grid_size;
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Size"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut side_units)
+                                        .range(min_units..=max_units)
+                                        .speed(0.5)
+                                        .suffix(&unit_suffix),
+                                )
+                                .changed()
+                            {
+                                let next_px = (side_units * px_per_unit)
+                                    .clamp(MIN_TEMPLATE_SPAN, MAX_TEMPLATE_SPAN);
+                                *max_x = *min_x + next_px;
+                                *max_y = *min_y + next_px;
+                                changed = true;
+                            }
+                            ui.label(theme::muted(format!("({cells:.1} cells)")));
+                        });
+                    }
+                }
+                let prev_color = tpl.color.clone();
+                Self::render_overlay_color_swatches(ui, &mut tpl.color);
+                if tpl.color != prev_color {
+                    changed = true;
+                }
+                ui.separator();
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        theme::danger_button(icons::TRASH, "Delete AoE"),
+                    )
+                    .clicked()
+                {
+                    do_delete = true;
+                }
+            },
+        );
+
+        if do_delete {
+            self.apply_scene_overlay_op(scene_id, SceneOverlayOp::DeleteTemplate { id: sel_id });
+            self.canvas.clear_template_selection();
+        } else if changed {
+            self.apply_scene_overlay_op(
+                scene_id,
+                SceneOverlayOp::UpdateTemplate {
+                    id: sel_id,
+                    shape: tpl.shape,
+                    color: tpl.color,
+                },
+            );
+        }
+        if do_done {
+            self.canvas.clear_template_selection();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_draw_tool_menu(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        left_x: f32,
+        top_hud_bottom: f32,
+        dice_rect: egui::Rect,
+        bottom_tools_rect: egui::Rect,
+    ) {
+        if self.canvas.tool != CanvasTool::Draw {
+            return;
+        }
+        let Some((scene_id, overlays)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.active_scene())
+            .map(|sc| (sc.id, sc.overlays.clone()))
+        else {
+            return;
+        };
+        let has_gm = self.has_gm_access();
+        let owner_id = if self.is_remote_player {
+            self.local_peer_id()
+        } else {
+            String::from("gm")
+        };
+        let undo_id = overlays
+            .drawings
+            .iter()
+            .rev()
+            .find(|d| has_gm || d.owner_peer_id == owner_id)
+            .map(|d| d.id);
+        let has_own = overlays.drawings.iter().any(|d| d.owner_peer_id == owner_id);
+        let has_any = !overlays.drawings.is_empty();
+
+        let mut pending_op: Option<SceneOverlayOp> = None;
+        let mut do_done = false;
+
+        Self::show_selected_canvas_menu_area(
+            ctx,
+            "hud_draw_tool_menu",
+            "hud_draw_tool_scroll",
+            canvas_rect,
+            left_x,
+            top_hud_bottom,
+            dice_rect,
+            bottom_tools_rect,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::section_title("Drawing"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Done").clicked() {
+                            do_done = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Mode"));
+                    ui.selectable_value(&mut self.canvas.draw_mode, DrawToolMode::Pen, "Pen");
+                    ui.selectable_value(&mut self.canvas.draw_mode, DrawToolMode::Erase, "Erase");
+                });
+                Self::render_overlay_color_swatches(ui, &mut self.canvas.draw_color);
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Width"));
+                    ui.add(
+                        egui::Slider::new(&mut self.canvas.draw_width, 2.0..=16.0).suffix(" px"),
+                    );
+                });
+                ui.separator();
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_enabled_ui(undo_id.is_some(), |ui| {
+                            ui.add_sized([ui.available_width(), 22.0], egui::Button::new("Undo"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = undo_id {
+                            pending_op = Some(SceneOverlayOp::DeleteDrawing { id });
+                        }
+                    }
+                    if cols[1]
+                        .add_enabled_ui(has_own, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Clear Mine"),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        pending_op = Some(SceneOverlayOp::ClearDrawings { all: false });
+                    }
+                });
+                if has_gm
+                    && ui
+                        .add_enabled_ui(has_any, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Clear All"),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                {
+                    pending_op = Some(SceneOverlayOp::ClearDrawings { all: true });
+                }
+            },
+        );
+
+        if let Some(op) = pending_op {
+            self.apply_scene_overlay_op(scene_id, op);
+        }
+        if do_done {
+            self.canvas.clear_overlay_drafts();
+            self.canvas.tool = CanvasTool::Select;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21968,8 +23110,13 @@ impl AtelierApp {
                     ui.selectable_value(&mut self.canvas.fog_shape, FogToolShape::Brush, "Brush");
                 });
                 if self.canvas.fog_shape == FogToolShape::Polygon {
+                    let poly_hint = if cfg!(target_os = "macos") {
+                        "Click vertices · Return/close · Esc cancel"
+                    } else {
+                        "Click vertices · Enter/close · Esc cancel"
+                    };
                     ui.label(
-                        egui::RichText::new("Click vertices · Enter/close · Esc cancel")
+                        egui::RichText::new(poly_hint)
                             .size(11.0)
                             .color(theme::text_muted()),
                     );
@@ -22209,18 +23356,27 @@ impl AtelierApp {
                     &mut self.canvas.move_tokens_with_map,
                     "Move tokens with map",
                 );
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            layer_idx + 1 < layer_total,
-                            theme::small_button("Bring Forward"),
-                        )
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .add_enabled_ui(layer_idx + 1 < layer_total, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Bring Forward"),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         reorder_delta = Some(1);
                     }
-                    if ui
-                        .add_enabled(layer_idx > 0, theme::small_button("Send Back"))
+                    if cols[1]
+                        .add_enabled_ui(layer_idx > 0, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new("Send Back"),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         reorder_delta = Some(-1);
@@ -22239,14 +23395,16 @@ impl AtelierApp {
                     {
                         placement_changed = true;
                     }
-                    if ui
-                        .add(theme::small_button("Reset"))
-                        .on_hover_text("Reset scale to 1.0x")
-                        .clicked()
-                    {
-                        placement.scale = 1.0;
-                        placement_changed = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::small_button("Reset"))
+                            .on_hover_text("Reset scale to 1.0x")
+                            .clicked()
+                        {
+                            placement.scale = 1.0;
+                            placement_changed = true;
+                        }
+                    });
                 });
                 ui.separator();
                 ui.label(
@@ -22255,10 +23413,13 @@ impl AtelierApp {
                         .color(theme::text_muted()),
                 )
                 .on_hover_text("Applies only to this placed copy");
-                ui.horizontal(|ui| {
+                ui.columns(3, |cols| {
                     let is_gridless = placement.is_gridless();
-                    if ui
-                        .selectable_label(is_gridless, "Gridless")
+                    if cols[0]
+                        .add_sized(
+                            [cols[0].available_width(), 22.0],
+                            egui::Button::selectable(is_gridless, "Gridless"),
+                        )
                         .on_hover_text("World map (gridless)")
                         .clicked()
                         && !is_gridless
@@ -22269,8 +23430,11 @@ impl AtelierApp {
                     }
                     let is_square = placement.map_kind == MapKind::Zone
                         && placement.grid_kind == GridKind::Square;
-                    if ui
-                        .selectable_label(is_square, "Square")
+                    if cols[1]
+                        .add_sized(
+                            [cols[1].available_width(), 22.0],
+                            egui::Button::selectable(is_square, "Square"),
+                        )
                         .on_hover_text("Zone map (square grid)")
                         .clicked()
                         && !is_square
@@ -22281,8 +23445,11 @@ impl AtelierApp {
                     }
                     let is_hex = placement.map_kind == MapKind::Zone
                         && placement.grid_kind == GridKind::Hex;
-                    if ui
-                        .selectable_label(is_hex, "Hex")
+                    if cols[2]
+                        .add_sized(
+                            [cols[2].available_width(), 22.0],
+                            egui::Button::selectable(is_hex, "Hex"),
+                        )
                         .on_hover_text("Zone map (hex grid)")
                         .clicked()
                         && !is_hex
@@ -22293,18 +23460,21 @@ impl AtelierApp {
                     }
                 });
                 if placement.map_kind == MapKind::Zone {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(theme::muted("Cell"));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut placement.grid_size)
-                                    .range(16.0..=256.0),
+                                    .range(16.0..=256.0)
+                                    .suffix(" px"),
                             )
                             .changed()
                         {
                             placement_changed = true;
                         }
-                        ui.label(theme::muted("Offset"));
+                        ui.separator();
+                        ui.label(theme::muted("X"));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut placement.grid_offset_x)
@@ -22314,6 +23484,7 @@ impl AtelierApp {
                         {
                             placement_changed = true;
                         }
+                        ui.label(theme::muted("Y"));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut placement.grid_offset_y)
@@ -22327,7 +23498,10 @@ impl AtelierApp {
                 }
                 ui.separator();
                 if ui
-                    .add(theme::danger_button(icons::TRASH, "Remove from Scene"))
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        theme::danger_button(icons::TRASH, "Remove from Scene"),
+                    )
                     .on_hover_text(
                         "Remove this placement while keeping the map in the library",
                     )
@@ -22481,22 +23655,56 @@ impl AtelierApp {
                         (v, h) => format!("{v} visible · {h} hidden"),
                     };
                     ui.label(theme::muted(status_text));
-                    ui.horizontal_wrapped(|ui| {
-                        if hid_count > 0
-                            && ui
-                                .button(theme::icon_text(icons::EYE, "Show to Players"))
+                    ui.separator();
+                    if hid_count > 0 && vis_count > 0 {
+                        ui.columns(2, |cols| {
+                            if cols[0]
+                                .add_sized(
+                                    [cols[0].available_width(), 24.0],
+                                    egui::Button::new(theme::icon_text(
+                                        icons::EYE,
+                                        "Show to Players",
+                                    )),
+                                )
                                 .clicked()
-                        {
-                            batch_visible = Some(true);
-                        }
-                        if vis_count > 0
-                            && ui
-                                .button(theme::icon_text(icons::EYE_SLASH, "Hide from Players"))
+                            {
+                                batch_visible = Some(true);
+                            }
+                            if cols[1]
+                                .add_sized(
+                                    [cols[1].available_width(), 24.0],
+                                    egui::Button::new(theme::icon_text(
+                                        icons::EYE_SLASH,
+                                        "Hide from Players",
+                                    )),
+                                )
                                 .clicked()
-                        {
-                            batch_visible = Some(false);
-                        }
-                    });
+                            {
+                                batch_visible = Some(false);
+                            }
+                        });
+                    } else if hid_count > 0
+                        && ui
+                            .add_sized(
+                                [ui.available_width(), 24.0],
+                                egui::Button::new(theme::icon_text(icons::EYE, "Show to Players")),
+                            )
+                            .clicked()
+                    {
+                        batch_visible = Some(true);
+                    } else if vis_count > 0
+                        && ui
+                            .add_sized(
+                                [ui.available_width(), 24.0],
+                                egui::Button::new(theme::icon_text(
+                                    icons::EYE_SLASH,
+                                    "Hide from Players",
+                                )),
+                            )
+                            .clicked()
+                    {
+                        batch_visible = Some(false);
+                    }
                 },
             );
 
@@ -22746,27 +23954,19 @@ impl AtelierApp {
                                     }
                                 }
                                 ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::muted("Color"));
-                                    for (hex, name) in [
-                                        ("#3b82f6", "Blue"),
-                                        ("#22c55e", "Green"),
-                                        ("#ef4444", "Red"),
-                                        ("#eab308", "Gold"),
-                                        ("#a855f7", "Purple"),
-                                    ] {
-                                        let swatch = canvas::parse_hex_color(hex);
-                                        let selected = token.color == hex;
-                                        if ui
-                                            .add(theme::color_swatch_button(swatch, selected))
-                                            .on_hover_text(name)
-                                            .clicked()
-                                        {
-                                            token.color = hex.to_string();
-                                            token_updated = true;
-                                        }
-                                    }
-                                });
+                                if Self::render_color_dot_swatches(
+                                    ui,
+                                    &mut token.color,
+                                    &[
+                                        ("Blue", "#3b82f6"),
+                                        ("Green", "#22c55e"),
+                                        ("Red", "#ef4444"),
+                                        ("Gold", "#eab308"),
+                                        ("Purple", "#a855f7"),
+                                    ],
+                                ) {
+                                    token_updated = true;
+                                }
                                 ui.horizontal(|ui| {
                                     ui.label(theme::muted("Image"));
                                     let img_btn_label = if picking_token_image {
@@ -22774,25 +23974,53 @@ impl AtelierApp {
                                     } else {
                                         "Set Image"
                                     };
-                                    if ui
-                                        .add_enabled(
-                                            !picking_token_image,
-                                            egui::Button::new(theme::icon_text(
-                                                icons::IMAGE,
-                                                img_btn_label,
-                                            )),
-                                        )
+                                    if token.image_asset_hash.is_some() {
+                                        ui.columns(2, |cols| {
+                                            if cols[0]
+                                                .add_enabled_ui(!picking_token_image, |ui| {
+                                                    ui.add_sized(
+                                                        [ui.available_width(), 22.0],
+                                                        egui::Button::new(theme::icon_text(
+                                                            icons::IMAGE,
+                                                            img_btn_label,
+                                                        )),
+                                                    )
+                                                })
+                                                .inner
+                                                .on_disabled_hover_text(
+                                                    "Finish or cancel the open file picker dialog",
+                                                )
+                                                .clicked()
+                                            {
+                                                set_image_requested = true;
+                                            }
+                                            if cols[1]
+                                                .add_sized(
+                                                    [cols[1].available_width(), 22.0],
+                                                    egui::Button::new("Clear"),
+                                                )
+                                                .clicked()
+                                            {
+                                                clear_image_requested = true;
+                                            }
+                                        });
+                                    } else if ui
+                                        .add_enabled_ui(!picking_token_image, |ui| {
+                                            ui.add_sized(
+                                                [ui.available_width(), 22.0],
+                                                egui::Button::new(theme::icon_text(
+                                                    icons::IMAGE,
+                                                    img_btn_label,
+                                                )),
+                                            )
+                                        })
+                                        .inner
                                         .on_disabled_hover_text(
                                             "Finish or cancel the open file picker dialog",
                                         )
                                         .clicked()
                                     {
                                         set_image_requested = true;
-                                    }
-                                    if token.image_asset_hash.is_some()
-                                        && ui.add(theme::small_button("Clear")).clicked()
-                                    {
-                                        clear_image_requested = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -22802,14 +24030,23 @@ impl AtelierApp {
                                     } else {
                                         theme::icon_text(icons::EYE_SLASH, "Hidden from players")
                                     };
-                                    if ui.button(vis_label).clicked() {
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 22.0],
+                                            egui::Button::new(vis_label),
+                                        )
+                                        .clicked()
+                                    {
                                         token.visible_to_players = !token.visible_to_players;
                                         token_updated = true;
                                     }
                                 });
                                 ui.separator();
                                 if ui
-                                    .add(theme::danger_button(icons::TRASH, "Delete Token"))
+                                    .add_sized(
+                                        [ui.available_width(), 24.0],
+                                        theme::danger_button(icons::TRASH, "Delete Token"),
+                                    )
                                     .clicked()
                                 {
                                     delete_requested = true;
@@ -36192,6 +37429,7 @@ mod tests {
                 camera_zoom: None,
                 placements: vec![],
                 fog: SceneFogOfWar::default(),
+                overlays: SceneOverlays::default(),
             }],
             tokens: vec![TokenRecord {
                 id: 10,
@@ -41461,9 +42699,25 @@ mod tests {
             let dice_rect = ctx
                 .memory(|m| m.area_rect(egui::Id::new("hud_dice_log_bar")))
                 .unwrap();
+            let bottom_tools_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("hud_bottom_tools")))
+                .unwrap();
+            let canvas_rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2((w as f32) - 340.0, 760.0),
+            );
             assert!(!left_rect.intersects(right_rect), "overlap at width {w}");
             assert!(!dice_rect.intersects(left_rect), "dice/left overlap at width {w}");
             assert!(!dice_rect.intersects(right_rect), "dice/right overlap at width {w}");
+            assert!(
+                bottom_tools_rect.width() <= canvas_rect.width(),
+                "bottom toolbar overflow at width {w}: {} > {}",
+                bottom_tools_rect.width(),
+                canvas_rect.width()
+            );
+            assert!(!bottom_tools_rect.intersects(left_rect), "bottom/left overlap at width {w}");
+            assert!(!bottom_tools_rect.intersects(right_rect), "bottom/right overlap at width {w}");
+            assert!(!bottom_tools_rect.intersects(dice_rect), "bottom/dice overlap at width {w}");
         }
 
         drop(app);
@@ -42487,6 +43741,7 @@ mod tests {
             camera_zoom: Some(1.75),
             placements: vec![],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let scene2 = SceneRecord {
             id: 2,
@@ -42499,6 +43754,7 @@ mod tests {
             camera_zoom: Some(0.6),
             placements: vec![],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let snap = CampaignSnapshot {
             metadata: CampaignMetadata {
@@ -42615,6 +43871,7 @@ mod tests {
                     0,
                 )],
                 fog: SceneFogOfWar::default(),
+                overlays: SceneOverlays::default(),
             }],
             tokens: vec![],
             actors: vec![],
@@ -50703,7 +51960,9 @@ mod tests {
                                     app.store.as_ref().unwrap().update_token(t).unwrap();
                                 }
                             }
-                            canvas::CanvasAction::FogOpCommitted(_) => {}
+                            canvas::CanvasAction::FogOpCommitted(_)
+                            | canvas::CanvasAction::OverlayOpCommitted(_)
+                            | canvas::CanvasAction::PingRequested { .. } => {}
                         }
                     }
                 },
@@ -55648,6 +56907,269 @@ mod tests {
         drop(app);
         let reopened = CampaignStore::open(&db_path).unwrap().load_snapshot().unwrap();
         assert_eq!(reopened.scenes[0].fog, revealed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlays_and_pings_ui_menus_ownership_camera_pull_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpg_atelier_overlays_ui_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("overlays.sqlite");
+
+        let mut app = AtelierApp {
+            campaign_system_id: Some(String::from("dnd5e")),
+            campaign_name_input: String::from("Overlay Hall"),
+            campaign_path_input: db_path.display().to_string(),
+            ..Default::default()
+        };
+        app.create_campaign();
+        let scene_id = app.snapshot.as_ref().unwrap().active_scene_id.unwrap();
+        app.store
+            .as_ref()
+            .unwrap()
+            .grant_co_gm("peer-cogm", "CoGM")
+            .unwrap();
+        app.persisted_co_gms = app.store.as_ref().unwrap().list_co_gms().unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let collect_texts = |app: &mut AtelierApp| -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let canvas_rect = egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(940.0, 800.0),
+                        );
+                        app.render_hud_overlays(ui.ctx(), canvas_rect);
+                    },
+                );
+            }
+            for clipped in out.shapes {
+                if let egui::Shape::Text(t) = clipped.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+            texts
+        };
+
+        // 1. GM sees AoE Templates & Drawing menus with Clear All; no ping hint or Remove button in AoE menu.
+        app.canvas.tool = CanvasTool::Template;
+        let gm_tpl = collect_texts(&mut app);
+        assert!(gm_tpl.iter().any(|t| t == "AoE Templates"));
+        assert!(gm_tpl.iter().any(|t| t == "Clear All"));
+        assert!(!gm_tpl.iter().any(|t| t.contains("Shift+Click")));
+        assert!(!gm_tpl.iter().any(|t| t == "Remove"));
+
+        app.canvas.tool = CanvasTool::Draw;
+        let gm_drw = collect_texts(&mut app);
+        assert!(gm_drw.iter().any(|t| t == "Drawing"));
+        assert!(gm_drw.iter().any(|t| t == "Clear All"));
+
+        app.is_remote_player = true;
+        app.peers.clear();
+        let pl_drw = collect_texts(&mut app);
+        assert!(pl_drw.iter().any(|t| t == "Drawing"));
+        assert!(!pl_drw.iter().any(|t| t == "Clear All"));
+        app.canvas.tool = CanvasTool::Template;
+        let pl_tpl = collect_texts(&mut app);
+        assert!(pl_tpl.iter().any(|t| t == "AoE Templates"));
+        assert!(!pl_tpl.iter().any(|t| t == "Clear All"));
+        app.is_remote_player = false;
+
+        // 2. Host persistence, Selected AoE menu gating, and ownership enforcement via RemoteMutateSceneOverlay.
+        app.apply_scene_overlay_op(
+            scene_id,
+            SceneOverlayOp::AddTemplate {
+                shape: atelier_core::campaign::AoeShape::Circle {
+                    origin: [50.0, 50.0],
+                    radius: 40.0,
+                },
+                color: String::from("#D4A34F"),
+            },
+        );
+        let gm_tpl_id = app.snapshot.as_ref().unwrap().scenes[0].overlays.templates[0].id;
+        app.canvas.tool = CanvasTool::Select;
+        app.canvas.selected_template_id = Some(gm_tpl_id);
+        let gm_sel_tpl = collect_texts(&mut app);
+        assert!(gm_sel_tpl.iter().any(|t| t == "Circle AoE"));
+        assert!(gm_sel_tpl.iter().any(|t| t.contains("Delete AoE")));
+        app.is_remote_player = true;
+        app.peers.clear();
+        let pl_sel_gm_tpl = collect_texts(&mut app);
+        assert!(!pl_sel_gm_tpl.iter().any(|t| t == "Circle AoE"));
+        app.is_remote_player = false;
+        app.canvas.clear_template_selection();
+
+        // UpdateTemplate modifies persisted template geometry and color.
+        app.apply_scene_overlay_op(
+            scene_id,
+            SceneOverlayOp::UpdateTemplate {
+                id: gm_tpl_id,
+                shape: atelier_core::campaign::AoeShape::Circle {
+                    origin: [50.0, 50.0],
+                    radius: 80.0,
+                },
+                color: String::from("#48B884"),
+            },
+        );
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].overlays.templates[0].color,
+            "#48B884"
+        );
+        // Keybinds tab in General Settings renders read-only shortcut reference.
+        app.settings_modal_open = true;
+        app.settings_tab = SettingsTab::Keybinds;
+        let mut kb_texts = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_settings_modal(ui.ctx());
+                },
+            );
+            kb_texts = out
+                .shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        let mac_combos: Vec<&str> = keybind_groups(true)
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(c, _)| *c))
+            .collect();
+        assert!(mac_combos.contains(&"Shift + Option + Click"));
+        assert!(mac_combos.contains(&"Cmd + Scroll / Pinch"));
+        assert!(mac_combos.contains(&"Hold Option"));
+        assert!(mac_combos.contains(&"Return"));
+        assert!(mac_combos.iter().all(|c| !c.contains("Alt") && !c.contains("Ctrl")));
+
+        let win_combos: Vec<&str> = keybind_groups(false)
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(c, _)| *c))
+            .collect();
+        assert!(win_combos.contains(&"Shift + Alt + Click"));
+        assert!(win_combos.contains(&"Ctrl + Scroll / Pinch"));
+        assert!(win_combos.contains(&"Hold Alt"));
+        assert!(win_combos.contains(&"Enter"));
+        assert!(win_combos.iter().all(|c| !c.contains("Option") && !c.contains("Cmd")));
+
+        let expected_pull_hint = if cfg!(target_os = "macos") {
+            "Shift + Option + Click"
+        } else {
+            "Shift + Alt + Click"
+        };
+        assert!(kb_texts.iter().any(|t| t == "Keybinds"));
+        assert!(kb_texts.iter().any(|t| t.contains("Shift + Click")));
+        assert!(kb_texts.iter().any(|t| t.contains(expected_pull_hint)));
+        app.settings_modal_open = false;
+        app.handle_net_event(NetEvent::RemoteMutateSceneOverlay {
+            peer_id: String::from("peer-player"),
+            scene_id,
+            op: SceneOverlayOp::DeleteTemplate { id: gm_tpl_id },
+        });
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].overlays.templates.len(),
+            1
+        );
+        app.handle_net_event(NetEvent::RemoteMutateSceneOverlay {
+            peer_id: String::from("peer-player"),
+            scene_id,
+            op: SceneOverlayOp::ClearTemplates { all: true },
+        });
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].overlays.templates.len(),
+            1
+        );
+        app.handle_net_event(NetEvent::RemoteMutateSceneOverlay {
+            peer_id: String::from("peer-player"),
+            scene_id,
+            op: SceneOverlayOp::AddDrawing {
+                color: String::from("#4F8CF5"),
+                width: 4.0,
+                points: vec![[10.0, 10.0], [80.0, 40.0]],
+            },
+        });
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().scenes[0].overlays.drawings.len(),
+            1
+        );
+
+        // Co-GM ClearTemplates(all: true) succeeds and persists across reopen.
+        app.handle_net_event(NetEvent::RemoteMutateSceneOverlay {
+            peer_id: String::from("peer-cogm"),
+            scene_id,
+            op: SceneOverlayOp::ClearTemplates { all: true },
+        });
+        assert!(app.snapshot.as_ref().unwrap().scenes[0].overlays.templates.is_empty());
+
+        // 3. PingEmitted pull_camera pans active scene, skips local echo, ignores inactive scene.
+        app.is_remote_player = true;
+        let local_id = app.local_peer_id();
+        app.canvas.camera.center = egui::Vec2::ZERO;
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::PingEmitted {
+            scene_id,
+            peer_id: local_id,
+            nickname: String::from("Me"),
+            color: String::from("#4F8CF5"),
+            x: 333.0,
+            y: 444.0,
+            pull_camera: true,
+        }));
+        assert_eq!(app.canvas.camera_pan_target(), None);
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::PingEmitted {
+            scene_id: scene_id + 99,
+            peer_id: String::from("peer-gm"),
+            nickname: String::from("GM"),
+            color: String::from("#D4A34F"),
+            x: 500.0,
+            y: 600.0,
+            pull_camera: true,
+        }));
+        assert_eq!(app.canvas.camera_pan_target(), None);
+        app.handle_net_event(NetEvent::ClientBroadcast(ServerBroadcast::PingEmitted {
+            scene_id,
+            peer_id: String::from("peer-gm"),
+            nickname: String::from("GM"),
+            color: String::from("#D4A34F"),
+            x: 320.0,
+            y: 240.0,
+            pull_camera: true,
+        }));
+        assert_eq!(app.canvas.camera.center, egui::Vec2::ZERO);
+        assert_eq!(
+            app.canvas.camera_pan_target(),
+            Some(egui::vec2(320.0, 240.0))
+        );
+        app.is_remote_player = false;
+
+        drop(app);
+        let reopened = CampaignStore::open(&db_path).unwrap().load_snapshot().unwrap();
+        assert!(reopened.scenes[0].overlays.templates.is_empty());
+        assert_eq!(reopened.scenes[0].overlays.drawings.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -10,5 +10,6 @@ pub mod fog;
 pub mod grid;
 pub mod importers;
 pub mod inventory;
+pub mod overlays;
 pub mod profiles;
 pub mod system_pack;

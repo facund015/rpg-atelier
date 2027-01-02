@@ -1,7 +1,11 @@
 use crate::theme;
 use atelier_core::campaign::{
-    FogMode, FogOp, FogShape, MapRecord, SceneFogOfWar, SceneRecord, TokenRecord, MAX_MAP_SCALE,
-    MIN_MAP_SCALE, MIN_TOKEN_SIZE,
+    AoeShape, FogMode, FogOp, FogShape, FreehandStroke, MapRecord, SceneFogOfWar,
+    SceneOverlayOp, SceneRecord, TokenRecord, MAX_MAP_SCALE, MIN_MAP_SCALE, MIN_TOKEN_SIZE,
+};
+use atelier_core::overlays::{
+    decimate_stroke_points, hit_test_stroke, hit_test_template, DEFAULT_CONE_ANGLE_DEG,
+    DEFAULT_OVERLAY_COLOR, MAX_STROKE_WIDTH, MIN_LINE_WIDTH_CELLS, MIN_STROKE_WIDTH,
 };
 use atelier_core::grid::{
     measure_distance, snap_to_cell_center, snap_to_nearest_center_or_vertex, snap_to_vertex,
@@ -18,6 +22,28 @@ pub const FOG_CHUNK_WORLD_SIZE: f32 = 512.0;
 pub const FOG_CHUNK_TEX_SIZE: usize = 512;
 pub const MAX_FOG_CACHED_CHUNKS: usize = 96;
 const FOG_AA_WIDTH: f32 = 2.0;
+pub const PING_DURATION_SECS: f64 = 2.4;
+const PING_HOLD_SECS: f64 = 0.35;
+const PING_HOLD_MAX_DRIFT_PX: f32 = 6.0;
+const MAX_ACTIVE_PINGS: usize = 32;
+const CAMERA_PAN_DURATION_SECS: f64 = 0.45;
+
+#[derive(Debug, Clone, Copy)]
+struct CameraPanAnim {
+    from: Vec2,
+    to: Vec2,
+    /// Negative sentinel (`< 0.0`) stamps the first painted frame's `ui.input(|i| i.time)`.
+    started_at: f64,
+}
+pub const OVERLAY_COLOR_SWATCHES: [(&str, &str); 7] = [
+    ("Brass", "#D4A34F"),
+    ("Crimson", "#E56B6F"),
+    ("Sapphire", "#4F8CF5"),
+    ("Emerald", "#48B884"),
+    ("Amethyst", "#9B7BEA"),
+    ("Copper", "#D9824C"),
+    ("Ivory", "#ECEDF4"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CanvasTool {
@@ -25,7 +51,36 @@ pub enum CanvasTool {
     Select,
     AreaSelect,
     Ruler,
+    Template,
+    Draw,
     Fog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AoeToolKind {
+    #[default]
+    Circle,
+    Cone,
+    Line,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawToolMode {
+    #[default]
+    Pen,
+    Erase,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivePing {
+    pub scene_id: i64,
+    pub world: Pos2,
+    pub color: Color32,
+    pub nickname: String,
+    /// Negative sentinel (`< 0.0`) stamps the first painted frame's `ui.input(|i| i.time)`.
+    pub started_at: f64,
+    pub pull_camera: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,6 +206,28 @@ pub struct CanvasState {
     fog_raster_count: u64,
     fog_brush_preview_key: Option<u64>,
     fog_brush_preview_tex: Option<(Rect, TextureHandle)>,
+    pub local_owner_id: String,
+    pub aoe_kind: AoeToolKind,
+    pub aoe_color: String,
+    pub aoe_cone_angle_deg: f32,
+    pub aoe_line_width_cells: f32,
+    pub selected_template_id: Option<u64>,
+    template_draft_origin: Option<Pos2>,
+    template_draft_end: Option<Pos2>,
+    dragging_template_id: Option<u64>,
+    template_drag_start_world: Option<Pos2>,
+    template_drag_delta: Vec2,
+    template_drag_moved: bool,
+    pub draw_mode: DrawToolMode,
+    pub draw_color: String,
+    pub draw_width: f32,
+    draw_draft_points: Vec<Pos2>,
+    erased_in_stroke: Vec<u64>,
+    pub active_pings: Vec<ActivePing>,
+    camera_pan_anim: Option<CameraPanAnim>,
+    ping_hold: Option<(Pos2, f64)>,
+    ping_hold_fired: bool,
+    suppress_primary_until_release: bool,
 }
 
 impl Default for CanvasState {
@@ -199,6 +276,28 @@ impl Default for CanvasState {
             fog_raster_count: 0,
             fog_brush_preview_key: None,
             fog_brush_preview_tex: None,
+            local_owner_id: String::from("gm"),
+            aoe_kind: AoeToolKind::default(),
+            aoe_color: String::from(DEFAULT_OVERLAY_COLOR),
+            aoe_cone_angle_deg: DEFAULT_CONE_ANGLE_DEG,
+            aoe_line_width_cells: 1.0,
+            selected_template_id: None,
+            template_draft_origin: None,
+            template_draft_end: None,
+            dragging_template_id: None,
+            template_drag_start_world: None,
+            template_drag_delta: Vec2::ZERO,
+            template_drag_moved: false,
+            draw_mode: DrawToolMode::default(),
+            draw_color: String::from("#E56B6F"),
+            draw_width: 4.0,
+            draw_draft_points: Vec::new(),
+            erased_in_stroke: Vec::new(),
+            active_pings: Vec::new(),
+            camera_pan_anim: None,
+            ping_hold: None,
+            ping_hold_fired: false,
+            suppress_primary_until_release: false,
         }
     }
 }
@@ -207,6 +306,8 @@ pub enum CanvasAction {
     TokenMoved { token_id: i64, x: f32, y: f32 },
     PlacementMoved { placement_id: i64, x: f32, y: f32 },
     FogOpCommitted(FogOp),
+    OverlayOpCommitted(SceneOverlayOp),
+    PingRequested { x: f32, y: f32, pull_camera: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +465,67 @@ impl CanvasState {
         self.fog_brush_preview_tex = None;
     }
 
+    pub fn clear_template_selection(&mut self) {
+        self.selected_template_id = None;
+        self.dragging_template_id = None;
+        self.template_drag_start_world = None;
+        self.template_drag_delta = Vec2::ZERO;
+        self.template_drag_moved = false;
+    }
+
+    pub fn clear_overlay_drafts(&mut self) {
+        self.clear_template_selection();
+        self.template_draft_origin = None;
+        self.template_draft_end = None;
+        self.draw_draft_points.clear();
+        self.erased_in_stroke.clear();
+        self.ping_hold = None;
+        self.ping_hold_fired = false;
+        self.suppress_primary_until_release = false;
+    }
+
+    pub fn push_ping(&mut self, ping: ActivePing) {
+        self.active_pings.push(ping);
+        if self.active_pings.len() > MAX_ACTIVE_PINGS {
+            let drain = self.active_pings.len() - MAX_ACTIVE_PINGS;
+            self.active_pings.drain(0..drain);
+        }
+    }
+
+    pub fn clear_pings(&mut self) {
+        self.active_pings.clear();
+        self.camera_pan_anim = None;
+    }
+
+    pub fn pan_camera_to(&mut self, target: Vec2) {
+        if !target.x.is_finite() || !target.y.is_finite() {
+            return;
+        }
+        if (target - self.camera.center).length_sq() < 1.0 {
+            self.camera.center = target;
+            self.camera_pan_anim = None;
+            return;
+        }
+        self.camera_pan_anim = Some(CameraPanAnim {
+            from: self.camera.center,
+            to: target,
+            started_at: -1.0,
+        });
+    }
+
+    pub fn cancel_camera_pan(&mut self) {
+        self.camera_pan_anim = None;
+    }
+
+    #[cfg(test)]
+    pub fn camera_pan_target(&self) -> Option<Vec2> {
+        self.camera_pan_anim.as_ref().map(|a| a.to)
+    }
+
+    fn can_edit_owner(&self, owner_peer_id: &str, allow_map_edit: bool) -> bool {
+        allow_map_edit || owner_peer_id == self.local_owner_id
+    }
+
     #[cfg(test)]
     pub fn fog_raster_count(&self) -> u64 {
         self.fog_raster_count
@@ -443,6 +605,33 @@ impl CanvasState {
         {
             self.clear_placement_selection();
         }
+        if self.tool != CanvasTool::Select
+            || self.selected_template_id.is_some_and(|tid| {
+                !scene
+                    .overlays
+                    .templates
+                    .iter()
+                    .any(|t| t.id == tid && self.can_edit_owner(&t.owner_peer_id, allow_map_edit))
+            })
+        {
+            self.clear_template_selection();
+        }
+        if self.tool == CanvasTool::Select && self.selected_template_id.is_some() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.clear_template_selection();
+            } else if !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| {
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+                })
+            {
+                if let Some(sel_id) = self.selected_template_id {
+                    actions.push(CanvasAction::OverlayOpCommitted(
+                        SceneOverlayOp::DeleteTemplate { id: sel_id },
+                    ));
+                    self.clear_template_selection();
+                }
+            }
+        }
 
         // Pinch-to-zoom, Ctrl/Cmd+scroll zoom, and auto/manual trackpad vs mouse scroll handling.
         if response.hovered() {
@@ -453,6 +642,9 @@ impl CanvasState {
                 let detected = classify_scroll_events(&i.events, zoom_delta, scroll_delta);
                 (zoom_delta, scroll_delta, zoom_mod, i.time, detected)
             });
+            if (zoom_delta - 1.0).abs() > 1e-3 || scroll_delta.length_sq() > 1e-4 {
+                self.camera_pan_anim = None;
+            }
             self.apply_wheel_and_pinch_with_device(
                 rect,
                 response.hover_pos(),
@@ -470,7 +662,29 @@ impl CanvasState {
             || response.dragged_by(egui::PointerButton::Secondary)
             || (space_held && response.dragged_by(egui::PointerButton::Primary))
         {
+            if response.drag_delta().length_sq() > 0.0 {
+                self.camera_pan_anim = None;
+            }
             self.camera.center -= response.drag_delta() / self.camera.zoom;
+        }
+
+        // Advance any active smooth camera-pull animation with cubic ease-out.
+        if let Some(mut anim) = self.camera_pan_anim {
+            let now = ui.input(|i| i.time);
+            if anim.started_at < 0.0 {
+                anim.started_at = now;
+            }
+            let t = ((now - anim.started_at) / CAMERA_PAN_DURATION_SECS).clamp(0.0, 1.0) as f32;
+            let ease = 1.0 - (1.0 - t).powi(3);
+            self.camera.center = anim.from + (anim.to - anim.from) * ease;
+            if t >= 1.0 {
+                self.camera.center = anim.to;
+                self.camera_pan_anim = None;
+            } else {
+                self.camera_pan_anim = Some(anim);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
 
         // Draw active-scene map placements in ascending z-order with per-map clipped grids.
@@ -546,15 +760,24 @@ impl CanvasState {
             }
         }
 
-        // Primary pointer interactions (Select/Drag token, GM double-click map, or Ruler).
-        let (primary_down, primary_pressed, press_origin, pointer_latest) = ui.input(|i| {
-            (
-                i.pointer.primary_down(),
-                i.pointer.primary_pressed(),
-                i.pointer.press_origin(),
-                i.pointer.latest_pos(),
-            )
-        });
+        // Primary pointer interactions (Select/Drag token, GM double-click map, Ruler, AoE, Draw, Fog, or Ping).
+        let (primary_down, primary_pressed, press_origin, pointer_latest, shift_held, alt_held, now_secs) =
+            ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_pressed(),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos(),
+                    i.modifiers.shift,
+                    i.modifiers.alt,
+                    i.time,
+                )
+            });
+        let mut suppressed = self.suppress_primary_until_release;
+        if !primary_down {
+            self.suppress_primary_until_release = false;
+            self.ping_hold = None;
+        }
         if self.tool != CanvasTool::Ruler || space_held {
             self.clear_ruler();
         }
@@ -565,13 +788,35 @@ impl CanvasState {
         if self.tool != CanvasTool::Fog || space_held {
             self.clear_fog_draft();
         }
+        if self.tool != CanvasTool::Template || space_held {
+            self.template_draft_origin = None;
+            self.template_draft_end = None;
+        }
+        if self.tool != CanvasTool::Draw || space_held {
+            self.draw_draft_points.clear();
+            self.erased_in_stroke.clear();
+        }
         if space_held || !matches!(self.tool, CanvasTool::Select | CanvasTool::AreaSelect) {
             self.hovered_token_id = None;
         }
-        if !space_held {
+        if !space_held && shift_held && primary_pressed && response.hovered() {
+            if let Some(screen_pos) = press_origin.or(pointer_latest) {
+                let world = self.camera.screen_to_world(screen_pos, rect);
+                actions.push(CanvasAction::PingRequested {
+                    x: world.x,
+                    y: world.y,
+                    pull_camera: allow_map_edit && alt_held,
+                });
+                self.suppress_primary_until_release = true;
+                suppressed = true;
+                self.ping_hold = None;
+            }
+        }
+        if !space_held && !suppressed {
             match self.tool {
                 CanvasTool::Select => {
                     self.handle_select_input(
+                        ui.ctx(),
                         &response,
                         rect,
                         scene,
@@ -582,16 +827,22 @@ impl CanvasState {
                         primary_pressed,
                         press_origin,
                         pointer_latest,
+                        shift_held,
+                        alt_held,
+                        now_secs,
                         &mut actions,
                     );
-                    if self.dragging_token_id.is_some() || self.dragging_placement_id.is_some() {
+                    if self.dragging_token_id.is_some()
+                        || self.dragging_placement_id.is_some()
+                        || self.dragging_template_id.is_some()
+                    {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     } else if self.hovered_token_id.is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    } else if allow_map_edit
-                        && self.selected_placement_id.is_some_and(|sel_id| {
-                            response.hover_pos().is_some_and(|pos| {
-                                let w = self.camera.screen_to_world(pos, rect);
+                    } else if response.hover_pos().is_some_and(|pos| {
+                        let w = self.camera.screen_to_world(pos, rect);
+                        let over_sel_map = allow_map_edit
+                            && self.selected_placement_id.is_some_and(|sel_id| {
                                 scene
                                     .placements
                                     .iter()
@@ -603,9 +854,13 @@ impl CanvasState {
                                         })
                                     })
                                     .unwrap_or(false)
-                            })
-                        })
-                    {
+                            });
+                        let over_tpl = scene.overlays.templates.iter().rev().any(|t| {
+                            self.can_edit_owner(&t.owner_peer_id, allow_map_edit)
+                                && hit_test_template(t, w.x, w.y)
+                        });
+                        over_sel_map || over_tpl
+                    }) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
                     }
                 }
@@ -631,7 +886,6 @@ impl CanvasState {
                     }
                 }
                 CanvasTool::Ruler => {
-                    let alt_held = ui.input(|i| i.modifiers.alt);
                     let start_world = press_origin
                         .or_else(|| response.interact_pointer_pos())
                         .map(|pos| self.camera.screen_to_world(pos, rect))
@@ -654,10 +908,42 @@ impl CanvasState {
                         );
                     }
                 }
+                CanvasTool::Template => {
+                    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    self.handle_template_input(
+                        &response,
+                        rect,
+                        scene,
+                        maps,
+                        primary_down,
+                        primary_pressed,
+                        press_origin,
+                        pointer_latest,
+                        alt_held,
+                        esc_pressed,
+                        &mut actions,
+                    );
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+                CanvasTool::Draw => {
+                    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    self.handle_draw_input(
+                        &response,
+                        rect,
+                        scene,
+                        allow_map_edit,
+                        primary_down,
+                        primary_pressed,
+                        press_origin,
+                        pointer_latest,
+                        esc_pressed,
+                        &mut actions,
+                    );
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
                 CanvasTool::Fog => {
-                    let (alt_held, enter_pressed, esc_pressed) = ui.input(|i| {
+                    let (enter_pressed, esc_pressed) = ui.input(|i| {
                         (
-                            i.modifiers.alt,
                             i.key_pressed(egui::Key::Enter),
                             i.key_pressed(egui::Key::Escape),
                         )
@@ -680,6 +966,10 @@ impl CanvasState {
                 }
             }
         }
+
+        // Committed overlays and live placement/stroke previews render below tokens and opaque player fog.
+        self.draw_aoe_templates(&painter, rect, scene, maps);
+        self.draw_freehand_strokes(&painter, rect, scene);
 
         let selected_ids = self.effective_selected_token_ids();
         let player_like_fog = !self.fog_viewer_is_gm || self.fog_preview_as_player;
@@ -783,7 +1073,7 @@ impl CanvasState {
         } else if self.tool == CanvasTool::Ruler
             && !space_held
             && self.snap_to_grid
-            && !ui.input(|i| i.modifiers.alt)
+            && !alt_held
         {
             if let Some(hp) = response.hover_pos() {
                 let world = self.camera.screen_to_world(hp, rect);
@@ -803,6 +1093,14 @@ impl CanvasState {
                 }
             }
         }
+
+        if self.tool == CanvasTool::Draw && self.draw_mode == DrawToolMode::Erase && !space_held {
+            if let Some(hp) = response.hover_pos().or(pointer_latest) {
+                painter.circle_stroke(hp, 10.0, Stroke::new(1.5_f32, theme::status_danger()));
+            }
+        }
+
+        self.draw_active_pings(ui.ctx(), &painter, rect, scene.id, now_secs);
 
         actions
     }
@@ -1341,6 +1639,7 @@ impl CanvasState {
     #[allow(clippy::too_many_arguments)]
     fn handle_select_input(
         &mut self,
+        ctx: &egui::Context,
         response: &egui::Response,
         rect: Rect,
         scene: &mut SceneRecord,
@@ -1351,6 +1650,9 @@ impl CanvasState {
         primary_pressed: bool,
         press_origin: Option<Pos2>,
         pointer_latest: Option<Pos2>,
+        shift_held: bool,
+        alt_held: bool,
+        now_secs: f64,
         actions: &mut Vec<CanvasAction>,
     ) {
         let fog_player_filter = scene.fog.enabled && !self.fog_viewer_is_gm;
@@ -1374,6 +1676,7 @@ impl CanvasState {
                         self.move_tokens_with_map = false;
                         self.drag_carried_tokens.clear();
                         self.clear_token_selection();
+                        self.clear_template_selection();
                     } else {
                         self.clear_placement_selection();
                     }
@@ -1382,46 +1685,83 @@ impl CanvasState {
             }
         }
 
-        // Acquire grab on initial press; tokens always take precedence over placed maps.
+        // Acquire grab on initial press; tokens take precedence over selected maps and AoE templates.
         if (primary_pressed && response.hovered())
             || (response.drag_started_by(egui::PointerButton::Primary)
                 && self.dragging_token_id.is_none()
-                && self.dragging_placement_id.is_none())
+                && self.dragging_placement_id.is_none()
+                && self.dragging_template_id.is_none())
         {
             if let Some(screen_pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(screen_pos, rect);
                 let cell = token_cell_size(scene, maps, world.x, world.y);
                 if let Some(hit_id) = pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids) {
                     self.clear_placement_selection();
+                    self.clear_template_selection();
                     self.latch_token_grab(hit_id, world, tokens);
-                } else if allow_map_edit {
-                    if let Some(sel_id) = self.selected_placement_id {
-                        let inside_selected = scene
-                            .placements
-                            .iter()
-                            .find(|p| p.id == sel_id)
-                            .and_then(|p| {
-                                maps.iter().find(|m| m.id == p.map_id).map(|m| {
-                                    let bounds = p.world_bounds(m);
-                                    let inside = world.x >= bounds.0
-                                        && world.x <= bounds.2
-                                        && world.y >= bounds.1
-                                        && world.y <= bounds.3;
-                                    (p.x, p.y, bounds, inside)
-                                })
-                            });
-                        if let Some((px, py, bounds, true)) = inside_selected {
-                            self.begin_placement_grab(sel_id, px, py, bounds, world, scene.id, tokens);
-                        } else {
-                            self.clear_placement_selection();
+                } else {
+                    let mut grabbed_map = false;
+                    if allow_map_edit {
+                        if let Some(sel_id) = self.selected_placement_id {
+                            let inside_selected = scene
+                                .placements
+                                .iter()
+                                .find(|p| p.id == sel_id)
+                                .and_then(|p| {
+                                    maps.iter().find(|m| m.id == p.map_id).map(|m| {
+                                        let bounds = p.world_bounds(m);
+                                        let inside = world.x >= bounds.0
+                                            && world.x <= bounds.2
+                                            && world.y >= bounds.1
+                                            && world.y <= bounds.3;
+                                        (p.x, p.y, bounds, inside)
+                                    })
+                                });
+                            if let Some((px, py, bounds, true)) = inside_selected {
+                                self.clear_template_selection();
+                                self.begin_placement_grab(sel_id, px, py, bounds, world, scene.id, tokens);
+                                grabbed_map = true;
+                            } else {
+                                self.clear_placement_selection();
+                            }
                         }
                     }
+                    if !grabbed_map {
+                        if let Some(hit_tpl_id) = scene
+                            .overlays
+                            .templates
+                            .iter()
+                            .rev()
+                            .find(|t| {
+                                self.can_edit_owner(&t.owner_peer_id, allow_map_edit)
+                                    && hit_test_template(t, world.x, world.y)
+                            })
+                            .map(|t| t.id)
+                        {
+                            self.clear_token_selection();
+                            self.clear_placement_selection();
+                            self.selected_template_id = Some(hit_tpl_id);
+                            self.dragging_template_id = Some(hit_tpl_id);
+                            self.template_drag_start_world = Some(world);
+                            self.template_drag_delta = Vec2::ZERO;
+                            self.template_drag_moved = false;
+                        }
+                    }
+                }
+                if !shift_held
+                    && self.dragging_token_id.is_none()
+                    && self.dragging_placement_id.is_none()
+                    && self.dragging_template_id.is_none()
+                {
+                    self.ping_hold = Some((screen_pos, now_secs));
+                    self.ping_hold_fired = false;
                 }
             }
         }
 
         if primary_down {
             if self.dragging_token_id.is_some() {
+                self.ping_hold = None;
                 if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
                     let world = self.camera.screen_to_world(screen_pos, rect);
                     if self.update_dragged_tokens(world, tokens) {
@@ -1429,10 +1769,42 @@ impl CanvasState {
                     }
                 }
             } else if let Some(sel_id) = self.dragging_placement_id {
+                self.ping_hold = None;
                 if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
                     let world = self.camera.screen_to_world(screen_pos, rect);
                     if self.update_dragged_placement(sel_id, world, scene, tokens) {
                         self.placement_drag_moved = true;
+                    }
+                }
+            } else if let (Some(_), Some(start_w)) =
+                (self.dragging_template_id, self.template_drag_start_world)
+            {
+                self.ping_hold = None;
+                if let Some(screen_pos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(screen_pos, rect);
+                    self.template_drag_delta = world - start_w;
+                    if self.template_drag_delta.length() * self.camera.zoom > 2.0 {
+                        self.template_drag_moved = true;
+                    }
+                }
+            } else if let Some((start_screen, started_at)) = self.ping_hold {
+                let cur_screen = response
+                    .interact_pointer_pos()
+                    .or(pointer_latest)
+                    .unwrap_or(start_screen);
+                if (cur_screen - start_screen).length() >= PING_HOLD_MAX_DRIFT_PX {
+                    self.ping_hold = None;
+                } else if !self.ping_hold_fired {
+                    if now_secs - started_at >= PING_HOLD_SECS {
+                        let world = self.camera.screen_to_world(start_screen, rect);
+                        actions.push(CanvasAction::PingRequested {
+                            x: world.x,
+                            y: world.y,
+                            pull_camera: false,
+                        });
+                        self.ping_hold_fired = true;
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(25));
                     }
                 }
             }
@@ -1440,11 +1812,53 @@ impl CanvasState {
             self.finish_token_grab(scene, maps, tokens, actions);
         } else if self.dragging_placement_id.is_some() {
             self.finish_placement_grab(scene, tokens, actions);
+        } else if let Some(drag_id) = self.dragging_template_id.take() {
+            let raw_delta = self.template_drag_delta;
+            self.template_drag_start_world = None;
+            self.template_drag_delta = Vec2::ZERO;
+            if raw_delta.length() * self.camera.zoom > 2.0 {
+                let final_delta = if self.snap_to_grid && !alt_held {
+                    scene
+                        .overlays
+                        .templates
+                        .iter()
+                        .find(|t| t.id == drag_id)
+                        .map(|t| {
+                            let o = t.shape.origin();
+                            let origin = Pos2::new(o[0], o[1]);
+                            let snapped =
+                                self.snap_ruler_world(origin + raw_delta, scene, maps, false);
+                            snapped - origin
+                        })
+                        .unwrap_or(raw_delta)
+                } else {
+                    raw_delta
+                };
+                if final_delta.length_sq() > 1e-4 {
+                    actions.push(CanvasAction::OverlayOpCommitted(
+                        SceneOverlayOp::MoveTemplate {
+                            id: drag_id,
+                            dx: final_delta.x,
+                            dy: final_delta.y,
+                        },
+                    ));
+                }
+            }
+            self.selected_template_id = Some(drag_id);
         }
 
+        if self.ping_hold_fired {
+            if !primary_down {
+                self.ping_hold_fired = false;
+            }
+            return;
+        }
+
+        let tpl_drag_moved = std::mem::take(&mut self.template_drag_moved);
         if response.clicked_by(egui::PointerButton::Primary)
             && !self.drag_moved
             && !self.placement_drag_moved
+            && !tpl_drag_moved
         {
             if let Some(pos) = press_origin.or_else(|| response.interact_pointer_pos()) {
                 let world = self.camera.screen_to_world(pos, rect);
@@ -1452,20 +1866,38 @@ impl CanvasState {
                 let hit = pick_visible_scene_token(tokens, scene, cell, self.camera.zoom, world, fog_player_filter, &owned_ids);
                 if hit.is_some() {
                     self.clear_placement_selection();
+                    self.clear_template_selection();
                     self.set_single_selected_token(hit);
-                } else if self.selected_placement_id.is_some_and(|sel_id| {
-                    !scene
-                        .placements
-                        .iter()
-                        .find(|p| p.id == sel_id)
-                        .and_then(|p| maps.iter().find(|m| m.id == p.map_id).map(|m| p.world_bounds(m)))
-                        .is_some_and(|(a, b, c, d)| {
-                            world.x >= a && world.x <= c && world.y >= b && world.y <= d
-                        })
-                }) {
+                } else if let Some(hit_tpl_id) = scene
+                    .overlays
+                    .templates
+                    .iter()
+                    .rev()
+                    .find(|t| {
+                        self.can_edit_owner(&t.owner_peer_id, allow_map_edit)
+                            && hit_test_template(t, world.x, world.y)
+                    })
+                    .map(|t| t.id)
+                {
+                    self.clear_token_selection();
                     self.clear_placement_selection();
+                    self.selected_template_id = Some(hit_tpl_id);
                 } else {
-                    self.set_single_selected_token(None);
+                    self.clear_template_selection();
+                    if self.selected_placement_id.is_some_and(|sel_id| {
+                        !scene
+                            .placements
+                            .iter()
+                            .find(|p| p.id == sel_id)
+                            .and_then(|p| maps.iter().find(|m| m.id == p.map_id).map(|m| p.world_bounds(m)))
+                            .is_some_and(|(a, b, c, d)| {
+                                world.x >= a && world.x <= c && world.y >= b && world.y <= d
+                            })
+                    }) {
+                        self.clear_placement_selection();
+                    } else {
+                        self.set_single_selected_token(None);
+                    }
                 }
             }
         }
@@ -2666,6 +3098,535 @@ fn draw_ruler(
     painter.galley(anchor, galley, theme::ruler_gold());
 }
 
+impl CanvasState {
+    fn build_template_shape(
+        &self,
+        a: Pos2,
+        b: Pos2,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+    ) -> AoeShape {
+        match self.aoe_kind {
+            AoeToolKind::Circle => {
+                let radius = (b - a).length();
+                AoeShape::Circle {
+                    origin: [a.x, a.y],
+                    radius,
+                }
+            }
+            AoeToolKind::Cone => AoeShape::Cone {
+                origin: [a.x, a.y],
+                target: [b.x, b.y],
+                angle_deg: self.aoe_cone_angle_deg,
+            },
+            AoeToolKind::Line => {
+                let grid_size = scene
+                    .topmost_placement_at(maps, a.x, a.y)
+                    .filter(|(p, _)| !p.is_gridless())
+                    .map(|(p, _)| {
+                        (p.grid_size * p.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE)).max(8.0)
+                    })
+                    .unwrap_or_else(|| scene.default_grid_size.max(8.0));
+                let width = grid_size * self.aoe_line_width_cells.max(MIN_LINE_WIDTH_CELLS);
+                AoeShape::Line {
+                    origin: [a.x, a.y],
+                    target: [b.x, b.y],
+                    width,
+                }
+            }
+            AoeToolKind::Square => {
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let side = dx.abs().max(dy.abs());
+                let x1 = if dx >= 0.0 { a.x + side } else { a.x - side };
+                let y1 = if dy >= 0.0 { a.y + side } else { a.y - side };
+                AoeShape::Square {
+                    min_x: a.x.min(x1),
+                    min_y: a.y.min(y1),
+                    max_x: a.x.max(x1),
+                    max_y: a.y.max(y1),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_template_input(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+        primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
+        alt_held: bool,
+        esc_pressed: bool,
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        if esc_pressed {
+            self.template_draft_origin = None;
+            self.template_draft_end = None;
+            return;
+        }
+
+        if (primary_pressed && response.hovered())
+            || (response.drag_started_by(egui::PointerButton::Primary)
+                && self.template_draft_origin.is_none())
+        {
+            if let Some(spos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                let world = self.camera.screen_to_world(spos, rect);
+                let snapped = self.snap_ruler_world(world, scene, maps, alt_held);
+                self.template_draft_origin = Some(snapped);
+                self.template_draft_end = Some(snapped);
+            }
+        }
+
+        if primary_down {
+            if self.template_draft_origin.is_some() {
+                if let Some(spos) = response.interact_pointer_pos().or(pointer_latest) {
+                    let world = self.camera.screen_to_world(spos, rect);
+                    self.template_draft_end =
+                        Some(self.snap_ruler_world(world, scene, maps, alt_held));
+                }
+            }
+        } else if let (Some(a), Some(b)) =
+            (self.template_draft_origin.take(), self.template_draft_end.take())
+        {
+            if (b - a).length() * self.camera.zoom > 4.0 {
+                let shape = self.build_template_shape(a, b, scene, maps);
+                if let Some(clean_shape) = shape.sanitize() {
+                    actions.push(CanvasAction::OverlayOpCommitted(
+                        SceneOverlayOp::AddTemplate {
+                            shape: clean_shape,
+                            color: self.aoe_color.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_draw_input(
+        &mut self,
+        response: &egui::Response,
+        rect: Rect,
+        scene: &SceneRecord,
+        allow_map_edit: bool,
+        primary_down: bool,
+        primary_pressed: bool,
+        press_origin: Option<Pos2>,
+        pointer_latest: Option<Pos2>,
+        esc_pressed: bool,
+        actions: &mut Vec<CanvasAction>,
+    ) {
+        if esc_pressed {
+            self.draw_draft_points.clear();
+            self.erased_in_stroke.clear();
+            return;
+        }
+        match self.draw_mode {
+            DrawToolMode::Pen => {
+                let width = self.draw_width.clamp(MIN_STROKE_WIDTH, MAX_STROKE_WIDTH);
+                let min_step = (width * 0.6).clamp(2.0, 12.0);
+                let min_step_sq = min_step * min_step;
+                if (primary_pressed && response.hovered())
+                    || (response.drag_started_by(egui::PointerButton::Primary)
+                        && self.draw_draft_points.is_empty())
+                {
+                    if let Some(spos) = press_origin.or_else(|| response.interact_pointer_pos()) {
+                        let w = self.camera.screen_to_world(spos, rect);
+                        self.draw_draft_points.clear();
+                        self.draw_draft_points.push(w);
+                    }
+                }
+                if primary_down && !self.draw_draft_points.is_empty() {
+                    if let Some(spos) = response.interact_pointer_pos().or(pointer_latest) {
+                        let w = self.camera.screen_to_world(spos, rect);
+                        if let Some(last) = self.draw_draft_points.last() {
+                            if (w - *last).length_sq() >= min_step_sq {
+                                self.draw_draft_points.push(w);
+                            }
+                        }
+                    }
+                } else if !primary_down && !self.draw_draft_points.is_empty() {
+                    if let Some(spos) = pointer_latest {
+                        let w = self.camera.screen_to_world(spos, rect);
+                        if self.draw_draft_points.last().is_some_and(|l| (*l - w).length_sq() > 1e-4)
+                        {
+                            self.draw_draft_points.push(w);
+                        }
+                    }
+                    let raw: Vec<[f32; 2]> = self
+                        .draw_draft_points
+                        .drain(..)
+                        .map(|p| [p.x, p.y])
+                        .collect();
+                    let points = decimate_stroke_points(&raw, width);
+                    if !points.is_empty() {
+                        actions.push(CanvasAction::OverlayOpCommitted(
+                            SceneOverlayOp::AddDrawing {
+                                color: self.draw_color.clone(),
+                                width,
+                                points,
+                            },
+                        ));
+                    }
+                }
+            }
+            DrawToolMode::Erase => {
+                if !primary_down {
+                    self.erased_in_stroke.clear();
+                    return;
+                }
+                let hit_pos = response
+                    .interact_pointer_pos()
+                    .or(pointer_latest)
+                    .or(press_origin);
+                if let Some(spos) = hit_pos {
+                    let world = self.camera.screen_to_world(spos, rect);
+                    let extra_tol = 8.0 / self.camera.zoom.max(0.15);
+                    if let Some(stroke) = scene.overlays.drawings.iter().rev().find(|s| {
+                        !self.erased_in_stroke.contains(&s.id)
+                            && self.can_edit_owner(&s.owner_peer_id, allow_map_edit)
+                            && hit_test_stroke(s, world.x, world.y, extra_tol)
+                    }) {
+                        self.erased_in_stroke.push(stroke.id);
+                        actions.push(CanvasAction::OverlayOpCommitted(
+                            SceneOverlayOp::DeleteDrawing { id: stroke.id },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_aoe_templates(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneRecord,
+        maps: &[MapRecord],
+    ) {
+        for tpl in &scene.overlays.templates {
+            let mut shape = tpl.shape.clone();
+            if self.dragging_template_id == Some(tpl.id) {
+                shape.translate(self.template_drag_delta.x, self.template_drag_delta.y);
+            }
+            let selected = self.selected_template_id == Some(tpl.id);
+            draw_single_aoe_shape(
+                painter,
+                rect,
+                &self.camera,
+                scene,
+                maps,
+                &shape,
+                parse_hex_color(&tpl.color),
+                selected,
+                false,
+            );
+        }
+        if let (Some(a), Some(b)) = (self.template_draft_origin, self.template_draft_end) {
+            if (b - a).length() * self.camera.zoom > 2.0 {
+                let draft_shape = self.build_template_shape(a, b, scene, maps);
+                if let Some(clean) = draft_shape.sanitize() {
+                    draw_single_aoe_shape(
+                        painter,
+                        rect,
+                        &self.camera,
+                        scene,
+                        maps,
+                        &clean,
+                        parse_hex_color(&self.aoe_color),
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_freehand_strokes(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &SceneRecord,
+    ) {
+        for stroke in &scene.overlays.drawings {
+            draw_single_freehand_stroke(painter, rect, &self.camera, stroke);
+        }
+        if !self.draw_draft_points.is_empty() {
+            let color = parse_hex_color(&self.draw_color);
+            let px_width = (self.draw_width.clamp(MIN_STROKE_WIDTH, MAX_STROKE_WIDTH)
+                * self.camera.zoom)
+                .max(1.0);
+            if self.draw_draft_points.len() == 1 {
+                let sp = self.camera.world_to_screen(self.draw_draft_points[0], rect);
+                painter.circle_filled(sp, (px_width * 0.5).max(1.5), color);
+            } else {
+                let pts: Vec<Pos2> = self
+                    .draw_draft_points
+                    .iter()
+                    .map(|p| self.camera.world_to_screen(*p, rect))
+                    .collect();
+                painter.add(egui::Shape::line(pts, Stroke::new(px_width, color)));
+            }
+        }
+    }
+
+    fn draw_active_pings(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: Rect,
+        active_scene_id: i64,
+        now_secs: f64,
+    ) {
+        self.active_pings.retain_mut(|p| {
+            if p.scene_id != active_scene_id {
+                return false;
+            }
+            if p.started_at < 0.0 {
+                p.started_at = now_secs;
+            }
+            now_secs - p.started_at < PING_DURATION_SECS
+        });
+        if self.active_pings.is_empty() {
+            return;
+        }
+        for ping in &self.active_pings {
+            let elapsed = (now_secs - ping.started_at).max(0.0);
+            let t = (elapsed / PING_DURATION_SECS).clamp(0.0, 1.0) as f32;
+            let sp = self.camera.world_to_screen(ping.world, rect);
+            let base = ping.color;
+            for offset in [0.0_f32, 0.22_f32] {
+                let rt = ((t - offset) / (1.0 - offset)).clamp(0.0, 1.0);
+                if rt <= 0.0 {
+                    continue;
+                }
+                let eased = 1.0 - (1.0 - rt).powi(2);
+                let radius = 8.0 + eased * 46.0;
+                let alpha = ((1.0 - rt) * 230.0).round() as u8;
+                let ring_col = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+                painter.circle_stroke(sp, radius, Stroke::new(if ping.pull_camera { 3.0_f32 } else { 2.2_f32 }, ring_col));
+            }
+            let dot_alpha = ((1.0 - t * 0.7) * 255.0).round() as u8;
+            let dot_col = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), dot_alpha);
+            painter.circle_filled(sp, 5.5, dot_col);
+            if ping.pull_camera {
+                painter.circle_stroke(sp, 10.0, Stroke::new(1.5_f32, dot_col));
+            }
+            if !ping.nickname.trim().is_empty() {
+                let text_alpha = ((1.0 - (t - 0.5).max(0.0) / 0.5) * 255.0).round() as u8;
+                let text_col = Color32::from_rgba_unmultiplied(
+                    base.r(),
+                    base.g(),
+                    base.b(),
+                    text_alpha,
+                );
+                let bg = Color32::from_rgba_unmultiplied(
+                    theme::ruler_label_bg().r(),
+                    theme::ruler_label_bg().g(),
+                    theme::ruler_label_bg().b(),
+                    ((text_alpha as f32) * 0.85).round() as u8,
+                );
+                let galley = painter.layout_no_wrap(
+                    ping.nickname.clone(),
+                    FontId::proportional(11.5),
+                    text_col,
+                );
+                let anchor = Pos2::new(sp.x - galley.size().x * 0.5, sp.y - galley.size().y - 16.0);
+                let pill = Rect::from_min_size(anchor, galley.size()).expand2(Vec2::new(6.0, 2.5));
+                painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), bg);
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(theme::RADIUS_CONTROL),
+                    Stroke::new(1.0_f32, text_col),
+                    StrokeKind::Middle,
+                );
+                painter.galley(anchor, galley, text_col);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
+fn draw_single_freehand_stroke(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera2D,
+    stroke: &FreehandStroke,
+) {
+    let color = parse_hex_color(&stroke.color);
+    let px_width = (stroke.width.clamp(MIN_STROKE_WIDTH, MAX_STROKE_WIDTH) * camera.zoom).max(1.0);
+    if stroke.points.len() == 1 {
+        let sp = camera.world_to_screen(Pos2::new(stroke.points[0][0], stroke.points[0][1]), rect);
+        painter.circle_filled(sp, (px_width * 0.5).max(1.5), color);
+        return;
+    }
+    let pts: Vec<Pos2> = stroke
+        .points
+        .iter()
+        .map(|p| camera.world_to_screen(Pos2::new(p[0], p[1]), rect))
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(px_width, color)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_aoe_shape(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera2D,
+    scene: &SceneRecord,
+    maps: &[MapRecord],
+    shape: &AoeShape,
+    base: Color32,
+    selected: bool,
+    is_draft: bool,
+) {
+    let fill_alpha = if is_draft { 45 } else { 58 };
+    let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), fill_alpha);
+    let border_w = if selected { 3.0_f32 } else { 2.0_f32 };
+    let border_col = if selected {
+        Color32::from_rgb(255, 255, 255)
+    } else {
+        base
+    };
+    let origin = shape.origin();
+    let (grid_size, unit_per_cell, unit_label) = scene
+        .topmost_placement_at(maps, origin[0], origin[1])
+        .filter(|(p, _)| !p.is_gridless())
+        .map(|(p, _)| {
+            let eff_scale = p.scale.clamp(MIN_MAP_SCALE, MAX_MAP_SCALE);
+            (
+                (p.grid_size * eff_scale).max(8.0),
+                p.unit_per_cell,
+                p.unit_label.as_str(),
+            )
+        })
+        .unwrap_or((
+            scene.default_grid_size.max(8.0),
+            scene.default_unit_per_cell,
+            scene.default_unit_label.as_str(),
+        ));
+    let span = shape.primary_world_span();
+    let (cells, units) = measure_distance(0.0, 0.0, span, 0.0, grid_size, unit_per_cell);
+
+    let (label, label_pos) = match shape {
+        AoeShape::Circle { origin, radius } => {
+            let sc = camera.world_to_screen(Pos2::new(origin[0], origin[1]), rect);
+            let sr = (*radius * camera.zoom).max(2.0);
+            painter.circle_filled(sc, sr, fill);
+            painter.circle_stroke(sc, sr, Stroke::new(border_w, border_col));
+            painter.circle_filled(sc, if selected { 4.5 } else { 3.0 }, border_col);
+            (
+                format!("{units:.1} {unit_label} r ({cells:.1} cells)"),
+                Pos2::new(sc.x, sc.y - sr - 14.0),
+            )
+        }
+        AoeShape::Cone {
+            origin,
+            target,
+            angle_deg,
+        } => {
+            let so = camera.world_to_screen(Pos2::new(origin[0], origin[1]), rect);
+            let dx = target[0] - origin[0];
+            let dy = target[1] - origin[1];
+            let r_screen = ((dx * dx + dy * dy).sqrt() * camera.zoom).max(2.0);
+            let dir = dy.atan2(dx);
+            let half = (angle_deg * 0.5).to_radians();
+            let steps = 24_usize;
+            let mut poly = Vec::with_capacity(steps + 2);
+            poly.push(so);
+            for i in 0..=steps {
+                let a = dir - half + (2.0 * half) * (i as f32 / steps as f32);
+                poly.push(Pos2::new(so.x + r_screen * a.cos(), so.y + r_screen * a.sin()));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                poly.clone(),
+                fill,
+                Stroke::new(border_w, border_col),
+            ));
+            painter.circle_filled(so, if selected { 4.5 } else { 3.0 }, border_col);
+            let st = camera.world_to_screen(Pos2::new(target[0], target[1]), rect);
+            (
+                format!("{units:.1} {unit_label} · {angle_deg:.0}°"),
+                Pos2::new((so.x + st.x) * 0.5, (so.y + st.y) * 0.5 - 14.0),
+            )
+        }
+        AoeShape::Line {
+            origin,
+            target,
+            width,
+        } => {
+            let so = camera.world_to_screen(Pos2::new(origin[0], origin[1]), rect);
+            let st = camera.world_to_screen(Pos2::new(target[0], target[1]), rect);
+            let dx = target[0] - origin[0];
+            let dy = target[1] - origin[1];
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let nx = -dy / len;
+            let ny = dx / len;
+            let hw = width * 0.5 * camera.zoom;
+            let poly = vec![
+                Pos2::new(so.x + nx * hw, so.y + ny * hw),
+                Pos2::new(st.x + nx * hw, st.y + ny * hw),
+                Pos2::new(st.x - nx * hw, st.y - ny * hw),
+                Pos2::new(so.x - nx * hw, so.y - ny * hw),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                poly,
+                fill,
+                Stroke::new(border_w, border_col),
+            ));
+            painter.circle_filled(so, if selected { 4.5 } else { 3.0 }, border_col);
+            let (w_cells, w_units) =
+                measure_distance(0.0, 0.0, *width, 0.0, grid_size, unit_per_cell);
+            let _ = w_cells;
+            (
+                format!("{units:.1}×{w_units:.1} {unit_label}"),
+                Pos2::new((so.x + st.x) * 0.5, (so.y + st.y) * 0.5 - 14.0),
+            )
+        }
+        AoeShape::Square {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } => {
+            let p0 = camera.world_to_screen(Pos2::new(*min_x, *min_y), rect);
+            let p1 = camera.world_to_screen(Pos2::new(*max_x, *max_y), rect);
+            let r = Rect::from_two_pos(p0, p1);
+            painter.rect_filled(r, 0.0, fill);
+            painter.rect_stroke(r, 0.0, Stroke::new(border_w, border_col), StrokeKind::Inside);
+            if selected {
+                for corner in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                    painter.circle_filled(corner, 4.0, border_col);
+                }
+            }
+            (
+                format!("{units:.1} {unit_label} sq ({cells:.1} cells)"),
+                Pos2::new(r.center().x, r.top() - 14.0),
+            )
+        }
+    };
+
+    if selected || is_draft {
+        let galley = painter.layout_no_wrap(label, FontId::monospace(11.5), base);
+        let anchor = Pos2::new(label_pos.x - galley.size().x * 0.5, label_pos.y - galley.size().y);
+        let pill = Rect::from_min_size(anchor, galley.size()).expand2(Vec2::new(6.0, 2.5));
+        painter.rect_filled(pill, CornerRadius::same(theme::RADIUS_CONTROL), theme::ruler_label_bg());
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(theme::RADIUS_CONTROL),
+            Stroke::new(1.0_f32, border_col),
+            StrokeKind::Middle,
+        );
+        painter.galley(anchor, galley, base);
+    }
+}
+
 pub fn parse_hex_color(hex: &str) -> Color32 {
     let clean = hex.trim().trim_start_matches('#');
     if clean.len() == 6 {
@@ -2718,6 +3679,7 @@ fn classify_scroll_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atelier_core::campaign::SceneOverlays;
     use atelier_core::grid::MapKind;
 
     #[test]
@@ -2777,6 +3739,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let mut tokens = vec![TokenRecord {
@@ -2882,6 +3845,7 @@ mod tests {
                 1, 1, &map, 0.0, 0.0, 1.0, 0,
             )],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
@@ -3089,6 +4053,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
@@ -3203,6 +4168,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let mk = |id, x, y| TokenRecord {
@@ -3280,6 +4246,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![TokenRecord {
@@ -3368,6 +4335,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let maps: Vec<MapRecord> = Vec::new();
         let tokens = vec![
@@ -3531,6 +4499,7 @@ mod tests {
                 ),
             ],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
 
         // Topmost map at (160, 160) is scaled 2x Inset Room (effective cell 100, offset 110).
@@ -3589,6 +4558,7 @@ mod tests {
                 7, 1, &map, 100.0, 100.0, 1.0, 0,
             )],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let mut tokens = vec![
             TokenRecord {
@@ -3770,6 +4740,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let tokens = vec![TokenRecord {
             id: 1,
@@ -3860,6 +4831,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog,
+            overlays: SceneOverlays::default(),
         };
         let mut state = CanvasState {
             fog_viewer_is_gm: true,
@@ -3924,6 +4896,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog,
+            overlays: SceneOverlays::default(),
         };
         let mut state = CanvasState {
             tool: CanvasTool::Fog,
@@ -4185,6 +5158,7 @@ mod tests {
             camera_zoom: None,
             placements: Vec::new(),
             fog,
+            overlays: SceneOverlays::default(),
         };
         let mut state = CanvasState {
             tool: CanvasTool::Fog,
@@ -4273,6 +5247,7 @@ mod tests {
                 1, 1, &map, 0.0, 0.0, 1.0, 0,
             )],
             fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
         };
         let mut state = CanvasState {
             tool: CanvasTool::Ruler,
@@ -4362,5 +5337,746 @@ mod tests {
         let _ = frame(&mut state, &mut scene, vec![egui::Event::PointerMoved(hover_v)]);
         assert_eq!(state.ruler_start, Some(center_world));
         assert_eq!(state.ruler_end, Some(vertex_world));
+    }
+
+    fn overlay_test_scene_and_map() -> (SceneRecord, MapRecord) {
+        let map = MapRecord {
+            id: 1,
+            name: String::from("Grid"),
+            map_kind: atelier_core::grid::MapKind::Zone,
+            grid_kind: GridKind::Square,
+            grid_size: 64.0,
+            grid_offset_x: 0.0,
+            grid_offset_y: 0.0,
+            unit_per_cell: 5.0,
+            unit_label: String::from("ft"),
+            asset_hash: String::new(),
+            width: 512,
+            height: 512,
+        };
+        let scene = SceneRecord {
+            id: 1,
+            name: String::from("Arena"),
+            default_grid_size: 64.0,
+            default_unit_per_cell: 5.0,
+            default_unit_label: String::from("ft"),
+            camera_center_x: None,
+            camera_center_y: None,
+            camera_zoom: None,
+            placements: vec![atelier_core::campaign::SceneMapPlacement::from_map(
+                1, 1, &map, 0.0, 0.0, 1.0, 0,
+            )],
+            fog: SceneFogOfWar::default(),
+            overlays: SceneOverlays::default(),
+        };
+        (scene, map)
+    }
+
+    #[test]
+    fn aoe_templates_place_snap_alt_bypass_move_and_respect_owner_delete() {
+        let (mut scene, map) = overlay_test_scene_and_map();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut state = CanvasState {
+            tool: CanvasTool::Template,
+            aoe_kind: AoeToolKind::Circle,
+            local_owner_id: String::from("peer-a"),
+            ..Default::default()
+        };
+        state.camera.center = Vec2::new(256.0, 256.0);
+        let run = |st: &mut CanvasState, sc: &mut SceneRecord, allow_gm: bool, events: Vec<egui::Event>, modifiers: egui::Modifiers| -> Vec<CanvasAction> {
+            let mut acts = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                        acts = st.show(ui, sc, std::slice::from_ref(&map), &mut [], allow_gm);
+                    });
+                },
+            );
+            acts
+        };
+
+        let _ = run(&mut state, &mut scene, false, vec![], egui::Modifiers::NONE);
+        let p0 = state.camera.world_to_screen(Pos2::new(100.0, 100.0), vp);
+        let p1 = state.camera.world_to_screen(Pos2::new(220.0, 100.0), vp);
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        let _ = run(&mut state, &mut scene, false, vec![egui::Event::PointerMoved(p1)], egui::Modifiers::NONE);
+        let acts = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert!(matches!(
+            acts.as_slice(),
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::AddTemplate {
+                shape: AoeShape::Circle { .. },
+                ..
+            })]
+        ));
+
+        // Alt free-form Line placement uses raw world origin.
+        state.aoe_kind = AoeToolKind::Line;
+        let alt_mod = egui::Modifiers { alt: true, ..Default::default() };
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt_mod,
+                },
+            ],
+            alt_mod,
+        );
+        let _ = run(&mut state, &mut scene, false, vec![egui::Event::PointerMoved(p1)], alt_mod);
+        let line_acts = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: alt_mod,
+            }],
+            alt_mod,
+        );
+        match line_acts.as_slice() {
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::AddTemplate {
+                shape: AoeShape::Line { origin, .. },
+                ..
+            })] => {
+                assert!((origin[0] - 100.0).abs() < 1.0 && (origin[1] - 100.0).abs() < 1.0);
+            }
+            _ => panic!("expected Alt line AddTemplate"),
+        }
+
+        // Switching to Select lets player drag/delete owned template, but not GM template.
+        state.tool = CanvasTool::Select;
+        scene
+            .overlays
+            .apply_op(
+                SceneOverlayOp::AddTemplate {
+                    shape: AoeShape::Square {
+                        min_x: 10.0,
+                        min_y: 10.0,
+                        max_x: 80.0,
+                        max_y: 80.0,
+                    },
+                    color: "#E56B6F".into(),
+                },
+                "gm",
+                true,
+            )
+            .unwrap();
+        let gm_tpl_pos = state.camera.world_to_screen(Pos2::new(40.0, 40.0), vp);
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(gm_tpl_pos),
+                egui::Event::PointerButton {
+                    pos: gm_tpl_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: gm_tpl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(state.selected_template_id, None);
+
+        // Owned template can be dragged (Alt free move) and deleted via Delete key in Select.
+        scene
+            .overlays
+            .apply_op(
+                SceneOverlayOp::AddTemplate {
+                    shape: AoeShape::Cone {
+                        origin: [200.0, 200.0],
+                        target: [300.0, 200.0],
+                        angle_deg: 60.0,
+                    },
+                    color: "#4F8CF5".into(),
+                },
+                "peer-a",
+                false,
+            )
+            .unwrap();
+        let own_tpl_id = scene.overlays.templates.last().unwrap().id;
+        let own_start = state.camera.world_to_screen(Pos2::new(240.0, 200.0), vp);
+        let own_end = state.camera.world_to_screen(Pos2::new(280.0, 220.0), vp);
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(own_start),
+                egui::Event::PointerButton {
+                    pos: own_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt_mod,
+                },
+            ],
+            alt_mod,
+        );
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerMoved(own_end)],
+            alt_mod,
+        );
+        let move_acts = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: own_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: alt_mod,
+            }],
+            alt_mod,
+        );
+        assert!(matches!(
+            move_acts.as_slice(),
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::MoveTemplate { id, dx, dy })]
+                if *id == own_tpl_id && (*dx - 40.0).abs() < 1.0 && (*dy - 20.0).abs() < 1.0
+        ));
+        assert_eq!(state.selected_template_id, Some(own_tpl_id));
+
+        // Snapped drag (no Alt) snaps the moved origin to nearest center/vertex (256, 224).
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(own_start),
+                egui::Event::PointerButton {
+                    pos: own_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerMoved(own_end)],
+            egui::Modifiers::NONE,
+        );
+        let snap_move = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: own_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        match snap_move.as_slice() {
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::MoveTemplate { id, dx, dy })] => {
+                assert_eq!(*id, own_tpl_id);
+                let new_origin_x = 200.0 + dx;
+                let new_origin_y = 200.0 + dy;
+                // Nearest square center/vertex on 64 px grid is a multiple of 32.
+                assert!((new_origin_x % 32.0).abs() < 1e-3 || (32.0 - (new_origin_x % 32.0)).abs() < 1e-3);
+                assert!((new_origin_y % 32.0).abs() < 1e-3 || (32.0 - (new_origin_y % 32.0)).abs() < 1e-3);
+            }
+            _ => panic!("expected snapped MoveTemplate"),
+        }
+
+        let del_acts = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert!(matches!(
+            del_acts.as_slice(),
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::DeleteTemplate { id })]
+                if *id == own_tpl_id
+        ));
+
+        // Square placement still works in Template tool.
+        state.tool = CanvasTool::Template;
+        state.aoe_kind = AoeToolKind::Square;
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt_mod,
+                },
+            ],
+            alt_mod,
+        );
+        let _ = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerMoved(p1)],
+            alt_mod,
+        );
+        let sq_acts = run(
+            &mut state,
+            &mut scene,
+            false,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: alt_mod,
+            }],
+            alt_mod,
+        );
+        assert!(matches!(
+            sq_acts.as_slice(),
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::AddTemplate {
+                shape: AoeShape::Square { .. },
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn freehand_draw_pen_decimates_and_eraser_respects_ownership() {
+        let (mut scene, map) = overlay_test_scene_and_map();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut state = CanvasState {
+            tool: CanvasTool::Draw,
+            draw_mode: DrawToolMode::Pen,
+            local_owner_id: String::from("peer-a"),
+            ..Default::default()
+        };
+        state.camera.center = Vec2::new(256.0, 256.0);
+        let run = |st: &mut CanvasState, sc: &mut SceneRecord, events: Vec<egui::Event>| -> Vec<CanvasAction> {
+            let mut acts = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                        acts = st.show(ui, sc, std::slice::from_ref(&map), &mut [], false);
+                    });
+                },
+            );
+            acts
+        };
+
+        let _ = run(&mut state, &mut scene, vec![]);
+        let a = state.camera.world_to_screen(Pos2::new(100.0, 100.0), vp);
+        let b = state.camera.world_to_screen(Pos2::new(101.0, 100.0), vp);
+        let c = state.camera.world_to_screen(Pos2::new(200.0, 100.0), vp);
+        let _ = run(
+            &mut state,
+            &mut scene,
+            vec![
+                egui::Event::PointerMoved(a),
+                egui::Event::PointerButton {
+                    pos: a,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&mut state, &mut scene, vec![egui::Event::PointerMoved(b), egui::Event::PointerMoved(c)]);
+        let acts = run(
+            &mut state,
+            &mut scene,
+            vec![egui::Event::PointerButton {
+                pos: c,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        match acts.as_slice() {
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::AddDrawing { points, .. })] => {
+                assert_eq!(points.len(), 2);
+            }
+            _ => panic!("expected decimated AddDrawing"),
+        }
+
+        // Seed GM stroke and player stroke; player Erase must only delete player stroke.
+        scene.overlays.apply_op(
+            SceneOverlayOp::AddDrawing { color: "#4F8CF5".into(), width: 4.0, points: vec![[50.0, 50.0], [150.0, 50.0]] },
+            "gm",
+            true,
+        ).unwrap();
+        scene.overlays.apply_op(
+            SceneOverlayOp::AddDrawing { color: "#E56B6F".into(), width: 4.0, points: vec![[50.0, 90.0], [150.0, 90.0]] },
+            "peer-a",
+            false,
+        ).unwrap();
+        let own_id = scene.overlays.drawings[1].id;
+        state.draw_mode = DrawToolMode::Erase;
+        let gm_pt = state.camera.world_to_screen(Pos2::new(100.0, 50.0), vp);
+        let own_pt = state.camera.world_to_screen(Pos2::new(100.0, 90.0), vp);
+        let gm_erase = run(
+            &mut state,
+            &mut scene,
+            vec![
+                egui::Event::PointerMoved(gm_pt),
+                egui::Event::PointerButton {
+                    pos: gm_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(gm_erase.is_empty());
+        let own_erase = run(&mut state, &mut scene, vec![egui::Event::PointerMoved(own_pt)]);
+        assert!(matches!(
+            own_erase.as_slice(),
+            [CanvasAction::OverlayOpCommitted(SceneOverlayOp::DeleteDrawing { id })] if *id == own_id
+        ));
+    }
+
+    #[test]
+    fn pings_trigger_on_shift_click_and_select_long_press_and_expire() {
+        let (mut scene, map) = overlay_test_scene_and_map();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut state = CanvasState::default();
+        state.camera.center = Vec2::new(256.0, 256.0);
+        let mut run = |st: &mut CanvasState, allow_gm: bool, t: f64, modifiers: egui::Modifiers, events: Vec<egui::Event>| -> Vec<CanvasAction> {
+            let mut acts = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    time: Some(t),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                        acts = st.show(ui, &mut scene, std::slice::from_ref(&map), &mut [], allow_gm);
+                    });
+                },
+            );
+            acts
+        };
+
+        let p = state.camera.world_to_screen(Pos2::new(150.0, 150.0), vp);
+        let _ = run(&mut state, true, 1.0, egui::Modifiers::NONE, vec![egui::Event::PointerMoved(p)]);
+        let shift_alt = egui::Modifiers { shift: true, alt: true, ..Default::default() };
+        let gm_ping = run(
+            &mut state,
+            true,
+            1.1,
+            shift_alt,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift_alt,
+            }],
+        );
+        assert!(matches!(gm_ping.as_slice(), [CanvasAction::PingRequested { pull_camera: true, .. }]));
+        let _ = run(
+            &mut state,
+            true,
+            1.15,
+            shift_alt,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift_alt,
+            }],
+        );
+        let pl_ping = run(
+            &mut state,
+            false,
+            1.2,
+            shift_alt,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: shift_alt,
+            }],
+        );
+        assert!(matches!(pl_ping.as_slice(), [CanvasAction::PingRequested { pull_camera: false, .. }]));
+        let _ = run(
+            &mut state,
+            false,
+            1.25,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // Select stationary long-press (>= 0.35 s) triggers ping; release stays clean.
+        let _ = run(
+            &mut state,
+            false,
+            2.0,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(run(&mut state, false, 2.2, egui::Modifiers::NONE, vec![]).is_empty());
+        let hold_acts = run(&mut state, false, 2.4, egui::Modifiers::NONE, vec![]);
+        assert!(matches!(hold_acts.as_slice(), [CanvasAction::PingRequested { pull_camera: false, .. }]));
+        let _ = run(
+            &mut state,
+            false,
+            2.5,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // Ping renders while alive and prunes after 2.4 s.
+        state.push_ping(ActivePing {
+            scene_id: 1,
+            world: Pos2::new(150.0, 150.0),
+            color: Color32::WHITE,
+            nickname: String::from("Scout"),
+            started_at: -1.0,
+            pull_camera: false,
+        });
+        let _ = run(&mut state, false, 3.0, egui::Modifiers::NONE, vec![]);
+        assert_eq!(state.active_pings.len(), 1);
+        assert!((state.active_pings[0].started_at - 3.0).abs() < 1e-4);
+        let _ = run(&mut state, false, 5.5, egui::Modifiers::NONE, vec![]);
+        assert!(state.active_pings.is_empty());
+    }
+
+    #[test]
+    fn overlays_render_beneath_opaque_fog_while_pings_render_above() {
+        let (mut scene, map) = overlay_test_scene_and_map();
+        scene.fog.enabled = true;
+        scene.fog.default_hidden = true;
+        scene
+            .overlays
+            .apply_op(
+                SceneOverlayOp::AddTemplate {
+                    shape: AoeShape::Circle {
+                        origin: [200.0, 200.0],
+                        radius: 48.0,
+                    },
+                    color: "#D4A34F".into(),
+                },
+                "gm",
+                true,
+            )
+            .unwrap();
+        scene
+            .overlays
+            .apply_op(
+                SceneOverlayOp::AddDrawing {
+                    color: "#E56B6F".into(),
+                    width: 4.0,
+                    points: vec![[180.0, 180.0], [240.0, 220.0]],
+                },
+                "gm",
+                true,
+            )
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut state = CanvasState {
+            fog_viewer_is_gm: false,
+            ..Default::default()
+        };
+        state.camera.center = Vec2::new(256.0, 256.0);
+        state.push_ping(ActivePing {
+            scene_id: 1,
+            world: Pos2::new(200.0, 200.0),
+            color: Color32::from_rgb(79, 140, 245),
+            nickname: String::from("PingUser"),
+            started_at: 1.0,
+            pull_camera: false,
+        });
+
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(1.2),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let _ = state.show(ui, &mut scene, std::slice::from_ref(&map), &mut [], false);
+                    });
+            },
+        );
+
+        let template_color = Color32::from_rgba_unmultiplied(212, 163, 79, 58);
+        let mut tpl_idx = None;
+        let mut fog_idx = None;
+        let mut ping_idx = None;
+        for (i, clipped) in out.shapes.iter().enumerate() {
+            match &clipped.shape {
+                egui::Shape::Circle(c) if c.fill == template_color => {
+                    tpl_idx = Some(i);
+                }
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(10, 12, 18) => {
+                    fog_idx.get_or_insert(i);
+                }
+                egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::Managed(0) => {
+                    fog_idx.get_or_insert(i);
+                }
+                egui::Shape::Text(t) if t.galley.text() == "PingUser" => {
+                    ping_idx = Some(i);
+                }
+                _ => {}
+            }
+        }
+        let (tpl_i, fog_i, ping_i) = (tpl_idx.unwrap(), fog_idx.unwrap(), ping_idx.unwrap());
+        assert!(tpl_i < fog_i, "template must render below opaque fog");
+        assert!(fog_i < ping_i, "ping must render above opaque fog");
+    }
+
+    #[test]
+    fn camera_pan_smoothly_eases_to_target_and_cancels_on_user_drag() {
+        let (mut scene, map) = overlay_test_scene_and_map();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut state = CanvasState::default();
+        let mut frame = |st: &mut CanvasState, t: f64, events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show_inside(ui, |ui| {
+                            let _ = st.show(ui, &mut scene, std::slice::from_ref(&map), &mut [], true);
+                        });
+                },
+            );
+        };
+
+        state.pan_camera_to(Vec2::new(400.0, 200.0));
+        frame(&mut state, 1.0, vec![]);
+        assert_eq!(state.camera.center, Vec2::ZERO);
+        assert_eq!(state.camera_pan_target(), Some(Vec2::new(400.0, 200.0)));
+
+        // Midpoint eases faster than linear interpolation.
+        frame(&mut state, 1.225, vec![]);
+        assert!(state.camera.center.x > 200.0 && state.camera.center.x < 400.0);
+        assert!(state.camera.center.y > 100.0 && state.camera.center.y < 200.0);
+
+        frame(&mut state, 1.5, vec![]);
+        assert_eq!(state.camera.center, Vec2::new(400.0, 200.0));
+        assert_eq!(state.camera_pan_target(), None);
+
+        // User right-drag cancels an active pan animation.
+        state.pan_camera_to(Vec2::new(0.0, 0.0));
+        frame(&mut state, 2.0, vec![]);
+        let mid = Pos2::new(200.0, 200.0);
+        frame(
+            &mut state,
+            2.05,
+            vec![
+                egui::Event::PointerMoved(mid),
+                egui::Event::PointerButton {
+                    pos: mid,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut state, 2.1, vec![egui::Event::PointerMoved(Pos2::new(240.0, 210.0))]);
+        assert_eq!(state.camera_pan_target(), None);
     }
 }
